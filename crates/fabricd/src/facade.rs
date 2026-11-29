@@ -1185,6 +1185,9 @@ fn blocker_json(blocker: &HandoffBlocker) -> Value {
         HandoffBlocker::UnknownEffect { operation } => {
             json!({ "unknown_effect": { "operation": operation.to_string() } })
         }
+        HandoffBlocker::HarnessSwitchPreflight { reason } => {
+            json!({ "harness_switch_preflight": { "reason": reason } })
+        }
     }
 }
 
@@ -1437,6 +1440,12 @@ pub(crate) fn event_json(frame: &EventFrame) -> Map<String, Value> {
                     "task": task.to_string(),
                     "fidelity": fidelity_names(*fidelity),
                     "pin": pin.map(|n| n.to_string()),
+                } }),
+                EffectRequest::ContinueWithHarness { task, pin, target_harness } => json!({ "continue": {
+                    "task": task.to_string(),
+                    "fidelity": fidelity_names(AllowedFidelity::PACKAGE_ONLY),
+                    "pin": pin.map(|n| n.to_string()),
+                    "target_harness": target_harness.to_string(),
                 } }),
                 EffectRequest::Spawn { task } => json!({ "spawn": { "task": task.to_string() } }),
                 EffectRequest::Recover { task, from, lost } => json!({ "recover": {

@@ -830,6 +830,35 @@ pub enum Request {
         )]
         pin: Option<NodeId>,
     },
+    /// A planned handoff between Claude Code and Codex.
+    ManagedContinueWithHarness {
+        /// The caller's name for this command.
+        operation_key: OperationKey,
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+        /// The revision the caller expects the job to be at; checked when given.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        expected_revision: Option<WorkRevision>,
+        /// The fidelities this continuation may achieve; the job's
+        /// allowance when absent. Never empty.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fidelity: Option<Vec<FidelityName>>,
+        /// The one node the new attempt may be placed on, when the caller pins one.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        pin: Option<NodeId>,
+        /// The other harness to start from a work package.
+        #[serde(with = "launchable")]
+        target_harness: HarnessKind,
+    },
     /// The operator takes the grant away from an `unknown` attempt and
     /// grants nothing (ADR 0028): its covered writes are refused from now
     /// on, and the job waits with no live attempt.
@@ -1145,6 +1174,7 @@ impl Request {
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
             | Request::ManagedContinue { .. }
+            | Request::ManagedContinueWithHarness { .. }
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }
@@ -1191,7 +1221,9 @@ impl Request {
             Request::JobExport { .. } => Op::JobExport,
             Request::ManagedNote { .. } => Op::ManagedNote,
             Request::ManagedCheckpoint { .. } => Op::ManagedCheckpoint,
-            Request::ManagedContinue { .. } => Op::ManagedContinue,
+            Request::ManagedContinue { .. } | Request::ManagedContinueWithHarness { .. } => {
+                Op::ManagedContinue
+            }
             Request::ManagedSupersede { .. } => Op::ManagedSupersede,
             Request::ManagedRecover { .. } => Op::ManagedRecover,
             Request::ManagedInspect { .. } => Op::ManagedInspect,

@@ -275,6 +275,9 @@ pub(crate) enum ManagedCommand {
         /// A fidelity this continuation may achieve; repeatable; the job's allowance without it.
         #[arg(long = "allow-fidelity", value_parser = fidelity_arg)]
         allow_fidelity: Vec<FidelityName>,
+        /// Switch between Claude Code and Codex using a portable work package.
+        #[arg(long, value_parser = harness_arg, value_name = "HARNESS")]
+        target_harness: Option<HarnessKind>,
         /// The one node the new attempt may run on.
         #[arg(long)]
         pin: Option<NodeId>,
@@ -709,16 +712,31 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
         ManagedCommand::Continue {
             job,
             allow_fidelity,
+            target_harness,
             pin,
             expected_revision,
             operation_key,
-        } => Request::ManagedContinue {
-            operation_key: key_for(operation_key, notes, &mut minted)?,
-            job,
-            expected_revision,
-            fidelity: (!allow_fidelity.is_empty()).then_some(allow_fidelity),
-            pin,
-        },
+        } => {
+            let operation_key = key_for(operation_key, notes, &mut minted)?;
+            let fidelity = (!allow_fidelity.is_empty()).then_some(allow_fidelity);
+            match target_harness {
+                Some(target_harness) => Request::ManagedContinueWithHarness {
+                    operation_key,
+                    job,
+                    expected_revision,
+                    fidelity,
+                    pin,
+                    target_harness,
+                },
+                None => Request::ManagedContinue {
+                    operation_key,
+                    job,
+                    expected_revision,
+                    fidelity,
+                    pin,
+                },
+            }
+        }
         ManagedCommand::Supersede {
             job,
             attempt,

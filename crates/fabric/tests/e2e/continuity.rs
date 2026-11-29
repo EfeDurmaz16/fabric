@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fabric_client::Client;
-use fabric_client::api::Inspection;
-use fabric_core::id::JobId;
+use fabric_client::api::{InspectReport, Inspection};
+use fabric_core::id::{JobId, NodeId};
 
 use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
@@ -197,6 +197,174 @@ async fn e2e_a_planned_handoff_records_child_outcomes_and_the_fidelity_achieved(
         "--operation-key",
         "cancel-1",
     ])?;
+    Ok(())
+}
+
+async fn until_report(
+    node: &Node,
+    client: &Client,
+    job: JobId,
+    what: &str,
+    done: impl Fn(&InspectReport) -> bool,
+) -> Fallible {
+    let started = Instant::now();
+    loop {
+        let report = client.inspect(job, None).await?;
+        if done(&report) {
+            return Ok(());
+        }
+        if started.elapsed() > WITHIN {
+            return Err(format!("not {what}: {report:?}\n{}", node.log()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one live switch shows both refusal and completion"
+)]
+async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    env.install_fake_claude()?;
+    let mut source = Node::new(&env, "source", Wire::TcpTls)?;
+    let mut target = Node::new(&env, "target", Wire::TcpTls)?;
+    let homes = [env.root.join("home-source"), env.root.join("home-target")];
+    for (node, home) in [&mut source, &mut target].into_iter().zip(&homes) {
+        std::fs::create_dir_all(home)?;
+        node.daemon_env("HOME", home.clone().into_os_string());
+        node.daemon_env("FAKE_CODEX_HOLD", OsString::from("1"));
+    }
+    source.start(None)?;
+    target.start(None)?;
+    pair(&source, &target)?;
+    let client = Client::new(source.state().join("fabric.sock"));
+    let goal = "carry the existing workspace";
+    let made = source.ok(&[
+        "managed",
+        "create",
+        "--empty",
+        "--goal",
+        goal,
+        "--harness",
+        "codex",
+        "--pin",
+        &source.id,
+        "--operation-key",
+        "create-switch",
+    ])?;
+    let job: JobId = made.lines().next().ok_or("no job")?.parse()?;
+    let id = job.to_string();
+    let running = until(&source, &client, job, "running", |i| {
+        i.job
+            .attempts
+            .first()
+            .is_some_and(|a| a.status == "running")
+    })
+    .await?;
+    let first = running.job.attempts[0].attempt;
+    wait_for(&homes[0].join("codex-args"), "the source harness turn")?;
+    let work = |home: &Path| home.join("fabric").join("jobs").join(&id);
+    std::fs::write(
+        work(&homes[0]).join("work").join("fixture.txt"),
+        "portable content",
+    )?;
+
+    let switch = |key, node| {
+        source.ok(&[
+            "managed",
+            "continue",
+            &id,
+            "--target-harness",
+            "claude",
+            "--pin",
+            node,
+            "--operation-key",
+            key,
+        ])
+    };
+    let kept_running = |report: &InspectReport, key| {
+        report
+            .operations
+            .iter()
+            .any(|op| op.operation_key == key && op.status == "failed")
+            && report.attempts.len() == 1
+            && report.attempts[0].status == "running"
+    };
+    switch("switch-without-ack", &target.id)?;
+    until_report(
+        &source,
+        &client,
+        job,
+        "refused before the source stopped",
+        |report| kept_running(report, "switch-without-ack"),
+    )
+    .await?;
+    assert!(!homes[1].join("claude-args").exists());
+
+    source.ok(&[
+        "managed",
+        "checkpoint",
+        &id,
+        "--operation-key",
+        "switch-cut",
+    ])?;
+    until_report(&source, &client, job, "acknowledged checkpoint", |_| {
+        source.log().contains("acknowledged a checkpoint")
+    })
+    .await?;
+    let absent = NodeId::from_bytes([0x42; 32]).to_string();
+    switch("switch-without-target", &absent)?;
+    until_report(
+        &source,
+        &client,
+        job,
+        "refused with no eligible target",
+        |report| kept_running(report, "switch-without-target"),
+    )
+    .await?;
+    std::fs::write(
+        work(&homes[0]).join("work").join("fixture.txt"),
+        "updated after preflight checkpoint",
+    )?;
+    switch("switch-with-ack", &target.id)?;
+    let after = until(&source, &client, job, "continued with the package", |i| {
+        !i.continuations.is_empty()
+    })
+    .await?;
+    let cont = &after.continuations[0];
+    assert_eq!(cont.from, first);
+    assert_eq!(cont.achieved, "new_native_session_with_package");
+    assert!(cont.package.is_some());
+    assert_eq!(after.job.attempts[0].status, "checkpointed");
+    assert_eq!(
+        after
+            .placements
+            .last()
+            .and_then(|p| p.chosen)
+            .map(|n| n.to_string()),
+        Some(target.id.clone())
+    );
+    let args = homes[1].join("claude-args");
+    wait_for(&args, "the target harness turn")?;
+    let args = std::fs::read_to_string(args)?;
+    assert!(args.lines().any(|arg| arg == "--session-id"), "{args}");
+    assert!(!args.lines().any(|arg| arg == "--resume"), "{args}");
+    assert!(
+        args.contains(goal) && args.contains(&format!("package-{}.json", cont.attempt)),
+        "{args}"
+    );
+    let job_root = work(&homes[1]);
+    assert_eq!(
+        std::fs::read_to_string(job_root.join("work").join("fixture.txt"))?,
+        "updated after preflight checkpoint"
+    );
+    let package: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        job_root.join(format!("package-{}.json", cont.attempt)),
+    )?)?;
+    assert_eq!(package["intent"]["goal"], goal);
     Ok(())
 }
 
