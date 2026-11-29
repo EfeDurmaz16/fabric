@@ -180,7 +180,7 @@ async fn e2e_owner_approves_the_clean_git_candidate_and_replays_after_restart() 
         "{}:{}:{}:{}",
         input.job, input.attempt, input.generation, input.result
     );
-    let approved_text = node.ok(&[
+    let approve_args = [
         "managed",
         "review-approve",
         "--operation-key",
@@ -193,8 +193,20 @@ async fn e2e_owner_approves_the_clean_git_candidate_and_replays_after_restart() 
         &target.to_string(),
         "--input",
         &argument,
-    ])?;
-    let id = approved_text.lines().next().ok_or("missing approval ID")?;
+    ];
+    let words = node.run(&approve_args)?;
+    assert!(words.status.success(), "{words:?}\n{}", node.log());
+    let approved_text = std::str::from_utf8(&words.stdout)?;
+    let id = approved_text.trim_end();
+    assert_eq!(approved_text, format!("{id}\n"));
+    assert!(std::str::from_utf8(&words.stderr)?.contains(&format!("approval {id}")));
+    let json_args = [approve_args.as_slice(), &["--json"]].concat();
+    let json_reply = node.run(&json_args)?;
+    assert!(json_reply.status.success(), "{json_reply:?}");
+    assert!(json_reply.stderr.is_empty(), "{json_reply:?}");
+    let document: serde_json::Value = serde_json::from_slice(&json_reply.stdout)?;
+    assert_eq!(document["outcome"], "unchanged");
+    assert_eq!(document["approval"]["approval"], id);
     let approve = Request::ManagedReviewApprove(Box::new(request));
     let Reply::ManagedReviewApprove(stored) = client.call(&approve, |_| {}).await? else {
         return Err("approval returned the wrong reply".into());

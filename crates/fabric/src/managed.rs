@@ -272,19 +272,19 @@ pub(crate) enum ManagedCommand {
     /// Approve the exact clean Git candidate from a local review.
     ReviewApprove {
         /// A stable key for this approval and retries.
-        #[arg(long, value_parser = operation_key_arg)]
+        #[arg(long, value_parser = operation_key_arg, value_name = "KEY")]
         operation_key: OperationKey,
         /// The candidate ID returned by review-preview.
-        #[arg(long)]
+        #[arg(long, value_name = "CANDIDATE")]
         candidate: ReviewCandidateId,
         /// The original starting snapshot of the child.
-        #[arg(long)]
+        #[arg(long, value_name = "SNAPSHOT")]
         base: SnapshotId,
         /// The exact immutable target snapshot of the preview.
-        #[arg(long)]
+        #[arg(long, value_name = "SNAPSHOT")]
         target: SnapshotId,
         /// The original exact JOB:ATTEMPT:GENERATION:RESULT.
-        #[arg(long, value_parser = consumer_selection)]
+        #[arg(long, value_parser = consumer_selection, value_name = "CHECKPOINT_INPUT")]
         input: ManagedConsumerSelection,
     },
     /// Cancel a managed job, or one task of it; a live attempt is stopped first.

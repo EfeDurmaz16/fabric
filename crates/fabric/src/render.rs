@@ -1094,7 +1094,10 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         }
         Reply::ManagedConsumerPlan => json!({ "outcome": "reserved" }),
         Reply::ManagedReviewPreview(_) => json!({ "preview": fields }),
-        Reply::ManagedReviewApprove(_) => json!({ "approval": fields }),
+        Reply::ManagedReviewApprove(approval) => json!({
+            "approval": fields,
+            "outcome": if approval.replayed { "unchanged" } else { "approved" },
+        }),
         Reply::ManagedImport(_) => json!({ "snapshot": fields, "outcome": "imported" }),
         Reply::FacadeMint(_) => json!({ "token": fields, "outcome": "minted" }),
         Reply::FacadeRevoke(revoked) => json!({
