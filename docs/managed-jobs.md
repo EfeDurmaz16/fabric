@@ -850,6 +850,18 @@ Status: proposed with ADRs 0023 to 0027, 2026-11-03; parts P03 to P05 built on 2
 
 Acceptance (roadmap M5): submit without choosing a machine; the same job observed after a reconnect; a planned handoff with child-task outcomes and the fidelity actually achieved.
 
+### Preview runner placement
+
+Run this on the managed job's authority to see which registered runners could start its primary task under the current initial-placement policy.
+
+```sh
+fabric --json managed placement-plan JOB_ID
+```
+
+The report has the job revision, the recommended node (or `null`), and each candidate's rank or exclusions. Candidates that answered include their measured platform, free disk on the Fabric state volume, and one-minute load. A failed disk measurement is reported as zero free bytes, matching the scheduler's conservative value. A disconnected or silent node has `no_answer` and a `null` measurement. Free disk and the values in a disk exclusion are decimal strings to preserve precision. The report includes up to 64 candidates and applies the scheduler's ranking and filters. Scheduling can dial paired peers.
+
+Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:
