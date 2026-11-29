@@ -10,7 +10,9 @@ from pathlib import Path
 import selectors
 import subprocess
 import sys
+import time
 import tempfile
+from urllib.parse import urlsplit
 
 import fabric_jobs
 from fabric_jobs import FabricClient, TlsVerificationError
@@ -58,7 +60,7 @@ def main(binary, consumer):
     with tempfile.TemporaryDirectory(prefix="fht-", dir="/tmp") as directory:
         root = Path(directory).resolve()
         issue_certificate(root)
-        with serve(binary, root / "authority") as node, gateway(node, root) as endpoint:
+        with serve(binary, root / "authority", with_acp_fixture=True) as node, gateway(node, root) as endpoint:
             # An unregistered destination keeps the job parked without running any harness.
             with serve(binary, root / "destination") as destination:
                 pin = destination.id
@@ -118,7 +120,70 @@ def main(binary, consumer):
             closed = python(reader).watch(job, after=resumed["next"], wait_ms=0)
             assert not closed.events and closed.closed == "finished"
             assert python(reader).inspect(job).state == "cancelled"
-            print("Installed Python, fbrc and Node consumers passed HTTPS lifecycle and replay checks.")
+            reconnect(consumer, consumer_env, endpoint, ca, node, root)
+            print("Installed Python, fbrc and Node consumers passed HTTPS lifecycle, replay and reconnect checks.")
+
+
+def reconnect(consumer, consumer_env, endpoint, ca, node, root):
+    workspace = root / "work"
+    workspace.mkdir()
+    (workspace / "README.md").write_text("The reconnect fixture starts from this snapshot.\n")
+    snapshot = node.cli("managed", "import", str(workspace))["snapshot"]["snapshot"]
+    writer = node.cli("facade", "mint", "--actor", "reconnect-writer", "--ttl-ms", "120000",
+                      "--allow", "submit", "--node", node.id)["token"]["bearer"]
+    job = FabricClient.from_https(endpoint, writer, ca_file=ca).submit(
+        "https-reconnect", goal="Say hello", source={"kind": "snapshot", "snapshot": snapshot},
+        harness={"kind": "acp", "program": "fabric-fake-agent", "args": []},
+        policy={"pin": node.id},
+    ).job
+    reader = node.cli("facade", "mint", "--actor", "reconnect-reader", "--ttl-ms", "120000",
+                      "--job", job, "--allow", "inspect", "--allow", "watch")["token"]["bearer"]
+
+    observer = FabricClient.from_https(endpoint, reader, ca_file=ca)
+    for _ in range(150):
+        attempts = observer.inspect(job).data["job"]["attempts"]
+        if attempts and attempts[-1]["status"] == "succeeded":
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(f"ACP fixture did not succeed: {attempts!r}")
+    assert attempts[-1]["initial_checkpoint"] == snapshot, attempts
+
+    # Keep test output and cursor state fresh even when reusing the same install.
+    external = Path(tempfile.mkdtemp(prefix="reconnect-", dir=consumer))
+    script = external / "reconnect.mjs"
+    script.write_bytes((consumer / "node_modules/@fabric-jobs/client/examples/reconnect.mjs").read_bytes())
+    state = external / "reconnect.json"
+
+    def read(*args):
+        result = subprocess.run(
+            ["node", script, endpoint, ca, state, *args], input=reader + "\n", cwd=consumer,
+            env=consumer_env, capture_output=True, text=True, check=True, timeout=30,
+        )
+        return json.loads(result.stdout)
+
+    first = read(job)
+    assert first["job"] == job and first["after"] is None and first["next"] is not None, first
+    assert first["attempts"][-1]["initialCheckpoint"] == snapshot, first
+    address = urlsplit(endpoint)
+    assert json.loads(state.read_text()) == {
+        "version": 1, "origin": f"{address.scheme}://{address.netloc}", "job": job, "cursor": first["next"],
+    }
+
+    # A separate operator operation reaches the real authority after the first
+    # process exits. The second process gets only the persisted connection state.
+    note = "Recorded while the client was disconnected"
+    node.cli("managed", "note", job, "--decision", note, "--reason", "HTTPS reconnect smoke",
+             "--operation-key", "reconnect-note")
+    again = read()
+    assert again["job"] == job and again["after"] == first["next"], again
+    assert again["attempts"] == first["attempts"], again
+    assert any(event["event"]["kind"] == "note_recorded" and note in json.dumps(event["event"])
+               for event in again["events"]), again
+    assert int(again["events"][0]["seq"]) == int(first["next"]) + 1, again
+    assert again["next"] == again["events"][-1]["seq"], again
+    quiet = read()
+    assert not quiet["events"] and quiet["next"] == again["next"], quiet
 
 
 if __name__ == "__main__":
