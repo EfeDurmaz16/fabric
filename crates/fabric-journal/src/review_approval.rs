@@ -256,26 +256,18 @@ impl Journal {
 }
 
 fn validate_current(conn: &Connection, selection: ReviewSelection) -> Result<(), CommitError> {
-    // The owner preview branch supplies the shared transaction-safe validator.
-    let token = selection.token;
-    let refuse = |reason| CommitError::ReviewInput {
-        job: token.job,
-        reason,
-    };
-    let state = load_state(conn, token.job)?.ok_or_else(|| refuse("unknown child"))?;
-    if state.job.generation != token.generation
-        || !state.attempt(token.attempt).is_some_and(|attempt| {
-            attempt.task == state.job.primary
-                && attempt.status == fabric_core::managed::AttemptStatus::Succeeded
-        })
-    {
-        return Err(refuse(
-            "the selection is not the current successful primary attempt",
-        ));
-    }
-    state
-        .accepted_checkpoint_pair(token, selection.base, selection.result)
-        .map_err(|_| refuse("the promised base and acknowledged result do not match the grant"))?;
+    crate::checkpoint_consumer::current_checkpoint_pair(
+        conn,
+        crate::CheckpointSelection {
+            token: selection.token,
+            result: selection.result,
+        },
+        selection.base,
+    )
+    .map_err(|error| match error {
+        CommitError::ConsumerInput { job, reason } => CommitError::ReviewInput { job, reason },
+        error => error,
+    })?;
     Ok(())
 }
 
