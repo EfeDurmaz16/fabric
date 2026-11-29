@@ -40,7 +40,7 @@ fn plan_from(plan: ManagedConsumerPlan) -> Result<CheckpointConsumerPlan, NodeEr
     })
 }
 
-fn selection(input: ManagedConsumerSelection) -> CheckpointSelection {
+pub(crate) fn selection(input: ManagedConsumerSelection) -> CheckpointSelection {
     CheckpointSelection {
         token: GrantToken {
             job: input.job,

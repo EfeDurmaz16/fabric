@@ -185,6 +185,7 @@ impl Node {
             | Request::ManagedSubmit { .. }
             | Request::ManagedConsumerPlan(_)
             | Request::ManagedConsumerAdmit(_)
+            | Request::ManagedReviewPreview(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }

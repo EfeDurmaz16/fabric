@@ -190,6 +190,15 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             .map(|record| serde_json::to_string(record).unwrap_or_default())
             .collect(),
         Reply::ManagedConsumerPlan => vec!["reserved checkpoint consumer plan".to_owned()],
+        Reply::ManagedReviewPreview(review) => {
+            let mut lines = vec![format!(
+                "{:?} review of job {} attempt {} generation {}: {:?}, {} conflicting paths",
+                review.format, review.input.job, review.input.attempt, review.input.generation,
+                review.status, review.conflict_count,
+            ), format!("base {} result {} target {}", review.base, review.input.result, review.target)];
+            lines.extend(review.conflict_paths.iter().map(|path| format!("conflict: {:?}", path.as_str())));
+            lines
+        }
         Reply::ManagedImport(imported) => vec![format!("imported snapshot {}", imported.snapshot)],
         Reply::FacadeMint(minted) => vec![
             format!("token {}", minted.token_id),
@@ -976,6 +985,10 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
             result: Vec::new(),
             notes: lines,
         },
+        Reply::ManagedReviewPreview(review) => Answer {
+            notes: lines,
+            ..id(review.directory.to_string())
+        },
         Reply::JobExport(exported) => Answer {
             notes: lines,
             ..id(exported.snapshot.to_string())
@@ -1092,6 +1105,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
             json!({ "operation": fields, "outcome": outcome })
         }
         Reply::ManagedConsumerPlan => json!({ "outcome": "reserved" }),
+        Reply::ManagedReviewPreview(_) => json!({ "preview": fields }),
         Reply::ManagedImport(_) => json!({ "snapshot": fields, "outcome": "imported" }),
         Reply::FacadeMint(_) => json!({ "token": fields, "outcome": "minted" }),
         Reply::FacadeRevoke(revoked) => json!({

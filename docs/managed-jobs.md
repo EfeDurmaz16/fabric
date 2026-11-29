@@ -2028,6 +2028,32 @@ unstaged, untracked and supplemental changes. No branch moves, and the
 original source workspaces and authority journal are untouched. The local
 caller owns the preview directory and its cleanup.
 
+#### Preview one result from the owner's CLI
+
+Run this on the authority, through its owner-only local control socket.
+
+```sh
+fabric --json managed review-preview --base "$base" --target "$target" \
+  --input "$job:$attempt:$generation:$result"
+```
+
+`base` must be the attempt's recorded starting snapshot. `result` must be
+an authority-acknowledged checkpoint from that job's current successful
+primary attempt. `target` must name an existing snapshot in the local store.
+The authority checks the result again after restoring the preview.
+
+Read `.preview.directory` from the response. Plain previews contain `base`,
+`target` and `child`. Git previews contain a detached `checkout` and separate
+`child`, and use the clean-commit rules above. `.preview` carries the exact
+base, target, job, attempt, generation and result. It reports `ready` or
+`conflicted`, the total conflict count as decimal text and the first 32
+conflicting paths. The full versions remain in the directory for inspection.
+
+Each successful call creates a new private directory under the node's state
+directory. The owner removes it when finished. This operation leaves source
+workspaces and the journal intact. It records no review decision and pushes
+no changes.
+
 #### Local review of an accepted checkpoint
 
 An authority-side consumer can pass the accepted pair, a separately pinned
