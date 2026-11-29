@@ -191,7 +191,9 @@ impl Env {
     /// its group that no node registered: an escaped child, present at
     /// every moment a quiescence may look), touches `codex-waiting` and
     /// runs until a `SIGINT`, which it writes to `codex-signal` before it
-    /// ends the child and exits with 130. With
+    /// ends the child and exits with 130. `FAKE_CODEX_FINISH_GATE` can hold
+    /// completion until the named file exists, failing if the test never
+    /// releases it. With
     /// `FAKE_CODEX_PROBE_WAIT` set, `--version` touches `codex-probing`
     /// and answers three seconds later. With `FAKE_CODEX_LATE_STDERR` set
     /// it leaves a process behind that writes `codex: late diagnostics` to
@@ -243,6 +245,11 @@ impl Env {
                    trap 'kill \"$child\" 2>/dev/null; echo interrupted > \"$HOME/codex-signal\"; exit 130' INT\n\
                    touch \"$HOME/codex-waiting\"\n\
                    wait \"$child\"\n\
+                 fi\n\
+                 if [ -n \"$FAKE_CODEX_FINISH_GATE\" ]; then\n\
+                   tries=0\n\
+                   while [ ! -f \"$FAKE_CODEX_FINISH_GATE\" ] && [ $tries -lt 400 ]; do sleep 0.1; tries=$((tries + 1)); done\n\
+                   [ -f \"$FAKE_CODEX_FINISH_GATE\" ] || exit 1\n\
                  fi\n\
                  if [ -n \"$FAKE_CODEX_LATE_STDERR\" ]; then\n\
                    ( exec >/dev/null; sleep 0.5; echo 'codex: late diagnostics' >&2 ) &\n\
