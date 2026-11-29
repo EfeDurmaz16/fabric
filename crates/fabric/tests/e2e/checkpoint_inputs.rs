@@ -5,16 +5,19 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fabric_client::Client;
-use fabric_client::api::{ManagedSource, Reply, Request, SystemPath};
+use fabric_client::api::SystemPath;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
-    AcceptedCheckpointPair, AttemptId, CheckpointAck, Command, CutDigest, Envelope, ExitOutcome,
-    GrantToken, Intent, JobPolicy, NewIds, Observation, OperationId, OperationKey, ResourceRef,
-    RestartPolicy, SourceBinding, StoredResult, TaskId,
+    AcceptedCheckpointPair, AttemptId, CheckpointAck, Command, CutDigest, DomainError, Envelope,
+    ExitOutcome, GrantToken, Intent, JobPolicy, NewIds, Observation, OperationId, OperationKey,
+    ResourceRef, RestartPolicy, SourceBinding, StoredResult, TaskId,
 };
-use fabric_journal::{FILE_NAME, Journal};
-use fabric_store::stage_inputs::{CheckpointInputPlan, stage_checkpoint_inputs};
+use fabric_journal::{
+    Answer, CheckpointConsumerPlan, CheckpointConsumerState, CheckpointSelection, CommitError,
+    FILE_NAME, Journal,
+};
+use fabric_store::stage_inputs::{CheckpointInputPlan, assemble_checkpoint_consumer_source};
 use fabric_store::store::Store;
 
 use crate::world::{Env, Fallible, Node, Wire, wait_for};
@@ -27,18 +30,31 @@ fn submit(journal: &mut Journal, id: u8, job: Option<JobId>, command: Command) -
             expected: None,
             body: command,
         },
-        NewIds {
-            job: JobId::from_bytes([id; 16]),
-            task: TaskId::from_bytes([id; 16]),
-            attempt: AttemptId::from_bytes([id; 16]),
-            operation: OperationId::from_bytes([id; 16]),
-            at_ms: u64::from(id),
-        },
+        ids(id),
     )?;
     match answer.result {
         StoredResult::Accepted(accepted) => Ok(accepted.job),
         StoredResult::Rejected(reason) => Err(reason.to_string().into()),
     }
+}
+
+fn ids(id: u8) -> NewIds {
+    NewIds {
+        job: JobId::from_bytes([id; 16]),
+        task: TaskId::from_bytes([id; 16]),
+        attempt: AttemptId::from_bytes([id; 16]),
+        operation: OperationId::from_bytes([id; 16]),
+        at_ms: u64::from(id),
+    }
+}
+
+fn operation_conflict<T>(result: Result<T, CommitError>) -> bool {
+    result.is_err_and(|error| {
+        matches!(
+            error,
+            CommitError::Domain(DomainError::OperationConflict { .. })
+        )
+    })
 }
 
 fn capture_result(
@@ -163,7 +179,7 @@ fn seed_result(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_a_managed_snapshot_job_reads_both_staged_checkpoint_inputs_once() -> Fallible {
+async fn e2e_an_atomically_admitted_job_reads_both_checkpoint_inputs_once() -> Fallible {
     let env = Env::new()?;
     env.install_fake_codex()?;
     let codex = env.bin().join("codex");
@@ -195,41 +211,37 @@ async fn e2e_a_managed_snapshot_job_reads_both_staged_checkpoint_inputs_once() -
     let mut store = Store::open(&node.state().join("store"))?;
     let a = seed_result(&mut journal, &mut store, node_id, base, 1, &source)?;
     let b = seed_result(&mut journal, &mut store, node_id, base, 8, &source)?;
-    let staged = stage_checkpoint_inputs(
-        &store,
-        &env.root,
-        CheckpointInputPlan {
-            base,
-            jobs: [a.token().job, b.token().job],
-        },
-        [b, a],
-    )?;
+    let consumer = Consumer::new(base, a, b)?;
+    let (made, snapshot) = consumer.admit(&mut journal, &mut store, node_id)?;
+    let StoredResult::Accepted(ref created) = made.result else {
+        return Err("consumer create was rejected".into());
+    };
+    let job = created.job;
     drop(journal);
     drop(store);
-
     node.start(None)?;
-    let path = staged.root().to_str().ok_or("non-UTF-8 stage")?;
-    let snapshot = client
-        .managed_import(SystemPath::parse(path)?, Vec::new(), |_| {})
-        .await?
-        .snapshot;
-    drop(staged);
-    let create = Request::ManagedSubmit {
-        operation_key: OperationKey::parse("consume-staged-inputs")?,
-        goal: "read both checkpoint inputs".to_owned(),
-        harness: HarnessKind::Codex,
-        acceptance: Vec::new(),
-        source: ManagedSource::Snapshot { snapshot },
-        policy: None,
-    };
-    let Reply::ManagedSubmit(made) = client.call(&create, |_| {}).await? else {
-        return Err("unexpected consumer submission reply".into());
-    };
-    assert!(!made.replayed);
-    let job = made.job.job;
     let combined = env.work(&job.to_string()).join("combined.bin");
     wait_for(&combined, "the consumer did not read both inputs")?;
     assert_eq!(fs::read(&combined)?, [0, 1, 255, 0, 8, 255]);
+    let provenance = fs::read_to_string(env.work(&job.to_string()).join("inputs.manifest"))?;
+    let entry = |label: &str, pair: AcceptedCheckpointPair| {
+        let token = pair.token();
+        format!(
+            "{label} {} {} {} {}\n",
+            token.job,
+            token.attempt,
+            token.generation.get(),
+            pair.result()
+        )
+    };
+    assert_eq!(
+        provenance,
+        format!(
+            "fabric-checkpoint-inputs-v1\nbase {base}\n{}{}",
+            entry("a", a),
+            entry("b", b)
+        )
+    );
 
     let start = Instant::now();
     loop {
@@ -247,15 +259,14 @@ async fn e2e_a_managed_snapshot_job_reads_both_staged_checkpoint_inputs_once() -
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     node.kill()?;
+    consumer.verify_replay(
+        &mut Journal::open(&journal_dir.join(FILE_NAME))?,
+        &made,
+        job,
+        snapshot,
+        node_id,
+    )?;
     node.start(None)?;
-    let Reply::ManagedSubmit(replayed) = client.call(&create, |_| {}).await? else {
-        return Err("unexpected replay reply".into());
-    };
-    assert!(replayed.replayed);
-    assert_eq!(
-        (replayed.job.job, replayed.operation),
-        (job, made.operation)
-    );
     let jobs = client.managed_list(|_| {}).await?.jobs;
     assert_eq!(jobs.len(), 3);
     let downstream = jobs
@@ -265,4 +276,179 @@ async fn e2e_a_managed_snapshot_job_reads_both_staged_checkpoint_inputs_once() -
     assert_eq!(downstream.attempts.len(), 1);
     assert_eq!(downstream.attempts[0].status, "succeeded");
     Ok(())
+}
+
+struct Consumer {
+    key: OperationKey,
+    plan: CheckpointConsumerPlan,
+    pairs: [AcceptedCheckpointPair; 2],
+}
+
+impl Consumer {
+    fn new(
+        base: SnapshotId,
+        a: AcceptedCheckpointPair,
+        b: AcceptedCheckpointPair,
+    ) -> Fallible<Self> {
+        Ok(Self {
+            key: OperationKey::parse("consume-staged-inputs")?,
+            plan: CheckpointConsumerPlan {
+                base,
+                children: [b.token().job, a.token().job],
+                intent: Intent {
+                    goal: "read both checkpoint inputs".to_owned(),
+                    harness: HarnessKind::Codex,
+                    acceptance: Vec::new(),
+                },
+                policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
+            },
+            pairs: [a, b],
+        })
+    }
+
+    fn admit(
+        &self,
+        journal: &mut Journal,
+        store: &mut Store,
+        node: NodeId,
+    ) -> Fallible<(Answer, SnapshotId)> {
+        let Self { key, plan, pairs } = self;
+        assert!(matches!(
+            journal.admit_checkpoint_consumer(key, plan, *pairs, plan.base, ids(20)),
+            Err(CommitError::ConsumerUnreserved { .. })
+        ));
+        journal.reserve_checkpoint_consumer(key, plan)?;
+        let collision = self.normal_create(plan.base);
+        assert!(operation_conflict(journal.submit(&collision, ids(22))));
+        assert!(operation_conflict(journal.record_request(key, &[5; 32])));
+        assert!(operation_conflict(journal.reserve_checkpoint_consumer(
+            &OperationKey::parse("seed-1")?,
+            plan
+        )));
+
+        let selected = [pairs[1], pairs[0]].map(CheckpointSelection::from);
+        let CheckpointConsumerState::Prepare(verified) =
+            journal.checkpoint_consumer(key, plan, selected)?
+        else {
+            return Err("consumer exists before its first admission".into());
+        };
+        let staging = CheckpointInputPlan {
+            base: plan.base,
+            jobs: plan.children,
+        };
+        let create_ids = ids(20);
+        let (snapshot, pairs) = assemble_checkpoint_consumer_source(
+            store,
+            staging,
+            verified,
+            create_ids.job,
+            node,
+            create_ids.at_ms,
+        )?
+        .into_parts();
+        let made = journal.admit_checkpoint_consumer(key, plan, pairs, snapshot, create_ids)?;
+        assert!(!made.replayed);
+        let operation = journal.operation(key)?.ok_or("missing create operation")?;
+        assert_eq!(
+            operation.status,
+            fabric_core::managed::OperationStatus::Accepted
+        );
+        assert_eq!(journal.jobs()?.len(), 3);
+
+        // A racing preparation may publish another snapshot. It replays the
+        // originally bound answer even if its unused snapshot differs.
+        let (unused, alternative) =
+            assemble_checkpoint_consumer_source(store, staging, verified, ids(21).job, node, 21)?
+                .into_parts();
+        assert_ne!(snapshot, unused);
+        let replayed =
+            journal.admit_checkpoint_consumer(key, plan, alternative, unused, ids(21))?;
+        assert!(replayed.replayed);
+        assert_eq!(replayed.bytes, made.bytes);
+        Ok((made, snapshot))
+    }
+
+    fn normal_create(&self, snapshot: SnapshotId) -> Envelope<Command> {
+        Envelope {
+            key: self.key.clone(),
+            job: None,
+            expected: None,
+            body: Command::CreateJob {
+                intent: self.plan.intent.clone(),
+                source: SourceBinding::Snapshot { snapshot },
+                policy: self.plan.policy.clone(),
+            },
+        }
+    }
+
+    fn verify_replay(
+        &self,
+        journal: &mut Journal,
+        made: &Answer,
+        job: JobId,
+        snapshot: SnapshotId,
+        node: NodeId,
+    ) -> Fallible {
+        let Self { key, plan, pairs } = self;
+        let selected = pairs.map(CheckpointSelection::from);
+        let fork = OperationKey::parse("stale-before-admission")?;
+        journal.reserve_checkpoint_consumer(&fork, plan)?;
+        let CheckpointConsumerState::Prepare(prepared) =
+            journal.checkpoint_consumer(&fork, plan, selected)?
+        else {
+            return Err("stale test unexpectedly admitted".into());
+        };
+        let child = pairs[0].token().job;
+        let task = journal.job(child)?.ok_or("missing child")?.job.primary;
+        submit(
+            journal,
+            25,
+            Some(child),
+            Command::StartAttempt {
+                task,
+                resource: ResourceRef::Node { node },
+                initial_checkpoint: None,
+            },
+        )?;
+        assert!(matches!(
+            journal.admit_checkpoint_consumer(&fork, plan, prepared, snapshot, ids(26)),
+            Err(CommitError::ConsumerInput { job, .. }) if job == child
+        ));
+        assert!(journal.operation(&fork)?.is_none());
+        assert!(operation_conflict(
+            journal.submit(&self.normal_create(snapshot), ids(27))
+        ));
+        let mut changed = plan.clone();
+        changed.intent.goal.push('!');
+        assert!(operation_conflict(
+            journal.checkpoint_consumer(key, &changed, selected)
+        ));
+        changed = plan.clone();
+        changed.children[0] = ids(28).job;
+        assert!(operation_conflict(
+            journal.checkpoint_consumer(key, &changed, selected)
+        ));
+        let changed = CheckpointSelection {
+            result: plan.base,
+            ..selected[0]
+        };
+        assert!(operation_conflict(journal.checkpoint_consumer(
+            key,
+            plan,
+            [changed, selected[1]]
+        )));
+        let CheckpointConsumerState::Admitted(replayed) =
+            journal.checkpoint_consumer(key, plan, [selected[1], selected[0]])?
+        else {
+            return Err("consumer did not replay after restart".into());
+        };
+        assert!(replayed.replayed);
+        assert_eq!(replayed.bytes, made.bytes);
+        assert_eq!(
+            journal.job(job)?.ok_or("missing consumer")?.job.source,
+            SourceBinding::Snapshot { snapshot },
+        );
+        journal.verify()?;
+        Ok(())
+    }
 }
