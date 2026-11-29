@@ -32,6 +32,8 @@ pub struct GitCheckpointReview {
     pub target_snapshot: SnapshotId,
     /// The pinned commit that remains as the review checkout's detached HEAD.
     pub target_commit: GitOid,
+    /// The exact clean staged tree, present only when Git staged the result.
+    pub staged_tree: Option<GitOid>,
     /// The private directory holding the two checkouts.
     pub root: PathBuf,
     /// The scratch checkout with staged changes or an unmerged index.
@@ -322,18 +324,26 @@ pub fn preview_git_checkpoint_review(
     let root = scratch_path(scratch_parent, [&base, &child, &target])?;
     let checkout = root.join("checkout");
     let child_checkout = root.join("child");
-    let preview = (|| -> Result<GitReviewStatus, GitReviewError> {
+    let preview = (|| -> Result<_, GitReviewError> {
         restore_checkout(store, pair.result(), &child_checkout)?;
         restore_checkout(store, target_snapshot, &checkout)?;
         let git = Git::new(&checkout);
         load_checkpoint_objects(store, pair.result(), &child, &git, &root)?;
-        Ok(trial_pick(&git, &target_commit, &child_head)?)
+        let status = trial_pick(&git, &target_commit, &child_head)?;
+        let staged_tree = if status == GitReviewStatus::Staged {
+            let tree = git.run_text(&["--no-replace-objects", "write-tree"])?;
+            Some(GitOid::parse(tree.trim()).map_err(GitError::from)?)
+        } else {
+            None
+        };
+        Ok((status, staged_tree))
     })();
     match preview {
-        Ok(status) => Ok(GitCheckpointReview {
+        Ok((status, staged_tree)) => Ok(GitCheckpointReview {
             diff,
             target_snapshot,
             target_commit,
+            staged_tree,
             root,
             checkout,
             child: child_checkout,

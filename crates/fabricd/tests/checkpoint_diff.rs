@@ -442,6 +442,10 @@ fn git_review_stages_clean_changes_and_keeps_all_three_index_stages_on_conflict(
 
     let clean = preview_git_checkpoint_review(&store, &pair, base, dir.path()).unwrap();
     assert_eq!(clean.status, GitReviewStatus::Staged);
+    assert_eq!(
+        clean.staged_tree.as_ref().unwrap().as_str(),
+        git(&clean.checkout, &["write-tree"]).trim()
+    );
     assert_eq!(git(&clean.checkout, &["show", ":shared.txt"]), "child\n");
     assert!(git(&clean.checkout, &["ls-files", "--unmerged"]).is_empty());
     assert_eq!(
@@ -458,6 +462,7 @@ fn git_review_stages_clean_changes_and_keeps_all_three_index_stages_on_conflict(
     fs::rename(&root, &moved).unwrap();
     let conflicted = preview_git_checkpoint_review(&store, &pair, target, dir.path()).unwrap();
     assert_eq!(conflicted.status, GitReviewStatus::Conflicted);
+    assert!(conflicted.staged_tree.is_none());
     assert_eq!(conflicted.diff.pair, pair);
     assert_eq!(conflicted.target_snapshot, target);
     assert_eq!(
