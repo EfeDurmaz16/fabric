@@ -1,0 +1,115 @@
+//! Compare the workspace files carried by an accepted checkpoint.
+
+use std::collections::BTreeMap;
+
+use fabric_core::id::JobId;
+use fabric_core::managed::AcceptedCheckpointPair;
+use fabric_core::path::RelPath;
+use fabric_core::snapshot::{Entry, EntryKind, Mode};
+
+use crate::store::{Store, StoreError};
+
+/// The workspace changes between the pinned base and the accepted output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointDiff {
+    /// The authority-validated provenance of the two snapshots.
+    pub pair: AcceptedCheckpointPair,
+    /// Added, removed or changed paths in relative path order.
+    pub paths: Vec<PathChange>,
+}
+
+/// What changed at one workspace path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathChange {
+    /// The path relative to the workspace root.
+    pub path: RelPath,
+    /// The base version, absent for an addition.
+    pub before: Option<PathVersion>,
+    /// The result version, absent for a removal.
+    pub after: Option<PathVersion>,
+}
+
+/// A path's content references and permissions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathVersion {
+    /// The path kind, with chunk references for regular files.
+    pub kind: EntryKind,
+    /// The captured permissions.
+    pub mode: Mode,
+}
+
+impl From<&Entry> for PathVersion {
+    fn from(entry: &Entry) -> Self {
+        Self {
+            kind: entry.kind.clone(),
+            mode: entry.mode,
+        }
+    }
+}
+
+/// Why a checkpoint file diff could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckpointDiffError {
+    /// A verified manifest could not be read.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The result manifest was captured for a different job.
+    #[error("result manifest belongs to job {actual}, expected {expected}")]
+    WrongResultJob {
+        /// The job named by the manifest.
+        actual: JobId,
+        /// The job named by the authority.
+        expected: JobId,
+    },
+    /// Git worktree content lives in the captured Git tree.
+    #[error("Git checkpoints require a Git tree comparison")]
+    GitWorkspace,
+}
+
+/// Compare a journal-bound pair in the authority's store. This read-only
+/// path covers non-Git workspaces. It compares captured paths and their
+/// contents and modes. It excludes caches, harness state and mtime-only changes.
+pub fn checkpoint_diff(
+    store: &Store,
+    pair: &AcceptedCheckpointPair,
+) -> Result<CheckpointDiff, CheckpointDiffError> {
+    let result = store.manifest(pair.result())?;
+    let expected = pair.token().job;
+    if result.job_id != expected {
+        return Err(CheckpointDiffError::WrongResultJob {
+            actual: result.job_id,
+            expected,
+        });
+    }
+
+    let base = store.manifest(pair.base())?;
+    if base.git.is_some() || result.git.is_some() {
+        return Err(CheckpointDiffError::GitWorkspace);
+    }
+
+    let mut paths = BTreeMap::new();
+    for entry in &base.files {
+        paths.entry(&entry.rel_path).or_insert((None, None)).0 = Some(entry);
+    }
+    for entry in &result.files {
+        paths.entry(&entry.rel_path).or_insert((None, None)).1 = Some(entry);
+    }
+
+    let paths = paths
+        .into_iter()
+        .filter_map(|(path, (before, after))| {
+            if let (Some(before), Some(after)) = (before, after)
+                && before.mode == after.mode
+                && before.kind == after.kind
+            {
+                return None;
+            }
+            Some(PathChange {
+                path: path.clone(),
+                before: before.map(PathVersion::from),
+                after: after.map(PathVersion::from),
+            })
+        })
+        .collect();
+    Ok(CheckpointDiff { pair: *pair, paths })
+}
