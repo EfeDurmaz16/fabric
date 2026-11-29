@@ -4,6 +4,9 @@ The contract an adapter in `crates/fabric-harness` meets, as the code has it tod
 
 The hard part first. Two of the four stores keep credentials beside the session: OpenCode's one SQLite file holds its login tokens next to every message, and Cursor's chat store is encrypted with the key in the same file. Fabric's invariant is that a carried file holds no file on the credential denylist and no secret-shaped string. So the OpenCode adapter carries rows the agent exports, never the file, and the Cursor adapter carries nothing of the chat until Cursor documents a format Fabric can scan. Everything else in this page follows from that invariant and from path identity (ADR 0011): a session is restored under the same workspace path and the same home, and nothing in it is rewritten.
 
+To exercise an external executable through the existing ACP adapter, run the
+[ACP harness integration check](../examples/acp-harness/README.md).
+
 ## The contract
 
 ### The trait
