@@ -725,18 +725,20 @@ Usage: fabric managed <COMMAND>
 Make, cancel and read managed jobs, and the M5 operations on them (experimental)
 
 Commands:
-  create      Make a managed job from a repository, a git revision, a snapshot, an imported directory or nothing
-  cancel      Cancel a managed job, or one task of it; a live attempt is stopped first
-  note        Record a decision with its reason, a question, or an answer on a job's history
-  register    Register a build or test task with the program it runs under a task of a job
-  checkpoint  Take a checkpoint cut of the job's live attempt; the attempt goes on
-  continue    Continue the job on a newly placed attempt: a quiescence, a cut, a placement
-  supersede   Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
-  recover     Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
-  inspect     Everything the journal holds about a job: placements, continuations, notes, provider operations
-  import      Capture a directory on this node into a snapshot a job can start from, untouched
-  status      One managed job: its revision, state, tasks and attempts
-  ls          Every managed job this node's authority holds [alias: list]
+  create          Make a managed job from a repository, a git revision, a snapshot, an imported directory or nothing
+  consumer-plan   Reserve a consumer plan for two distinct child jobs
+  consumer-admit  Admit one downstream job from two exact acknowledged child results
+  cancel          Cancel a managed job, or one task of it; a live attempt is stopped first
+  note            Record a decision with its reason, a question, or an answer on a job's history
+  register        Register a build or test task with the program it runs under a task of a job
+  checkpoint      Take a checkpoint cut of the job's live attempt; the attempt goes on
+  continue        Continue the job on a newly placed attempt: a quiescence, a cut, a placement
+  supersede       Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
+  recover         Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
+  inspect         Everything the journal holds about a job: placements, continuations, notes, provider operations
+  import          Capture a directory on this node into a snapshot a job can start from, untouched
+  status          One managed job: its revision, state, tasks and attempts
+  ls              Every managed job this node's authority holds [alias: list]
 
 Global Options: See `fabric --help`
 
@@ -792,6 +794,92 @@ Examples:
     fabric managed create --repo <PATH> --goal <TEXT> --operation-key <KEY>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-create
+```
+
+#### `fabric managed consumer-plan`
+
+```text
+Usage: fabric managed consumer-plan [OPTIONS] --operation-key <OPERATION_KEY> --child-a <CHILD_A> --child-b <CHILD_B> --base <BASE> --goal <GOAL>
+Reserve a consumer plan for two distinct child jobs
+
+Options:
+      --acceptance <ACCEPTANCE>
+          What the work must satisfy, in your words; repeatable
+      --allow-fidelity <ALLOW_FIDELITY>
+          A continuation fidelity to allow, by its name on the fidelity ladder; repeatable
+      --base <BASE>
+          Starting snapshot shared by both attempts
+      --child-a <CHILD_A>
+          A child job
+      --child-b <CHILD_B>
+          A distinct child job
+      --disk-bytes <DISK_BYTES>
+          The free disk a node needs to run the job, in bytes
+      --drain-budget <DRAIN_BUDGET>
+          How long a quiescence may take, in milliseconds (1000 to 600000)
+      --export <EXPORT>
+          A workspace path that may leave the node although it looks like a secret; repeatable
+      --goal <GOAL>
+          What the downstream job must do
+      --harness <HARNESS>
+          The downstream job's harness [default: claude]
+      --operation-key <OPERATION_KEY>
+          A stable key shared by the plan and every admission retry
+      --pin <PIN>
+          The one node the job may run on
+      --recovery <POLICY>
+          What the authority does when the job's node goes silent; block by default
+      --secret <SECRETS>
+          A secret the tasks need by name ([A-Z0-9_]); repeatable
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-consumer-plan
+```
+
+#### `fabric managed consumer-admit`
+
+```text
+Usage: fabric managed consumer-admit [OPTIONS] --operation-key <OPERATION_KEY> --child-a <CHILD_A> --child-b <CHILD_B> --base <BASE> --goal <GOAL> --input-a <INPUT_A> --input-b <INPUT_B>
+Admit one downstream job from two exact acknowledged child results
+
+Options:
+      --acceptance <ACCEPTANCE>
+          What the work must satisfy, in your words; repeatable
+      --allow-fidelity <ALLOW_FIDELITY>
+          A continuation fidelity to allow, by its name on the fidelity ladder; repeatable
+      --base <BASE>
+          Starting snapshot shared by both attempts
+      --child-a <CHILD_A>
+          A child job
+      --child-b <CHILD_B>
+          A distinct child job
+      --disk-bytes <DISK_BYTES>
+          The free disk a node needs to run the job, in bytes
+      --drain-budget <DRAIN_BUDGET>
+          How long a quiescence may take, in milliseconds (1000 to 600000)
+      --export <EXPORT>
+          A workspace path that may leave the node although it looks like a secret; repeatable
+      --goal <GOAL>
+          What the downstream job must do
+      --harness <HARNESS>
+          The downstream job's harness [default: claude]
+      --input-a <INPUT_A>
+          An exact JOB:ATTEMPT:GENERATION:RESULT input
+      --input-b <INPUT_B>
+          The other exact JOB:ATTEMPT:GENERATION:RESULT input
+      --operation-key <OPERATION_KEY>
+          A stable key shared by the plan and every admission retry
+      --pin <PIN>
+          The one node the job may run on
+      --recovery <POLICY>
+          What the authority does when the job's node goes silent; block by default
+      --secret <SECRETS>
+          A secret the tasks need by name ([A-Z0-9_]); repeatable
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-consumer-admit
 ```
 
 #### `fabric managed cancel`
