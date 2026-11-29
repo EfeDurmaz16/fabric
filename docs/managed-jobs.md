@@ -1976,6 +1976,22 @@ The comparison requires a pinned starting snapshot and returns an error if
 either snapshot carries a Git worktree. It runs without writing to the journal
 or materializing either workspace.
 
+#### Local review of an accepted checkpoint
+
+An authority-side consumer can pass the accepted pair, a separately pinned
+target snapshot and a private scratch parent to
+`fabric_store::review::preview_checkpoint_review`. It restores verified
+`base`, `target` and `child` workspaces under a new private directory, leaving
+the original workspaces and journal untouched. The report retains the job,
+attempt, generation and all three snapshot IDs. It marks each incoming change
+as pending, already present in the target or in conflict. When the child
+replaces a directory, target changes below it also count as conflicts.
+
+Review all three versions through the returned paths, including when there
+are conflicts. Harness state and cache bytes are omitted. The consumer owns
+the review directory and its cleanup. This comparison covers plain workspaces
+and does not apply changes, register approval or publish to GitHub.
+
 ### Covered writes and the fence
 
 ```rust

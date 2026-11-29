@@ -29,6 +29,7 @@ pub mod git;
 pub mod objects;
 pub mod policy;
 pub mod restore;
+pub mod review;
 pub mod store;
 pub mod writer;
 
