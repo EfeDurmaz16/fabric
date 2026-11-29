@@ -427,7 +427,7 @@ fn git_review_stages_clean_changes_and_keeps_all_three_index_stages_on_conflict(
     let target = snapshot(&mut store, &root, JOB);
 
     let mut journal = Journal::create(&dir.path().join("authority.sqlite"), NODE, 0).unwrap();
-    let token = start_at(&mut journal, base);
+    let token = start_at(&mut journal, base, 1);
     let ack = report_checkpoint(&mut journal, token, child, 3);
     journal.acknowledge(JOB, &ack, 4).unwrap();
     let state = journal.job(JOB).unwrap().unwrap();
