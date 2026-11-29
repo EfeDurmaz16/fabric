@@ -230,7 +230,7 @@ fn git(at: &Path, args: &[&str]) -> Fallible<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
-fn init_git_source(source: &Path) -> Fallible<String> {
+pub(super) fn init_git_source(source: &Path) -> Fallible<String> {
     git(source, &["init", "-q", "--initial-branch=main"])?;
     fs::write(source.join("tracked.txt"), b"base")?;
     fs::write(source.join("run.sh"), b"#!/bin/sh\n")?;
@@ -290,7 +290,7 @@ fn check_git_consumer(root: &Path, expected_head: &str) -> Fallible {
     Ok(())
 }
 
-fn check_provenance(
+pub(super) fn check_provenance(
     root: &Path,
     base: SnapshotId,
     a: AcceptedCheckpointPair,
