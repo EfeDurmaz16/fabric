@@ -164,22 +164,22 @@ impl PolicyArgs {
 #[derive(Debug, Args)]
 pub(crate) struct ConsumerPlanArgs {
     /// A stable key shared by the plan and every admission retry.
-    #[arg(long, value_parser = operation_key_arg)]
+    #[arg(long, value_parser = operation_key_arg, value_name = "KEY")]
     operation_key: OperationKey,
     /// A child job.
-    #[arg(long)]
+    #[arg(long, value_name = "JOB")]
     child_a: JobId,
     /// A distinct child job.
-    #[arg(long)]
+    #[arg(long, value_name = "JOB")]
     child_b: JobId,
     /// Starting snapshot shared by both attempts.
-    #[arg(long)]
+    #[arg(long, value_name = "SNAPSHOT")]
     base: SnapshotId,
     /// What the downstream job must do.
-    #[arg(long)]
+    #[arg(long, value_name = "TEXT")]
     goal: String,
     /// The downstream job's harness.
-    #[arg(long, default_value = "claude", value_parser = harness_arg)]
+    #[arg(long, default_value = "claude", value_parser = harness_arg, value_name = "HARNESS")]
     harness: HarnessKind,
     #[command(flatten)]
     policy: PolicyArgs,
@@ -250,10 +250,10 @@ pub(crate) enum ManagedCommand {
         #[command(flatten)]
         plan: ConsumerPlanArgs,
         /// An exact JOB:ATTEMPT:GENERATION:RESULT input.
-        #[arg(long, value_parser = consumer_selection)]
+        #[arg(long, value_parser = consumer_selection, value_name = "INPUT")]
         input_a: ManagedConsumerSelection,
         /// The other exact JOB:ATTEMPT:GENERATION:RESULT input.
-        #[arg(long, value_parser = consumer_selection)]
+        #[arg(long, value_parser = consumer_selection, value_name = "INPUT")]
         input_b: ManagedConsumerSelection,
     },
     /// Cancel a managed job, or one task of it; a live attempt is stopped first.

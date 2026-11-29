@@ -13,7 +13,7 @@ use fabric_core::id::JobId;
 use fabric_core::managed::{AcceptedCheckpointPair, OperationKey};
 
 use crate::checkpoint_producers::{install_checkpoint_harness, produce};
-use crate::world::{Env, Fallible, Node, Wire, wait_for};
+use crate::world::{Env, Fallible, Node, Wire, text, wait_for};
 
 fn selection(pair: AcceptedCheckpointPair) -> ManagedConsumerSelection {
     let token = pair.token();
@@ -52,6 +52,15 @@ fn cli_input(input: ManagedConsumerSelection) -> String {
         "{}:{}:{}:{}",
         input.job, input.attempt, input.generation, input.result
     )
+}
+
+fn cli_json(node: &Node, args: &[&str]) -> Fallible<serde_json::Value> {
+    let output = node.run(&[args, &["--json"]].concat())?;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(output.stderr.is_empty(), "{}", text(&output));
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    Ok(serde_json::from_str(&stdout)?)
 }
 
 async fn refuse_supplied_source(client: &Client, request: &Request) -> Fallible {
@@ -166,7 +175,11 @@ async fn e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results(
         "--harness",
         "codex",
     ];
-    node.ok(&[&["managed", "consumer-plan"], plan_flags.as_slice()].concat())?;
+    let plan = [&["managed", "consumer-plan"], plan_flags.as_slice()].concat();
+    let planned = node.run(&plan)?;
+    assert!(planned.status.success(), "{}", text(&planned));
+    assert!(planned.stdout.is_empty(), "{}", text(&planned));
+    assert_eq!(cli_json(&node, &plan)?["outcome"], "reserved");
     tokio::time::timeout(
         Duration::from_secs(5),
         refuse_supplied_source(&client, &call_admit(&request)),
@@ -202,17 +215,20 @@ async fn e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results(
         "--input-b",
         &cli_input(request.inputs[1]),
     ];
-    let created = node.ok(&[
+    let admit = [
         &["managed", "consumer-admit"],
         plan_flags.as_slice(),
         &inputs,
     ]
-    .concat())?;
-    let job: JobId = created
-        .lines()
-        .next()
-        .ok_or("missing owner consumer job")?
-        .parse()?;
+    .concat();
+    let created = node.run(&admit)?;
+    assert!(created.status.success(), "{}", text(&created));
+    let stdout = String::from_utf8(created.stdout)?;
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let job: JobId = stdout.trim_end().parse()?;
+    let admitted = cli_json(&node, &admit)?;
+    assert_eq!(admitted["outcome"], "unchanged");
+    assert_eq!(admitted["operation"]["job"]["job"], job.to_string());
     let combined = env.work(&job.to_string()).join("combined.bin");
     wait_for(&combined, "the live consumer did not read both checkpoints")?;
     let expected = if request.inputs[0].job < request.inputs[1].job {

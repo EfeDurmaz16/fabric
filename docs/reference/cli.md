@@ -799,7 +799,7 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 #### `fabric managed consumer-plan`
 
 ```text
-Usage: fabric managed consumer-plan [OPTIONS] --operation-key <OPERATION_KEY> --child-a <CHILD_A> --child-b <CHILD_B> --base <BASE> --goal <GOAL>
+Usage: fabric managed consumer-plan [OPTIONS] --operation-key <KEY> --child-a <JOB> --child-b <JOB> --base <SNAPSHOT> --goal <TEXT>
 Reserve a consumer plan for two distinct child jobs
 
 Options:
@@ -807,11 +807,11 @@ Options:
           What the work must satisfy, in your words; repeatable
       --allow-fidelity <ALLOW_FIDELITY>
           A continuation fidelity to allow, by its name on the fidelity ladder; repeatable
-      --base <BASE>
+      --base <SNAPSHOT>
           Starting snapshot shared by both attempts
-      --child-a <CHILD_A>
+      --child-a <JOB>
           A child job
-      --child-b <CHILD_B>
+      --child-b <JOB>
           A distinct child job
       --disk-bytes <DISK_BYTES>
           The free disk a node needs to run the job, in bytes
@@ -819,11 +819,11 @@ Options:
           How long a quiescence may take, in milliseconds (1000 to 600000)
       --export <EXPORT>
           A workspace path that may leave the node although it looks like a secret; repeatable
-      --goal <GOAL>
+      --goal <TEXT>
           What the downstream job must do
       --harness <HARNESS>
           The downstream job's harness [default: claude]
-      --operation-key <OPERATION_KEY>
+      --operation-key <KEY>
           A stable key shared by the plan and every admission retry
       --pin <PIN>
           The one node the job may run on
@@ -833,6 +833,10 @@ Options:
           A secret the tasks need by name ([A-Z0-9_]); repeatable
 
 Global Options: See `fabric --help`
+
+Examples:
+  Reserve one downstream job for two checkpoint producers
+    fabric managed consumer-plan --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-consumer-plan
 ```
@@ -840,7 +844,7 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 #### `fabric managed consumer-admit`
 
 ```text
-Usage: fabric managed consumer-admit [OPTIONS] --operation-key <OPERATION_KEY> --child-a <CHILD_A> --child-b <CHILD_B> --base <BASE> --goal <GOAL> --input-a <INPUT_A> --input-b <INPUT_B>
+Usage: fabric managed consumer-admit [OPTIONS] --operation-key <KEY> --child-a <JOB> --child-b <JOB> --base <SNAPSHOT> --goal <TEXT> --input-a <INPUT> --input-b <INPUT>
 Admit one downstream job from two exact acknowledged child results
 
 Options:
@@ -848,11 +852,11 @@ Options:
           What the work must satisfy, in your words; repeatable
       --allow-fidelity <ALLOW_FIDELITY>
           A continuation fidelity to allow, by its name on the fidelity ladder; repeatable
-      --base <BASE>
+      --base <SNAPSHOT>
           Starting snapshot shared by both attempts
-      --child-a <CHILD_A>
+      --child-a <JOB>
           A child job
-      --child-b <CHILD_B>
+      --child-b <JOB>
           A distinct child job
       --disk-bytes <DISK_BYTES>
           The free disk a node needs to run the job, in bytes
@@ -860,15 +864,15 @@ Options:
           How long a quiescence may take, in milliseconds (1000 to 600000)
       --export <EXPORT>
           A workspace path that may leave the node although it looks like a secret; repeatable
-      --goal <GOAL>
+      --goal <TEXT>
           What the downstream job must do
       --harness <HARNESS>
           The downstream job's harness [default: claude]
-      --input-a <INPUT_A>
+      --input-a <INPUT>
           An exact JOB:ATTEMPT:GENERATION:RESULT input
-      --input-b <INPUT_B>
+      --input-b <INPUT>
           The other exact JOB:ATTEMPT:GENERATION:RESULT input
-      --operation-key <OPERATION_KEY>
+      --operation-key <KEY>
           A stable key shared by the plan and every admission retry
       --pin <PIN>
           The one node the job may run on
@@ -878,6 +882,10 @@ Options:
           A secret the tasks need by name ([A-Z0-9_]); repeatable
 
 Global Options: See `fabric --help`
+
+Examples:
+  Run the reserved job with both acknowledged checkpoints
+    fabric managed consumer-admit --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT> --input-a <INPUT_A> --input-b <INPUT_B>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-consumer-admit
 ```
