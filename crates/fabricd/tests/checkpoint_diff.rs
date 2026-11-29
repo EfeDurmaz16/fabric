@@ -154,6 +154,26 @@ fn assert_workspace_changes(diff: &CheckpointDiff) {
     assert!(removed.before.is_some() && removed.after.is_none());
 }
 
+fn acknowledged_git_result(
+    journal: &mut Journal,
+    store: &mut Store,
+    workspace: &Path,
+    token: GrantToken,
+) -> SnapshotId {
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(workspace)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let git_result = snapshot(store, workspace, JOB);
+    let git_ack = report_checkpoint(journal, token, git_result, 5);
+    journal.acknowledge(JOB, &git_ack, 6).unwrap();
+    git_result
+}
+
 #[test]
 fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
     let dir = tempfile::tempdir().unwrap();
@@ -168,6 +188,8 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
 
     fs::write(workspace.join("changed"), b"before").unwrap();
     fs::write(workspace.join("removed"), b"gone").unwrap();
+    fs::create_dir(workspace.join("node_modules")).unwrap();
+    fs::write(workspace.join("node_modules/cache.js"), b"before").unwrap();
     let base = snapshot(&mut store, &workspace, JobId::from_bytes([2; 16]));
     let mut journal = Journal::create(&journal_path, NODE, 0).unwrap();
     submit(
@@ -207,7 +229,16 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
     fs::write(workspace.join("added"), b"new file").unwrap();
     fs::write(workspace.join("changed"), b"after").unwrap();
     fs::remove_file(workspace.join("removed")).unwrap();
+    fs::write(workspace.join("node_modules/cache.js"), b"after").unwrap();
     let result = snapshot(&mut store, &workspace, JOB);
+    assert!(
+        store
+            .manifest(result)
+            .unwrap()
+            .files
+            .iter()
+            .any(|entry| { entry.rel_path.as_str() == "node_modules/cache.js" })
+    );
     let ack = report_checkpoint(&mut journal, token, result, 3);
     let state = journal.job(JOB).unwrap().unwrap();
     assert_eq!(
@@ -216,17 +247,7 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
     );
     journal.acknowledge(JOB, &ack, 4).unwrap();
 
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&workspace)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let git_result = snapshot(&mut store, &workspace, JOB);
-    let git_ack = report_checkpoint(&mut journal, token, git_result, 5);
-    journal.acknowledge(JOB, &git_ack, 6).unwrap();
+    let git_result = acknowledged_git_result(&mut journal, &mut store, &workspace, token);
     journal
         .observe(
             &token,

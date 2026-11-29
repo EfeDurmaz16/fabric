@@ -1971,7 +1971,7 @@ Pass the pair and the authority store to `fabric_store::diff::checkpoint_diff`.
 It verifies both stored manifests and compares captured filesystem paths by
 content and mode. Additions and deletions use an absent before or after
 version. Versions keep content references, including binary file chunks.
-Harness state, cache records and modification timestamps are outside the diff.
+Harness state, cache paths and modification timestamps are outside the diff.
 The comparison requires a pinned starting snapshot and returns an error if
 either snapshot carries a Git worktree. It runs without writing to the journal
 or materializing either workspace.

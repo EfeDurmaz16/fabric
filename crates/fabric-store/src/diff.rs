@@ -1,11 +1,11 @@
 //! Compare the workspace files carried by an accepted checkpoint.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use fabric_core::id::JobId;
 use fabric_core::managed::AcceptedCheckpointPair;
 use fabric_core::path::RelPath;
-use fabric_core::snapshot::{Entry, EntryKind, Mode};
+use fabric_core::snapshot::{Entry, EntryKind, Mode, SnapshotManifest};
 
 use crate::store::{Store, StoreError};
 
@@ -66,6 +66,22 @@ pub enum CheckpointDiffError {
     GitWorkspace,
 }
 
+/// The workspace entries outside cache roots, including when cache bytes were carried.
+pub fn workspace_entries(manifest: &SnapshotManifest) -> impl Iterator<Item = &Entry> {
+    let roots: HashSet<&str> = manifest
+        .caches
+        .iter()
+        .map(|cache| cache.path.as_str())
+        .collect();
+    manifest.files.iter().filter(move |entry| {
+        let path = entry.rel_path.as_str();
+        !roots.contains(path)
+            && !path
+                .match_indices('/')
+                .any(|(end, _)| roots.contains(&path[..end]))
+    })
+}
+
 /// Compare a journal-bound pair in the authority's store. This read-only
 /// path covers non-Git workspaces. It compares captured paths and their
 /// contents and modes. It excludes caches, harness state and mtime-only changes.
@@ -88,10 +104,10 @@ pub fn checkpoint_diff(
     }
 
     let mut paths = BTreeMap::new();
-    for entry in &base.files {
+    for entry in workspace_entries(&base) {
         paths.entry(&entry.rel_path).or_insert((None, None)).0 = Some(entry);
     }
-    for entry in &result.files {
+    for entry in workspace_entries(&result) {
         paths.entry(&entry.rel_path).or_insert((None, None)).1 = Some(entry);
     }
 
