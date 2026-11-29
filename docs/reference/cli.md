@@ -886,15 +886,19 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 #### `fabric managed review-preview`
 
 ```text
-Usage: fabric managed review-preview --base <BASE> --target <TARGET> --input <INPUT>
+Usage: fabric managed review-preview --base <SNAPSHOT> --target <SNAPSHOT> --input <CHECKPOINT_INPUT>
 Preview one exact acknowledged child result in private local scratch
 
 Options:
-      --base <BASE>      The exact starting snapshot of the child
-      --input <INPUT>    The exact JOB:ATTEMPT:GENERATION:RESULT to review
-      --target <TARGET>  An existing target snapshot on the authority
+      --base <SNAPSHOT>           The exact starting snapshot of the child
+      --input <CHECKPOINT_INPUT>  The exact JOB:ATTEMPT:GENERATION:RESULT to review
+      --target <SNAPSHOT>         An existing target snapshot on the authority
 
 Global Options: See `fabric --help`
+
+Examples:
+  Review one acknowledged result against an exact target snapshot
+    fabric managed review-preview --base <SNAPSHOT> --target <SNAPSHOT> --input <CHECKPOINT_INPUT>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-review-preview
 ```

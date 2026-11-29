@@ -260,13 +260,13 @@ pub(crate) enum ManagedCommand {
     /// Preview one exact acknowledged child result in private local scratch.
     ReviewPreview {
         /// The exact starting snapshot of the child.
-        #[arg(long)]
+        #[arg(long, value_name = "SNAPSHOT")]
         base: SnapshotId,
         /// An existing target snapshot on the authority.
-        #[arg(long)]
+        #[arg(long, value_name = "SNAPSHOT")]
         target: SnapshotId,
         /// The exact JOB:ATTEMPT:GENERATION:RESULT to review.
-        #[arg(long, value_parser = consumer_selection)]
+        #[arg(long, value_parser = consumer_selection, value_name = "CHECKPOINT_INPUT")]
         input: ManagedConsumerSelection,
     },
     /// Cancel a managed job, or one task of it; a live attempt is stopped first.

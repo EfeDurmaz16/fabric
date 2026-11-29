@@ -64,6 +64,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "managed continue",
         "launch.rs: e2e_a_job_submitted_to_a_runs_on_b_and_continues_on_a_with_its_package",
     ),
+    (
+        "managed review-preview",
+        "checkpoint_review.rs: e2e_owner_git_preview_preserves_all_three_index_stages",
+    ),
     // A supersede and a recover need an attempt the authority lost.
     (
         "managed supersede",

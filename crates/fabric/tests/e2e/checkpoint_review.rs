@@ -58,6 +58,8 @@ fn review(
         )
         .into());
     }
+    assert!(output.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let review: ManagedReviewPreviewResult = serde_json::from_value(report["preview"].clone())?;
     assert_eq!(review.base, pair.base());
@@ -235,6 +237,23 @@ async fn e2e_owner_git_preview_preserves_all_three_index_stages() -> Fallible {
         assert_eq!(git(&root.join("checkout"), &["show", argument])?, expected);
     }
     assert_eq!(fs::read(root.join("child/tracked.txt"))?, b"child");
+    let input = input(pair, pair.token().generation.get(), pair.result());
+    let args = review_args(pair.base(), target, &input);
+    let output = node.run(&args[1..].iter().map(String::as_str).collect::<Vec<_>>())?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = std::str::from_utf8(&output.stdout)?;
+    assert_eq!(printed.lines().count(), 1);
+    let printed = Path::new(printed.trim_end());
+    assert_eq!(
+        printed.parent(),
+        Some(node.state().canonicalize()?.as_path())
+    );
+    assert!(printed.join("checkout/.git/index").is_file());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conflict: \"tracked.txt\""));
     assert_eq!(git(&source, &["rev-parse", "HEAD"])?, source_head);
     assert_eq!(
         fs::read(original.join("tracked.txt"))?,
