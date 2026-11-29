@@ -55,6 +55,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "job repair",
         "main.rs: e2e_a_frozen_owner_exports_its_orphan_and_repairs_the_fork",
     ),
+    (
+        "managed placement-plan",
+        "placement.rs: e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing",
+    ),
     // A checkpoint and a continue need an attempt a node runs.
     (
         "managed checkpoint",

@@ -410,6 +410,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "managed placement-plan",
+        &[(
+            "Explain initial runner eligibility as JSON",
+            "fabric managed placement-plan <JOB> --json",
+        )],
+    ),
+    (
         "managed import",
         &[(
             "Capture a directory into a snapshot",

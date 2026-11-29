@@ -182,6 +182,10 @@ fn e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing() -> Fal
     let output: Value = serde_json::from_str(&result)?;
     let plan = &output["placement_plan"];
     assert_eq!(plan["recommended"], b.id, "{plan}");
+    let words = a.run(&["managed", "placement-plan", &job])?;
+    assert!(words.status.success(), "{words:?}");
+    assert!(words.stderr.is_empty(), "{words:?}");
+    assert!(String::from_utf8(words.stdout)?.contains(&format!("recommended node: {}", b.id)));
     assert!(eligible(candidate(plan, &b.id)?), "{plan}");
     assert_eq!(exclusions(candidate(plan, &a.id)?), ["secret"], "{plan}");
     assert_eq!(placed(&b, &a, &token, &job)?, before);
