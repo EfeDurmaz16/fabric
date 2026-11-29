@@ -17,7 +17,7 @@ use fabric_journal::{CheckpointReviewApproval, CommitError, Journal, ReviewAppro
 use fabric_store::restore::open_up;
 use fabric_store::review::{ReviewDisposition, preview_checkpoint_review};
 use fabric_store::review_git::{GitCheckpointReview, preview_git_checkpoint_review};
-use fabric_store::store::Store;
+use fabric_store::store::{Store, StoreError};
 
 use crate::checkpoint_consumer::selection;
 use crate::error::NodeError;
@@ -57,7 +57,10 @@ fn preview(
     let parent = fs::canonicalize(parent).map_err(|error| NodeError::io(parent, error))?;
     let base = store.manifest(pair.base())?;
     let result = store.manifest(pair.result())?;
-    let target = store.manifest(request.target)?;
+    let target = match store.manifest(request.target) {
+        Err(error @ StoreError::UnknownSnapshot(_)) => return Err(refused(error)),
+        result => result?,
+    };
     for manifest in [&base, &result, &target] {
         let path = Path::new(manifest.root.as_str());
         let original = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());

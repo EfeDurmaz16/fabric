@@ -941,15 +941,11 @@ pub(crate) struct Answer {
 /// prints the bare identifier of what it changed or made, and a hint, a
 /// count of left-out rows or a sentence about the change is a note. `job`
 /// is the job the request named, for a change whose reply does not.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the exhaustive match defines each command's output contract"
-)]
 pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
     let mut lines = self::reply(reply);
-    let id = |text: String| Answer {
+    let id = |text: String, notes| Answer {
         result: vec![text],
-        notes: Vec::new(),
+        notes,
     };
     // The first line, when the reply printed a cut or an empty-list hint first.
     let first_is_note = match reply {
@@ -965,18 +961,9 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
             let (result, notes) = gc_lines(report);
             Answer { result, notes }
         }
-        Reply::NodeId(identity) => Answer {
-            result: vec![identity.node.to_string()],
-            notes: lines.split_off(1),
-        },
-        Reply::NodeAdd(paired) => Answer {
-            notes: lines,
-            ..id(paired.node.to_string())
-        },
-        Reply::JobNew(created) => Answer {
-            notes: lines.split_off(1),
-            ..id(created.job.to_string())
-        },
+        Reply::NodeId(identity) => id(identity.node.to_string(), lines.split_off(1)),
+        Reply::NodeAdd(paired) => id(paired.node.to_string(), lines),
+        Reply::JobNew(created) => id(created.job.to_string(), lines.split_off(1)),
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
         | Reply::ManagedSubmit(operation)
@@ -986,34 +973,18 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         | Reply::ManagedCheckpoint(operation)
         | Reply::ManagedContinue(operation)
         | Reply::ManagedSupersede(operation)
-        | Reply::ManagedRecover(operation) => Answer {
-            notes: lines.split_off(1),
-            ..id(operation.job.job.to_string())
-        },
-        Reply::ManagedImport(imported) => Answer {
-            notes: lines,
-            ..id(imported.snapshot.to_string())
-        },
+        | Reply::ManagedRecover(operation) => {
+            id(operation.job.job.to_string(), lines.split_off(1))
+        }
+        Reply::ManagedImport(imported) => id(imported.snapshot.to_string(), lines),
         Reply::ManagedConsumerPlan | Reply::FacadeRevoke(_) => Answer {
             result: Vec::new(),
             notes: lines,
         },
-        Reply::ManagedReviewApprove(approval) => Answer {
-            notes: lines,
-            ..id(approval.approval.to_string())
-        },
-        Reply::ManagedReviewPreview(review) => Answer {
-            notes: lines,
-            ..id(review.directory.to_string())
-        },
-        Reply::JobExport(exported) => Answer {
-            notes: lines,
-            ..id(exported.snapshot.to_string())
-        },
-        Reply::JobExportPsf(exported) => Answer {
-            notes: lines,
-            ..id(exported.digest.clone())
-        },
+        Reply::ManagedReviewApprove(approval) => id(approval.approval.to_string(), lines),
+        Reply::ManagedReviewPreview(review) => id(review.directory.to_string(), lines),
+        Reply::JobExport(exported) => id(exported.snapshot.to_string(), lines),
+        Reply::JobExportPsf(exported) => id(exported.digest.clone(), lines),
         Reply::JobSuspend(_)
         | Reply::JobMove(_)
         | Reply::JobSteal(_)
