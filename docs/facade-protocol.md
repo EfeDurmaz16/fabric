@@ -187,6 +187,8 @@ Answered with `accepted`. Refused with reason `not_live` when no attempt of the 
 
 One object, the same the client API's `managed_inspect` answers. An exclusion is `{ "excluded": { "reasons": [ { "secret": { "name": "API_TOKEN" } }, "no_answer" ] } }`. The fixture `inspection_valid` is the smallest complete one; a client keeps a status, verdict or reason it does not know as text.
 
+A job's attempt includes `initial_checkpoint` when the authority recorded a starting snapshot. The existing `snapshot` field identifies the snapshot that a checkpointed attempt left. Older replies and attempts that start without a checkpoint omit `initial_checkpoint`.
+
 ### `events`
 
 ```json

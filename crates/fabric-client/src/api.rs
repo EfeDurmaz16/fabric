@@ -2009,6 +2009,13 @@ pub struct ManagedAttempt {
     /// `granted`, `running`, `succeeded`, `failed`, `cancelled`,
     /// `checkpointed`, `lost` or `unknown`.
     pub status: String,
+    /// The snapshot this attempt started from, when recorded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub initial_checkpoint: Option<SnapshotId>,
     /// The snapshot a checkpointed attempt left.
     #[serde(
         default,
@@ -2932,6 +2939,7 @@ impl From<&ManagedState> for ManagedJob {
                         AttemptStatus::Superseded { .. } => "superseded",
                     }
                     .to_owned(),
+                    initial_checkpoint: attempt.initial_checkpoint,
                     snapshot: match attempt.status {
                         AttemptStatus::Checkpointed { snapshot } => Some(snapshot),
                         _ => None,
