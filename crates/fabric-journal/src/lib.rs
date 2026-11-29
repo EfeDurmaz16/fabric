@@ -24,6 +24,7 @@ mod crashpoint;
 mod facade;
 mod project;
 mod provider;
+mod review_approval;
 mod schema;
 
 #[cfg(test)]
@@ -56,6 +57,7 @@ pub use provider::{
     LocatorRecord, MAX_ABANDON_REASON, ProviderAnswer, ProviderDispatch, ProviderError,
     ProviderOperation, ProviderStatus, Purpose, Residual, ResourceKey,
 };
+pub use review_approval::{CheckpointReviewApproval, ReviewApprovalRequest};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
 use project::{NewOperation, get_u64, load_state, sql_u64, write_transition};
@@ -156,6 +158,17 @@ pub enum CommitError {
         /// The child whose selection was refused.
         job: JobId,
         /// Why the child cannot supply the input.
+        reason: &'static str,
+    },
+    /// The prepared Git review does not match the expected preview.
+    #[error("the verified review does not match the expected candidate")]
+    ReviewCandidateMismatch,
+    /// The approved review's selected checkpoint is no longer current.
+    #[error("job {job} cannot supply the review approval: {reason}")]
+    ReviewInput {
+        /// The selected child job.
+        job: JobId,
+        /// Why the child is ineligible.
         reason: &'static str,
     },
     /// A provider operation could not be recorded.
@@ -503,6 +516,7 @@ impl Journal {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         provider::refuse_provider_key(&tx, &envelope.key)?;
         checkpoint_consumer::refuse_reserved_key(&tx, &envelope.key)?;
+        review_approval::refuse_approval_key(&tx, &envelope.key)?;
         if let Some((stored_digest, bytes)) = tx
             .query_row(
                 "SELECT request_digest, result FROM operations WHERE op_key = ?1",
@@ -1064,6 +1078,7 @@ impl Journal {
             }
         }
         checkpoint_consumer::verify_bindings(self)?;
+        review_approval::verify_approvals(self)?;
         Ok(report)
     }
 

@@ -205,6 +205,7 @@ impl Journal {
         digest: &[u8; 32],
     ) -> Result<KeyedRequest, CommitError> {
         crate::checkpoint_consumer::refuse_reserved_key(&self.conn, key)?;
+        crate::review_approval::refuse_approval_key(&self.conn, key)?;
         let stored = self
             .conn
             .query_row(
@@ -232,6 +233,7 @@ impl Journal {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         crate::checkpoint_consumer::refuse_reserved_key(&tx, key)?;
+        crate::review_approval::refuse_approval_key(&tx, key)?;
         tx.execute(
             "INSERT INTO request_keys (op_key, request_digest) VALUES (?1, ?2)
              ON CONFLICT (op_key) DO NOTHING",
