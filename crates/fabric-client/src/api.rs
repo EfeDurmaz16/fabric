@@ -17,8 +17,11 @@ use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use fabric_core::git::GitOid;
 use fabric_core::harness::HarnessKind;
-use fabric_core::id::{EnvSpecId, Epoch, EventId, JobId, MoveId, NodeId, RecordHash, SnapshotId};
+use fabric_core::id::{
+    EnvSpecId, Epoch, EventId, JobId, MoveId, NodeId, RecordHash, ReviewCandidateId, SnapshotId,
+};
 use fabric_core::managed::{
     AttemptId, AttemptStatus, EventSeq, Generation, JobState, ManagedState, OperationId,
     OperationKey, TaskId, TaskKind, TaskState, WorkRevision,
@@ -157,6 +160,8 @@ pub enum Op {
     ManagedConsumerAdmit,
     /// Preview an accepted result on the local owner node.
     ManagedReviewPreview,
+    /// Approve one exact clean Git review.
+    ManagedReviewApprove,
     /// [`Request::ManagedImport`].
     ManagedImport,
     /// [`Request::FacadeMint`].
@@ -183,7 +188,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 44] = [
+    pub const ALL: [Op; 45] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -217,6 +222,7 @@ impl Op {
         Op::ManagedConsumerPlan,
         Op::ManagedConsumerAdmit,
         Op::ManagedReviewPreview,
+        Op::ManagedReviewApprove,
         Op::ManagedImport,
         Op::FacadeMint,
         Op::FacadeRevoke,
@@ -267,6 +273,7 @@ impl Op {
             Op::ManagedConsumerPlan => "managed_consumer_plan",
             Op::ManagedConsumerAdmit => "managed_consumer_admit",
             Op::ManagedReviewPreview => "managed_review_preview",
+            Op::ManagedReviewApprove => "managed_review_approve",
             Op::ManagedImport => "managed_import",
             Op::FacadeMint => "facade_mint",
             Op::FacadeRevoke => "facade_revoke",
@@ -609,6 +616,75 @@ pub struct ManagedReviewPreviewResult {
     pub conflict_paths: Vec<fabric_core::path::RelPath>,
     /// The private directory created on this node.
     pub directory: SystemPath,
+    /// Exact clean Git candidate, absent for plain or conflicted previews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<ManagedReviewCandidate>,
+}
+
+/// The tree and target commit a clean Git preview identified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedReviewCandidate {
+    /// Stable, versioned digest of the selection and verified tree.
+    #[serde(with = "text")]
+    pub id: ReviewCandidateId,
+    /// The Git commit of the pinned review target.
+    pub target_commit: GitOid,
+    /// The exact staged Git tree.
+    pub staged_tree: GitOid,
+}
+
+/// Explicitly approve an exact clean Git candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedReviewApproveRequest {
+    /// Owner operation key for retry.
+    pub operation_key: OperationKey,
+    /// The original exact source and immutable target.
+    pub preview: ManagedReviewPreviewRequest,
+    /// Expected candidate digest taken from the preview.
+    #[serde(with = "text")]
+    pub candidate: ReviewCandidateId,
+}
+
+/// Exact provenance echoed in an approval reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedReviewApprovalPreview {
+    /// The child's starting snapshot.
+    #[serde(with = "text")]
+    pub base: SnapshotId,
+    /// The immutable target snapshot reviewed.
+    #[serde(with = "text")]
+    pub target: SnapshotId,
+    /// The approved source result and grant.
+    pub input: ManagedReviewSelection,
+}
+
+impl From<ManagedReviewPreviewRequest> for ManagedReviewApprovalPreview {
+    fn from(preview: ManagedReviewPreviewRequest) -> Self {
+        Self {
+            base: preview.base,
+            target: preview.target,
+            input: preview.input.into(),
+        }
+    }
+}
+
+/// A recorded owner approval of an exact Git tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedReviewApproval {
+    /// Permanent approval identity.
+    #[serde(with = "text")]
+    pub approval: OperationId,
+    /// The key under which this was approved.
+    pub operation_key: OperationKey,
+    /// The exact original source and immutable target.
+    pub preview: ManagedReviewApprovalPreview,
+    /// The candidate approved by the owner.
+    pub candidate: ManagedReviewCandidate,
+    /// Unix milliseconds when the approval was recorded.
+    pub approved_ms: u64,
+    /// Whether this answer was replayed from the journal.
+    pub replayed: bool,
 }
 
 /// What a client asks a node.
@@ -1074,6 +1150,8 @@ pub enum Request {
     ManagedConsumerAdmit(Box<ManagedConsumerAdmitRequest>),
     /// Materialize a local preview of one acknowledged child result.
     ManagedReviewPreview(Box<ManagedReviewPreviewRequest>),
+    /// Approve an exact clean Git review through the local owner socket.
+    ManagedReviewApprove(Box<ManagedReviewApproveRequest>),
     /// Captures a directory on this node into a snapshot a managed job can
     /// start from, leaving the directory untouched (M5).
     ManagedImport {
@@ -1319,6 +1397,7 @@ impl Request {
             | Request::ManagedConsumerPlan(_)
             | Request::ManagedConsumerAdmit(_)
             | Request::ManagedReviewPreview(_)
+            | Request::ManagedReviewApprove(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
@@ -1377,6 +1456,7 @@ impl Request {
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
             Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Request::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
+            Request::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
             Request::ManagedImport { .. } => Op::ManagedImport,
             Request::FacadeMint { .. } => Op::FacadeMint,
             Request::FacadeRevoke { .. } => Op::FacadeRevoke,
@@ -1775,6 +1855,8 @@ pub enum Reply {
     ManagedConsumerAdmit(Box<ManagedOperation>),
     /// The local review's provenance, status and path.
     ManagedReviewPreview(Box<ManagedReviewPreviewResult>),
+    /// The locally recorded approval or its exact replay.
+    ManagedReviewApprove(Box<ManagedReviewApproval>),
     /// For [`Request::ManagedImport`].
     ManagedImport(Imported),
     /// For [`Request::FacadeMint`].
@@ -1835,6 +1917,7 @@ impl Reply {
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
             Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Reply::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
+            Reply::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
             Reply::ManagedImport(_) => Op::ManagedImport,
             Reply::FacadeMint(_) => Op::FacadeMint,
             Reply::FacadeRevoke(_) => Op::FacadeRevoke,

@@ -233,7 +233,11 @@ fn restore_checkout(
     Ok(())
 }
 
-fn trial_pick(git: &Git, target: &GitOid, child: &GitOid) -> Result<GitReviewStatus, GitError> {
+fn trial_pick(
+    git: &Git,
+    target: &GitOid,
+    child: &GitOid,
+) -> Result<(GitReviewStatus, Option<GitOid>), GitError> {
     git.run(&[
         "--no-replace-objects",
         "update-ref",
@@ -250,16 +254,16 @@ fn trial_pick(git: &Git, target: &GitOid, child: &GitOid) -> Result<GitReviewSta
         child.as_str(),
     ];
     let output = git.output(&args, &[])?;
-    if output.status.success() {
-        return Ok(GitReviewStatus::Staged);
-    }
-    if !git
-        .run(&["--no-replace-objects", "ls-files", "--unmerged", "-z"])?
-        .is_empty()
+    if !output.status.success()
+        && !git
+            .run(&["--no-replace-objects", "ls-files", "--unmerged", "-z"])?
+            .is_empty()
     {
-        return Ok(GitReviewStatus::Conflicted);
+        return Ok((GitReviewStatus::Conflicted, None));
     }
-    Git::checked(&args, output).map(|_| GitReviewStatus::Staged)
+    Git::checked(&args, output)?;
+    let tree = git.run_text(&["--no-replace-objects", "write-tree"])?;
+    Ok((GitReviewStatus::Staged, Some(GitOid::parse(tree.trim())?)))
 }
 
 /// Preview a single accepted child commit in a private detached checkout.
@@ -354,14 +358,7 @@ pub fn preview_git_checkpoint_review(
         restore_checkout(store, target_snapshot, &checkout)?;
         let git = Git::new(&checkout);
         load_checkpoint_objects(store, pair.result(), &child, &git, &root)?;
-        let status = trial_pick(&git, &target_commit, &child_head)?;
-        let staged_tree = if status == GitReviewStatus::Staged {
-            let tree = git.run_text(&["--no-replace-objects", "write-tree"])?;
-            Some(GitOid::parse(tree.trim()).map_err(GitError::from)?)
-        } else {
-            None
-        };
-        Ok((status, staged_tree))
+        Ok(trial_pick(&git, &target_commit, &child_head)?)
     })();
     match preview {
         Ok((status, staged_tree)) => Ok(GitCheckpointReview {

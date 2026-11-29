@@ -196,9 +196,18 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                 review.format, review.input.job, review.input.attempt, review.input.generation,
                 review.status, review.conflict_count,
             ), format!("base {} result {} target {}", review.base, review.input.result, review.target)];
+            if let Some(candidate) = &review.candidate {
+                lines.push(format!("candidate {} target commit {} staged tree {}",
+                    candidate.id, candidate.target_commit, candidate.staged_tree
+                ));
+            }
             lines.extend(review.conflict_paths.iter().map(|path| format!("conflict: {:?}", path.as_str())));
             lines
         }
+        Reply::ManagedReviewApprove(approval) => vec![format!(
+            "approval {} for candidate {}{}", approval.approval, approval.candidate.id,
+            if approval.replayed { " (replayed)" } else { "" },
+        )],
         Reply::ManagedImport(imported) => vec![format!("imported snapshot {}", imported.snapshot)],
         Reply::FacadeMint(minted) => vec![
             format!("token {}", minted.token_id),
@@ -932,6 +941,10 @@ pub(crate) struct Answer {
 /// prints the bare identifier of what it changed or made, and a hint, a
 /// count of left-out rows or a sentence about the change is a note. `job`
 /// is the job the request named, for a change whose reply does not.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the exhaustive match defines each command's output contract"
+)]
 pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
     let mut lines = self::reply(reply);
     let id = |text: String| Answer {
@@ -984,6 +997,10 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         Reply::ManagedConsumerPlan | Reply::FacadeRevoke(_) => Answer {
             result: Vec::new(),
             notes: lines,
+        },
+        Reply::ManagedReviewApprove(approval) => Answer {
+            notes: lines,
+            ..id(approval.approval.to_string())
         },
         Reply::ManagedReviewPreview(review) => Answer {
             notes: lines,
@@ -1106,6 +1123,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         }
         Reply::ManagedConsumerPlan => json!({ "outcome": "reserved" }),
         Reply::ManagedReviewPreview(_) => json!({ "preview": fields }),
+        Reply::ManagedReviewApprove(_) => json!({ "approval": fields }),
         Reply::ManagedImport(_) => json!({ "snapshot": fields, "outcome": "imported" }),
         Reply::FacadeMint(_) => json!({ "token": fields, "outcome": "minted" }),
         Reply::FacadeRevoke(revoked) => json!({

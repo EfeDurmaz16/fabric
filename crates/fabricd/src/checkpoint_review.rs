@@ -4,19 +4,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fabric_client::api::{
+    ManagedReviewApproval, ManagedReviewApproveRequest, ManagedReviewCandidate,
     ManagedReviewFormat, ManagedReviewPreviewRequest, ManagedReviewPreviewResult,
     ManagedReviewStatus, Reason, SystemPath,
 };
-use fabric_core::managed::AcceptedCheckpointPair;
+use fabric_core::id::SnapshotId;
+use fabric_core::managed::{
+    AcceptedCheckpointPair, GitReviewCandidate, OperationId, ReviewSelection,
+};
 use fabric_core::path::RelPath;
-use fabric_journal::CommitError;
+use fabric_journal::{CheckpointReviewApproval, CommitError, Journal, ReviewApprovalRequest};
 use fabric_store::restore::open_up;
 use fabric_store::review::{ReviewDisposition, preview_checkpoint_review};
-use fabric_store::review_git::preview_git_checkpoint_review;
+use fabric_store::review_git::{GitCheckpointReview, preview_git_checkpoint_review};
 use fabric_store::store::Store;
 
 use crate::checkpoint_consumer::selection;
 use crate::error::NodeError;
+use crate::managed::refuse_facade_key;
 use crate::node::Node;
 use crate::transfer::with_store;
 
@@ -63,25 +68,38 @@ fn preview(
         }
     }
 
-    let (directory, scratch, format, mut conflicts): (_, _, _, Vec<RelPath>) = if base.git.is_some()
-    {
-        let review =
-            preview_git_checkpoint_review(store, pair, request.target, &parent).map_err(refused)?;
-        let scratch = ReviewScratch(Some(review.root.clone()));
-        let conflicts = review.conflict_paths().map_err(refused)?;
-        (review.root, scratch, ManagedReviewFormat::Git, conflicts)
-    } else {
-        let review =
-            preview_checkpoint_review(store, pair, request.target, &parent).map_err(refused)?;
-        let scratch = ReviewScratch(Some(review.root.clone()));
-        let conflicts = review
-            .changes
-            .into_iter()
-            .filter(|change| change.disposition == ReviewDisposition::Conflict)
-            .map(|change| change.path)
-            .collect();
-        (review.root, scratch, ManagedReviewFormat::Plain, conflicts)
-    };
+    let (directory, scratch, format, mut conflicts, candidate): (_, _, _, Vec<RelPath>, _) =
+        if base.git.is_some() {
+            let review = preview_git_checkpoint_review(store, pair, request.target, &parent)
+                .map_err(refused)?;
+            let scratch = ReviewScratch(Some(review.root.clone()));
+            let conflicts = review.conflict_paths().map_err(refused)?;
+            let candidate = git_candidate(*pair, request.target, &review).map(wire_candidate);
+            (
+                review.root,
+                scratch,
+                ManagedReviewFormat::Git,
+                conflicts,
+                candidate,
+            )
+        } else {
+            let review =
+                preview_checkpoint_review(store, pair, request.target, &parent).map_err(refused)?;
+            let scratch = ReviewScratch(Some(review.root.clone()));
+            let conflicts = review
+                .changes
+                .into_iter()
+                .filter(|change| change.disposition == ReviewDisposition::Conflict)
+                .map(|change| change.path)
+                .collect();
+            (
+                review.root,
+                scratch,
+                ManagedReviewFormat::Plain,
+                conflicts,
+                None,
+            )
+        };
     conflicts.sort_unstable();
     conflicts.dedup();
     let conflict_count = u64::try_from(conflicts.len()).unwrap_or(u64::MAX);
@@ -104,34 +122,142 @@ fn preview(
             conflict_count,
             conflict_paths: conflicts,
             directory,
+            candidate,
         },
         scratch,
     ))
 }
 
+fn git_candidate(
+    pair: AcceptedCheckpointPair,
+    target: SnapshotId,
+    review: &GitCheckpointReview,
+) -> Option<GitReviewCandidate> {
+    Some(GitReviewCandidate {
+        selection: ReviewSelection {
+            token: pair.token(),
+            base: pair.base(),
+            result: pair.result(),
+            target,
+        },
+        target_commit: review.target_commit.clone(),
+        staged_tree: review.staged_tree.clone()?,
+    })
+}
+
+fn wire_candidate(candidate: GitReviewCandidate) -> ManagedReviewCandidate {
+    ManagedReviewCandidate {
+        id: candidate.id(),
+        target_commit: candidate.target_commit,
+        staged_tree: candidate.staged_tree,
+    }
+}
+
+fn approval_reply(
+    request: ManagedReviewApproveRequest,
+    approval: CheckpointReviewApproval,
+    replayed: bool,
+) -> ManagedReviewApproval {
+    ManagedReviewApproval {
+        approval: approval.approval,
+        operation_key: request.operation_key,
+        preview: request.preview.into(),
+        candidate: wire_candidate(approval.candidate),
+        approved_ms: approval.approved_ms,
+        replayed,
+    }
+}
+
+enum ApprovalPreparation {
+    Replay(CheckpointReviewApproval),
+    Rebuild(AcceptedCheckpointPair),
+}
+
+fn require_review_pair(
+    journal: Option<&Journal>,
+    request: ManagedReviewPreviewRequest,
+) -> Result<AcceptedCheckpointPair, CommitError> {
+    let input = selection(request.input);
+    journal
+        .ok_or(CommitError::ConsumerInput {
+            job: input.token.job,
+            reason: "unknown child",
+        })?
+        .current_checkpoint_pair(input, request.base)
+}
+
 impl Node {
+    pub(crate) async fn approve_checkpoint_review(
+        &self,
+        request: ManagedReviewApproveRequest,
+    ) -> Result<ManagedReviewApproval, NodeError> {
+        refuse_facade_key(&request.operation_key)?;
+        let selected = selection(request.preview.input);
+        let approval_request = ReviewApprovalRequest {
+            selection: ReviewSelection {
+                token: selected.token,
+                base: request.preview.base,
+                result: selected.result,
+                target: request.preview.target,
+            },
+            expected: request.candidate,
+        };
+        let key = request.operation_key.clone();
+        let preview = request.preview;
+        let prepared = self
+            .authority
+            .read_journal(move |journal| {
+                if let Some(journal) = journal
+                    && let Some(stored) =
+                        journal.replay_checkpoint_review_approval(&key, approval_request)?
+                {
+                    return Ok(ApprovalPreparation::Replay(stored));
+                }
+                Ok(ApprovalPreparation::Rebuild(require_review_pair(
+                    journal, preview,
+                )?))
+            })
+            .await?;
+        let pair = match prepared {
+            ApprovalPreparation::Replay(stored) => {
+                return Ok(approval_reply(request, stored, true));
+            }
+            ApprovalPreparation::Rebuild(pair) => pair,
+        };
+        let parent = self.cfg.state.root().to_owned();
+        let target = request.preview.target;
+        let candidate = with_store(&self.store, move |store| {
+            let review =
+                preview_git_checkpoint_review(store, &pair, target, &parent).map_err(refused)?;
+            let _scratch = ReviewScratch(Some(review.root.clone()));
+            git_candidate(pair, target, &review)
+                .ok_or_else(|| refused("approval requires a clean staged Git review"))
+        })
+        .await?;
+        let key = request.operation_key.clone();
+        let (approval, replayed) = self
+            .authority
+            .write_journal(false, move |journal| {
+                Ok(journal.approve_checkpoint_review(
+                    &key,
+                    approval_request,
+                    candidate,
+                    OperationId::from_bytes(ulid::Ulid::generate().to_bytes()),
+                    crate::clock::now_ms(),
+                )?)
+            })
+            .await?;
+        Ok(approval_reply(request, approval, replayed))
+    }
+
     async fn read_review_pair(
         &self,
         request: ManagedReviewPreviewRequest,
     ) -> Result<AcceptedCheckpointPair, NodeError> {
-        let input = selection(request.input);
-        match self
+        Ok(self
             .authority
-            .read_journal(move |journal| {
-                let journal = journal.ok_or(CommitError::ConsumerInput {
-                    job: input.token.job,
-                    reason: "unknown child",
-                })?;
-                Ok(journal.current_checkpoint_pair(input, request.base)?)
-            })
-            .await
-        {
-            Ok(pair) => Ok(pair),
-            Err(crate::authority::AuthorityError::Commit(
-                error @ CommitError::ConsumerInput { .. },
-            )) => Err(refused(error)),
-            Err(error) => Err(error.into()),
-        }
+            .read_journal(move |journal| Ok(require_review_pair(journal, request)?))
+            .await?)
     }
 
     pub(crate) async fn review_checkpoint(

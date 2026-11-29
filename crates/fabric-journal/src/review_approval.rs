@@ -3,8 +3,8 @@
 use fabric_core::git::GitOid;
 use fabric_core::id::{JobId, ReviewCandidateId, SnapshotId};
 use fabric_core::managed::{
-    AttemptId, DomainError, Generation, GitReviewCandidate, GrantToken, OperationId, OperationKey,
-    ReviewSelection,
+    AttemptId, AttemptStatus, DomainError, Generation, GitReviewCandidate, GrantToken, OperationId,
+    OperationKey, ReviewSelection,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
@@ -173,8 +173,13 @@ pub(crate) fn verify_approvals(journal: &Journal) -> Result<(), CommitError> {
         let state = load_state(&journal.conn, selection.token.job)?;
         if !state.is_some_and(|state| {
             state
-                .accepted_checkpoint_pair(selection.token, selection.base, selection.result)
-                .is_ok()
+                .attempt(selection.token.attempt)
+                .is_some_and(|attempt| {
+                    attempt.task == state.job.primary && attempt.status == AttemptStatus::Succeeded
+                })
+                && state
+                    .accepted_checkpoint_pair(selection.token, selection.base, selection.result)
+                    .is_ok()
         }) {
             return Err(CommitError::Corrupt {
                 job: Some(selection.token.job),

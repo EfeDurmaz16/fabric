@@ -729,6 +729,7 @@ Commands:
   consumer-plan   Reserve a consumer plan for two distinct child jobs
   consumer-admit  Admit one downstream job from two exact acknowledged child results
   review-preview  Preview one exact acknowledged child result in private local scratch
+  review-approve  Approve the exact clean Git candidate from a local review
   cancel          Cancel a managed job, or one task of it; a live attempt is stopped first
   note            Record a decision with its reason, a question, or an answer on a job's history
   register        Register a build or test task with the program it runs under a task of a job
@@ -897,6 +898,24 @@ Options:
 Global Options: See `fabric --help`
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-review-preview
+```
+
+#### `fabric managed review-approve`
+
+```text
+Usage: fabric managed review-approve --operation-key <OPERATION_KEY> --candidate <CANDIDATE> --base <BASE> --target <TARGET> --input <INPUT>
+Approve the exact clean Git candidate from a local review
+
+Options:
+      --base <BASE>                    The original starting snapshot of the child
+      --candidate <CANDIDATE>          The candidate ID returned by review-preview
+      --input <INPUT>                  The original exact JOB:ATTEMPT:GENERATION:RESULT
+      --operation-key <OPERATION_KEY>  A stable key for this approval and retries
+      --target <TARGET>                The exact immutable target snapshot of the preview
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-review-approve
 ```
 
 #### `fabric managed cancel`
