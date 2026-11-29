@@ -257,10 +257,20 @@ impl Node {
         &self,
         request: ManagedReviewPreviewRequest,
     ) -> Result<AcceptedCheckpointPair, NodeError> {
-        Ok(self
+        match self
             .authority
             .read_journal(move |journal| Ok(require_review_pair(journal, request)?))
-            .await?)
+            .await
+        {
+            Ok(pair) => Ok(pair),
+            Err(crate::authority::AuthorityError::Commit(CommitError::ConsumerInput {
+                job,
+                reason,
+            })) => Err(refused(format!(
+                "child {job} cannot be previewed: {reason}"
+            ))),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub(crate) async fn review_checkpoint(

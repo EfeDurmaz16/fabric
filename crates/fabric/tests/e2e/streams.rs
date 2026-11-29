@@ -68,6 +68,15 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "managed continue",
         "launch.rs: e2e_a_job_submitted_to_a_runs_on_b_and_continues_on_a_with_its_package",
     ),
+    // Consumer admission needs two distinct acknowledged producer results.
+    (
+        "managed consumer-plan",
+        "checkpoint_consumer_owner.rs: e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results",
+    ),
+    (
+        "managed consumer-admit",
+        "checkpoint_consumer_owner.rs: e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results",
+    ),
     (
         "managed review-preview",
         "checkpoint_review.rs: e2e_owner_git_preview_preserves_all_three_index_stages",
