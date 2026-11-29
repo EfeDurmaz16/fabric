@@ -1,6 +1,7 @@
 //! A real managed runner reads staged inputs through a standard snapshot job.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -180,50 +181,122 @@ fn seed_result(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_an_atomically_admitted_job_reads_both_checkpoint_inputs_once() -> Fallible {
-    let env = Env::new()?;
+    run_checkpoint_consumer(false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_a_managed_snapshot_job_reads_git_worktrees_and_indexes() -> Fallible {
+    run_checkpoint_consumer(true).await
+}
+
+fn install_consumer(env: &Env, git_source: bool) -> Fallible {
     env.install_fake_codex()?;
     let codex = env.bin().join("codex");
     let script = fs::read_to_string(&codex)?;
-    env.install(
-        "codex",
-        &script.replacen(
-            "#!/bin/sh\n",
-            "#!/bin/sh\nif [ \"$1\" = exec ]; then\n  cat a/answer.bin b/answer.bin > combined.tmp || exit 1\n  mv combined.tmp combined.bin || exit 1\nfi\n",
-            1,
-        ),
-    )?;
-    let mut node = Node::new(&env, "a", Wire::TcpTls)?;
-    node.start(None)?;
-    let source = env.root.join("plain-source");
-    fs::create_dir(&source)?;
-    let source_text = source.to_str().ok_or("non-UTF-8 source")?;
-    let client = Client::new(node.state().join("fabric.sock"));
-    let base = client
-        .managed_import(SystemPath::parse(source_text)?, Vec::new(), |_| {})
-        .await?
-        .snapshot;
-    let node_id = node.id.parse()?;
-    node.kill()?;
-
-    let journal_dir = node.state().join("managed");
-    fs::create_dir_all(&journal_dir)?;
-    let mut journal = Journal::create(&journal_dir.join(FILE_NAME), node_id, 0)?;
-    let mut store = Store::open(&node.state().join("store"))?;
-    let a = seed_result(&mut journal, &mut store, node_id, base, 1, &source)?;
-    let b = seed_result(&mut journal, &mut store, node_id, base, 8, &source)?;
-    let consumer = Consumer::new(base, a, b)?;
-    let (made, snapshot) = consumer.admit(&mut journal, &mut store, node_id)?;
-    let StoredResult::Accepted(ref created) = made.result else {
-        return Err("consumer create was rejected".into());
+    let inspect_git = if git_source {
+        r"
+  git --git-dir=git-state/a --work-tree=a show :tracked.txt > a.index || exit 1
+  git --git-dir=git-state/b --work-tree=b show :tracked.txt > b.index || exit 1
+  git --git-dir=git-state/a --work-tree=a rev-parse HEAD > a.head || exit 1
+  git --git-dir=git-state/b --work-tree=b rev-parse HEAD > b.head || exit 1
+  git --git-dir=git-state/a --work-tree=a ls-files --others --exclude-standard > a.untracked || exit 1
+  git --git-dir=git-state/b --work-tree=b ls-files --others --exclude-standard > b.untracked || exit 1
+"
+    } else {
+        ""
     };
-    let job = created.job;
-    drop(journal);
-    drop(store);
-    node.start(None)?;
-    let combined = env.work(&job.to_string()).join("combined.bin");
-    wait_for(&combined, "the consumer did not read both inputs")?;
-    assert_eq!(fs::read(&combined)?, [0, 1, 255, 0, 8, 255]);
-    let provenance = fs::read_to_string(env.work(&job.to_string()).join("inputs.manifest"))?;
+    let commands = format!(
+        "#!/bin/sh\nif [ \"$1\" = exec ]; then\n{inspect_git}\n  cat a/answer.bin b/answer.bin > combined.tmp || exit 1\n  mv combined.tmp combined.bin || exit 1\nfi\n"
+    );
+    env.install("codex", &script.replacen("#!/bin/sh\n", &commands, 1))
+}
+
+fn git(at: &Path, args: &[&str]) -> Fallible<String> {
+    let result = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Fabric",
+            "-c",
+            "user.email=fabric@localhost",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(at)
+        .output()?;
+    if !result.status.success() {
+        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&result.stderr)).into());
+    }
+    Ok(String::from_utf8(result.stdout)?)
+}
+
+fn init_git_source(source: &Path) -> Fallible<String> {
+    git(source, &["init", "-q", "--initial-branch=main"])?;
+    fs::write(source.join("tracked.txt"), b"base")?;
+    fs::write(source.join("run.sh"), b"#!/bin/sh\n")?;
+    let script = source.join("run.sh");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    git(source, &["add", "."])?;
+    git(source, &["commit", "-qm", "base"])?;
+    fs::write(source.join(".git/hooks/custom-hook"), b"original hook")?;
+    git(
+        source,
+        &["config", "core.hooksPath", "/tmp/unused-fabric-test-hooks"],
+    )?;
+    Ok(git(source, &["rev-parse", "HEAD"])?.trim().to_owned())
+}
+
+fn stage_git_test_edit(source: &Path, id: u8) -> Fallible {
+    fs::write(source.join("tracked.txt"), format!("index {id}"))?;
+    git(source, &["add", "tracked.txt"])?;
+    fs::write(source.join("tracked.txt"), format!("worktree {id}"))?;
+    Ok(())
+}
+
+fn check_git_consumer(root: &Path, expected_head: &str) -> Fallible {
+    assert_eq!(
+        fs::read_to_string(root.join("git-layout.manifest"))?,
+        "fabric-checkpoint-git-sidecars-v1\na git-state/a\nb git-state/b\n"
+    );
+    for (label, value) in [("a", 1), ("b", 8)] {
+        assert_eq!(
+            fs::read_to_string(root.join(format!("{label}.index")))?,
+            format!("index {value}")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(format!("{label}/tracked.txt")))?,
+            format!("worktree {value}")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(format!("{label}.head")))?.trim(),
+            expected_head
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(format!("{label}.untracked")))?.trim(),
+            "answer.bin"
+        );
+        assert_ne!(
+            fs::metadata(root.join(format!("{label}/run.sh")))?
+                .permissions()
+                .mode()
+                & 0o100,
+            0
+        );
+        assert!(!root.join(format!("{label}/.git")).exists());
+        assert!(!root.join(format!("git-state/{label}/hooks")).exists());
+        let config = fs::read_to_string(root.join(format!("git-state/{label}/config")))?;
+        assert!(!config.to_lowercase().contains("hookspath"));
+    }
+    Ok(())
+}
+
+fn check_provenance(
+    root: &Path,
+    base: SnapshotId,
+    a: AcceptedCheckpointPair,
+    b: AcceptedCheckpointPair,
+) -> Fallible {
+    let provenance = fs::read_to_string(root.join("inputs.manifest"))?;
     let entry = |label: &str, pair: AcceptedCheckpointPair| {
         let token = pair.token();
         format!(
@@ -242,6 +315,54 @@ async fn e2e_an_atomically_admitted_job_reads_both_checkpoint_inputs_once() -> F
             entry("b", b)
         )
     );
+    Ok(())
+}
+
+async fn run_checkpoint_consumer(git_source: bool) -> Fallible {
+    let env = Env::new()?;
+    install_consumer(&env, git_source)?;
+    let mut node = Node::new(&env, "a", Wire::TcpTls)?;
+    node.start(None)?;
+    let source = env.root.join("plain-source");
+    fs::create_dir(&source)?;
+    let head = git_source.then(|| init_git_source(&source)).transpose()?;
+    let source_text = source.to_str().ok_or("non-UTF-8 source")?;
+    let client = Client::new(node.state().join("fabric.sock"));
+    let base = client
+        .managed_import(SystemPath::parse(source_text)?, Vec::new(), |_| {})
+        .await?
+        .snapshot;
+    let node_id = node.id.parse()?;
+    node.kill()?;
+
+    let journal_dir = node.state().join("managed");
+    fs::create_dir_all(&journal_dir)?;
+    let mut journal = Journal::create(&journal_dir.join(FILE_NAME), node_id, 0)?;
+    let mut store = Store::open(&node.state().join("store"))?;
+    if git_source {
+        stage_git_test_edit(&source, 1)?;
+    }
+    let a = seed_result(&mut journal, &mut store, node_id, base, 1, &source)?;
+    if git_source {
+        stage_git_test_edit(&source, 8)?;
+    }
+    let b = seed_result(&mut journal, &mut store, node_id, base, 8, &source)?;
+    let consumer = Consumer::new(base, a, b)?;
+    let (made, snapshot) = consumer.admit(&mut journal, &mut store, node_id)?;
+    let StoredResult::Accepted(ref created) = made.result else {
+        return Err("consumer create was rejected".into());
+    };
+    let job = created.job;
+    drop(journal);
+    drop(store);
+    node.start(None)?;
+    let combined = env.work(&job.to_string()).join("combined.bin");
+    wait_for(&combined, "the consumer did not read both inputs")?;
+    assert_eq!(fs::read(&combined)?, [0, 1, 255, 0, 8, 255]);
+    if let Some(head) = head {
+        check_git_consumer(&env.work(&job.to_string()), &head)?;
+    }
+    check_provenance(&env.work(&job.to_string()), base, a, b)?;
 
     let start = Instant::now();
     loop {
