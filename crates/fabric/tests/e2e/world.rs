@@ -134,6 +134,7 @@ impl Env {
     /// `claude-opus-5-5`, both stamped with its version, to the session's
     /// transcript under `~/.claude/projects/<slug>/`, as Claude does, and
     /// prints the one result object `claude -p --output-format json` prints.
+    /// With `FAKE_CLAUDE_HOLD` it keeps the transcript open until stopped.
     pub fn install_fake_claude(&self) -> Fallible {
         self.install(
             "claude",
@@ -156,6 +157,7 @@ impl Env {
              mkdir -p \"$dir\"\n\
              printf '{\"type\":\"user\",\"version\":\"2.1.294\",\"sessionId\":\"%s\",\"message\":{\"role\":\"user\",\"content\":\"%s\"}}\\n' \"$session\" \"$prompt\" >> \"$dir/$session.jsonl\"\n\
              printf '{\"type\":\"assistant\",\"version\":\"2.1.294\",\"sessionId\":\"%s\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-5-5\"}}\\n' \"$session\" >> \"$dir/$session.jsonl\"\n\
+             [ -z \"$FAKE_CLAUDE_HOLD\" ] || { exec 3>>\"$dir/$session.jsonl\"; exec sleep 3600; }\n\
              printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"claude did: %s\",\"session_id\":\"%s\"}\\n' \"$prompt\" \"$session\"\n",
             ),
         )

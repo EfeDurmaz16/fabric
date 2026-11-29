@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fabric_client::Client;
-use fabric_client::api::{InspectReport, Inspection};
-use fabric_core::id::{JobId, NodeId};
+use fabric_client::api::{EvidenceRecord, InspectReport, Inspection};
+use fabric_core::id::{JobId, NodeId, SnapshotId};
 
 use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
@@ -206,12 +206,12 @@ async fn until_report(
     job: JobId,
     what: &str,
     done: impl Fn(&InspectReport) -> bool,
-) -> Fallible {
+) -> Fallible<InspectReport> {
     let started = Instant::now();
     loop {
         let report = client.inspect(job, None).await?;
         if done(&report) {
-            return Ok(());
+            return Ok(report);
         }
         if started.elapsed() > WITHIN {
             return Err(format!("not {what}: {report:?}\n{}", node.log()).into());
@@ -221,11 +221,24 @@ async fn until_report(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fallible {
+    switch_harnesses("codex", "claude", true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_a_managed_switch_starts_codex_with_the_claude_work_package() -> Fallible {
+    switch_harnesses("claude", "codex", false).await
+}
+
 #[expect(
     clippy::too_many_lines,
-    reason = "one live switch shows both refusal and completion"
+    reason = "the cross-harness scenario follows one job across both machines"
 )]
-async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fallible {
+async fn switch_harnesses(
+    first_harness: &str,
+    next_harness: &str,
+    check_refusals: bool,
+) -> Fallible {
     let env = Env::new()?;
     env.install_fake_codex()?;
     env.install_fake_claude()?;
@@ -237,6 +250,7 @@ async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fal
         node.daemon_env("HOME", home.clone().into_os_string());
         node.daemon_env("FAKE_CODEX_HOLD", OsString::from("1"));
     }
+    source.daemon_env("FAKE_CLAUDE_HOLD", OsString::from("1"));
     source.start(None)?;
     target.start(None)?;
     pair(&source, &target)?;
@@ -249,7 +263,7 @@ async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fal
         "--goal",
         goal,
         "--harness",
-        "codex",
+        first_harness,
         "--pin",
         &source.id,
         "--operation-key",
@@ -265,20 +279,23 @@ async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fal
     })
     .await?;
     let first = running.job.attempts[0].attempt;
-    wait_for(&homes[0].join("codex-args"), "the source harness turn")?;
+    wait_for(
+        &homes[0].join(format!("{first_harness}-args")),
+        "the source harness turn",
+    )?;
     let work = |home: &Path| home.join("fabric").join("jobs").join(&id);
     std::fs::write(
         work(&homes[0]).join("work").join("fixture.txt"),
         "portable content",
     )?;
 
-    let switch = |key, node| {
+    let switch = |key: &str, node: &str| {
         source.ok(&[
             "managed",
             "continue",
             &id,
             "--target-harness",
-            "claude",
+            next_harness,
             "--pin",
             node,
             "--operation-key",
@@ -293,17 +310,18 @@ async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fal
             && report.attempts.len() == 1
             && report.attempts[0].status == "running"
     };
-    switch("switch-without-ack", &target.id)?;
-    until_report(
-        &source,
-        &client,
-        job,
-        "refused before the source stopped",
-        |report| kept_running(report, "switch-without-ack"),
-    )
-    .await?;
-    assert!(!homes[1].join("claude-args").exists());
-
+    if check_refusals {
+        switch("switch-without-ack", &target.id)?;
+        until_report(
+            &source,
+            &client,
+            job,
+            "refused before the source stopped",
+            |report| kept_running(report, "switch-without-ack"),
+        )
+        .await?;
+        assert!(!homes[1].join(format!("{next_harness}-args")).exists());
+    }
     source.ok(&[
         "managed",
         "checkpoint",
@@ -311,20 +329,30 @@ async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fal
         "--operation-key",
         "switch-cut",
     ])?;
-    until_report(&source, &client, job, "acknowledged checkpoint", |_| {
-        source.log().contains("acknowledged a checkpoint")
+    let checkpoint_for_source =
+        |record: &EvidenceRecord| record.kind == "checkpoint_ack" && record.attempt == Some(first);
+    let preflight = until_report(&source, &client, job, "acknowledged checkpoint", |report| {
+        report.evidence.iter().any(checkpoint_for_source)
     })
     .await?;
-    let absent = NodeId::from_bytes([0x42; 32]).to_string();
-    switch("switch-without-target", &absent)?;
-    until_report(
-        &source,
-        &client,
-        job,
-        "refused with no eligible target",
-        |report| kept_running(report, "switch-without-target"),
-    )
-    .await?;
+    let earlier = &preflight
+        .evidence
+        .iter()
+        .find(|record| checkpoint_for_source(record))
+        .ok_or("no preflight checkpoint")?
+        .reference;
+    if check_refusals {
+        let absent = NodeId::from_bytes([0x42; 32]).to_string();
+        switch("switch-without-target", &absent)?;
+        until_report(
+            &source,
+            &client,
+            job,
+            "refused with no eligible target",
+            |report| kept_running(report, "switch-without-target"),
+        )
+        .await?;
+    }
     std::fs::write(
         work(&homes[0]).join("work").join("fixture.txt"),
         "updated after preflight checkpoint",
@@ -335,23 +363,44 @@ async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fal
     })
     .await?;
     let cont = &after.continuations[0];
+    assert_eq!(after.continuations.len(), 1);
     assert_eq!(cont.from, first);
+    assert_ne!(cont.attempt, first);
     assert_eq!(cont.achieved, "new_native_session_with_package");
-    assert!(cont.package.is_some());
-    assert_eq!(after.job.attempts[0].status, "checkpointed");
-    assert_eq!(
-        after
-            .placements
-            .last()
-            .and_then(|p| p.chosen)
-            .map(|n| n.to_string()),
-        Some(target.id.clone())
-    );
-    let args = homes[1].join("claude-args");
+    let digest = cont
+        .package
+        .as_deref()
+        .ok_or("no recorded package digest")?;
+    let report = client.inspect(job, None).await?;
+    assert_eq!(report.attempts.len(), 2);
+    let departed = &report.attempts[0];
+    let next = &report.attempts[1];
+    assert_eq!(departed.status, "checkpointed");
+    assert_eq!(next.attempt, cont.attempt);
+    assert_eq!(next.node.to_string(), target.id);
+    assert_eq!(next.generation, departed.generation + 1);
+    let switch_operation = report
+        .operations
+        .iter()
+        .find(|operation| operation.operation_key == "switch-with-ack")
+        .ok_or("no switch operation")?;
+    assert_eq!(next.granted_by, switch_operation.operation);
+    assert_eq!(switch_operation.status, "succeeded");
+    let final_cut = departed.last_checkpoint.as_deref().ok_or("no final cut")?;
+    assert_ne!(final_cut, earlier.as_str());
+    assert_eq!(next.initial_checkpoint.as_deref(), Some(final_cut));
+    let args = homes[1].join(format!("{next_harness}-args"));
     wait_for(&args, "the target harness turn")?;
     let args = std::fs::read_to_string(args)?;
-    assert!(args.lines().any(|arg| arg == "--session-id"), "{args}");
-    assert!(!args.lines().any(|arg| arg == "--resume"), "{args}");
+    if next_harness == "claude" {
+        assert!(args.lines().any(|arg| arg == "--session-id"), "{args}");
+        assert!(!args.lines().any(|arg| arg == "--resume"), "{args}");
+        assert!(!homes[1].join(".codex").exists());
+    } else {
+        assert_eq!(args.lines().next(), Some("exec"), "{args}");
+        assert!(!args.lines().any(|arg| arg == "resume"), "{args}");
+        assert!(!homes[1].join(".claude").exists());
+    }
     assert!(
         args.contains(goal) && args.contains(&format!("package-{}.json", cont.attempt)),
         "{args}"
@@ -361,10 +410,14 @@ async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fal
         std::fs::read_to_string(job_root.join("work").join("fixture.txt"))?,
         "updated after preflight checkpoint"
     );
-    let package: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
-        job_root.join(format!("package-{}.json", cont.attempt)),
-    )?)?;
+    let bytes = std::fs::read(job_root.join(format!("package-{}.json", cont.attempt)))?;
+    let package: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(package["intent"]["goal"], goal);
+    assert_eq!(package["job"], id);
+    assert_eq!(package["workspace"]["bundle_head"], final_cut);
+    let mut domain_and_json = b"fabric.managed.package.v1\0".to_vec();
+    domain_and_json.extend(bytes);
+    assert_eq!(SnapshotId::of(&domain_and_json).to_string(), digest);
     Ok(())
 }
 
