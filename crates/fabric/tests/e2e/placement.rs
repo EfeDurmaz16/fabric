@@ -207,6 +207,13 @@ fn e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing() -> Fal
     );
     let after: Value = serde_json::from_str(&a.ok(&["--json", "node", "ls"])?)?;
     assert_eq!(after, before, "a preview dialed the disconnected peer");
+
+    // A redundant self-pair produces no peer advert but keeps the authority's measurement.
+    a.ok(&["node", "add", &a.id])?;
+    let output: Value =
+        serde_json::from_str(&a.ok(&["--json", "managed", "placement-plan", &job])?)?;
+    let entry = candidate(&output["placement_plan"], &a.id)?;
+    assert!(entry["measurement"].is_object(), "{entry}");
     Ok(())
 }
 

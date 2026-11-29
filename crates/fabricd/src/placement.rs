@@ -354,9 +354,10 @@ fn preview(
     probes: Vec<Probe>,
     decided_at_ms: u64,
 ) -> PlacementPlan {
-    let mut observations: BTreeMap<_, _> = probes
-        .iter()
-        .map(|probe| {
+    let mut observations = BTreeMap::new();
+    for probe in &probes {
+        // The scheduler judges the first probe if an ID appears twice.
+        observations.entry(probe.node).or_insert_with(|| {
             let measurement = probe.advert.as_ref().map(|advert| PlacementMeasurement {
                 os: advert.platform.os.clone(),
                 arch: advert.platform.arch.clone(),
@@ -365,9 +366,9 @@ fn preview(
                     .then_some(advert.capacity.load_1m_milli),
                 measured_at_ms: advert.measured_at_ms,
             });
-            (probe.node, (probe.probe_ms, measurement))
-        })
-        .collect();
+            (probe.probe_ms, measurement)
+        });
+    }
     let decision = ask.decide(job, probes, decided_at_ms);
     PlacementPlan {
         job: job.id,
