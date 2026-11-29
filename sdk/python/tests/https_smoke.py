@@ -185,6 +185,17 @@ def reconnect(consumer, consumer_env, endpoint, ca, node, root):
     quiet = read()
     assert not quiet["events"] and quiet["next"] == again["next"], quiet
 
+    # Each recorded decision adds two events, so the reconnect must span pages.
+    for index in range(130):
+        node.cli("managed", "note", job, "--decision", f"Reconnect decision {index}",
+                 "--reason", "Exercise a bounded watch page", "--operation-key", f"reconnect-page-{index}")
+    first_page = read()
+    assert first_page["lagged"] is True and len(first_page["events"]) == 256, first_page
+    second_page = read()
+    assert second_page["lagged"] is False and len(second_page["events"]) == 4, second_page
+    events = first_page["events"] + second_page["events"]
+    assert [int(event["seq"]) for event in events] == list(range(int(quiet["next"]) + 1, int(second_page["next"]) + 1))
+
 
 if __name__ == "__main__":
     main(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True))

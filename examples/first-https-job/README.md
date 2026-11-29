@@ -138,7 +138,7 @@ node reconnect.mjs "$endpoint" "$work/ca.pem" reconnect.json "$job" < "$work/rea
 "$bin/fabric" managed note "$job" --decision 'Resume the same job' \
   --reason 'Record an event while the observer is disconnected' --operation-key reconnect-note
 node reconnect.mjs "$endpoint" "$work/ca.pem" reconnect.json < "$work/read.token" > resumed.json
-jq '{job,after,next,attempts,events:[.events[] | {seq,kind:.event.kind}]}' resumed.json
+jq '{job,after,next,lagged,closed,attempts,events:[.events[] | {seq,kind:.event.kind}]}' resumed.json
 ```
 
 The second invocation takes no job argument. Its inspection names the same
@@ -146,6 +146,9 @@ job and attempt, and `initialCheckpoint` equals the imported snapshot. Its
 `after` matches the first page's `next`, and the new page includes
 `note_recorded`. An attempt without a recorded starting checkpoint shows
 `null`. Old authorities can omit that field.
+
+When `lagged` is true, run the same command again with the same state file
+to read the next page. The gateway limits each page to 256 events.
 
 The example state file contains a gateway origin, job ID and cursor. Supply
 the scoped bearer on standard input every time. Run one observer at a time

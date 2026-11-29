@@ -38,7 +38,9 @@ const attempts = job.attempts.map(({ attempt, generation, status, initial_checkp
 // Only advance after delivering the whole page to stdout. A crash after output
 // and before rename can replay that page; callers can deduplicate by job and seq.
 await new Promise((resolve, reject) => {
-  const output = { job: jobId, after: cursor, next: page.next, closed: page.closed, attempts, events: page.events };
+  const output = {
+    job: jobId, after: cursor, next: page.next, lagged: page.lagged, closed: page.closed, attempts, events: page.events,
+  };
   process.stdout.write(JSON.stringify(output) + "\n", (error) => error ? reject(error) : resolve());
 });
 const temporary = `${stateFile}.${randomUUID()}.tmp`;
