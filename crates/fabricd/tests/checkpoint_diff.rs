@@ -12,13 +12,16 @@ use fabric_core::git::GitOid;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
-    AttemptId, CheckpointAck, CheckpointPairError, Command, CutDigest, Envelope, ExitOutcome,
-    Generation, GrantToken, Intent, JobPolicy, ManagedState, NewIds, Observation, OperationId,
-    OperationKey, ResourceRef, RestartPolicy, SourceBinding, StoredResult, TaskId,
+    AttemptId, CheckpointAck, CheckpointPairError, Command, CommitId, CutDigest, Envelope,
+    ExitOutcome, Generation, GitCheckpointProofError, GitUri, GrantToken, Intent, JobPolicy,
+    ManagedState, NewIds, Observation, OperationId, OperationKey, ResourceRef, RestartPolicy,
+    SourceBinding, StoredResult, TaskId,
 };
 use fabric_journal::Journal;
 use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
-use fabric_store::diff::git::{GitCheckpointDiffError, GitPathChange, git_checkpoint_diff};
+use fabric_store::diff::git::{
+    GitCheckpointDiffError, GitPathChange, git_checkpoint_diff, git_source_checkpoint_diff,
+};
 use fabric_store::diff::{CheckpointDiff, CheckpointDiffError, checkpoint_diff};
 use fabric_store::objects::ChunkParams;
 use fabric_store::policy::IgnorePolicy;
@@ -186,6 +189,18 @@ fn acknowledged_git_result(
 }
 
 fn start_at(journal: &mut Journal, base: SnapshotId) -> GrantToken {
+    start_from(
+        journal,
+        SourceBinding::Snapshot { snapshot: base },
+        Some(base),
+    )
+}
+
+fn start_from(
+    journal: &mut Journal,
+    source: SourceBinding,
+    initial_checkpoint: Option<SnapshotId>,
+) -> GrantToken {
     submit(
         journal,
         "create",
@@ -196,7 +211,7 @@ fn start_at(journal: &mut Journal, base: SnapshotId) -> GrantToken {
                 harness: HarnessKind::Codex,
                 acceptance: Vec::new(),
             },
-            source: SourceBinding::Snapshot { snapshot: base },
+            source,
             policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
         },
         1,
@@ -209,7 +224,7 @@ fn start_at(journal: &mut Journal, base: SnapshotId) -> GrantToken {
         Command::StartAttempt {
             task,
             resource: ResourceRef::Node { node: NODE },
-            initial_checkpoint: Some(base),
+            initial_checkpoint,
         },
         2,
     );
@@ -281,6 +296,10 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
     let head = journal.head(JOB).unwrap();
     let state = journal.job(JOB).unwrap().unwrap();
     assert_pair_refusals(&state, token, base, result);
+    assert_eq!(
+        state.accepted_git_checkpoint(token, result),
+        Err(GitCheckpointProofError::NotGitSource)
+    );
 
     let pair = state.accepted_checkpoint_pair(token, base, result).unwrap();
     let diff = checkpoint_diff(&store, &pair).unwrap();
@@ -388,4 +407,106 @@ fn git_checkpoints_compare_commit_index_and_worktree_without_a_checkout() {
     assert_eq!(binary.after.as_ref().unwrap().oid, binary_oid);
     assert_eq!(diff.supplemental.len(), 1);
     assert_eq!(diff.supplemental[0].path.as_str(), "ignored.log");
+}
+
+#[test]
+fn a_fresh_git_source_uses_the_pinned_commit_in_its_accepted_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    let root = dir.path().join("work");
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q", "--initial-branch=main"]);
+    for name in ["staged.txt", "unstaged.txt", "untouched.txt"] {
+        fs::write(origin.join(name), b"base").unwrap();
+    }
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-qm", "base"]);
+    let commit = CommitId::parse(git(&origin, &["rev-parse", "HEAD"]).trim()).unwrap();
+    let uri = GitUri::parse(&format!("file://{}", origin.display())).unwrap();
+    let source = SourceBinding::Git {
+        uri: uri.clone(),
+        commit: commit.clone(),
+    };
+
+    // Advance the branch so fetching its current tree would give a different base.
+    fs::write(origin.join("after-base.txt"), b"later").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-qm", "later"]);
+    fabricd::sources::prepare_in(&root, &source, None).unwrap();
+    assert!(!root.join("after-base.txt").exists());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]).trim(), commit.as_str());
+
+    let mut journal = Journal::create(&dir.path().join("fresh.sqlite"), NODE, 0).unwrap();
+    let token = start_from(&mut journal, source, None);
+    let mut store = Store::create(
+        &dir.path().join("store"),
+        ChunkParams::new(64 << 10, 4 << 10, 16 << 10, 64 << 10, 3).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("staged.txt"), b"index only").unwrap();
+    git(&root, &["add", "staged.txt"]);
+    fs::write(root.join("staged.txt"), b"base").unwrap();
+    fs::write(root.join("unstaged.txt"), b"worktree only").unwrap();
+    fs::write(root.join("untracked.bin"), [0, 255, 0]).unwrap();
+    let result = snapshot(&mut store, &root, JOB);
+    let ack = report_checkpoint(&mut journal, token, result, 3);
+    let state = journal.job(JOB).unwrap().unwrap();
+    assert_eq!(
+        state.accepted_git_checkpoint(token, result),
+        Err(GitCheckpointProofError::Checkpoint(
+            CheckpointPairError::UnacknowledgedResult
+        ))
+    );
+    journal.acknowledge(JOB, &ack, 4).unwrap();
+    fs::rename(&origin, dir.path().join("origin-aside")).unwrap();
+    fs::rename(&root, dir.path().join("work-aside")).unwrap();
+
+    let state = journal.job(JOB).unwrap().unwrap();
+    let proof = state.accepted_git_checkpoint(token, result).unwrap();
+    assert_eq!(proof.commit(), &commit);
+    assert_eq!(proof.uri(), &uri);
+    let diff = git_source_checkpoint_diff(&store, &proof).unwrap();
+    assert_eq!(diff.proof, proof);
+    assert!(diff.committed.is_empty());
+    assert_eq!(names(&diff.index), ["staged.txt"]);
+    assert_eq!(names(&diff.worktree), ["unstaged.txt", "untracked.bin"]);
+    assert!(diff.supplemental.is_empty());
+
+    assert_unavailable_pin(&dir, &store, uri, result);
+}
+
+fn assert_unavailable_pin(dir: &tempfile::TempDir, store: &Store, uri: GitUri, result: SnapshotId) {
+    let mut journal = Journal::create(&dir.path().join("different-pin.sqlite"), NODE, 0).unwrap();
+    let absent = CommitId::parse(&"f".repeat(40)).unwrap();
+    let token = start_from(
+        &mut journal,
+        SourceBinding::Git {
+            uri: uri.clone(),
+            commit: absent.clone(),
+        },
+        None,
+    );
+    let ack = report_checkpoint(&mut journal, token, result, 3);
+    journal.acknowledge(JOB, &ack, 4).unwrap();
+    let state = journal.job(JOB).unwrap().unwrap();
+    let proof = state.accepted_git_checkpoint(token, result).unwrap();
+    assert!(matches!(
+        git_source_checkpoint_diff(store, &proof),
+        Err(GitCheckpointDiffError::SourceBaseUnavailable { commit, .. }) if commit == absent
+    ));
+
+    let mut resumed = Journal::create(&dir.path().join("resumed.sqlite"), NODE, 0).unwrap();
+    let token = start_from(
+        &mut resumed,
+        SourceBinding::Git {
+            uri,
+            commit: absent,
+        },
+        Some(result),
+    );
+    let state = resumed.job(JOB).unwrap().unwrap();
+    assert_eq!(
+        state.accepted_git_checkpoint(token, result),
+        Err(GitCheckpointProofError::ResumedSnapshot)
+    );
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use fabric_core::id::JobId;
+use fabric_core::id::{JobId, SnapshotId};
 use fabric_core::managed::AcceptedCheckpointPair;
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::{Entry, EntryKind, Mode, SnapshotManifest};
@@ -105,8 +105,17 @@ fn verified_manifests(
     store: &Store,
     pair: &AcceptedCheckpointPair,
 ) -> Result<(SnapshotManifest, SnapshotManifest), CheckpointDiffError> {
-    let result = store.manifest(pair.result())?;
-    let expected = pair.token().job;
+    let result = verified_result(store, pair.result(), pair.token().job)?;
+    let base = store.manifest(pair.base())?;
+    Ok((base, result))
+}
+
+fn verified_result(
+    store: &Store,
+    snapshot: SnapshotId,
+    expected: JobId,
+) -> Result<SnapshotManifest, CheckpointDiffError> {
+    let result = store.manifest(snapshot)?;
     if result.job_id != expected {
         return Err(CheckpointDiffError::WrongResultJob {
             actual: result.job_id,
@@ -114,19 +123,25 @@ fn verified_manifests(
         });
     }
 
-    let base = store.manifest(pair.base())?;
-    Ok((base, result))
+    Ok(result)
 }
 
 fn compare_workspace_entries(
     base: &SnapshotManifest,
     result: &SnapshotManifest,
 ) -> Vec<PathChange> {
+    compare_entries(workspace_entries(base), workspace_entries(result))
+}
+
+fn compare_entries<'a>(
+    base: impl Iterator<Item = &'a Entry>,
+    result: impl Iterator<Item = &'a Entry>,
+) -> Vec<PathChange> {
     let mut paths = BTreeMap::new();
-    for entry in workspace_entries(base) {
+    for entry in base {
         paths.entry(&entry.rel_path).or_insert((None, None)).0 = Some(entry);
     }
-    for entry in workspace_entries(result) {
+    for entry in result {
         paths.entry(&entry.rel_path).or_insert((None, None)).1 = Some(entry);
     }
 

@@ -4,11 +4,14 @@ use std::collections::BTreeMap;
 
 use fabric_core::git::GitOid;
 use fabric_core::id::SnapshotId;
-use fabric_core::managed::AcceptedCheckpointPair;
+use fabric_core::managed::{AcceptedCheckpointPair, AcceptedGitCheckpoint, CommitId};
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::{GitHead, GitState, Mode, SnapshotManifest};
 
-use super::{CheckpointDiffError, PathChange, compare_workspace_entries, verified_manifests};
+use super::{
+    CheckpointDiffError, PathChange, compare_entries, compare_workspace_entries,
+    verified_manifests, verified_result, workspace_entries,
+};
 use crate::restore::{CheckpointRepository, RestoreError, TreeItem, file_modes};
 use crate::store::Store;
 
@@ -55,6 +58,23 @@ pub struct GitCheckpointDiff {
     pub supplemental: Vec<PathChange>,
 }
 
+/// Changes from a clean pinned Git source to an accepted checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitSourceCheckpointDiff {
+    /// The authority-validated source and result.
+    pub proof: AcceptedGitCheckpoint,
+    /// The checkout's result commit, absent if its branch is unborn.
+    pub result_head: Option<GitOid>,
+    /// The pinned commit tree to the result HEAD tree.
+    pub committed: Vec<GitPathChange>,
+    /// The pinned commit tree to the result index.
+    pub index: Vec<GitPathChange>,
+    /// The pinned commit tree to the result worktree, including carried untracked files.
+    pub worktree: Vec<GitPathChange>,
+    /// Captured Fabric paths outside the Git tree, against an empty baseline.
+    pub supplemental: Vec<PathChange>,
+}
+
 /// Why Git checkpoints could not be compared.
 #[derive(Debug, thiserror::Error)]
 pub enum GitCheckpointDiffError {
@@ -64,12 +84,21 @@ pub enum GitCheckpointDiffError {
     /// A stored Git tree could not be read.
     #[error(transparent)]
     Tree(#[from] RestoreError),
-    /// Plain and mixed workspaces cannot be compared as Git trees.
-    #[error("both checkpoints must contain Git state")]
+    /// The comparison requires Git state in each checkpoint it reads.
+    #[error("a checkpoint is missing required Git state")]
     MissingGitState,
     /// Git object ids cannot be compared across SHA-1 and SHA-256 repositories.
     #[error("the checkpoints use different Git object formats")]
     ObjectFormatMismatch,
+    /// The pinned source commit is missing or unreadable in the stored result chain.
+    #[error("the stored result cannot provide the pinned source commit {commit}: {source}")]
+    SourceBaseUnavailable {
+        /// The exact pinned source commit.
+        commit: CommitId,
+        /// Why the captured repository could not read it as a commit.
+        #[source]
+        source: RestoreError,
+    },
 }
 
 /// Compare the committed, index and worktree contents captured by Git.
@@ -93,10 +122,49 @@ pub fn git_checkpoint_diff(
         pair: *pair,
         base_head: base_trees.head,
         result_head: result_trees.head,
-        committed: compare(base_trees.committed, result_trees.committed),
-        index: compare(base_trees.index, result_trees.index),
-        worktree: compare(base_trees.worktree, result_trees.worktree),
+        committed: compare(&base_trees.committed, result_trees.committed),
+        index: compare(&base_trees.index, result_trees.index),
+        worktree: compare(&base_trees.worktree, result_trees.worktree),
         supplemental: compare_workspace_entries(&base, &result),
+    })
+}
+
+/// Compare the pinned clean Git commit with the captured result. The base
+/// commit must be available in the result's stored bundle chain. No remote
+/// is contacted, and the clean baseline has no captured filesystem modes.
+pub fn git_source_checkpoint_diff(
+    store: &Store,
+    proof: &AcceptedGitCheckpoint,
+) -> Result<GitSourceCheckpointDiff, GitCheckpointDiffError> {
+    let result = verified_result(store, proof.result(), proof.token().job)?;
+    let git = result
+        .git
+        .as_ref()
+        .ok_or(GitCheckpointDiffError::MissingGitState)?;
+    let commit =
+        GitOid::parse(proof.commit().as_str()).map_err(|error| RestoreError::BadTreeOutput {
+            text: error.to_string(),
+        })?;
+    if commit.is_sha256() != git.index_commit.is_sha256() {
+        return Err(GitCheckpointDiffError::ObjectFormatMismatch);
+    }
+
+    let repo = CheckpointRepository::open(store, proof.result(), &result, git)?;
+    let base_items =
+        repo.tree(&commit)
+            .map_err(|source| GitCheckpointDiffError::SourceBaseUnavailable {
+                commit: proof.commit().clone(),
+                source,
+            })?;
+    let base = versions(&base_items, None)?;
+    let trees = Trees::read_from(&repo, git, None)?;
+    Ok(GitSourceCheckpointDiff {
+        proof: proof.clone(),
+        result_head: trees.head,
+        committed: compare(&base, trees.committed),
+        index: compare(&base, trees.index),
+        worktree: compare(&base, trees.worktree),
+        supplemental: compare_entries(std::iter::empty(), workspace_entries(&result)),
     })
 }
 
@@ -117,16 +185,21 @@ impl Trees {
         state: &GitState,
     ) -> Result<Self, RestoreError> {
         let repo = CheckpointRepository::open(store, snapshot, manifest, state)?;
+        Self::read_from(&repo, state, Some(&state.worktree_modes))
+    }
+
+    fn read_from(
+        repo: &CheckpointRepository,
+        state: &GitState,
+        captured_modes: Option<&[(RelPath, Mode)]>,
+    ) -> Result<Self, RestoreError> {
         let head = head_commit(state);
         let committed = match &head {
             Some(oid) => versions(&repo.tree(oid)?, None)?,
             None => Versions::new(),
         };
         let index = versions(&repo.tree(&state.index_commit)?, None)?;
-        let worktree = versions(
-            &repo.tree(&state.worktree_commit)?,
-            Some(&state.worktree_modes),
-        )?;
+        let worktree = versions(&repo.tree(&state.worktree_commit)?, captured_modes)?;
         Ok(Self {
             head,
             committed,
@@ -179,14 +252,14 @@ fn versions(
         .collect())
 }
 
-fn compare(base: Versions, mut result: Versions) -> Vec<GitPathChange> {
+fn compare(base: &Versions, mut result: Versions) -> Vec<GitPathChange> {
     let mut changes = Vec::new();
     for (path, before) in base {
-        let after = result.remove(&path);
-        if after.as_ref() != Some(&before) {
+        let after = result.remove(path);
+        if after.as_ref() != Some(before) {
             changes.push(GitPathChange {
-                path,
-                before: Some(before),
+                path: path.clone(),
+                before: Some(before.clone()),
                 after,
             });
         }
