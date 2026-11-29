@@ -28,6 +28,7 @@ mod acp_cli;
 mod bench;
 mod budget;
 mod checkpoint_inputs;
+mod checkpoint_producers;
 mod client;
 mod continuity;
 mod cursor;
