@@ -22,8 +22,9 @@ use clap::{Args, Subcommand};
 use fabric_client::Client;
 use fabric_client::api::{
     AnyWord, FidelityName, JobScopeWire, ManagedConsumerAdmitRequest, ManagedConsumerPlan,
-    ManagedConsumerPlanRequest, ManagedConsumerSelection, ManagedPolicy, ManagedSource, NoteWire,
-    ProgramWire, RecoveryName, RegisterClass, Reply, Request, ResourceScopeWire, SecretRefWire,
+    ManagedConsumerPlanRequest, ManagedConsumerSelection, ManagedPolicy,
+    ManagedReviewPreviewRequest, ManagedSource, NoteWire, ProgramWire, RecoveryName, RegisterClass,
+    Reply, Request, ResourceScopeWire, SecretRefWire,
 };
 use fabric_client::facade::{Bearer, ClientMessage, Submit};
 use fabric_core::env::EnvVarName;
@@ -255,6 +256,18 @@ pub(crate) enum ManagedCommand {
         /// The other exact JOB:ATTEMPT:GENERATION:RESULT input.
         #[arg(long, value_parser = consumer_selection)]
         input_b: ManagedConsumerSelection,
+    },
+    /// Preview one exact acknowledged child result in private local scratch.
+    ReviewPreview {
+        /// The exact starting snapshot of the child.
+        #[arg(long)]
+        base: SnapshotId,
+        /// An existing target snapshot on the authority.
+        #[arg(long)]
+        target: SnapshotId,
+        /// The exact JOB:ATTEMPT:GENERATION:RESULT to review.
+        #[arg(long, value_parser = consumer_selection)]
+        input: ManagedConsumerSelection,
     },
     /// Cancel a managed job, or one task of it; a live attempt is stopped first.
     Cancel {
@@ -737,6 +750,15 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
                 inputs: [input_a, input_b],
             }))
         }
+        ManagedCommand::ReviewPreview {
+            base,
+            target,
+            input,
+        } => Request::ManagedReviewPreview(Box::new(ManagedReviewPreviewRequest {
+            base,
+            target,
+            input,
+        })),
         ManagedCommand::Cancel {
             job,
             task,

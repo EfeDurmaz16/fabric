@@ -1025,8 +1025,9 @@ fn is_plan(value: &Value) -> bool {
 
 fn consumer_launch(message: &Value, pointer: &str) -> bool {
     let op = message.get("op").and_then(Value::as_str);
-    matches!(op, Some("managed_consumer_plan" | "managed_consumer_admit"))
-        && matches!(pointer, "" | "/plan" | "/inputs/0" | "/inputs/1")
+    (matches!(op, Some("managed_consumer_plan" | "managed_consumer_admit"))
+        && matches!(pointer, "" | "/plan" | "/inputs/0" | "/inputs/1"))
+        || (op == Some("managed_review_preview") && matches!(pointer, "" | "/input"))
 }
 
 #[test]
@@ -1041,6 +1042,17 @@ fn an_owner_cannot_provide_a_consumer_source_snapshot() {
         "snapshot": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     });
     assert!(parse_as("request", &admit).is_err());
+}
+
+#[test]
+fn an_owner_cannot_choose_the_review_directory() {
+    let (_, mut review) = read_dir("request")
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "managed_review_preview.json")
+        .unwrap();
+    review["directory"] = serde_json::json!("/var/other/checkout");
+    assert!(parse_as("request", &review).is_err());
 }
 
 /// ADR 0018, Compatibility, rule 2: a reader skips a field it does not
