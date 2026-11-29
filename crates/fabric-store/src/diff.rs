@@ -7,6 +7,8 @@ use fabric_core::managed::AcceptedCheckpointPair;
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::{Entry, EntryKind, Mode, SnapshotManifest};
 
+pub mod git;
+
 use crate::store::{Store, StoreError};
 
 /// The workspace changes between the pinned base and the accepted output.
@@ -89,6 +91,20 @@ pub fn checkpoint_diff(
     store: &Store,
     pair: &AcceptedCheckpointPair,
 ) -> Result<CheckpointDiff, CheckpointDiffError> {
+    let (base, result) = verified_manifests(store, pair)?;
+    if base.git.is_some() || result.git.is_some() {
+        return Err(CheckpointDiffError::GitWorkspace);
+    }
+    Ok(CheckpointDiff {
+        pair: *pair,
+        paths: compare_workspace_entries(&base, &result),
+    })
+}
+
+fn verified_manifests(
+    store: &Store,
+    pair: &AcceptedCheckpointPair,
+) -> Result<(SnapshotManifest, SnapshotManifest), CheckpointDiffError> {
     let result = store.manifest(pair.result())?;
     let expected = pair.token().job;
     if result.job_id != expected {
@@ -99,19 +115,22 @@ pub fn checkpoint_diff(
     }
 
     let base = store.manifest(pair.base())?;
-    if base.git.is_some() || result.git.is_some() {
-        return Err(CheckpointDiffError::GitWorkspace);
-    }
+    Ok((base, result))
+}
 
+fn compare_workspace_entries(
+    base: &SnapshotManifest,
+    result: &SnapshotManifest,
+) -> Vec<PathChange> {
     let mut paths = BTreeMap::new();
-    for entry in workspace_entries(&base) {
+    for entry in workspace_entries(base) {
         paths.entry(&entry.rel_path).or_insert((None, None)).0 = Some(entry);
     }
-    for entry in workspace_entries(&result) {
+    for entry in workspace_entries(result) {
         paths.entry(&entry.rel_path).or_insert((None, None)).1 = Some(entry);
     }
 
-    let paths = paths
+    paths
         .into_iter()
         .filter_map(|(path, (before, after))| {
             if let (Some(before), Some(after)) = (before, after)
@@ -126,6 +145,5 @@ pub fn checkpoint_diff(
                 after: after.map(PathVersion::from),
             })
         })
-        .collect();
-    Ok(CheckpointDiff { pair: *pair, paths })
+        .collect()
 }

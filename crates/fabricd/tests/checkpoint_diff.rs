@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::Path;
 
+use fabric_core::git::GitOid;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
@@ -17,6 +18,7 @@ use fabric_core::managed::{
 };
 use fabric_journal::Journal;
 use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
+use fabric_store::diff::git::{GitCheckpointDiffError, GitPathChange, git_checkpoint_diff};
 use fabric_store::diff::{CheckpointDiff, CheckpointDiffError, checkpoint_diff};
 use fabric_store::objects::ChunkParams;
 use fabric_store::policy::IgnorePolicy;
@@ -26,6 +28,15 @@ const NODE: NodeId = NodeId::from_bytes([1; 32]);
 const JOB: JobId = JobId::from_bytes([1; 16]);
 
 fn snapshot(store: &mut Store, root: &Path, job: JobId) -> SnapshotId {
+    snapshot_from(store, root, job, None)
+}
+
+fn snapshot_from(
+    store: &mut Store,
+    root: &Path,
+    job: JobId,
+    parent: Option<SnapshotId>,
+) -> SnapshotId {
     let captured = capture(
         store,
         &CaptureRequest {
@@ -33,7 +44,7 @@ fn snapshot(store: &mut Store, root: &Path, job: JobId) -> SnapshotId {
             job_id: job,
             created_by: NODE,
             created_at: 1_760_000_000_000,
-            parent: None,
+            parent,
             policy: &IgnorePolicy::default(),
             carry_keys: &UnmeasuredKeys,
             harness_state: None,
@@ -174,6 +185,42 @@ fn acknowledged_git_result(
     git_result
 }
 
+fn start_at(journal: &mut Journal, base: SnapshotId) -> GrantToken {
+    submit(
+        journal,
+        "create",
+        None,
+        Command::CreateJob {
+            intent: Intent {
+                goal: "update the workspace".into(),
+                harness: HarnessKind::Codex,
+                acceptance: Vec::new(),
+            },
+            source: SourceBinding::Snapshot { snapshot: base },
+            policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
+        },
+        1,
+    );
+    let task = journal.job(JOB).unwrap().unwrap().job.primary;
+    submit(
+        journal,
+        "start",
+        Some(JOB),
+        Command::StartAttempt {
+            task,
+            resource: ResourceRef::Node { node: NODE },
+            initial_checkpoint: Some(base),
+        },
+        2,
+    );
+    let attempt = journal.job(JOB).unwrap().unwrap().attempts[0].clone();
+    GrantToken {
+        job: JOB,
+        attempt: attempt.id,
+        generation: attempt.generation,
+    }
+}
+
 #[test]
 fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
     let dir = tempfile::tempdir().unwrap();
@@ -192,40 +239,7 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
     fs::write(workspace.join("node_modules/cache.js"), b"before").unwrap();
     let base = snapshot(&mut store, &workspace, JobId::from_bytes([2; 16]));
     let mut journal = Journal::create(&journal_path, NODE, 0).unwrap();
-    submit(
-        &mut journal,
-        "create",
-        None,
-        Command::CreateJob {
-            intent: Intent {
-                goal: "update the workspace".into(),
-                harness: HarnessKind::Codex,
-                acceptance: Vec::new(),
-            },
-            source: SourceBinding::Snapshot { snapshot: base },
-            policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
-        },
-        1,
-    );
-    let task = journal.job(JOB).unwrap().unwrap().job.primary;
-    submit(
-        &mut journal,
-        "start",
-        Some(JOB),
-        Command::StartAttempt {
-            task,
-            resource: ResourceRef::Node { node: NODE },
-            initial_checkpoint: Some(base),
-        },
-        2,
-    );
-    let attempt = journal.job(JOB).unwrap().unwrap().attempts[0].clone();
-    let token = GrantToken {
-        job: JOB,
-        attempt: attempt.id,
-        generation: attempt.generation,
-    };
-
+    let token = start_at(&mut journal, base);
     fs::write(workspace.join("added"), b"new file").unwrap();
     fs::write(workspace.join("changed"), b"after").unwrap();
     fs::remove_file(workspace.join("removed")).unwrap();
@@ -253,8 +267,8 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
             &token,
             Some(NODE),
             &Observation::Exited {
-                attempt: attempt.id,
-                generation: attempt.generation,
+                attempt: token.attempt,
+                generation: token.generation,
                 outcome: ExitOutcome::Succeeded,
             },
             7,
@@ -279,6 +293,99 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
         checkpoint_diff(&store, &git_pair),
         Err(CheckpointDiffError::GitWorkspace)
     ));
+    assert!(matches!(
+        git_checkpoint_diff(&store, &git_pair),
+        Err(GitCheckpointDiffError::MissingGitState)
+    ));
     assert_eq!(journal.head(JOB).unwrap(), head);
     journal.verify().unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Fabric",
+            "-c",
+            "user.email=fabric@localhost",
+        ])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn names(paths: &[GitPathChange]) -> Vec<&str> {
+    paths.iter().map(|change| change.path.as_str()).collect()
+}
+
+#[test]
+fn git_checkpoints_compare_commit_index_and_worktree_without_a_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let mut store = Store::create(
+        &dir.path().join("store"),
+        ChunkParams::new(64 << 10, 4 << 10, 16 << 10, 64 << 10, 3).unwrap(),
+    )
+    .unwrap();
+    git(&root, &["init", "-q", "--initial-branch=main"]);
+    fs::write(root.join(".gitignore"), b"ignored.log\nnode_modules/\n").unwrap();
+    for name in ["committed.txt", "staged.txt", "unstaged.txt"] {
+        fs::write(root.join(name), b"base").unwrap();
+    }
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "base"]);
+    let base_oid = GitOid::parse(git(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+    let base = snapshot(&mut store, &root, JOB);
+    let mut journal = Journal::create(&dir.path().join("authority.sqlite"), NODE, 0).unwrap();
+    let token = start_at(&mut journal, base);
+
+    fs::write(root.join("committed.txt"), b"committed").unwrap();
+    git(&root, &["commit", "-qam", "result"]);
+    let result_oid = GitOid::parse(git(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
+    git(&root, &["checkout", "-q", "--detach"]);
+    fs::write(root.join("staged.txt"), b"in the index").unwrap();
+    git(&root, &["add", "staged.txt"]);
+    fs::write(root.join("staged.txt"), b"base").unwrap();
+    fs::write(root.join("unstaged.txt"), b"only in worktree").unwrap();
+    fs::write(root.join("untracked.bin"), [0, 255, 1, 0]).unwrap();
+    let binary_oid = GitOid::parse(git(&root, &["hash-object", "untracked.bin"]).trim()).unwrap();
+    fs::write(root.join("ignored.log"), b"supplemental work").unwrap();
+    fs::create_dir(root.join("node_modules")).unwrap();
+    fs::write(root.join("node_modules/cache.js"), b"cache").unwrap();
+
+    let result = snapshot_from(&mut store, &root, JOB, Some(base));
+    let manifest = store.manifest(result).unwrap();
+    assert_eq!(manifest.git.unwrap().bundle_base, Some(base));
+    let ack = report_checkpoint(&mut journal, token, result, 3);
+    journal.acknowledge(JOB, &ack, 4).unwrap();
+    let state = journal.job(JOB).unwrap().unwrap();
+    let pair = state.accepted_checkpoint_pair(token, base, result).unwrap();
+    fs::rename(&root, dir.path().join("original")).unwrap();
+
+    let diff = git_checkpoint_diff(&store, &pair).unwrap();
+    assert!(!root.exists());
+    assert_eq!(diff.pair, pair);
+    assert_eq!(diff.base_head, Some(base_oid));
+    assert_eq!(diff.result_head, Some(result_oid));
+    assert_eq!(names(&diff.committed), ["committed.txt"]);
+    assert_eq!(names(&diff.index), ["committed.txt", "staged.txt"]);
+    assert_eq!(
+        names(&diff.worktree),
+        ["committed.txt", "unstaged.txt", "untracked.bin"]
+    );
+    let binary = diff.worktree.last().unwrap();
+    assert!(binary.before.is_none());
+    assert_eq!(binary.after.as_ref().unwrap().oid, binary_oid);
+    assert_eq!(diff.supplemental.len(), 1);
+    assert_eq!(diff.supplemental[0].path.as_str(), "ignored.log");
 }
