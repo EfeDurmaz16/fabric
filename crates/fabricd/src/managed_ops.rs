@@ -131,6 +131,14 @@ impl Node {
                     .await?;
                 Ok(Reply::ManagedSubmit(Box::new(operation)))
             }
+            Request::ManagedConsumerPlan(request) => {
+                self.reserve_checkpoint_consumer(*request).await?;
+                Ok(Reply::ManagedConsumerPlan)
+            }
+            Request::ManagedConsumerAdmit(request) => {
+                let operation = self.admit_checkpoint_consumer(*request).await?;
+                Ok(Reply::ManagedConsumerAdmit(Box::new(operation)))
+            }
             Request::ManagedCancel {
                 operation_key,
                 job,

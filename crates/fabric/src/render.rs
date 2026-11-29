@@ -165,6 +165,7 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
         | Reply::ManagedSubmit(operation)
+        | Reply::ManagedConsumerAdmit(operation)
         | Reply::ManagedNote(operation)
         | Reply::ManagedRegister(operation)
         | Reply::ManagedCheckpoint(operation)
@@ -188,6 +189,7 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             .iter()
             .map(|record| serde_json::to_string(record).unwrap_or_default())
             .collect(),
+        Reply::ManagedConsumerPlan => vec!["reserved checkpoint consumer plan".to_owned()],
         Reply::ManagedImport(imported) => vec![format!("imported snapshot {}", imported.snapshot)],
         Reply::FacadeMint(minted) => vec![
             format!("token {}", minted.token_id),
@@ -956,6 +958,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
         | Reply::ManagedSubmit(operation)
+        | Reply::ManagedConsumerAdmit(operation)
         | Reply::ManagedNote(operation)
         | Reply::ManagedRegister(operation)
         | Reply::ManagedCheckpoint(operation)
@@ -969,7 +972,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
             notes: lines,
             ..id(imported.snapshot.to_string())
         },
-        Reply::FacadeRevoke(_) => Answer {
+        Reply::ManagedConsumerPlan | Reply::FacadeRevoke(_) => Answer {
             result: Vec::new(),
             notes: lines,
         },
@@ -1071,6 +1074,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
         | Reply::ManagedSubmit(operation)
+        | Reply::ManagedConsumerAdmit(operation)
         | Reply::ManagedNote(operation)
         | Reply::ManagedRegister(operation)
         | Reply::ManagedCheckpoint(operation)
@@ -1079,7 +1083,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         | Reply::ManagedRecover(operation) => {
             let outcome = match (reply, operation.replayed) {
                 (_, true) => "unchanged",
-                (Reply::ManagedCreate(_) | Reply::ManagedSubmit(_), false) => "created",
+                (Reply::ManagedCreate(_) | Reply::ManagedSubmit(_) | Reply::ManagedConsumerAdmit(_), false) => "created",
                 (Reply::ManagedCancel(_), false) => "canceled",
                 (Reply::ManagedNote(_), false) => "recorded",
                 (Reply::ManagedRegister(_), false) => "registered",
@@ -1087,6 +1091,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
             };
             json!({ "operation": fields, "outcome": outcome })
         }
+        Reply::ManagedConsumerPlan => json!({ "outcome": "reserved" }),
         Reply::ManagedImport(_) => json!({ "snapshot": fields, "outcome": "imported" }),
         Reply::FacadeMint(_) => json!({ "token": fields, "outcome": "minted" }),
         Reply::FacadeRevoke(revoked) => json!({

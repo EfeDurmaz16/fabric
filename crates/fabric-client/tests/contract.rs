@@ -1023,6 +1023,26 @@ fn is_plan(value: &Value) -> bool {
     )
 }
 
+fn consumer_launch(message: &Value, pointer: &str) -> bool {
+    let op = message.get("op").and_then(Value::as_str);
+    matches!(op, Some("managed_consumer_plan" | "managed_consumer_admit"))
+        && matches!(pointer, "" | "/plan" | "/inputs/0" | "/inputs/1")
+}
+
+#[test]
+fn an_owner_cannot_provide_a_consumer_source_snapshot() {
+    let requests = read_dir("request").unwrap();
+    let (_, mut admit) = requests
+        .into_iter()
+        .find(|(name, _)| name == "managed_consumer_admit.json")
+        .unwrap();
+    admit["source"] = serde_json::json!({
+        "kind": "snapshot",
+        "snapshot": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    });
+    assert!(parse_as("request", &admit).is_err());
+}
+
 /// ADR 0018, Compatibility, rule 2: a reader skips a field it does not
 /// know in a reply, an event or a refusal reason, and a node one in a
 /// request or a hello, except in what a client launches. Only two replies
@@ -1056,7 +1076,7 @@ fn every_object_skips_a_field_it_does_not_know_outside_what_a_client_launches() 
                         ),
                         Err(e) => panic!("{dir}/{name}: a field at {pointer:?} was refused: {e}"),
                     }
-                } else if launched(&json, &pointer) {
+                } else if launched(&json, &pointer) || consumer_launch(&json, &pointer) {
                     assert!(
                         parsed.is_err(),
                         "{dir}/{name}: a field at {pointer:?} was skipped in what a client launches"

@@ -2372,3 +2372,36 @@ M6 merged `main` with the M5 launch path on 2026-11-09 (`db7f63f`). The code is 
 - **Policy and operator commands.** A job chooses its policy with `recovery` in `ManagedPolicy` (`--recovery` on `fabric managed create` and `fabric facade submit`; `block` when absent). `fabric managed supersede` and `fabric managed recover` (control ops `managed_supersede` and `managed_recover`, api 2, additive; the TS SDK's `managedSupersede` and `managedRecover`) name the job's live attempt unless one is given; recover starts from the newest acknowledged checkpoint unless one is given, under any policy. Facade protocol v1 does not carry them yet.
 - **What the covered write set has behind it.** `JournalOperation`: every report a runner sends, the cut among them. `LedgerAppend`: the node link's managed append, fenced before its body is read; no node holds a managed ledger, so a live append is refused after the fence. `BundlePublish` is covered only as the fenced cut report that makes a bundle the job's checkpoint, and `FacadeOutcome` has no runner writer: the facade's outcomes are the authority's own commands. The claim of ADR 0028 is narrowed to these.
 - **The proof.** `crates/fabric/tests/e2e/partition.rs`: the five scenarios on two daemons behind `fabric-relay`, run by default; `scripts/m6-partition.sh` records them under `docs/evidence/m6/`. The old runner's writes are sent under its node key over the relay, because the runner itself sends nothing once told its grant ended.
+
+## Owner checkpoint consumers
+
+A local owner can reserve a plan for two distinct managed jobs that started
+from the same snapshot. Use the same plan flags for admission and retry.
+
+```sh
+fabric managed consumer-plan --operation-key compare-results \
+  --child-a "$job_a" --child-b "$job_b" --base "$base" \
+  --goal "Compare the answers in a/ and b/" --harness codex
+
+fabric managed consumer-admit --operation-key compare-results \
+  --child-a "$job_a" --child-b "$job_b" --base "$base" \
+  --goal "Compare the answers in a/ and b/" --harness codex \
+  --input-a "$job_a:$attempt_a:$generation_a:$result_a" \
+  --input-b "$job_b:$attempt_b:$generation_b:$result_b"
+```
+
+Each selected result must be an authority-acknowledged checkpoint of the
+child's current successful primary attempt. Take the child's managed
+checkpoint before its successful exit. An ordinary successful exit produces
+no checkpoint on its own. The source assembler supports plain workspaces.
+It stages the results under `a/` and `b/` in child job ID order and includes
+their exact provenance in `inputs.manifest`. The consumer receives copies
+through ordinary snapshot placement.
+
+The reservation owns its operation key. Admission rechecks both results
+before committing a single job and its placement. The same plan and results
+return that job after a restart, including when the results are supplied in
+reverse order. A modified plan or different result under an admitted key
+conflicts. Admission takes result identities, and the daemon constructs the
+source. These API v2 capabilities use the same-user Unix control socket.
+Facade tokens and peer requests cannot reserve or admit consumers.

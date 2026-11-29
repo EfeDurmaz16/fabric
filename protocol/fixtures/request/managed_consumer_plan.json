@@ -1,0 +1,13 @@
+{
+  "op": "managed_consumer_plan",
+  "operation_key": "consumer-join-once",
+  "plan": {
+    "child_a": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+    "child_b": "01JABCDEFGHJKMNPQRSTVWXYZ1",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "goal": "Compare both inputs",
+    "harness": {
+      "kind": "codex"
+    }
+  }
+}

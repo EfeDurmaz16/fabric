@@ -43,8 +43,10 @@ use fabric_core::managed::{
     recovery_decision,
 };
 use fabric_journal::{
-    Answer, Blocker, CommitError, FILE_NAME, Journal, KeyedRequest, Liveness, OpenError,
+    Answer, Blocker, CheckpointConsumerPlan, CheckpointConsumerState, CheckpointSelection,
+    CommitError, FILE_NAME, Journal, KeyedRequest, Liveness, OpenError,
 };
+use fabric_store::stage_inputs::CheckpointConsumerSource;
 use tokio::sync::{mpsc, oneshot, watch};
 use ulid::Ulid;
 
@@ -127,6 +129,19 @@ fn deliver<T: Send + 'static>(reply: oneshot::Sender<T>, value: T) -> Deliver {
 
 enum Call {
     Submit(Envelope<Command>, Reply<Answer>),
+    PrepareConsumer(
+        OperationKey,
+        CheckpointConsumerPlan,
+        [CheckpointSelection; 2],
+        Reply<ConsumerPreparation>,
+    ),
+    AdmitConsumer(
+        OperationKey,
+        CheckpointConsumerPlan,
+        CheckpointConsumerSource,
+        NewIds,
+        Reply<Answer>,
+    ),
     Observe(JobId, Observation, Reply<Transition>),
     Mark(JobId, OperationId, OperationMark, Reply<Transition>),
     /// An executor's report behind the fence (ADR 0028).
@@ -171,6 +186,12 @@ enum Call {
     /// (`Authority::read_journal`): `gc` reads its live set and its
     /// residuals in one such call, so both are of one state (ADR 0030).
     Read(ReadWork),
+}
+
+/// An owner replay, or the validated inputs and identity for source assembly.
+pub(crate) enum ConsumerPreparation {
+    Replay(Answer),
+    Assemble([fabric_core::managed::AcceptedCheckpointPair; 2], NewIds),
 }
 
 /// An accepted operation whose effect the node has not asked for yet: a
@@ -477,6 +498,30 @@ impl Authority {
         answer
             .await
             .map_err(|_| AuthorityError::Unavailable("its thread ended".into()))?
+    }
+
+    pub(crate) async fn prepare_consumer(
+        &self,
+        key: OperationKey,
+        plan: CheckpointConsumerPlan,
+        inputs: [CheckpointSelection; 2],
+    ) -> Result<ConsumerPreparation, AuthorityError> {
+        if self.idle() {
+            return Err(CommitError::ConsumerUnreserved { key }.into());
+        }
+        self.call(|reply| Call::PrepareConsumer(key, plan, inputs, reply))
+            .await
+    }
+
+    pub(crate) async fn admit_consumer(
+        &self,
+        key: OperationKey,
+        plan: CheckpointConsumerPlan,
+        source: CheckpointConsumerSource,
+        ids: NewIds,
+    ) -> Result<Answer, AuthorityError> {
+        self.call(|reply| Call::AdmitConsumer(key, plan, source, ids, reply))
+            .await
     }
 
     /// Applies a command once (ADR 0019): the same key and command get
@@ -926,6 +971,42 @@ fn serve(
                 Holder::Open(journal) => Ok(Some(journal)),
                 Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
             }),
+            Call::PrepareConsumer(key, plan, inputs, reply) => {
+                let answer = consumer_journal(&mut holder, &key).and_then(|journal| {
+                    Ok(match journal.checkpoint_consumer(&key, &plan, inputs)? {
+                        CheckpointConsumerState::Admitted(answer) => {
+                            ConsumerPreparation::Replay(answer)
+                        }
+                        CheckpointConsumerState::Prepare(pairs) => {
+                            ConsumerPreparation::Assemble(pairs, new_ids(place, journal)?)
+                        }
+                    })
+                });
+                let _ = reply.send(answer);
+            }
+            Call::AdmitConsumer(key, plan, source, fresh, reply) => {
+                let (snapshot, pairs) = source.into_parts();
+                let answer = consumer_journal(&mut holder, &key).and_then(|journal| {
+                    if place.standalone(fresh.job) {
+                        return Err(AuthorityError::Standalone(fresh.job));
+                    }
+                    Ok(journal.admit_checkpoint_consumer(&key, &plan, pairs, snapshot, fresh)?)
+                });
+                if let Ok(Answer {
+                    result: StoredResult::Accepted(accepted),
+                    replayed: false,
+                    ..
+                }) = &answer
+                {
+                    ids.send_modify(|ids| {
+                        if let Ids::Known(set) = ids {
+                            set.insert(accepted.job);
+                        }
+                    });
+                    bump();
+                }
+                let _ = reply.send(answer);
+            }
             Call::Submit(envelope, reply) => {
                 let answer = submit(place, &mut holder, &envelope);
                 bump();
@@ -1538,14 +1619,29 @@ fn submit(
             "the journal did not open".into(),
         ));
     };
-    let ids = NewIds {
+    let ids = new_ids(place, journal)?;
+    Ok(journal.submit(envelope, ids)?)
+}
+
+fn new_ids(place: &Place, journal: &Journal) -> Result<NewIds, AuthorityError> {
+    Ok(NewIds {
         job: fresh_job(place, journal)?,
         task: TaskId::from_bytes(ulid()),
         attempt: AttemptId::from_bytes(ulid()),
         operation: OperationId::from_bytes(ulid()),
         at_ms: now_ms(),
-    };
-    Ok(journal.submit(envelope, ids)?)
+    })
+}
+
+fn consumer_journal<'a>(
+    holder: &'a mut Holder,
+    key: &OperationKey,
+) -> Result<&'a mut Journal, AuthorityError> {
+    match holder {
+        Holder::Open(journal) => Ok(journal),
+        Holder::Absent => Err(CommitError::ConsumerUnreserved { key: key.clone() }.into()),
+        Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
+    }
 }
 
 /// Makes the journal and its private directory for the first managed command.
