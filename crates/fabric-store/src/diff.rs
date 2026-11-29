@@ -101,7 +101,7 @@ pub fn checkpoint_diff(
     })
 }
 
-fn verified_manifests(
+pub(crate) fn verified_manifests(
     store: &Store,
     pair: &AcceptedCheckpointPair,
 ) -> Result<(SnapshotManifest, SnapshotManifest), CheckpointDiffError> {
