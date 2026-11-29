@@ -130,9 +130,12 @@ impl Node {
             .await
         {
             Ok(pair) => Ok(pair),
-            Err(crate::authority::AuthorityError::Commit(
-                error @ CommitError::ConsumerInput { .. },
-            )) => Err(refused(error)),
+            Err(crate::authority::AuthorityError::Commit(CommitError::ConsumerInput {
+                job,
+                reason,
+            })) => Err(refused(format!(
+                "child {job} cannot be previewed: {reason}"
+            ))),
             Err(error) => Err(error.into()),
         }
     }
