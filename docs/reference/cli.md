@@ -916,6 +916,8 @@ Options:
           The command's key; the same key and arguments again give the same answer
       --pin <PIN>
           The one node the new attempt may run on
+      --target-harness <HARNESS>
+          Switch between Claude Code and Codex using a portable work package
 
 Global Options: See `fabric --help`
 
