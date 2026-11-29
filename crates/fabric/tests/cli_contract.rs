@@ -234,6 +234,10 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "parent" | "TASK" => "01JABCDEFGHJKMNPQRSTVWXYZ2".to_owned(),
         "attempt" | "ATTEMPT" => "01JABCDEFGHJKMNPQRSTVWXYZ3".to_owned(),
         "SNAPSHOT" => "cd".repeat(32),
+        "target" => "de".repeat(32),
+        "input" | "CHECKPOINT_INPUT" => {
+            format!("{JOB}:01JABCDEFGHJKMNPQRSTVWXYZ3:1:{}", "ab".repeat(32))
+        }
         "since" | "until" | "TIME" => "2026-11-08".to_owned(),
         "class" => "build".to_owned(),
         "argv" => "true".to_owned(),
