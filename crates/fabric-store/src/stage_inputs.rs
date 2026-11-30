@@ -164,3 +164,108 @@ pub fn stage_checkpoint_inputs(
     fs::write(&path, manifest).map_err(|e| io_error(&path, e))?;
     Ok(staged)
 }
+
+/// A published consumer source and the exact pair used to build it.
+#[derive(Debug)]
+pub struct CheckpointConsumerSource {
+    snapshot: SnapshotId,
+    pairs: [AcceptedCheckpointPair; 2],
+}
+
+impl CheckpointConsumerSource {
+    /// The source snapshot and its ordered, authority-validated inputs.
+    #[must_use]
+    pub const fn into_parts(self) -> (SnapshotId, [AcceptedCheckpointPair; 2]) {
+        (self.snapshot, self.pairs)
+    }
+}
+
+/// Failure to assemble a plain checkpoint consumer source.
+#[derive(Debug, thiserror::Error)]
+pub enum ConsumerSourceError {
+    /// Importing a nested Git workspace would omit its Git state.
+    #[error("checkpoint consumer sources currently require plain workspaces")]
+    Git,
+    /// The staging tree did not survive capture with all plain workspace content.
+    #[error("checkpoint consumer source did not preserve the staged workspace")]
+    Incomplete,
+    /// The staged inputs could not be restored.
+    #[error(transparent)]
+    Stage(#[from] StageInputsError),
+    /// A manifest or source object could not be read or published.
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
+    /// The private stage could not be captured.
+    #[error(transparent)]
+    Capture(#[from] crate::capture::CaptureError),
+}
+
+/// Assemble and publish a snapshot of the two plain workspaces and the
+/// provenance manifest. The authority calls this outside its journal write
+/// transaction, then passes the returned source and exact pairs to admission.
+pub fn assemble_checkpoint_consumer_source(
+    store: &mut Store,
+    plan: CheckpointInputPlan,
+    pairs: [AcceptedCheckpointPair; 2],
+    job: JobId,
+    node: fabric_core::id::NodeId,
+    at_ms: u64,
+) -> Result<CheckpointConsumerSource, ConsumerSourceError> {
+    use crate::capture::{CaptureRequest, UnmeasuredKeys, capture};
+    use crate::policy::IgnorePolicy;
+
+    let mut ordered = pairs;
+    ordered.sort_unstable_by_key(|pair| pair.token().job);
+    let [a, b] = ordered.map(|pair| store.manifest(pair.result()));
+    let [a, b] = [a?, b?];
+    if a.git.is_some() || b.git.is_some() {
+        return Err(ConsumerSourceError::Git);
+    }
+
+    let staged = stage_checkpoint_inputs(store, store.objects().tmp_dir(), plan, ordered)?;
+    let captured = capture(
+        store,
+        &CaptureRequest {
+            root: staged.root(),
+            job_id: job,
+            created_by: node,
+            created_at: at_ms,
+            parent: None,
+            policy: &IgnorePolicy::default(),
+            carry_keys: &UnmeasuredKeys,
+            harness_state: None,
+            env_spec: None,
+            allow_large_untracked: false,
+        },
+    )?;
+    // Staging carries no caches. Verify that capture kept every workspace
+    // entry with its original bytes, type and mode under the correct label.
+    for (label, result) in [("a", a), ("b", b)] {
+        let mut actual = captured.manifest.files.iter().filter_map(|entry| {
+            let path = entry
+                .rel_path
+                .as_str()
+                .strip_prefix(label)?
+                .strip_prefix('/')?;
+            Some((path, &entry.kind, entry.mode))
+        });
+        let expected = crate::diff::workspace_entries(&result)
+            .map(|entry| (entry.rel_path.as_str(), &entry.kind, entry.mode));
+        if !actual.by_ref().eq(expected) {
+            return Err(ConsumerSourceError::Incomplete);
+        }
+    }
+    if !captured
+        .manifest
+        .files
+        .iter()
+        .any(|entry| entry.rel_path.as_str() == MANIFEST_NAME)
+    {
+        return Err(ConsumerSourceError::Incomplete);
+    }
+    let snapshot = store.publish(&captured.manifest)?;
+    Ok(CheckpointConsumerSource {
+        snapshot,
+        pairs: ordered,
+    })
+}
