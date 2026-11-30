@@ -354,6 +354,10 @@ describe.skipIf(BIN === "")("against a real fabric daemon", () => {
       local = await client.managedInspect(accepted.job);
     }
     expect(local.job).toStrictEqual(facadeJob);
+    const preview = await client.managedPlacementPlan(accepted.job);
+    expect(preview).toMatchObject({ job: accepted.job, kind: "managed_placement_plan" });
+    expect(preview.candidates).toHaveLength(1);
+    expect(preview.candidates[0]).toMatchObject({ node: welcome.node });
     const events = await client.facadeCall(welcome.node, {
       type: "watch",
       token: minted.bearer,
