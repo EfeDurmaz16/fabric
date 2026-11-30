@@ -244,6 +244,7 @@ impl Journal {
         key: &OperationKey,
         digest: &[u8; 32],
     ) -> Result<KeyedRequest, CommitError> {
+        crate::checkpoint_consumer::refuse_reserved_key(&self.conn, key)?;
         let stored = self
             .conn
             .query_row(
@@ -267,11 +268,16 @@ impl Journal {
         key: &OperationKey,
         digest: &[u8; 32],
     ) -> Result<(), CommitError> {
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::checkpoint_consumer::refuse_reserved_key(&tx, key)?;
+        tx.execute(
             "INSERT INTO request_keys (op_key, request_digest) VALUES (?1, ?2)
              ON CONFLICT (op_key) DO NOTHING",
             params![key.as_str(), digest],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
