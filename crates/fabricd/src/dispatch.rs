@@ -27,15 +27,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fabric_core::id::JobId;
+use fabric_core::id::{JobId, NodeId};
 use fabric_core::managed::launch::{
     AfterCut, InstructAnswer, InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal, TaskLaunch,
 };
 use fabric_core::managed::placement::{CurrentPlacement, PlacementKind};
 use fabric_core::managed::{
-    Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedState,
-    Observation, OperationId, OperationMark, OperationStatus, ReceiptStatus, ResourceRef,
-    TaskClass, TaskId, TaskReceipt, continue_start,
+    Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedEvent,
+    ManagedState, Observation, OperationId, OperationMark, OperationStatus, ReceiptStatus,
+    ResourceRef, TaskClass, TaskId, TaskReceipt, Transition, continue_start,
 };
 
 use crate::authority::{Authority, AuthorityError, PendingEffect};
@@ -160,8 +160,7 @@ async fn place_create(
     let task = ask.task;
     crate::faults::hit(crate::faults::Point::BeforePlacement).await;
     let decision = link.place(&state.job, &ask).await;
-    let chosen = decision.chosen;
-    authority
+    let placed = authority
         .observe_authority(
             effect.job,
             Observation::Placed {
@@ -171,7 +170,7 @@ async fn place_create(
             },
         )
         .await?;
-    tracing::info!(job = %effect.job, chosen = ?chosen.map(|n| n.to_string()), "placed");
+    tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "placed");
     Ok(())
 }
 
@@ -205,8 +204,7 @@ async fn place_failover(
         snapshot: Some(from),
     };
     let decision = link.place(&state.job, &ask).await;
-    let chosen = decision.chosen;
-    authority
+    let placed = authority
         .observe_authority(
             effect.job,
             Observation::Placed {
@@ -216,8 +214,16 @@ async fn place_failover(
             },
         )
         .await?;
-    tracing::info!(job = %effect.job, lost = %lost, chosen = ?chosen.map(|n| n.to_string()), "failover placed");
+    tracing::info!(job = %effect.job, lost = %lost, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "failover placed");
     Ok(())
+}
+
+/// The committed choice may differ from the first ranked probe.
+fn recorded_choice(transition: &Transition) -> Option<NodeId> {
+    transition.events.iter().find_map(|event| match event {
+        ManagedEvent::PlacementDecided { decision, .. } => decision.chosen,
+        _ => None,
+    })
 }
 
 /// The live attempt of `task`: granted, running or of unknown fate.
@@ -281,8 +287,7 @@ async fn place_handoff(
         }
         None => link.place(&state.job, &ask).await,
     };
-    let chosen = decision.chosen;
-    authority
+    let placed = authority
         .observe_authority(
             state.job.id,
             Observation::Placed {
@@ -292,7 +297,7 @@ async fn place_handoff(
             },
         )
         .await?;
-    tracing::info!(job = %state.job.id, chosen = ?chosen.map(|n| n.to_string()), "continue placed");
+    tracing::info!(job = %state.job.id, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "continue placed");
     Ok(())
 }
 

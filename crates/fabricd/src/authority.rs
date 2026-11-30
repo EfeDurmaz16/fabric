@@ -798,16 +798,19 @@ fn fixture_runner_limits() -> std::io::Result<Option<Arc<RunnerLimits>>> {
         let invalid = || {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "FABRIC_TEST_RUNNER_CAPACITY expects <node-id>=<nonzero-u16>",
+                "FABRIC_TEST_RUNNER_CAPACITY expects distinct comma-separated <node-id>=<nonzero-u16> entries",
             )
         };
-        let (node, limit) = value
-            .to_str()
-            .and_then(|text| text.split_once('='))
-            .ok_or_else(invalid)?;
-        let node = node.parse().map_err(|_| invalid())?;
-        let limit = limit.parse().map_err(|_| invalid())?;
-        return Ok(Some(Arc::new(HashMap::from([(node, limit)]))));
+        let mut limits = HashMap::new();
+        for entry in value.to_str().ok_or_else(invalid)?.split(',') {
+            let (node, limit) = entry.split_once('=').ok_or_else(invalid)?;
+            let node = node.parse().map_err(|_| invalid())?;
+            let limit = limit.parse().map_err(|_| invalid())?;
+            if limits.insert(node, limit).is_some() {
+                return Err(invalid());
+            }
+        }
+        return Ok(Some(Arc::new(limits)));
     }
     Ok(None)
 }

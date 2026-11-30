@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::Command;
+use fabric_core::managed::placement::{Exclusion, Verdict};
 use fabric_core::managed::{
     AcceptedOperation, Attempt, AttemptId, AttemptStatus, CheckpointAck, CommandKind, CoveredPath,
     CutDigest, DomainError, EffectRequest, Envelope, EventDigest, EventFrame, EventSeq,
@@ -279,6 +280,22 @@ fn check_runner_capacity(
     if occupied.is_empty() {
         return Ok(());
     }
+    add_runner_usage(tx, &mut occupied)?;
+    for (node, count) in occupied {
+        if let Some(&limit) = limits.get(&node)
+            && count > u64::from(limit.get())
+        {
+            return Err(CommitError::RunnerCapacity { node, limit });
+        }
+    }
+    Ok(())
+}
+
+/// Add occupied slots for the requested runner identities.
+fn add_runner_usage(
+    tx: &rusqlite::Transaction<'_>,
+    occupied: &mut HashMap<NodeId, u64>,
+) -> Result<(), CommitError> {
     // Supersession fences writes. It cannot prove the old process stopped.
     // Group stored bytes, then decode. Older journal formats can encode
     // the same runner with a different prefix.
@@ -299,14 +316,113 @@ fn check_runner_capacity(
             *count = count.saturating_add(project::get_u64(row, 1)?);
         }
     }
-    for (node, count) in occupied {
-        if let Some(&limit) = limits.get(&node)
-            && count > u64::from(limit.get())
+    Ok(())
+}
+
+/// Applies current slot usage to the already-verified candidates in rank order.
+fn admit_ranked_placement(
+    tx: &rusqlite::Transaction<'_>,
+    limits: &HashMap<NodeId, NonZeroU16>,
+    decision: &PlacementDecision,
+) -> Result<Option<PlacementDecision>, CommitError> {
+    let mut occupied: HashMap<_, _> = decision
+        .candidates
+        .iter()
+        .filter_map(|candidate| {
+            (matches!(candidate.verdict, Verdict::Eligible { .. })
+                && limits.contains_key(&candidate.node))
+            .then_some((candidate.node, 0))
+        })
+        .collect();
+    if occupied.is_empty() {
+        return Ok(None);
+    }
+    add_runner_usage(tx, &mut occupied)?;
+    let full: HashMap<_, _> = occupied
+        .into_iter()
+        .filter_map(|(node, occupied)| {
+            let limit = *limits.get(&node)?;
+            (occupied >= u64::from(limit.get())).then_some((node, (limit, occupied)))
+        })
+        .collect();
+    if full.is_empty() {
+        return Ok(None);
+    }
+    let mut adjusted = decision.clone();
+    for candidate in &mut adjusted.candidates {
+        if matches!(candidate.verdict, Verdict::Eligible { .. })
+            && let Some(&(limit, occupied)) = full.get(&candidate.node)
         {
-            return Err(CommitError::RunnerCapacity { node, limit });
+            candidate.verdict = Verdict::Excluded {
+                reasons: vec![Exclusion::RunnerCapacity {
+                    limit: limit.get(),
+                    occupied,
+                }],
+            };
         }
     }
-    Ok(())
+    // Stable partition keeps the original rank of candidates with capacity.
+    adjusted
+        .candidates
+        .sort_by_key(|candidate| matches!(candidate.verdict, Verdict::Excluded { .. }));
+    adjusted.chosen = adjusted
+        .candidates
+        .first()
+        .filter(|candidate| matches!(candidate.verdict, Verdict::Eligible { .. }))
+        .map(|candidate| candidate.node);
+    if adjusted.chosen.is_none()
+        && let Some(node) = decision.chosen
+        && let Some(&(limit, _)) = full.get(&node)
+    {
+        // All otherwise eligible nodes are full. The durable effect can still wait.
+        return Err(CommitError::RunnerCapacity { node, limit });
+    }
+    Ok(Some(adjusted))
+}
+
+fn choose_placement(
+    tx: &rusqlite::Transaction<'_>,
+    state: &ManagedState,
+    observation: &Observation,
+    limits: Option<&HashMap<NodeId, NonZeroU16>>,
+) -> Result<Transition, CommitError> {
+    let transition = apply_observation(state, observation)?;
+    let Some(limits) = limits else {
+        return Ok(transition);
+    };
+    if let Observation::Placed {
+        operation,
+        task,
+        decision,
+    } = observation
+    {
+        let pin = match state.request(*operation) {
+            Some(EffectRequest::Continue { pin: Some(pin), .. }) => Some(*pin),
+            _ => state.job.policy.placement.pin,
+        };
+        let first_eligible = decision
+            .candidates
+            .iter()
+            .find(|candidate| matches!(candidate.verdict, Verdict::Eligible { .. }))
+            .map(|candidate| candidate.node);
+        if pin.is_none() && decision.chosen.is_some() && decision.chosen == first_eligible {
+            if let Some(decision) = admit_ranked_placement(tx, limits, decision)? {
+                return Ok(apply_observation(
+                    state,
+                    &Observation::Placed {
+                        operation: *operation,
+                        task: *task,
+                        decision,
+                    },
+                )?);
+            }
+            return Ok(transition);
+        }
+    }
+    // A pin must wait for its own slot. The guard also covers callers
+    // without a ranked candidate list.
+    check_runner_capacity(tx, Some(limits), &transition)?;
+    Ok(transition)
 }
 
 fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -747,11 +863,12 @@ impl Journal {
         } else {
             None
         };
-        let transition = self.change(job, at_ms, |state| {
+        let limits = self.runner_limits.clone();
+        let transition = self.change(job, at_ms, |tx, state| {
             if let Some(operation) = blocker {
-                return Err(DomainError::ReplacementBlocked { operation });
+                return Err(DomainError::ReplacementBlocked { operation }.into());
             }
-            apply_observation(state, observation)
+            choose_placement(tx, state, observation, limits.as_deref())
         })?;
         if placing {
             crashpoint::reached("placement.after_commit");
@@ -782,7 +899,9 @@ impl Journal {
         mark: OperationMark,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
-        let transition = self.change(job, at_ms, |state| mark_operation(state, operation, mark))?;
+        let transition = self.change(job, at_ms, |_, state| {
+            Ok(mark_operation(state, operation, mark)?)
+        })?;
         if mark == OperationMark::Dispatched {
             crashpoint::reached("dispatch.after_commit");
         }
@@ -798,7 +917,7 @@ impl Journal {
         ack: &CheckpointAck,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
-        self.change(job, at_ms, |state| acknowledge(state, ack))
+        self.change(job, at_ms, |_, state| Ok(acknowledge(state, ack)?))
     }
 
     /// Records why an automatic restart of `attempt` did not happen (ADR
@@ -810,8 +929,8 @@ impl Journal {
         reason: RecoveryBlock,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
-        self.change(job, at_ms, |state| {
-            record_recovery_block(state, attempt, reason)
+        self.change(job, at_ms, |_, state| {
+            Ok(record_recovery_block(state, attempt, reason)?)
         })
     }
 
@@ -898,17 +1017,16 @@ impl Journal {
         &mut self,
         job: JobId,
         at_ms: u64,
-        rule: impl FnOnce(&ManagedState) -> Result<Transition, DomainError>,
+        rule: impl FnOnce(&rusqlite::Transaction<'_>, &ManagedState) -> Result<Transition, CommitError>,
     ) -> Result<Transition, CommitError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let state = load_state(&tx, job)?.ok_or(DomainError::UnknownJob { job })?;
-        let transition = rule(&state)?;
+        let transition = rule(&tx, &state)?;
         if transition.events.is_empty() {
             return Ok(transition);
         }
-        check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
         write_transition(&tx, Some(state), &transition, None, at_ms)?;
         tx.commit()?;
         Ok(transition)

@@ -876,8 +876,20 @@ Granted, running, unknown and superseded attempts occupy slots. A recorded
 exit, ended cut or verified loss frees a slot. Supersession fences writes,
 and keeps the original slot charged because the runner may still be
 executing. The working fixture uses
-one authority and a named local runner. The cap has no shipped configuration
-and this slice keeps the existing target selection.
+one authority and named local runners. After the probes rank the candidates,
+the writer checks slot usage inside the grant transaction. An unpinned
+placement uses the first otherwise eligible candidate with a free slot. A
+pinned placement waits for its target. If all eligible runners are full, the
+operation waits without writing a placement or grant. An attempt to place it
+again uses fresh probes. If those probes find no eligible runner, normal
+parking applies and the operation stops waiting.
+
+A recorded fallback keeps surviving candidates in rank order and moves
+full candidates to the excluded partition. The `runner_capacity` detail
+reports the limit and the occupied slot count as a decimal string. The exclusion is additive for client readers
+and existing history replays with this build. Older Rust journal readers
+cannot replay new opt-in history containing this exclusion. The cap has no
+shipped configuration, so normal history keeps its existing format.
 
 ### What M2 to M4 already provide
 
