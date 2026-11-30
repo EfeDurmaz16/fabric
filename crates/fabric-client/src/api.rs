@@ -2728,6 +2728,36 @@ pub struct ResidualWire {
     pub searched: Option<String>,
 }
 
+/// A selected producer result in an inspection reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointConsumerInputWire {
+    /// The child job.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// The attempt that produced the result.
+    #[serde(with = "text")]
+    pub attempt: AttemptId,
+    /// The grant's generation.
+    #[serde(with = "text")]
+    pub generation: Generation,
+    /// The acknowledged output snapshot.
+    #[serde(with = "text")]
+    pub result: SnapshotId,
+}
+
+/// The exact input binding of a consumer, exposed by owner inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointConsumerWire {
+    /// The starting snapshot shared by the two child jobs.
+    #[serde(with = "text")]
+    pub base: SnapshotId,
+    /// The assembled snapshot used to start this consumer.
+    #[serde(with = "text")]
+    pub source: SnapshotId,
+    /// The selected child outputs ordered by job ID.
+    pub inputs: [CheckpointConsumerInputWire; 2],
+}
+
 /// Everything the journal holds about one managed job (M5): the body of
 /// `managed_inspect` and of the facade's `inspection`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2748,6 +2778,9 @@ pub struct Inspection {
     pub blockers: Vec<BlockerWire>,
     /// Provider resources that may still exist.
     pub residuals: Vec<ResidualWire>,
+    /// The admitted inputs, returned only by owner-local `managed_inspect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_consumer: Option<CheckpointConsumerWire>,
 }
 
 /// The version of the `inspect` schema; a field is only ever added.

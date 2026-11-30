@@ -1627,7 +1627,20 @@ export const Reply = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("managed_note"), ...managedOperation }),
   z.object({ kind: z.literal("managed_checkpoint"), ...managedOperation }),
   z.object({ kind: z.literal("managed_continue"), ...managedOperation }),
-  z.object({ kind: z.literal("managed_inspect"), ...inspection }),
+  z.object({
+    kind: z.literal("managed_inspect"),
+    ...inspection,
+    checkpoint_consumer: optional(
+      z.object({
+        base: SnapshotId,
+        source: SnapshotId,
+        inputs: z.tuple([
+          z.object(ManagedConsumerSelection.shape),
+          z.object(ManagedConsumerSelection.shape),
+        ]),
+      }),
+    ),
+  }),
   z.object({ kind: z.literal("managed_submit"), ...managedOperation }),
   z.object({ kind: z.literal("managed_consumer_plan") }),
   z.object({ kind: z.literal("managed_consumer_admit"), ...managedOperation }),

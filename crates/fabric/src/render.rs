@@ -666,6 +666,16 @@ fn inspect_lines(report: &fabric_client::api::InspectReport) -> Vec<String> {
 fn inspection_lines(inspection: &fabric_client::api::Inspection) -> Vec<String> {
     use fabric_client::api::{ExclusionWire, RankWire, VerdictWire};
     let mut lines = fabric_client::sentences::managed_job(&inspection.job);
+    if let Some(consumer) = &inspection.checkpoint_consumer {
+        lines.push(format!("consumer base {}", consumer.base));
+        lines.push(format!("consumer source {}", consumer.source));
+        for input in &consumer.inputs {
+            lines.push(format!(
+                "consumer input {} attempt {} generation {} result {}",
+                input.job, input.attempt, input.generation, input.result
+            ));
+        }
+    }
     if inspection.parked {
         lines.push("parked: no node was eligible at the last placement; nothing runs".to_owned());
     }

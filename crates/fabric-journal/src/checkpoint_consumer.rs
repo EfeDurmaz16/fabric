@@ -2,9 +2,9 @@
 
 use fabric_core::id::{JobId, SnapshotId};
 use fabric_core::managed::{
-    AcceptedCheckpointPair, AttemptStatus, Command, DomainError, Envelope, GrantToken, Intent,
-    JobPolicy, ManagedEvent, NewIds, OperationId, OperationKey, RequestDigest, SourceBinding,
-    StoredResult, request_digest,
+    AcceptedCheckpointPair, AttemptId, AttemptStatus, Command, DomainError, Envelope, Generation,
+    GrantToken, Intent, JobPolicy, ManagedEvent, NewIds, OperationId, OperationKey, RequestDigest,
+    SourceBinding, StoredResult, request_digest,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -131,6 +131,17 @@ fn check_plan(
     Ok(())
 }
 
+/// The immutable inputs and prepared source bound to an admitted consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointConsumerProvenance {
+    /// The base snapshot shared by both input grants.
+    pub base: SnapshotId,
+    /// The assembled snapshot used to create the consumer.
+    pub source: SnapshotId,
+    /// The original selections, ordered by child job ID.
+    pub inputs: [CheckpointSelection; 2],
+}
+
 fn ordered(mut selections: [CheckpointSelection; 2]) -> [CheckpointSelection; 2] {
     selections.sort_unstable_by_key(|selection| selection.token.job);
     selections
@@ -145,6 +156,34 @@ fn encode_selections(selections: [CheckpointSelection; 2]) -> Vec<u8> {
         bytes.extend_from_slice(&selection.result.to_bytes());
     }
     bytes
+}
+
+fn decode_selections(bytes: &[u8], jobs: [[u8; 16]; 2]) -> Option<[CheckpointSelection; 2]> {
+    let (records, rest) = bytes.as_chunks::<72>();
+    let [first, second] = records else {
+        return None;
+    };
+    if !rest.is_empty() || jobs[0] >= jobs[1] {
+        return None;
+    }
+    let decode = |record: &[u8; 72], job| {
+        let stored = record[..16].try_into().ok()?;
+        if stored != job {
+            return None;
+        }
+        let generation = u64::from_be_bytes(record[32..40].try_into().ok()?);
+        // Journal generations are positive SQLite integers.
+        i64::try_from(generation).ok()?;
+        Some(CheckpointSelection {
+            token: GrantToken {
+                job: JobId::from_bytes(stored),
+                attempt: AttemptId::from_bytes(record[16..32].try_into().ok()?),
+                generation: Generation::new(generation)?,
+            },
+            result: SnapshotId::from_bytes(record[40..].try_into().ok()?),
+        })
+    };
+    Some([decode(first, jobs[0])?, decode(second, jobs[1])?])
 }
 
 fn validate(
@@ -188,6 +227,54 @@ pub(crate) fn current_checkpoint_pair(
 }
 
 impl Journal {
+    /// Read the original input binding of an admitted consumer by its job ID.
+    /// A later attempt on a child cannot change this historical record.
+    pub fn checkpoint_consumer_provenance(
+        &self,
+        job: JobId,
+    ) -> Result<Option<CheckpointConsumerProvenance>, CommitError> {
+        let corrupt = || CommitError::Corrupt {
+            job: Some(job),
+            reason: "invalid checkpoint consumer provenance".to_owned(),
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.op_key, a.operation_id, a.selections, a.snapshot, p.base, p.child_a, p.child_b
+             FROM operations o JOIN checkpoint_consumer_admissions a USING (op_key)
+             JOIN checkpoint_consumer_plans p USING (op_key)
+             WHERE o.job_id = ?1 LIMIT 2",
+        )?;
+        let mut rows = stmt.query_map([job.to_bytes()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                OperationId::from_bytes(row.get(1)?),
+                row.get::<_, Vec<u8>>(2)?,
+                SnapshotId::from_bytes(row.get(3)?),
+                SnapshotId::from_bytes(row.get(4)?),
+                [row.get(5)?, row.get(6)?],
+            ))
+        })?;
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        let (key, operation, selections, source, base, jobs) = row?;
+        if rows.next().transpose()?.is_some() {
+            return Err(corrupt());
+        }
+        let inputs = decode_selections(&selections, jobs).ok_or_else(corrupt)?;
+        let key = OperationKey::parse(&key).map_err(|_| corrupt())?;
+        if !matches!(
+            bound_answer(self, &key, operation, source)?.result,
+            StoredResult::Accepted(accepted) if accepted.job == job
+        ) {
+            return Err(corrupt());
+        }
+        Ok(Some(CheckpointConsumerProvenance {
+            base,
+            source,
+            inputs,
+        }))
+    }
+
     /// Read the exact acknowledged result of the current successful primary attempt.
     pub fn current_checkpoint_pair(
         &self,
@@ -257,7 +344,7 @@ pub(crate) fn verify_bindings(journal: &Journal) -> Result<(), CommitError> {
             job: None,
             reason: format!("invalid checkpoint consumer binding under {key}"),
         };
-        if selections.get(..16) != Some(&child_a) || selections.get(72..88) != Some(&child_b) {
+        if decode_selections(&selections, [child_a, child_b]).is_none() {
             return Err(bad_binding());
         }
         let key = OperationKey::parse(&key).map_err(|_| bad_binding())?;
@@ -471,6 +558,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn provenance_decoder_rejects_out_of_bounds_and_noncanonical_selections() {
+        let jobs = [[1; 16], [2; 16]];
+        let generations = [Generation::FIRST, Generation::new(i64::MAX as u64).unwrap()];
+        let selections = std::array::from_fn(|i| CheckpointSelection {
+            token: GrantToken {
+                job: JobId::from_bytes(jobs[i]),
+                attempt: AttemptId::from_bytes([3; 16]),
+                generation: generations[i],
+            },
+            result: SnapshotId::of(&jobs[i]),
+        });
+        let mut bytes = encode_selections(selections);
+        assert_eq!(decode_selections(&bytes, jobs), Some(selections));
+        assert!(decode_selections(&bytes[..143], jobs).is_none());
+        bytes.push(0);
+        assert!(decode_selections(&bytes, jobs).is_none());
+        bytes.pop();
+        assert!(decode_selections(&bytes, [jobs[1], jobs[0]]).is_none());
+        assert!(decode_selections(&bytes, [jobs[0], [3; 16]]).is_none());
+        for generation in [0_u64, u64::MAX] {
+            bytes[32..40].copy_from_slice(&generation.to_be_bytes());
+            assert!(decode_selections(&bytes, jobs).is_none());
+        }
+    }
+
+    #[test]
     fn binding_insert_failure_rolls_back_the_create_and_leaves_the_plan_reserved() {
         let mut f = Fixture::new();
         let key = OperationKey::parse("consume").unwrap();
@@ -524,5 +637,54 @@ pub(crate) mod tests {
             .admit_checkpoint_consumer(&key, &plan, pairs, prepared, ids)
             .unwrap();
         assert_eq!(accepted(&answer).job, ids.job);
+        let provenance = CheckpointConsumerProvenance {
+            base: plan.base,
+            source: prepared,
+            inputs: selections,
+        };
+        let child = f.journal.job(plan.children[0]).unwrap().unwrap();
+        assert_eq!(
+            f.journal
+                .checkpoint_consumer_provenance(child.job.id)
+                .unwrap(),
+            None
+        );
+        accepted(&f.submit(
+            "retry-child",
+            Some(child.job.id),
+            Command::StartAttempt {
+                task: child.job.primary,
+                resource: ResourceRef::Node { node: NODE },
+                initial_checkpoint: Some(selections[0].result),
+            },
+        ));
+        f.reopen();
+        assert_eq!(
+            f.journal.checkpoint_consumer_provenance(ids.job).unwrap(),
+            Some(provenance)
+        );
+        f.journal.verify().unwrap();
+        assert_wrong_consumer_source_is_rejected(&f.journal, &key, ids.job);
+    }
+
+    fn assert_wrong_consumer_source_is_rejected(journal: &Journal, key: &OperationKey, job: JobId) {
+        journal
+            .conn
+            .execute_batch("DROP TRIGGER checkpoint_consumer_admissions_no_update")
+            .unwrap();
+        journal
+            .conn
+            .execute(
+                "UPDATE checkpoint_consumer_admissions SET snapshot = ?1 WHERE op_key = ?2",
+                params![
+                    SnapshotId::of(b"a substituted source").to_bytes(),
+                    key.as_str()
+                ],
+            )
+            .unwrap();
+        assert!(matches!(
+            journal.checkpoint_consumer_provenance(job),
+            Err(CommitError::Corrupt { .. })
+        ));
     }
 }

@@ -2460,6 +2460,14 @@ fabric managed consumer-admit --operation-key compare-results \
   --input-b "$job_b:$attempt_b:$generation_b:$result_b"
 ```
 
+`fabric managed inspect <JOB> --json` on the owner socket includes
+`job.checkpoint_consumer` only for an admitted consumer. It records the shared
+base snapshot (`base`), the assembled snapshot used to start the consumer
+(`source`), and the two exact `inputs` in job ID order. Each input includes
+its job, attempt, generation and result snapshot. The binding stays the
+same if a child runs again. Facade inspection omits these owner-local details.
+
+
 Each selected result must be an authority-acknowledged checkpoint of the
 child's current successful primary attempt. Take the child's managed
 checkpoint before its successful exit. An ordinary successful exit produces

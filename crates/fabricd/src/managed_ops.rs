@@ -366,9 +366,9 @@ impl Node {
                     .await?;
                 Ok(Reply::ManagedRecover(Box::new(operation)))
             }
-            Request::ManagedInspect { job } => {
-                Ok(Reply::ManagedInspect(Box::new(self.inspect(job).await?)))
-            }
+            Request::ManagedInspect { job } => Ok(Reply::ManagedInspect(Box::new(
+                self.inspect_owner(job).await?,
+            ))),
             Request::ManagedImport {
                 path,
                 export_allowlist,
