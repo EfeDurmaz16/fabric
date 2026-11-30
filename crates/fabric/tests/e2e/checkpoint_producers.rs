@@ -135,7 +135,7 @@ pub(super) async fn produce_on(
     let job: JobId = made.lines().next().ok_or("producer job missing")?.parse()?;
     let output = env.work(&job.to_string()).join("answer.bin");
     wait_for(&output, "the producer did not publish its output")
-        .map_err(|error| format!("{error} for {job} on {}\n{}", node.id, node.log()))?;
+        .map_err(|error| format!("{error} for {job} on {}\n{}", runner.id, runner.log()))?;
     assert_eq!(fs::read(&output)?, expected);
     let job_text = job.to_string();
     let start = Instant::now();
