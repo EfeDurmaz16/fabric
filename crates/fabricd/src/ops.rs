@@ -177,6 +177,9 @@ impl Node {
                 )
                 .await?,
             ),
+            Request::ManagedPlacementPlan { job } => {
+                Reply::ManagedPlacementPlan(Box::new(self.placement_plan(job).await?))
+            }
             request @ (Request::ManagedStatus { .. } | Request::ManagedList) => {
                 self.managed(request).await?
             }

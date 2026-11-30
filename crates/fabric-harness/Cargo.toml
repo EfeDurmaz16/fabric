@@ -48,7 +48,7 @@ zstd = { version = "0.14", optional = true }
 # an atomic write orders its bytes before its rename with a barrier and
 # flushes the drive once (ADR 0002). nix is already in the graph, for the
 # CLI's signals.
-nix = { version = "0.31", default-features = false, features = ["fs"] }
+nix = { version = "0.32", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 # The crash tests stop capture and restore at named steps; this turns the

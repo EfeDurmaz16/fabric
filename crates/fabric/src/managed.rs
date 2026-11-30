@@ -416,6 +416,11 @@ pub(crate) enum ManagedCommand {
         /// The job.
         job: JobId,
     },
+    /// Preview initial placement among registered nodes without scheduling or provisioning.
+    PlacementPlan {
+        /// The managed job.
+        job: JobId,
+    },
     /// Capture a directory on this node into a snapshot a job can start from, untouched.
     Import {
         /// The directory.
@@ -865,6 +870,7 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
             reason,
         },
         ManagedCommand::Inspect { job } => Request::ManagedInspect { job },
+        ManagedCommand::PlacementPlan { job } => Request::ManagedPlacementPlan { job },
         ManagedCommand::Import { dir, export } => Request::ManagedImport {
             path: system_path(&dir)?,
             export_allowlist: export,
