@@ -505,7 +505,7 @@ fn capped_runners(
     for runner in &runners {
         writeln!(config, "\"{}\" = 1", runner.id)?;
     }
-    std::fs::write(authority.state().join("authority.toml"), config)?;
+    write_authority_config(&authority, &config)?;
     authority.start(None)?;
     for runner in &runners {
         pair(runner, &authority)?;
@@ -513,6 +513,19 @@ fn capped_runners(
         runner.ok(&["node", "ping", &authority.id])?;
     }
     Ok((authority, runners))
+}
+
+fn write_authority_config(authority: &Node, content: &str) -> Fallible {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(authority.state().join("authority.toml"))?
+        .write_all(content.as_bytes())?;
+    Ok(())
 }
 
 fn set_fake_codex_exit(env: &Env, job: fabric_core::id::JobId, code: &str) -> Fallible {
@@ -749,13 +762,14 @@ async fn finish_capacity_pool(
 fn e2e_serve_rejects_invalid_authority_config_before_creating_the_socket() -> Fallible {
     let env = Env::new()?;
     let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
-    let config = authority.state().join("authority.toml");
     let runner = fabric_core::id::NodeId::from_bytes([1; 32]);
-    std::fs::write(&config, format!("[runner_slots]\n\"{runner}\" = 0\n"))?;
+    write_authority_config(&authority, &format!("[runner_slots]\n\"{runner}\" = 0\n"))?;
     let error = authority
         .start(None)
         .expect_err("serve accepted zero slots");
-    assert!(error.to_string().contains("authority.toml"), "{error}");
+    let message = error.to_string();
+    assert!(message.contains("authority.toml"), "{message}");
+    assert!(message.contains("nonzero"), "{message}");
     assert!(!authority.state().join("fabric.sock").exists());
     assert!(!authority.state().join("node.key").exists());
     Ok(())

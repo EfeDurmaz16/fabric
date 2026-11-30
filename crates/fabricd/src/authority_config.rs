@@ -88,6 +88,7 @@ mod tests {
         let other = NodeId::from_bytes([2; 32]);
         assert!(load_runner_limits(&path).unwrap().is_none());
         fs::write(&path, "[runner_slots]\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_runner_limits(&path).unwrap().is_none());
 
         let valid = format!("[runner_slots]\n\"{node}\" = 1\n\"{other}\" = 65535\n");
