@@ -19,6 +19,7 @@
 //! verify; an operation left `accepted` is returned for its one dispatch.
 
 mod audit;
+mod checkpoint_consumer;
 mod crashpoint;
 mod facade;
 mod project;
@@ -50,6 +51,9 @@ use fabric_core::managed::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use audit::{AttemptRow, AuditKey, AuditRow, EventRow, EvidenceRow, OperationRow, ProviderRow};
+pub use checkpoint_consumer::{
+    CheckpointConsumerPlan, CheckpointConsumerState, CheckpointSelection,
+};
 pub use facade::KeyedRequest;
 pub use provider::{
     AbandonApproval, AbandonRefusal, Acknowledged, Blocker, CleanupRefusal, EffectClass,
@@ -143,6 +147,20 @@ pub enum CommitError {
         job: Option<JobId>,
         /// What is wrong.
         reason: String,
+    },
+    /// A checkpoint consumer was submitted without a prior reservation.
+    #[error("no checkpoint consumer plan was reserved under {key}")]
+    ConsumerUnreserved {
+        /// The missing plan's key.
+        key: OperationKey,
+    },
+    /// A selected child checkpoint is no longer eligible.
+    #[error("child {job} cannot supply the checkpoint consumer: {reason}")]
+    ConsumerInput {
+        /// The child whose selection was refused.
+        job: JobId,
+        /// Why the child cannot supply the input.
+        reason: &'static str,
     },
     /// A provider operation could not be recorded.
     #[error(transparent)]
@@ -727,6 +745,7 @@ impl Journal {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         provider::refuse_provider_key(&tx, &envelope.key)?;
+        checkpoint_consumer::refuse_reserved_key(&tx, &envelope.key)?;
         if let Some((stored_digest, bytes)) = tx
             .query_row(
                 "SELECT request_digest, result FROM operations WHERE op_key = ?1",
@@ -790,26 +809,7 @@ impl Journal {
             }
             Ok(transition) => {
                 check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
-                let job = state.as_ref().map_or(ids.job, |s| s.job.id);
-                let result = StoredResult::Accepted(AcceptedOperation {
-                    operation: ids.operation,
-                    job,
-                    revision: transition.revision,
-                    events: transition.events.clone(),
-                });
-                let bytes = result
-                    .encode()
-                    .map_err(|e| CommitError::Encode(e.to_string()))?;
-                let op = NewOperation {
-                    id: ids.operation,
-                    key: &envelope.key,
-                    digest,
-                    kind,
-                    expected: envelope.expected,
-                    result: &bytes,
-                };
-                write_transition(&tx, state, &transition, Some(&op), ids.at_ms)?;
-                (result, bytes)
+                write_accepted(&tx, envelope, &ids, digest, state, &transition)?
             }
         };
         crashpoint::reached("submit.before_commit");
@@ -1313,6 +1313,7 @@ impl Journal {
                 )));
             }
         }
+        checkpoint_consumer::verify_bindings(self)?;
         Ok(report)
     }
 
@@ -1599,3 +1600,33 @@ fn same_refusal(seen: &FenceVerdict, verdict: &FenceVerdict) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+fn write_accepted(
+    tx: &Connection,
+    envelope: &Envelope<Command>,
+    ids: &NewIds,
+    digest: RequestDigest,
+    state: Option<ManagedState>,
+    transition: &Transition,
+) -> Result<(StoredResult, Vec<u8>), CommitError> {
+    let job = state.as_ref().map_or(ids.job, |s| s.job.id);
+    let result = StoredResult::Accepted(AcceptedOperation {
+        operation: ids.operation,
+        job,
+        revision: transition.revision,
+        events: transition.events.clone(),
+    });
+    let bytes = result
+        .encode()
+        .map_err(|e| CommitError::Encode(e.to_string()))?;
+    let op = NewOperation {
+        id: ids.operation,
+        key: &envelope.key,
+        digest,
+        kind: envelope.body.kind(),
+        expected: envelope.expected,
+        result: &bytes,
+    };
+    write_transition(tx, state, transition, Some(&op), ids.at_ms)?;
+    Ok((result, bytes))
+}

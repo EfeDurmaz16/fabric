@@ -2017,6 +2017,56 @@ pub enum VerifyError {
 
 The verifier is driven by the authority's event stream: every committed `Captured` queues one verification; a verification that fails `Unreachable` is retried when the attempt's next heartbeat arrives. As built (2026-11-09): a capture is fetched only while the domain may acknowledge it (`recovery::due`: the job's generation, an attempt not superseded), and one whose fetches failed `MAX_VERIFY_FAILURES` (3) times for another reason is not fetched again by this node; the transfer cannot tell a corrupt chunk from a link that dropped mid-fetch, so the bound replaces a fetch on every heartbeat. The M5 facade `checkpoint` command and the harness drain of ADR 0023 are the two sources of `Captured` in M6; a timer that takes checkpoints is a later gate (ADR 0028, open questions).
 
+#### File changes from an accepted checkpoint
+
+For an authority-side consumer, load the job with `Journal::job` and call
+`ManagedState::accepted_checkpoint_pair(token, base, result)` with the attempt's
+starting snapshot and an acknowledged result snapshot. The pair requires the
+same job, attempt and generation that produced the acknowledged result. It
+remains readable after the attempt ends.
+
+Pass the pair and the authority store to `fabric_store::diff::checkpoint_diff`.
+It verifies both stored manifests and compares captured filesystem paths by
+content and mode. Additions and deletions use an absent before or after
+version. Versions keep content references, including binary file chunks.
+Harness state, cache paths and modification timestamps are outside the diff.
+The plain comparison requires that both checkpoints have plain workspaces.
+
+For a pair of Git checkpoints, call `fabric_store::diff::git::git_checkpoint_diff`.
+It reports both checkout commit IDs and compares three pairs of trees: HEAD,
+index and worktree. The index can show a staged edit even when the working
+file equals its base version. The worktree includes any untracked files
+captured in Git, while supplemental paths compare the entries Fabric carried
+outside that tree. Versions identify Git objects and modes without decoding
+file content. Comparison opens the stored bundle chains in temporary Git
+object databases and requires no checkout or remote Git access. Mixed Git
+and plain pairs are refused.
+
+#### Local staging for two checkpoint inputs
+
+`fabric_store::stage_inputs::stage_checkpoint_inputs` takes a coordinator's
+expected starting snapshot and two job IDs, plus their journal-bound
+checkpoint pairs. It checks both manifests before creating private scratch
+space. The guard exposes `a/` and `b/` in job ID order and an
+`inputs.manifest` identifying the shared base and each job, attempt,
+generation and output snapshot. Reordering the supplied pairs produces
+identical manifest bytes. Dropping the guard removes the scratch directory.
+
+The staging copies omit caches and harness state. Git copies retain each
+repository's index and working tree. The immutable checkpoints remain the
+source of truth. A future downstream runner needs an explicit read-only
+mount or copy policy for these inputs. Staging does not schedule a job or
+change a target workspace.
+
+An assembled Git consumer snapshot keeps the two worktrees under `a/` and
+`b/`. The generated Git metadata lives separately under `git-state/a` and
+`git-state/b`. A `git-layout.manifest` identifies this layout. To inspect the
+staged version of a file in A, the downstream job can run
+`git --git-dir=git-state/a --work-tree=a show :path`. Read `a/path` for its
+working version. The sidecars come from Fabric's verified restore, including
+its allowlisted Git configuration. Template hooks are excluded. The
+assembled snapshot is refused if capture omits an input entry.
+
 ### Covered writes and the fence
 
 ```rust
