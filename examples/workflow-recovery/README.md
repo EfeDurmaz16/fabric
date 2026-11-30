@@ -27,4 +27,4 @@ The Workflow host restart test creates a real Git repository with staged, unstag
 
 The restart test builds the small Rust fixture automatically. To use a pre-built binary or write a JSON proof record, set `FABRIC_CHECKPOINT_BIN` or `FABRIC_RECOVERY_RECEIPT`, respectively. Run just the restart fixture with `bun run test -- restart.integration.test.ts`.
 
-The Workflow child uses IPC rather than an HTTP server. The crash occurs after the acknowledgment has been persisted. Hosted World durability, real remote placement, native harness continuity and failures before acknowledgment require separate tests.
+The Workflow child uses IPC rather than an HTTP server. The crash occurs after the acknowledgment is observed. Workflow can retry a stream write when the host stops before recording step completion, so the driver reads by logical sequence and ignores older replayed frames. Hosted World durability, real remote placement, native harness continuity and failures before acknowledgment require separate tests.

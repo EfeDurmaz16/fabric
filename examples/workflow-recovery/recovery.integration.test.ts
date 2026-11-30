@@ -57,6 +57,7 @@ test("a replacement worker restores the acknowledged checkpoint and fences a lat
     async function readObservation() {
       const next = await reader.read();
       if (next.done) throw new Error("Workflow ended before responding");
+      expect(next.value.sequence).toBe(observations.length);
       observations.push(next.value);
       return next.value;
     }

@@ -17,6 +17,7 @@ type State = {
 };
 
 export type Observation = State & {
+  sequence: number;
   outcome: "started" | "acknowledged" | "duplicate" | "replaced" | "stale" | "invalid" | "published";
 };
 
@@ -43,7 +44,7 @@ export async function recoveryCoordinator(jobId: string, channel: string, initia
     attempt: { number: 1, worker: initialWorker },
     checkpoint: null,
   };
-  await observe({ ...state, outcome: "started" });
+  await observe({ ...state, sequence: 0, outcome: "started" });
 
   for (let sequence = 0; ; sequence++) {
     const hook = createHook<Command>({ token: `${channel}:${sequence}` });
@@ -87,7 +88,7 @@ export async function recoveryCoordinator(jobId: string, channel: string, initia
       outcome = "published";
     }
 
-    const observation = { ...state, outcome };
+    const observation = { ...state, sequence: sequence + 1, outcome };
     await observe(observation);
     if (outcome === "published") return observation;
   }

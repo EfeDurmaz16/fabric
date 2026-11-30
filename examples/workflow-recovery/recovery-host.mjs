@@ -2,6 +2,7 @@ import { getWorkflowRef } from "@workflow/vitest";
 import { createWorld } from "@workflow/world-local";
 import { getHookByToken, getRun, resumeHook, start } from "workflow/api";
 import { setWorld } from "workflow/runtime";
+import { readObservation } from "./observations.mjs";
 
 if (!process.send || !process.env.WORKFLOW_LOCAL_DATA_DIR) {
   throw new Error("Start this fixture with IPC and a private WORKFLOW_LOCAL_DATA_DIR");
@@ -30,16 +31,13 @@ async function call(request) {
       const hook = await resumeHook(request.token, request.command);
       return hook.runId;
     }
-    case "observe": {
-      const reader = getRun(request.runId).getReadable({ startIndex: request.index }).getReader();
-      try {
-        const next = await reader.read();
-        if (next.done) throw new Error("Workflow ended without the expected observation");
-        return next.value;
-      } finally {
-        await reader.cancel();
-      }
-    }
+    case "observe":
+      // Raw chunks may include retried writes, so this cursor starts no later
+      // than the requested logical observation.
+      return readObservation(
+        getRun(request.runId).getReadable({ startIndex: request.index }),
+        request.index,
+      );
     case "result":
       return getRun(request.runId).returnValue;
     default:
