@@ -27,6 +27,9 @@ use serde_json::Value;
 /// How long a placement or a delivery may take before the run fails.
 const WITHIN: Duration = Duration::from_secs(20);
 
+/// Setup can wait for the watched job's fake harness on a busy runner.
+const WATCHED_JOB_SETUP: Duration = Duration::from_mins(1);
+
 /// How often an inspection is read while a placement is awaited.
 const POLL: Duration = Duration::from_millis(10);
 
@@ -129,9 +132,24 @@ impl Fixture {
             eligible: 0,
             counts,
         };
-        let watched = fixture.watched.clone();
-        fixture.placed(&watched, "initial")?;
+        fixture.wait_for_watched_job()?;
         Ok(fixture)
+    }
+
+    fn wait_for_watched_job(&self) -> Fallible {
+        let started = Instant::now();
+        loop {
+            let inspection = self.inspect(&self.watched)?;
+            // The runner records its receipts before reporting success. Wait for both
+            // before taking the first watch cursor, outside all timed and counted ops.
+            if inspection["job"]["attempts"][0]["status"] == "succeeded" {
+                return Ok(());
+            }
+            if started.elapsed() > WATCHED_JOB_SETUP {
+                return Err(format!("watched job did not finish: {inspection}").into());
+            }
+            std::thread::sleep(POLL);
+        }
     }
 
     /// The facade arguments every command from b takes.
