@@ -197,7 +197,9 @@ impl Env {
     /// it leaves a process behind that writes `codex: late diagnostics` to
     /// its standard error half a second after the turn ends, with its
     /// standard output already closed. `FAKE_CODEX_TEST_EXIT_FILE` waits
-    /// for `.fake-codex-exit` in the workspace before completing.
+    /// for `.fake-codex-exit` in a managed workspace before completing.
+    /// Managed attempts use their own runner records, so skip the
+    /// standalone session registration poll in that mode.
     pub fn install_fake_codex(&self) -> Fallible {
         self.install(
             "codex",
@@ -235,10 +237,12 @@ impl Env {
                  printf '{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"%s\"}}]}}}}\\n' \"$prompt\" >> \"$file\"\n\
                  printf '{{\"type\":\"thread.started\",\"thread_id\":\"%s\"}}\\n' \"$thread\"\n\
                  [ -z \"$FAKE_CODEX_HOLD\" ] || {{ exec 3>>\"$file\"; exec sleep 3600; }}\n\
-                 record=\"$FABRIC_HOME/jobs/$(basename \"$(dirname \"$(pwd -P)\")\")/session\"\n\
-                 tries=0\n\
-                 while [ ! -f \"$record\" ] && [ $tries -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done\n\
-                 if [ -f \"$record\" ]; then echo yes > \"$HOME/codex-saw-session\"; else echo no > \"$HOME/codex-saw-session\"; fi\n\
+                 if [ -z \"$FAKE_CODEX_TEST_EXIT_FILE\" ]; then\n\
+                   record=\"$FABRIC_HOME/jobs/$(basename \"$(dirname \"$(pwd -P)\")\")/session\"\n\
+                   tries=0\n\
+                   while [ ! -f \"$record\" ] && [ $tries -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done\n\
+                   if [ -f \"$record\" ]; then echo yes > \"$HOME/codex-saw-session\"; else echo no > \"$HOME/codex-saw-session\"; fi\n\
+                 fi\n\
                  if [ -n \"$FAKE_CODEX_WAIT\" ]; then\n\
                    sleep 3600 &\n\
                    child=$!\n\
