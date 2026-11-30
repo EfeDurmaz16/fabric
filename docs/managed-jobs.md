@@ -850,6 +850,18 @@ Status: proposed with ADRs 0023 to 0027, 2026-11-03; parts P03 to P05 built on 2
 
 Acceptance (roadmap M5): submit without choosing a machine; the same job observed after a reconnect; a planned handoff with child-task outcomes and the fidelity actually achieved.
 
+### Preview runner placement
+
+Run this on the managed job's authority to see which registered runners could start its primary task under the current initial-placement policy.
+
+```sh
+fabric --json managed placement-plan JOB_ID
+```
+
+The report has the job revision, the recommended node (or `null`), and each candidate's rank or exclusions. Candidates that answered include their measured platform, free disk on the Fabric state volume, and one-minute load. A failed disk measurement is reported as zero free bytes, matching the scheduler's conservative value. A disconnected or silent node has `no_answer` and a `null` measurement. Free disk and the values in a disk exclusion are decimal strings to preserve precision. The report includes up to 64 candidates and applies the scheduler's ranking and filters. Scheduling can dial paired peers.
+
+Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:
@@ -1984,6 +1996,41 @@ file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
 
+#### Local review of an accepted checkpoint
+
+An authority-side consumer can pass the accepted pair, a separately pinned
+target snapshot and a private scratch parent to
+`fabric_store::review::preview_checkpoint_review`. It restores verified
+`base`, `target` and `child` workspaces under a new private directory, leaving
+the original workspaces and journal untouched. The report retains the job,
+attempt, generation and all three snapshot IDs. It marks each incoming change
+as pending, already present in the target or in conflict. When the child
+replaces a directory, target changes below it also count as conflicts.
+
+Review all three versions through the returned paths, including when there
+are conflicts. Harness state and cache bytes are omitted. The consumer owns
+the review directory and its cleanup. This comparison covers plain workspaces
+and does not apply changes, register approval or publish to GitHub.
+
+#### Detached Git review of an accepted commit
+
+An authority-side consumer can pass an accepted pair, a pinned target
+snapshot and a private scratch parent to
+`fabric_store::review_git::preview_git_checkpoint_review`. It uses stored
+Git objects to stage one accepted child commit in a new target checkout
+with a detached HEAD. A conflict leaves the index's base, target and child
+stages available to inspect. The accepted child is also restored separately,
+so its workspace remains intact if Git cannot stage the change cleanly.
+
+The base, child and target must have committed checkouts with clean Git
+indexes and worktrees. The child must have the pinned base as its only
+parent and the target must descend from that base. The preview refuses
+Git replacement refs, supplemental child changes and permissions Git cannot
+represent. The checkpoint diff still distinguishes committed, staged,
+unstaged, untracked and supplemental changes. No branch moves, and the
+original source workspaces and authority journal are untouched. The local
+caller owns the preview directory and its cleanup.
+
 #### Local staging for two checkpoint inputs
 
 `fabric_store::stage_inputs::stage_checkpoint_inputs` takes a coordinator's
@@ -2008,25 +2055,6 @@ staged version of a file in A, the downstream job can run
 working version. The sidecars come from Fabric's verified restore, including
 its allowlisted Git configuration. Template hooks are excluded. The
 assembled snapshot is refused if capture omits an input entry.
-
-#### Detached Git review of an accepted commit
-
-An authority-side consumer can pass an accepted pair, a pinned target
-snapshot and a private scratch parent to
-`fabric_store::review_git::preview_git_checkpoint_review`. It uses stored
-Git objects to stage one accepted child commit in a new target checkout
-with a detached HEAD. A conflict leaves the index's base, target and child
-stages available to inspect. The accepted child is also restored separately,
-so its workspace remains intact if Git cannot stage the change cleanly.
-
-The base, child and target must have committed checkouts with clean Git
-indexes and worktrees. The child must have the pinned base as its only
-parent and the target must descend from that base. The preview refuses
-Git replacement refs, supplemental child changes and permissions Git cannot
-represent. The checkpoint diff still distinguishes committed, staged,
-unstaged, untracked and supplemental changes. No branch moves, and the
-original source workspaces and authority journal are untouched. The local
-caller owns the preview directory and its cleanup.
 
 #### Preview one result from the owner's CLI
 
@@ -2053,22 +2081,6 @@ Each successful call creates a new private directory under the node's state
 directory. The owner removes it when finished. This operation leaves source
 workspaces and the journal intact. It records no review decision and pushes
 no changes.
-
-#### Local review of an accepted checkpoint
-
-An authority-side consumer can pass the accepted pair, a separately pinned
-target snapshot and a private scratch parent to
-`fabric_store::review::preview_checkpoint_review`. It restores verified
-`base`, `target` and `child` workspaces under a new private directory, leaving
-the original workspaces and journal untouched. The report retains the job,
-attempt, generation and all three snapshot IDs. It marks each incoming change
-as pending, already present in the target or in conflict. When the child
-replaces a directory, target changes below it also count as conflicts.
-
-Review all three versions through the returned paths, including when there
-are conflicts. Harness state and cache bytes are omitted. The consumer owns
-the review directory and its cleanup. This comparison covers plain workspaces
-and does not apply changes, register approval or publish to GitHub.
 
 ### Covered writes and the fence
 

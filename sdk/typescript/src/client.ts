@@ -57,6 +57,7 @@ import {
   type Imported,
   type JobScope,
   type ManagedInspection,
+  type ManagedPlacementPlan,
   type ManagedJobs,
   type ManagedOperation,
   type ManagedStatus,
@@ -470,6 +471,11 @@ export class FabricClient {
   /** Everything the journal holds about one managed job (M5). */
   managedInspect(job: JobId, options?: CallOptions): Promise<ManagedInspection> {
     return this.call({ op: "managed_inspect", job }, options);
+  }
+
+  /** Previews initial placement using fresh measurements from registered nodes. */
+  managedPlacementPlan(job: JobId, options?: CallOptions): Promise<ManagedPlacementPlan> {
+    return this.call({ op: "managed_placement_plan", job }, options);
   }
 
   /** Captures a directory on the node into a snapshot (M5). */

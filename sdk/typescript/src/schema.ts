@@ -51,6 +51,7 @@ export const OPS = [
   "managed_checkpoint",
   "managed_continue",
   "managed_inspect",
+  "managed_placement_plan",
   "managed_submit",
   "managed_consumer_plan",
   "managed_consumer_admit",
@@ -1366,6 +1367,7 @@ export const Request = z.discriminatedUnion("op", [
     pin: optional(NodeId),
   }),
   z.object({ op: z.literal("managed_inspect"), job: JobId }),
+  z.object({ op: z.literal("managed_placement_plan"), job: JobId }),
   z.object({
     op: z.literal("managed_submit"),
     operation_key: OperationKey,
@@ -1632,6 +1634,25 @@ export const Reply = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("managed_checkpoint"), ...managedOperation }),
   z.object({ kind: z.literal("managed_continue"), ...managedOperation }),
   z.object({ kind: z.literal("managed_inspect"), ...inspection }),
+  z.object({
+    kind: z.literal("managed_placement_plan"),
+    job: JobId,
+    revision: Counter,
+    decided_at_ms: count,
+    recommended: NodeId.nullable(),
+    candidates: z.array(z.object({
+      node: NodeId,
+      verdict: PlacementVerdict,
+      probe_ms: z.number().int().min(0).max(U32_MAX),
+      measurement: z.object({
+        os: UnicodeText,
+        arch: UnicodeText,
+        free_disk_bytes: z.string().refine((text) => /^\+?[0-9]+$/.test(text) && BigInt(text) <= U64_MAX, "not an unsigned decimal"),
+        load_1m_milli: z.number().int().min(0).max(U32_MAX).nullable().default(null),
+        measured_at_ms: count,
+      }).nullable().default(null),
+    })),
+  }),
   z.object({ kind: z.literal("managed_submit"), ...managedOperation }),
   z.object({ kind: z.literal("managed_consumer_plan") }),
   z.object({ kind: z.literal("managed_consumer_admit"), ...managedOperation }),
@@ -1713,6 +1734,7 @@ export type ManagedOperation = ReplyTo<
   | "managed_consumer_admit"
 >;
 export type ManagedInspection = ReplyTo<"managed_inspect">;
+export type ManagedPlacementPlan = ReplyTo<"managed_placement_plan">;
 export type Imported = ReplyTo<"managed_import">;
 export type Minted = ReplyTo<"facade_mint">;
 export type Revoked = ReplyTo<"facade_revoke">;
