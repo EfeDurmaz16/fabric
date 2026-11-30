@@ -191,16 +191,19 @@ impl Env {
     /// its group that no node registered: an escaped child, present at
     /// every moment a quiescence may look), touches `codex-waiting` and
     /// runs until a `SIGINT`, which it writes to `codex-signal` before it
-    /// ends the child and exits with 130. With
+    /// ends the child and exits with 130. `FAKE_CODEX_FINISH_GATE` can hold
+    /// completion until the named file exists, failing if the test never
+    /// releases it. With
     /// `FAKE_CODEX_PROBE_WAIT` set, `--version` touches `codex-probing`
     /// and answers three seconds later. With `FAKE_CODEX_LATE_STDERR` set
     /// it leaves a process behind that writes `codex: late diagnostics` to
     /// its standard error half a second after the turn ends, with its
-    /// standard output already closed. `FAKE_CODEX_TEST_EXIT_FILE` waits
-    /// for `.fake-codex-exit` in a managed workspace before completing and
-    /// skips standalone session registration polling.
-    /// `FAKE_CODEX_BURST_DELAY` waits that many seconds before completing.
-    /// Both opt-in modes give every managed job its own thread.
+    /// standard output already closed. `FAKE_CODEX_BURST_DELAY` gives each
+    /// managed job its own thread and waits that many seconds before
+    /// completing its turn. `FAKE_CODEX_TEST_EXIT_FILE` waits
+    /// for `.fake-codex-exit` in a managed workspace before completing.
+    /// Managed attempts use their own runner records, so skip the
+    /// standalone session registration poll in that mode.
     pub fn install_fake_codex(&self) -> Fallible {
         self.install(
             "codex",
@@ -222,7 +225,7 @@ impl Env {
                  if [ \"$2\" = resume ]; then thread=\"$3\"; resume=1; fi\n\
                  prompt=\n\
                  while [ $# -gt 0 ]; do if [ \"$1\" = -- ]; then prompt=\"$2\"; fi; shift; done\n\
-                 if [ -n \"$FAKE_CODEX_TEST_EXIT_FILE$FAKE_CODEX_BURST_DELAY\" ]; then thread=$(basename \"$(dirname \"$(pwd -P)\")\"); fi\n\
+                 if [ -n \"$FAKE_CODEX_TEST_EXIT_FILE\" ] || [ -n \"$FAKE_CODEX_BURST_DELAY\" ]; then thread=$(basename \"$(dirname \"$(pwd -P)\")\"); fi\n\
                  dir=\"$HOME/.codex/sessions/2026/10/21\"\n\
                  mkdir -p \"$dir\"\n\
                  file=\"$dir/rollout-2026-10-21T10-00-00-$thread.jsonl\"\n\
@@ -250,6 +253,11 @@ impl Env {
                    trap 'kill \"$child\" 2>/dev/null; echo interrupted > \"$HOME/codex-signal\"; exit 130' INT\n\
                    touch \"$HOME/codex-waiting\"\n\
                    wait \"$child\"\n\
+                 fi\n\
+                 if [ -n \"$FAKE_CODEX_FINISH_GATE\" ]; then\n\
+                   tries=0\n\
+                   while [ ! -f \"$FAKE_CODEX_FINISH_GATE\" ] && [ $tries -lt 400 ]; do sleep 0.1; tries=$((tries + 1)); done\n\
+                   [ -f \"$FAKE_CODEX_FINISH_GATE\" ] || exit 1\n\
                  fi\n\
                  if [ -n \"$FAKE_CODEX_LATE_STDERR\" ]; then\n\
                    ( exec >/dev/null; sleep 0.5; echo 'codex: late diagnostics' >&2 ) &\n\
