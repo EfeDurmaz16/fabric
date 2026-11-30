@@ -261,6 +261,38 @@ scripts/budget-baselines.sh linux-x86_64 run-*.log
 It prints the `[baseline.<platform>]` table; the `[[change]]` entry names
 the runs.
 
+## Fixed-runner burst baseline
+
+Run the opt-in managed-job fixture on a quiet Linux or macOS host.
+
+```sh
+cargo test --locked -p fabric --test e2e -- --ignored --exact fixed_burst::fixed_runner_burst --nocapture
+```
+
+One authority and two eligible runners use TCP+TLS on loopback with separate
+state roots. Each of three repetitions submits 12 unpinned jobs through the
+authority's normal client socket at the same barrier. The fake Codex process
+completes each job after a two-second turn delay. The same runner pool stays
+up for all three repetitions. Per-job watches share the authority with
+dispatch and read through each attempt's terminal observation.
+
+Keep the `BURST_SAMPLE` and `BURST_REPORT` JSON lines with the commit and
+the host and build profile. Samples preserve the authority's recorded
+timestamps. The report includes nearest-rank p50 and p95 for accept to grant
+and grant to first running observation, peak accepted jobs still waiting for
+a grant, peak running attempts per runner, peak active runners, idle runners
+at the end, and recorded stale-observation refusals. The report uses global journal
+sequence for peaks and wall-clock stamps for durations.
+The run requires a single successful attempt per job, all on the two runners.
+
+The accepted-to-granted interval includes the current dispatcher and probe
+work. The scheduler has no runner slot limit, so the fixture measures a
+fixed runner count and observes any overlap or imbalance. Timings are
+observations on one host. This workload injects no loss or stale write, so
+the stale-refusal count only covers the watch pages through attempt completion.
+It is a baseline for replaying the same workload against future capacity
+admission and provisioning.
+
 ## Writing a harness adapter
 
 A harness adapter is the code that knows how to detect, capture, restore

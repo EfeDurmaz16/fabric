@@ -1037,6 +1037,10 @@ fn recover_never_marks_lost_from_a_missed_heartbeat() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the recovery's replay, placement, and late acknowledgements share one journal"
+)]
 fn an_automatic_recover_replays_under_its_derived_key() {
     let mut f = Fixture::new();
     let (job, token) = running(&mut f);
@@ -1044,6 +1048,9 @@ fn an_automatic_recover_replays_under_its_derived_key() {
     f.journal
         .acknowledge(job, &ack(&token, snapshot, cut), 3_000)
         .unwrap();
+    // A second capture's verifier can still be running when recovery takes the grant.
+    let (late_snapshot, late_cut) = captured(&mut f, &token, 2);
+    let late = ack(&token, late_snapshot, late_cut);
     silent(&mut f, &token, 20_000);
     let decided = fabric_core::managed::recovery_decision(
         &f.journal.job(job).unwrap().unwrap(),
@@ -1063,6 +1070,12 @@ fn an_automatic_recover_replays_under_its_derived_key() {
     let s = f.journal.job(job).unwrap().unwrap();
     assert_eq!(s.attempts.len(), 1, "the grant follows the placement");
     assert_eq!(s.attempts[0].status, AttemptStatus::Superseded { by: None });
+    let events = count(&f.path(), "events");
+    assert!(matches!(
+        f.journal.acknowledge(job, &late, 20_001),
+        Err(CommitError::Domain(DomainError::NotLive { attempt })) if attempt == token.attempt
+    ));
+    assert_eq!(count(&f.path(), "events"), events);
     // The failover placement grants once, from the acknowledged checkpoint.
     let StoredResult::Accepted(accepted) = &first.result else {
         panic!("not accepted: {:?}", first.result);
@@ -1096,6 +1109,13 @@ fn an_automatic_recover_replays_under_its_derived_key() {
         ),
         vec!["recover"]
     );
+    let events = count(&f.path(), "events");
+    assert!(matches!(
+        f.journal.acknowledge(job, &late, 21_001),
+        Err(CommitError::Domain(DomainError::StaleGeneration { given, current }))
+            if given == token.generation && current == s.job.generation
+    ));
+    assert_eq!(count(&f.path(), "events"), events);
     // A blocked decision is recorded and the job stays as it was.
     let token2 = GrantToken {
         job,
@@ -1129,6 +1149,17 @@ fn an_automatic_recover_replays_under_its_derived_key() {
     f.journal.verify().unwrap();
     f.reopen();
     f.journal.verify().unwrap();
+    assert_eq!(
+        f.journal.acknowledged(job).unwrap(),
+        vec![ack(&token, snapshot, cut)]
+    );
+    assert_eq!(
+        rows(
+            &f.path(),
+            "SELECT kind FROM evidence WHERE kind = 'checkpoint_ack'"
+        ),
+        vec!["checkpoint_ack"]
+    );
 }
 
 /// The receipts read of one job never scans the events table: it searches
