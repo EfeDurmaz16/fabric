@@ -48,7 +48,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-nix = { version = "0.31", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["signal"] }
 rustix = { version = "1.1", features = ["process", "stdio", "termios"] }
 serde_json = "1.0"
 tempfile = "3.27"

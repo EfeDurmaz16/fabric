@@ -9,19 +9,22 @@
 //! job, by the same two sources the executor's resolver reads, so a node
 //! that cannot resolve one is excluded before anything launches.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fabric_client::api::{PlacementMeasurement, PlacementPlan, PlacementPlanCandidate, Reason};
 use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
-use fabric_core::id::{NodeId, SnapshotId};
+use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::placement::{
     Capacity, CurrentPlacement, HarnessInventory, MAX_CANDIDATES, PROBE_BOUND_MS, PathLayout,
     PlacementInput, PlacementKind, Probe, Warmth,
 };
 use fabric_core::managed::{
-    ManagedJob, NodeAdvert, PlacementDecision, SecretName, SecretRef, SecretScope, TaskId, place,
+    ManagedJob, NodeAdvert, PlacementDecision, SecretName, SecretRef, SecretScope, SourceBinding,
+    TaskId, place,
 };
 use fabric_core::path::AbsPath;
 use fabric_core::snapshot::Platform;
@@ -30,6 +33,8 @@ use fabric_net::rpc::Advertise;
 use fabric_net::wire::{AdvertWire, BoundedList, PlatformText, SecretNameText, VersionText};
 
 use crate::clock::now_ms;
+use crate::error::NodeError;
+use crate::facade::preview_candidate_wire;
 use crate::facts::{NodeFacts, Probes, Tool, find_on_path, name};
 use crate::node::Node;
 use crate::secrets::LocalResolver;
@@ -57,6 +62,42 @@ pub(crate) struct PlacementAsk {
     pub(crate) current: Option<CurrentPlacement>,
     /// The snapshot the attempt would start from or continue, for warmth.
     pub(crate) snapshot: Option<SnapshotId>,
+}
+
+impl PlacementAsk {
+    /// The primary task's initial placement request, if the source uses placement.
+    pub(crate) fn initial(job: &ManagedJob) -> Option<Self> {
+        let snapshot = match &job.source {
+            SourceBinding::Repository { .. } => return None,
+            SourceBinding::Snapshot { snapshot } => Some(*snapshot),
+            SourceBinding::Git { .. } | SourceBinding::Empty => None,
+        };
+        Some(Self {
+            task: job.primary,
+            kind: PlacementKind::Initial,
+            required_layout: None,
+            current: None,
+            snapshot,
+        })
+    }
+
+    fn decide(&self, job: &ManagedJob, candidates: Vec<Probe>, now_ms: u64) -> PlacementDecision {
+        place(&PlacementInput {
+            job,
+            task: self.task,
+            kind: self.kind,
+            required_layout: self.required_layout.clone(),
+            current: self.current,
+            candidates,
+            now_ms,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProbePeers {
+    ExistingSessions,
+    DialIfNeeded,
 }
 
 /// The secrets of `names` this node cannot resolve now, asked of the
@@ -187,11 +228,14 @@ impl Node {
         }
     }
 
-    /// Probes this node and every paired peer for `job` in parallel, each
-    /// within `PROBE_BOUND` of the round's start, and returns one probe per
-    /// node and the time of the decision (see [`probe_round`]). A peer that
-    /// does not answer in time is a probe without an advert.
-    pub(crate) async fn probe_candidates(self: &Arc<Self>, ask: &Advertise) -> (Vec<Probe>, u64) {
+    /// Probes this node and paired peers for the job in parallel. The preview
+    /// can use a kept session but must not dial: registering a new session
+    /// writes peer state and starts catch-up.
+    async fn probe_candidates(
+        self: &Arc<Self>,
+        ask: &Advertise,
+        peer_scope: ProbePeers,
+    ) -> (Vec<Probe>, u64) {
         let mut peers: Vec<NodeId> = self
             .peers
             .snapshot()
@@ -214,6 +258,10 @@ impl Node {
             asks.push((
                 peer,
                 Box::pin(async move {
+                    if matches!(peer_scope, ProbePeers::ExistingSessions) {
+                        let session = node.open_session(peer)?;
+                        return session.advertise(ask, PROBE_BOUND).await.ok();
+                    }
                     match node
                         .call(peer, |session| {
                             let ask = ask.clone();
@@ -239,21 +287,46 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
+        let (candidates, decided_at_ms) = self
+            .placement_probes(job, ask, ProbePeers::DialIfNeeded)
+            .await;
+        ask.decide(job, candidates, decided_at_ms)
+    }
+
+    /// Read the job and probe its registered candidates without making a grant or recording a decision.
+    pub(crate) async fn placement_plan(
+        self: &Arc<Self>,
+        id: JobId,
+    ) -> Result<PlacementPlan, NodeError> {
+        let state = self
+            .authority
+            .job(id)
+            .await?
+            .ok_or(NodeError::UnknownJob(id))?;
+        let job = &state.job;
+        let ask = PlacementAsk::initial(job).ok_or_else(|| NodeError::Managed {
+            reason: Box::new(Reason::BadRequest),
+            message: "a job bound to a local repository does not use runner placement".into(),
+        })?;
+        let (probes, decided_at_ms) = self
+            .placement_probes(job, &ask, ProbePeers::ExistingSessions)
+            .await;
+        Ok(preview(job, &ask, probes, decided_at_ms))
+    }
+
+    async fn placement_probes(
+        self: &Arc<Self>,
+        job: &ManagedJob,
+        ask: &PlacementAsk,
+        peer_scope: ProbePeers,
+    ) -> (Vec<Probe>, u64) {
         let root = crate::paths::job_root(&self.cfg.home, job.id);
         let root = AbsPath::parse(&root.to_string_lossy())
             .ok()
             .or_else(|| AbsPath::parse("/").ok());
         let Some(root) = root else {
             // No absolute root to name: no probe can be made, so the job parks.
-            return place(&PlacementInput {
-                job,
-                task: ask.task,
-                kind: ask.kind,
-                required_layout: ask.required_layout.clone(),
-                current: ask.current,
-                candidates: Vec::new(),
-                now_ms: now_ms(),
-            });
+            return (Vec::new(), now_ms());
         };
         let advertise = Advertise {
             job: job.id,
@@ -267,16 +340,55 @@ impl Node {
                 .map(|s| SecretNameText::truncated(s.name.as_str()))
                 .collect(),
         };
-        let (candidates, decided_ms) = self.probe_candidates(&advertise).await;
-        place(&PlacementInput {
-            job,
-            task: ask.task,
-            kind: ask.kind,
-            required_layout: ask.required_layout.clone(),
-            current: ask.current,
-            candidates,
-            now_ms: decided_ms,
-        })
+        self.probe_candidates(&advertise, peer_scope).await
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "place returns only node IDs from these probes"
+)]
+fn preview(
+    job: &ManagedJob,
+    ask: &PlacementAsk,
+    probes: Vec<Probe>,
+    decided_at_ms: u64,
+) -> PlacementPlan {
+    let mut observations = BTreeMap::new();
+    for probe in &probes {
+        // The scheduler judges the first probe if an ID appears twice.
+        observations.entry(probe.node).or_insert_with(|| {
+            let measurement = probe.advert.as_ref().map(|advert| PlacementMeasurement {
+                os: advert.platform.os.clone(),
+                arch: advert.platform.arch.clone(),
+                free_disk_bytes: advert.capacity.free_disk_bytes,
+                load_1m_milli: (advert.capacity.load_1m_milli != u32::MAX)
+                    .then_some(advert.capacity.load_1m_milli),
+                measured_at_ms: advert.measured_at_ms,
+            });
+            (probe.probe_ms, measurement)
+        });
+    }
+    let decision = ask.decide(job, probes, decided_at_ms);
+    PlacementPlan {
+        job: job.id,
+        revision: job.revision,
+        decided_at_ms,
+        recommended: decision.chosen,
+        candidates: decision
+            .candidates
+            .iter()
+            .map(|candidate| {
+                let (probe_ms, measurement) = observations
+                    .remove(&candidate.node)
+                    .expect("each ranked candidate came from one probe");
+                PlacementPlanCandidate {
+                    candidate: preview_candidate_wire(candidate),
+                    probe_ms,
+                    measurement,
+                }
+            })
+            .collect(),
     }
 }
 
