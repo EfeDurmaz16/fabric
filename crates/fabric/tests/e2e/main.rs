@@ -35,6 +35,7 @@ mod client;
 mod continuity;
 mod cursor;
 mod facade;
+mod fixed_burst;
 mod footprint;
 mod gc;
 mod gemini;

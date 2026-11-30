@@ -4,6 +4,13 @@ The contract an adapter in `crates/fabric-harness` meets, as the code has it tod
 
 The hard part first. Two of the four stores keep credentials beside the session: OpenCode's one SQLite file holds its login tokens next to every message, and Cursor's chat store is encrypted with the key in the same file. Fabric's invariant is that a carried file holds no file on the credential denylist and no secret-shaped string. So the OpenCode adapter carries rows the agent exports, never the file, and the Cursor adapter carries nothing of the chat until Cursor documents a format Fabric can scan. Everything else in this page follows from that invariant and from path identity (ADR 0011): a session is restored under the same workspace path and the same home, and nothing in it is rewritten.
 
+
+## Claude Code and Codex continuation
+
+Fabric's portable work package carries the job goal, decisions, open tasks and evidence references. A fresh session in another harness can use that package at `new_native_session_with_package` fidelity. Native session restore also requires a matching harness and compatible layout and writer version. The runner's synthetic conformance test covers the fidelity decision in both Claude Code to Codex and Codex to Claude Code directions, including rejection of a native-only requirement. It runs without model traffic.
+
+The current `fabric managed continue` request keeps the job's original harness. Selecting a new harness for an attempt requires an explicit target on the continuation request and propagation through placement and dispatch. The target harness uses its own authorized credentials.
+
 ## The contract
 
 ### The trait
