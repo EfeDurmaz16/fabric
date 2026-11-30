@@ -2389,3 +2389,19 @@ M6 merged `main` with the M5 launch path on 2026-11-09 (`db7f63f`). The code is 
 - **Policy and operator commands.** A job chooses its policy with `recovery` in `ManagedPolicy` (`--recovery` on `fabric managed create` and `fabric facade submit`; `block` when absent). `fabric managed supersede` and `fabric managed recover` (control ops `managed_supersede` and `managed_recover`, api 2, additive; the TS SDK's `managedSupersede` and `managedRecover`) name the job's live attempt unless one is given; recover starts from the newest acknowledged checkpoint unless one is given, under any policy. Facade protocol v1 does not carry them yet.
 - **What the covered write set has behind it.** `JournalOperation`: every report a runner sends, the cut among them. `LedgerAppend`: the node link's managed append, fenced before its body is read; no node holds a managed ledger, so a live append is refused after the fence. `BundlePublish` is covered only as the fenced cut report that makes a bundle the job's checkpoint, and `FacadeOutcome` has no runner writer: the facade's outcomes are the authority's own commands. The claim of ADR 0028 is narrowed to these.
 - **The proof.** `crates/fabric/tests/e2e/partition.rs`: the five scenarios on two daemons behind `fabric-relay`, run by default; `scripts/m6-partition.sh` records them under `docs/evidence/m6/`. The old runner's writes are sent under its node key over the relay, because the runner itself sends nothing once told its grant ended.
+
+### A configured pinned runner that misses its probe
+
+For an initial managed create pinned to a runner listed in `runner_slots`
+and included in the probe set, a probe with only no-answer or stale-facts
+exclusions can leave placement accepted. Dispatch schedules a fresh probe
+after two seconds without waiting for an unrelated journal write. The waiting window starts at the
+operation's durable acceptance time and ends after 60 seconds, including
+time spent waiting for capacity and time with the authority stopped. A
+probe that ends after the window, a hard exclusion, or a missing pin in
+the probe set settles the placement as before.
+
+A fresh eligible runner still needs an available authority slot. Existing
+capacity-only waiting remains in effect, so a healthy runner at capacity
+is not parked by this probe timeout. Unpinned creates, continuations and
+failover keep their existing placement behavior.

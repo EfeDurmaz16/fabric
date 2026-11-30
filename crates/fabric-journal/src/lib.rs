@@ -153,6 +153,12 @@ pub enum CommitError {
         /// The job.
         job: JobId,
     },
+    /// A configured pinned runner did not return a usable probe before the waiting deadline.
+    #[error("placement is waiting for a fresh probe from configured runner {node}")]
+    RunnerProbeDeferred {
+        /// The configured target.
+        node: NodeId,
+    },
     /// The authority's opt-in managed attempt limit was reached. No write occurred.
     #[error("managed runner {node} reached its limit of {limit} attempt slots")]
     RunnerCapacity {
@@ -380,11 +386,56 @@ fn admit_ranked_placement(
     Ok(Some(adjusted))
 }
 
+// Bound transient probe waits from the operation's accepted time, even after restart.
+const PINNED_PROBE_WAIT_MS: u64 = 60_000;
+
+fn defer_pinned_probe(
+    tx: &rusqlite::Transaction<'_>,
+    state: &ManagedState,
+    operation: OperationId,
+    decision: &PlacementDecision,
+    limits: &HashMap<NodeId, NonZeroU16>,
+    at_ms: u64,
+) -> Result<(), CommitError> {
+    use fabric_core::managed::placement::{Exclusion, PlacementKind, Verdict};
+
+    let Some(node) = state.job.policy.placement.pin else {
+        return Ok(());
+    };
+    if decision.kind != PlacementKind::Initial
+        || decision.chosen.is_some()
+        || !limits.contains_key(&node)
+        || !state.operation(operation).is_some_and(|op| {
+            op.kind == CommandKind::CreateJob && op.status == OperationStatus::Accepted
+        })
+    {
+        return Ok(());
+    }
+    let temporary = decision.candidates.iter().any(|candidate| {
+        candidate.node == node && matches!(&candidate.verdict,
+            Verdict::Excluded { reasons } if !reasons.is_empty() &&
+                reasons.iter().all(|reason| matches!(reason, Exclusion::NoAnswer { .. } | Exclusion::Stale { .. })))
+    });
+    if temporary {
+        let accepted_ms = tx.query_row(
+            "SELECT accepted_ms FROM operations WHERE operation_id = ?1",
+            [operation.to_bytes()],
+            |row| get_u64(row, 0),
+        )?;
+        let window = accepted_ms..accepted_ms.saturating_add(PINNED_PROBE_WAIT_MS);
+        if window.contains(&at_ms) {
+            return Err(CommitError::RunnerProbeDeferred { node });
+        }
+    }
+    Ok(())
+}
+
 fn choose_placement(
     tx: &rusqlite::Transaction<'_>,
     state: &ManagedState,
     observation: &Observation,
     limits: Option<&HashMap<NodeId, NonZeroU16>>,
+    at_ms: u64,
 ) -> Result<Transition, CommitError> {
     let transition = apply_observation(state, observation)?;
     let Some(limits) = limits else {
@@ -396,6 +447,7 @@ fn choose_placement(
         decision,
     } = observation
     {
+        defer_pinned_probe(tx, state, *operation, decision, limits, at_ms)?;
         let pin = match state.request(*operation) {
             Some(EffectRequest::Continue { pin: Some(pin), .. }) => Some(*pin),
             _ => state.job.policy.placement.pin,
@@ -868,7 +920,7 @@ impl Journal {
             if let Some(operation) = blocker {
                 return Err(DomainError::ReplacementBlocked { operation }.into());
             }
-            choose_placement(tx, state, observation, limits.as_deref())
+            choose_placement(tx, state, observation, limits.as_deref(), at_ms)
         })?;
         if placing {
             crashpoint::reached("placement.after_commit");

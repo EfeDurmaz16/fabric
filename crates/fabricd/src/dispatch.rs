@@ -23,9 +23,11 @@
 //! M2 form and is settled by its explicit `StartAttempt`, as before M5;
 //! its grant is the CLI's to start.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use fabric_core::id::{JobId, NodeId};
 use fabric_core::managed::launch::{
@@ -68,6 +70,8 @@ pub(crate) struct Seen {
     respawn: HashSet<(JobId, OperationId)>,
     /// Whether a launch failed at the link and is worth another try.
     retry: bool,
+    /// Earliest fresh probe for each create waiting on a configured pin.
+    probe_again: HashMap<(JobId, OperationId), Instant>,
 }
 
 /// Dispatches every accepted effect and launches every grant, now and
@@ -83,10 +87,11 @@ pub(crate) async fn run(node: Arc<Node>) {
     loop {
         commits.borrow_and_update();
         pass(&node.authority, &link, &mut seen).await;
-        if std::mem::take(&mut seen.retry) {
+        let launch_retry = std::mem::take(&mut seen.retry).then(|| Instant::now() + RETRY);
+        if let Some(next) = seen.probe_again.values().copied().chain(launch_retry).min() {
             tokio::select! {
                 changed = commits.changed() => if changed.is_err() { return },
-                () = tokio::time::sleep(RETRY) => {}
+                () = tokio::time::sleep_until(next) => {}
             }
         } else if commits.changed().await.is_err() {
             return;
@@ -103,18 +108,39 @@ pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen
     resend(authority, link, seen).await;
     match authority.pending().await {
         Ok(effects) => {
+            if !seen.probe_again.is_empty() {
+                let pending: HashSet<_> = effects
+                    .iter()
+                    .map(|effect| (effect.job, effect.operation))
+                    .collect();
+                seen.probe_again
+                    .retain(|effect, _| pending.contains(effect));
+            }
             for effect in effects {
                 let outcome = match effect.kind {
                     CommandKind::CreateJob | CommandKind::Recover => {
-                        if seen.failed.contains(&(effect.job, effect.operation)) {
+                        let key = (effect.job, effect.operation);
+                        if seen.failed.contains(&key)
+                            || seen
+                                .probe_again
+                                .get(&key)
+                                .is_some_and(|next| Instant::now() < *next)
+                        {
                             continue;
                         }
+                        seen.probe_again.remove(&key);
                         let placed = if effect.kind == CommandKind::Recover {
                             place_failover(authority, link, &effect).await
                         } else {
                             place_create(authority, link, &effect).await
                         };
                         if let Err(error) = &placed {
+                            if error.runner_probe_deferred() {
+                                seen.probe_again.insert(key, Instant::now() + RETRY);
+                                tracing::info!(job = %effect.job, operation = %effect.operation,
+                                    "managed placement deferred for a fresh configured runner probe");
+                                continue;
+                            }
                             if error.runner_capacity() {
                                 // The operation remains accepted. A later commit wakes dispatch.
                                 tracing::info!(job = %effect.job, operation = %effect.operation,
@@ -139,7 +165,14 @@ pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen
                 }
             }
         }
-        Err(e) => tracing::warn!(error = %e, "the pending effects could not be read"),
+        Err(e) => {
+            // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
+            let next = Instant::now() + RETRY;
+            for retry_at in seen.probe_again.values_mut() {
+                *retry_at = (*retry_at).max(next);
+            }
+            tracing::warn!(error = %e, "the pending effects could not be read");
+        }
     }
     place_cut_continues(authority, link, seen).await;
     launch_grants(authority, link, seen).await;
@@ -825,6 +858,34 @@ mod tests {
             fidelity: AllowedFidelity::DEFAULT,
             pin: None,
         }
+    }
+
+    #[tokio::test]
+    async fn unrelated_dispatch_wakes_cannot_advance_a_deferred_probe() {
+        let world = World::new();
+        let link = FakeLink::new();
+        let job = world.created("wait-for-probe").await;
+        let operation = world.state(job).await.operations[0].id;
+        let key = (job, operation);
+        let mut seen = Seen::default();
+        seen.probe_again
+            .insert(key, Instant::now() + Duration::from_mins(1));
+
+        pass(&world.authority, &link, &mut seen).await;
+        pass(&world.authority, &link, &mut seen).await;
+        assert!(link.asked.lock().unwrap().is_empty());
+
+        seen.probe_again.insert(key, Instant::now());
+        pass(&world.authority, &link, &mut seen).await;
+        let asked = link.asked.lock().unwrap();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|ask| matches!(ask, Asked::Place(_)))
+                .count(),
+            1
+        );
+        assert!(!seen.probe_again.contains_key(&key));
     }
 
     /// A granted attempt on a peer is launched there once per process,

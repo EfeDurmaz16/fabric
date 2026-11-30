@@ -774,3 +774,142 @@ fn e2e_serve_rejects_invalid_authority_config_before_creating_the_socket() -> Fa
     assert!(!authority.state().join("node.key").exists());
     Ok(())
 }
+
+async fn wait_for_placement_log(node: &Node, message: &str) -> Fallible {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if node.log().contains(message) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("did not observe {message:?}:\n{}", node.log()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one two-daemon outage and restart sequence"
+)]
+async fn e2e_configured_pin_reprobes_an_offline_runner_after_authority_restart() -> Fallible {
+    use fabric_client::Client;
+    use fabric_client::api::{ManagedPolicy, ManagedSource};
+    use fabric_client::facade::Submit;
+    use fabric_core::harness::HarnessKind;
+    use fabric_core::managed::OperationKey;
+
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+    let mut runner = Node::new(&env, "runner", Wire::TcpTls)?;
+    runner.daemon_env("FAKE_CODEX_TEST_EXIT_FILE", OsString::from("1"));
+    runner.start(None)?;
+    let relay = crate::relay::Relay::start(&env, "pinned-runner", runner.addr().parse()?)?;
+    write_authority_config(
+        &authority,
+        &format!("[runner_slots]\n\"{}\" = 1\n", runner.id),
+    )?;
+    authority.start(None)?;
+    // The relay is the only route the authority knows for this peer. The
+    // runner trusts the authority and has no direct address to redial it.
+    runner.ok(&["node", "add", &authority.id])?;
+    authority.ok(&["node", "add", &runner.id, &relay.addr.to_string()])?;
+    authority.ok(&["node", "ping", &runner.id])?;
+
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let runner_id = runner.id.parse()?;
+    let request = Submit {
+        goal: "finish after the test releases this workspace".into(),
+        harness: HarnessKind::Codex,
+        acceptance: Vec::new(),
+        source: ManagedSource::Empty,
+        policy: Some(ManagedPolicy {
+            pin: Some(runner_id),
+            ..ManagedPolicy::default()
+        }),
+    };
+    let first = client
+        .managed_submit(
+            OperationKey::parse("outage-first")?,
+            request.clone(),
+            |_| {},
+        )
+        .await?;
+    let first = first.job.job;
+    let started = Instant::now();
+    loop {
+        let state = client.inspect(first, None).await?;
+        if state
+            .attempts
+            .iter()
+            .any(|attempt| attempt.status == "running")
+        {
+            assert_eq!(state.attempts.len(), 1);
+            break;
+        }
+        if started.elapsed() > PLACED_WITHIN {
+            return Err(format!("first pinned job did not run: {state:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let key = OperationKey::parse("outage-waiter")?;
+    let waiting = client
+        .managed_submit(key.clone(), request.clone(), |_| {})
+        .await?
+        .job
+        .job;
+    let capacity = "managed placement deferred at runner capacity";
+    wait_for_placement_log(&authority, capacity).await?;
+    assert!(client.inspect(waiting, None).await?.attempts.is_empty());
+
+    relay.pause()?;
+    authority.kill()?;
+    authority.start(None)?;
+    wait_for_placement_log(
+        &authority,
+        "managed placement deferred for a fresh configured runner probe",
+    )
+    .await?;
+    let deferred = client.inspect(waiting, None).await?;
+    assert!(deferred.attempts.is_empty());
+    assert!(deferred.inspection.placements.is_empty());
+    assert_eq!(deferred.operations[0].status, "accepted");
+
+    relay.resume()?;
+    // The fresh probe observes the runner again. Returning to capacity wait
+    // before releasing the first attempt proves reconnect retained occupancy.
+    wait_for_placement_log(&authority, capacity).await?;
+    set_fake_codex_exit(&env, first, "0")?;
+    let started = Instant::now();
+    let mut release = false;
+    loop {
+        let state = client.inspect(waiting, None).await?;
+        if let Some(attempt) = state.attempts.first() {
+            assert_eq!(state.attempts.len(), 1);
+            assert_eq!(state.inspection.placements.len(), 1);
+            assert_eq!(attempt.node, runner_id);
+            if attempt.status == "running" && !release {
+                set_fake_codex_exit(&env, waiting, "0")?;
+                release = true;
+            }
+            if attempt.status == "succeeded" {
+                break;
+            }
+        }
+        if started.elapsed() > PLACED_WITHIN {
+            return Err(format!(
+                "pinned waiter did not finish: {state:?}\n{}",
+                authority.log()
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let repeated = client.managed_submit(key, request, |_| {}).await?;
+    assert!(repeated.replayed);
+    assert_eq!(repeated.job.job, waiting);
+    assert_eq!(client.inspect(waiting, None).await?.attempts.len(), 1);
+    Ok(())
+}

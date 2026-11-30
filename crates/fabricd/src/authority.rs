@@ -102,6 +102,11 @@ impl AuthorityError {
         }
     }
 
+    /// The configured pin's transient probe left the placement pending.
+    pub(crate) fn runner_probe_deferred(&self) -> bool {
+        matches!(self, Self::Commit(CommitError::RunnerProbeDeferred { .. }))
+    }
+
     /// The journal declined to reserve capacity and committed nothing.
     pub(crate) fn runner_capacity(&self) -> bool {
         matches!(self, Self::Commit(CommitError::RunnerCapacity { .. }))
@@ -969,7 +974,10 @@ fn serve(
                 if let Ok(t) = &answer {
                     note(place, &mut presence, job, &t.events, mono_ms());
                 }
-                if !answer.as_ref().is_err_and(AuthorityError::runner_capacity) {
+                if !answer
+                    .as_ref()
+                    .is_err_and(|error| error.runner_capacity() || error.runner_probe_deferred())
+                {
                     bump();
                 }
                 let _ = reply.send(answer);
