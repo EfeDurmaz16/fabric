@@ -149,6 +149,8 @@ pub enum Op {
     ManagedContinue,
     /// [`Request::ManagedInspect`].
     ManagedInspect,
+    /// [`Request::ManagedPlacementPlan`].
+    ManagedPlacementPlan,
     /// [`Request::ManagedSubmit`].
     ManagedSubmit,
     /// Reserve a checkpoint consumer plan.
@@ -181,7 +183,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 43] = [
+    pub const ALL: [Op; 44] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -211,6 +213,7 @@ impl Op {
         Op::ManagedCheckpoint,
         Op::ManagedContinue,
         Op::ManagedInspect,
+        Op::ManagedPlacementPlan,
         Op::ManagedSubmit,
         Op::ManagedConsumerPlan,
         Op::ManagedConsumerAdmit,
@@ -260,6 +263,7 @@ impl Op {
             Op::ManagedCheckpoint => "managed_checkpoint",
             Op::ManagedContinue => "managed_continue",
             Op::ManagedInspect => "managed_inspect",
+            Op::ManagedPlacementPlan => "managed_placement_plan",
             Op::ManagedSubmit => "managed_submit",
             Op::ManagedConsumerPlan => "managed_consumer_plan",
             Op::ManagedConsumerAdmit => "managed_consumer_admit",
@@ -978,6 +982,12 @@ pub enum Request {
         #[serde(with = "text")]
         job: JobId,
     },
+    /// Previews initial placement for an existing managed job without recording a decision.
+    ManagedPlacementPlan {
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+    },
     /// Reserve one checkpoint consumer plan on the local owner socket.
     ManagedConsumerPlan(Box<ManagedConsumerPlanRequest>),
     /// Launch a checkpoint consumer using two exact selected results.
@@ -1233,6 +1243,7 @@ impl Request {
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }
+            | Request::ManagedPlacementPlan { .. }
             | Request::ManagedImport { .. }
             | Request::FacadeMint { .. }
             | Request::FacadeRevoke { .. }
@@ -1280,6 +1291,7 @@ impl Request {
             Request::ManagedSupersede { .. } => Op::ManagedSupersede,
             Request::ManagedRecover { .. } => Op::ManagedRecover,
             Request::ManagedInspect { .. } => Op::ManagedInspect,
+            Request::ManagedPlacementPlan { .. } => Op::ManagedPlacementPlan,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
             Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
@@ -1673,6 +1685,8 @@ pub enum Reply {
     ManagedRecover(Box<ManagedOperation>),
     /// For [`Request::ManagedInspect`].
     ManagedInspect(Box<Inspection>),
+    /// For [`Request::ManagedPlacementPlan`].
+    ManagedPlacementPlan(Box<PlacementPlan>),
     /// For [`Request::ManagedSubmit`].
     ManagedSubmit(Box<ManagedOperation>),
     /// The plan was reserved.
@@ -1735,6 +1749,7 @@ impl Reply {
             Reply::ManagedSupersede(_) => Op::ManagedSupersede,
             Reply::ManagedRecover(_) => Op::ManagedRecover,
             Reply::ManagedInspect(_) => Op::ManagedInspect,
+            Reply::ManagedPlacementPlan(_) => Op::ManagedPlacementPlan,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
             Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
@@ -2464,6 +2479,52 @@ pub struct PlacementWire {
     pub chosen: Option<NodeId>,
     /// Every candidate, eligible ones first in rank order.
     pub candidates: Vec<CandidateWire>,
+}
+
+/// Measurement from a registered node that replied to a placement probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementMeasurement {
+    /// The node's OS.
+    pub os: String,
+    /// The node's architecture.
+    pub arch: String,
+    /// Free disk bytes as an unsigned decimal string.
+    #[serde(with = "text")]
+    pub free_disk_bytes: u64,
+    /// One-minute load in thousandths, or null if unavailable.
+    pub load_1m_milli: Option<u32>,
+    /// When the authority received the answer, in Unix milliseconds.
+    pub measured_at_ms: u64,
+}
+
+/// One registered node considered in a live placement preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementPlanCandidate {
+    /// The node and the placement policy's verdict.
+    #[serde(flatten)]
+    pub candidate: CandidateWire,
+    /// Time spent probing the node, in milliseconds.
+    pub probe_ms: u32,
+    /// The measurement, or null if the node did not answer.
+    pub measurement: Option<PlacementMeasurement>,
+}
+
+/// Live preview of initial placement for an existing managed job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementPlan {
+    /// The job.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// The authority revision the preview used.
+    #[serde(with = "text")]
+    pub revision: WorkRevision,
+    /// Decision time in Unix milliseconds.
+    pub decided_at_ms: u64,
+    /// The best eligible registered node, or null when none qualify.
+    #[serde(with = "text::option")]
+    pub recommended: Option<NodeId>,
+    /// Registered nodes considered, eligible ones first in rank order.
+    pub candidates: Vec<PlacementPlanCandidate>,
 }
 
 /// One continuation as the journal recorded it (ADR 0024).

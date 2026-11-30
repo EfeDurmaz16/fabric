@@ -737,6 +737,7 @@ Commands:
   supersede       Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
   recover         Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
   inspect         Everything the journal holds about a job: placements, continuations, notes, provider operations
+  placement-plan  Preview initial placement among registered nodes without scheduling or provisioning
   import          Capture a directory on this node into a snapshot a job can start from, untouched
   status          One managed job: its revision, state, tasks and attempts
   ls              Every managed job this node's authority holds [alias: list]
@@ -1091,6 +1092,24 @@ Examples:
     fabric managed inspect <JOB>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-inspect
+```
+
+#### `fabric managed placement-plan`
+
+```text
+Usage: fabric managed placement-plan <JOB>
+Preview initial placement among registered nodes without scheduling or provisioning
+
+Arguments:
+  <JOB>  The managed job
+
+Global Options: See `fabric --help`
+
+Examples:
+  Explain initial runner eligibility as JSON
+    fabric managed placement-plan <JOB> --json
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-placement-plan
 ```
 
 #### `fabric managed import`
