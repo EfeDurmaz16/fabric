@@ -41,6 +41,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "codex-runner submit",
         "tests/cli_contract.rs: codex_runner_keeps_job_output_on_stdout",
     ),
+    (
+        "gateway",
+        "sdk/python/tests/https_smoke.py: the gateway announces its HTTPS endpoint on stdout",
+    ),
     ("help", "tests/cli_contract.rs: help prints on stdout"),
     ("job run", "headless.rs: the harness owns standard output"),
     (
@@ -54,6 +58,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
     (
         "job repair",
         "main.rs: e2e_a_frozen_owner_exports_its_orphan_and_repairs_the_fork",
+    ),
+    (
+        "managed placement-plan",
+        "placement.rs: e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing",
     ),
     // A checkpoint and a continue need an attempt a node runs.
     (
@@ -297,7 +305,16 @@ fn m5_commands_keep_their_streams(
 
     // The facade: a mint prints its token and bearer, a facade message the
     // authority's own JSON on one line.
-    let mint = ["facade", "mint", "--actor", "streams", "--ttl-ms", "600000"];
+    let mint = [
+        "facade",
+        "mint",
+        "--allow",
+        "submit,inspect,watch,cancel",
+        "--actor",
+        "streams",
+        "--ttl-ms",
+        "600000",
+    ];
     let minted = asked.words(a, &mint)?;
     let bearer = minted
         .lines()

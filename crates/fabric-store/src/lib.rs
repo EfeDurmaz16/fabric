@@ -23,11 +23,13 @@ mod bundle_cache;
 pub mod capture;
 pub mod catalog;
 mod checkpoint;
+pub mod diff;
 mod durable;
 pub mod git;
 pub mod objects;
 pub mod policy;
 pub mod restore;
+pub mod stage_inputs;
 pub mod store;
 pub mod writer;
 

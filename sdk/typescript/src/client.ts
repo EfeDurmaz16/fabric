@@ -57,6 +57,7 @@ import {
   type Imported,
   type JobScope,
   type ManagedInspection,
+  type ManagedPlacementPlan,
   type ManagedJobs,
   type ManagedOperation,
   type ManagedStatus,
@@ -472,6 +473,11 @@ export class FabricClient {
     return this.call({ op: "managed_inspect", job }, options);
   }
 
+  /** Previews initial placement using fresh measurements from registered nodes. */
+  managedPlacementPlan(job: JobId, options?: CallOptions): Promise<ManagedPlacementPlan> {
+    return this.call({ op: "managed_placement_plan", job }, options);
+  }
+
   /** Captures a directory on the node into a snapshot (M5). */
   managedImport(path: SystemPath, exportAllowlist: string[] = [], options?: CallOptions): Promise<Imported> {
     const export_allowlist = exportAllowlist.length === 0 ? undefined : exportAllowlist;
@@ -484,9 +490,10 @@ export class FabricClient {
     jobs: JobScope,
     resources: ResourceScope,
     expiresMs: number,
-    options?: CallOptions,
+    options: CallOptions & { readonly allow?: ReadonlyArray<ClientMessage["type"]> } = {},
   ): Promise<Minted> {
-    return this.call({ op: "facade_mint", actor, jobs, resources, expires_ms: expiresMs }, options);
+    const grant = { jobs, allow: [...(options.allow ?? ["inspect", "watch"])] };
+    return this.call({ op: "facade_mint", actor, jobs: grant, resources, expires_ms: expiresMs }, options);
   }
 
   /** Revokes a facade token. */
