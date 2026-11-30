@@ -7,6 +7,12 @@ The hard part first. Two of the four stores keep credentials beside the session:
 To exercise an external executable through the existing ACP adapter, run the
 [ACP harness integration check](../examples/acp-harness/README.md).
 
+## Claude Code and Codex continuation
+
+Fabric's portable work package carries the job goal, decisions, open tasks and evidence references. A fresh session in another harness can use that package at `new_native_session_with_package` fidelity. Native session restore also requires a matching harness and compatible layout and writer version. The runner's synthetic conformance test covers the fidelity decision in both Claude Code to Codex and Codex to Claude Code directions, including rejection of a native-only requirement. It runs without model traffic.
+
+The current `fabric managed continue` request keeps the job's original harness. Selecting a new harness for an attempt requires an explicit target on the continuation request and propagation through placement and dispatch. The target harness uses its own authorized credentials.
+
 ## The contract
 
 ### The trait
