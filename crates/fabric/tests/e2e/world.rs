@@ -191,13 +191,19 @@ impl Env {
     /// its group that no node registered: an escaped child, present at
     /// every moment a quiescence may look), touches `codex-waiting` and
     /// runs until a `SIGINT`, which it writes to `codex-signal` before it
-    /// ends the child and exits with 130. With
+    /// ends the child and exits with 130. `FAKE_CODEX_FINISH_GATE` can hold
+    /// completion until the named file exists, failing if the test never
+    /// releases it. With
     /// `FAKE_CODEX_PROBE_WAIT` set, `--version` touches `codex-probing`
     /// and answers three seconds later. With `FAKE_CODEX_LATE_STDERR` set
     /// it leaves a process behind that writes `codex: late diagnostics` to
     /// its standard error half a second after the turn ends, with its
-    /// standard output already closed. `FAKE_CODEX_TEST_EXIT_FILE` waits
-    /// for `.fake-codex-exit` in the workspace before completing.
+    /// standard output already closed. `FAKE_CODEX_BURST_DELAY` gives each
+    /// managed job its own thread and waits that many seconds before
+    /// completing its turn. `FAKE_CODEX_TEST_EXIT_FILE` waits
+    /// for `.fake-codex-exit` in a managed workspace before completing.
+    /// Managed attempts use their own runner records, so skip the
+    /// standalone session registration poll in that mode.
     pub fn install_fake_codex(&self) -> Fallible {
         self.install(
             "codex",
@@ -219,7 +225,7 @@ impl Env {
                  if [ \"$2\" = resume ]; then thread=\"$3\"; resume=1; fi\n\
                  prompt=\n\
                  while [ $# -gt 0 ]; do if [ \"$1\" = -- ]; then prompt=\"$2\"; fi; shift; done\n\
-                 if [ -n \"$FAKE_CODEX_TEST_EXIT_FILE\" ]; then thread=$(basename \"$(dirname \"$(pwd -P)\")\"); fi\n\
+                 if [ -n \"$FAKE_CODEX_TEST_EXIT_FILE\" ] || [ -n \"$FAKE_CODEX_BURST_DELAY\" ]; then thread=$(basename \"$(dirname \"$(pwd -P)\")\"); fi\n\
                  dir=\"$HOME/.codex/sessions/2026/10/21\"\n\
                  mkdir -p \"$dir\"\n\
                  file=\"$dir/rollout-2026-10-21T10-00-00-$thread.jsonl\"\n\
@@ -235,16 +241,23 @@ impl Env {
                  printf '{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"%s\"}}]}}}}\\n' \"$prompt\" >> \"$file\"\n\
                  printf '{{\"type\":\"thread.started\",\"thread_id\":\"%s\"}}\\n' \"$thread\"\n\
                  [ -z \"$FAKE_CODEX_HOLD\" ] || {{ exec 3>>\"$file\"; exec sleep 3600; }}\n\
-                 record=\"$FABRIC_HOME/jobs/$(basename \"$(dirname \"$(pwd -P)\")\")/session\"\n\
-                 tries=0\n\
-                 while [ ! -f \"$record\" ] && [ $tries -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done\n\
-                 if [ -f \"$record\" ]; then echo yes > \"$HOME/codex-saw-session\"; else echo no > \"$HOME/codex-saw-session\"; fi\n\
+                 if [ -z \"$FAKE_CODEX_TEST_EXIT_FILE\" ]; then\n\
+                   record=\"$FABRIC_HOME/jobs/$(basename \"$(dirname \"$(pwd -P)\")\")/session\"\n\
+                   tries=0\n\
+                   while [ ! -f \"$record\" ] && [ $tries -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done\n\
+                   if [ -f \"$record\" ]; then echo yes > \"$HOME/codex-saw-session\"; else echo no > \"$HOME/codex-saw-session\"; fi\n\
+                 fi\n\
                  if [ -n \"$FAKE_CODEX_WAIT\" ]; then\n\
                    sleep 3600 &\n\
                    child=$!\n\
                    trap 'kill \"$child\" 2>/dev/null; echo interrupted > \"$HOME/codex-signal\"; exit 130' INT\n\
                    touch \"$HOME/codex-waiting\"\n\
                    wait \"$child\"\n\
+                 fi\n\
+                 if [ -n \"$FAKE_CODEX_FINISH_GATE\" ]; then\n\
+                   tries=0\n\
+                   while [ ! -f \"$FAKE_CODEX_FINISH_GATE\" ] && [ $tries -lt 400 ]; do sleep 0.1; tries=$((tries + 1)); done\n\
+                   [ -f \"$FAKE_CODEX_FINISH_GATE\" ] || exit 1\n\
                  fi\n\
                  if [ -n \"$FAKE_CODEX_LATE_STDERR\" ]; then\n\
                    ( exec >/dev/null; sleep 0.5; echo 'codex: late diagnostics' >&2 ) &\n\
@@ -254,6 +267,7 @@ impl Env {
                    status=$(cat .fake-codex-exit)\n\
                    [ \"$status\" = 0 ] || exit \"$status\"\n\
                  fi\n\
+                 if [ -n \"$FAKE_CODEX_BURST_DELAY\" ]; then sleep \"$FAKE_CODEX_BURST_DELAY\"; fi\n\
                  echo '{{\"type\":\"turn.started\"}}'\n\
                  printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"codex did: %s\"}}}}\\n' \"$prompt\"\n\
                  echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1}}}}'\n",

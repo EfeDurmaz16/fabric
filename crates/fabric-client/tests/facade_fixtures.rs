@@ -406,3 +406,26 @@ fn every_answer_reads_as_a_client_reads_it() -> Fallible<()> {
     assert!(checked >= 10, "answer cases checked: {checked}");
     Ok(())
 }
+
+#[test]
+fn inspection_preserves_the_attempt_starting_checkpoint() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../protocol/facade/v1/cases/inspection_continued.json"
+    ))
+    .unwrap();
+    let mut message = fixture["message"].clone();
+    let checkpoint = message["job"]["attempts"][0]["snapshot"].clone();
+    assert!(!checkpoint.is_null());
+    message["job"]["attempts"][1]["initial_checkpoint"] = checkpoint.clone();
+
+    let answer = FacadeAnswer::from_json(&message).unwrap();
+    let FacadeAnswer::Inspection(inspection) = &answer else {
+        panic!("expected inspection");
+    };
+    assert_eq!(inspection.job.attempts[0].initial_checkpoint, None);
+    assert_eq!(
+        inspection.job.attempts[1].initial_checkpoint,
+        inspection.job.attempts[0].snapshot
+    );
+    assert_eq!(answer.to_json(), message);
+}
