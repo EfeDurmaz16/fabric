@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::world::{Env, Fallible, Node, Wire, finish, pair};
 
 /// The `token <id>` and `bearer <hex>` lines `fabric facade mint` prints.
-fn minted(text: &str) -> Fallible<(String, String)> {
+pub(crate) fn minted(text: &str) -> Fallible<(String, String)> {
     let mut id = None;
     let mut bearer = None;
     for line in text.lines() {
