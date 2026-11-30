@@ -1,10 +1,10 @@
 # Run your first Fabric job over HTTPS
 
 Start a disposable Fabric node, run one ACP turn through the CLI, then read
-the result from a separate Node.js application. The repository's
-`fabric-fake-agent` executable answers the turn locally. Fabric performs real
-placement, launches that process and journals its receipt. The fixture needs
-no model credentials or cloud account.
+the result from a separate Node.js application that can close and reconnect.
+The repository's `fabric-fake-agent` executable answers the turn locally.
+Fabric performs real placement, launches that process and journals its
+receipt. The fixture needs no model credentials or cloud account.
 
 For a team, the operator starts the authority and gateway, then gives callers
 the endpoint, CA and scoped grants. An application only installs its chosen
@@ -90,7 +90,10 @@ job ID, the owner issues an observer grant restricted to that job.
 ```bash
 mint() { "$bin/fabric" --json facade mint --ttl-ms 300000 "$@" | jq -er '.token.bearer'; }
 mint --actor first-job --node "$authority" --allow submit > submit.token
-jq -n --arg pin "$authority" '{goal:"Say hello", harness:{kind:"acp",program:"fabric-fake-agent",args:[]}, source:{kind:"empty"}, policy:{pin:$pin}}' > job.json
+mkdir seed
+printf '%s\n' 'This file is in the starting snapshot.' > seed/README.md
+snapshot=$("$bin/fabric" --json managed import "$work/seed" | jq -er '.snapshot.snapshot')
+jq -n --arg pin "$authority" --arg snapshot "$snapshot" '{goal:"Say hello", harness:{kind:"acp",program:"fabric-fake-agent",args:[]}, source:{kind:"snapshot",snapshot:$snapshot}, policy:{pin:$pin}}' > job.json
 remote() { "$work/venv/bin/fbrc" --endpoint "$endpoint" --ca-file "$work/ca.pem" "$@"; }
 remote submit --key first-turn --spec job.json < submit.token | tee accepted.json
 job=$(jq -er .job accepted.json)
@@ -121,27 +124,39 @@ A managed job can remain active after a successful turn. An empty watch
 page means the wait elapsed. Use the attempt status to detect this turn's
 outcome.
 
-## Read the same job from Node.js
+## Reconnect to the same job from a new Node.js process
+
+Copy the example shipped in the npm package. This consumer runs outside the
+Fabric checkout and requires only the gateway endpoint, CA and read grant.
+The first process inspects the job, prints one event page and saves the job ID
+and last cursor. The operator records a decision after that process exits.
 
 ```bash
 cd "$work/consumer"
-cat > inspect.mjs <<'JS'
-import { readFileSync } from "node:fs";
-import { FabricJobs, JobId } from "@fabric-jobs/client";
-
-const [endpoint, caFile, jobId] = process.argv.slice(2);
-const jobs = new FabricJobs({
-  endpoint,
-  ca: readFileSync(caFile, "utf8"),
-  token: readFileSync(0, "utf8").trim(),
-});
-const { job } = await jobs.inspect(JobId.parse(jobId));
-console.log(JSON.stringify({ state: job.state, attempt: job.attempts.at(-1)?.status }));
-JS
-node inspect.mjs "$endpoint" "$work/ca.pem" "$job" < "$work/read.token"
+cp node_modules/@fabric-jobs/client/examples/reconnect.mjs .
+node reconnect.mjs "$endpoint" "$work/ca.pem" reconnect.json "$job" < "$work/read.token" > first.json
+"$bin/fabric" managed note "$job" --decision 'Resume the same job' \
+  --reason 'Record an event while the observer is disconnected' --operation-key reconnect-note
+node reconnect.mjs "$endpoint" "$work/ca.pem" reconnect.json < "$work/read.token" > resumed.json
+jq '{job,after,next,lagged,closed,attempts,events:[.events[] | {seq,kind:.event.kind}]}' resumed.json
 ```
 
-Expected output is `{"state":"active","attempt":"succeeded"}`. Exit the
-disposable shell to stop the node and gateway. The private demo directory at
-`$work` contains the local node state, certificate key and expiring grants.
-Delete it after inspecting your results.
+The second invocation takes no job argument. Its inspection names the same
+job and attempt, and `initialCheckpoint` equals the imported snapshot. Its
+`after` matches the first page's `next`, and the new page includes
+`note_recorded`. An attempt without a recorded starting checkpoint shows
+`null`. Old authorities can omit that field.
+
+When `lagged` is true, run the same command again with the same state file
+to read the next page. The gateway limits each page to 256 events.
+
+The example state file contains a gateway origin, job ID and cursor. Supply
+the scoped bearer on standard input every time. Run one observer at a time
+per state file. In an application, persist the cursor after applying events
+to your own state. If a process dies between applying a page and saving its
+cursor, the next process can see that page again. Use job ID and sequence to
+deduplicate any replay.
+
+Exit the disposable shell to stop the node and gateway. The private demo
+directory at `$work` contains the local node state, certificate key and
+expiring grants. Delete it after inspecting your results.

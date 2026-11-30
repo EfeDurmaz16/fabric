@@ -236,7 +236,7 @@ jobs:
 
       - name: Build the node
         working-directory: .
-        run: cargo build -p fabric --locked
+        run: cargo build -p fabric --locked --features fixtures --bin fabric --bin fabric-fake-agent
 
       - name: Test
         env:

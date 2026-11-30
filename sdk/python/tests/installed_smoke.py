@@ -43,12 +43,17 @@ class Node:
 
 
 @contextmanager
-def serve(binary, directory):
+def serve(binary, directory, *, with_acp_fixture=False):
     home = directory / "home"
     state = directory / "state"
     home.mkdir(mode=0o700, parents=True)
     state.mkdir(mode=0o700)
     env = {"HOME": str(home), "FABRIC_HOME": str(state), "PATH": "/usr/bin:/bin"}
+    if with_acp_fixture:
+        assert binary.with_name("fabric-fake-agent").is_file()
+        env["PATH"] = f"{binary.parent}:{env['PATH']}"
+        env["FAKE_STATE_DIR"] = str(home / ".fake-agent")
+        (state / "harness.toml").write_text('[acp.fabric-fake-agent]\nstate_dir = ".fake-agent"\n')
     process = subprocess.Popen(
         [binary, "--json", "serve", "--listen", "127.0.0.1:0", "--wire", "tcp-tls"],
         env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

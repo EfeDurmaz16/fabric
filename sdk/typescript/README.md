@@ -40,13 +40,13 @@ export async function observe({ socketPath, authority, token, jobId, cursor }) {
   const job = JobId.parse(jobId);
   const inspection = await jobs.inspect(job);
   const page = await jobs.watch(job, { after: cursor, waitMs: 1000 });
-  return { inspection, events: page.events, cursor: page.next, closed: page.closed };
+  return { inspection, events: page.events, cursor: page.next, lagged: page.lagged, closed: page.closed };
 }
 ```
 
 Start with a null cursor. Apply a page and persist its `next` cursor together.
-A reconnect reads from the saved cursor. A watch is bounded and can return an
-empty page. Check `closed` before asking for another page.
+A reconnect reads from the saved cursor. Read again from the returned cursor
+when `lagged` is true. A watch can return an empty page. Stop when `closed` is set.
 
 | Method | Result |
 | --- | --- |

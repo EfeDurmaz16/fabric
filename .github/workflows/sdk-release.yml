@@ -71,7 +71,7 @@ jobs:
           npm pack --pack-destination "$RUNNER_TEMP/packages/npm"
       - name: Test the archives against a real gateway
         run: |
-          cargo build --locked -p fabric
+          cargo build --locked -p fabric --features fixtures --bin fabric --bin fabric-fake-agent
           consumer=$(mktemp -d)
           cd "$consumer"
           npm install --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP"/packages/npm/*.tgz
