@@ -6,7 +6,8 @@
 )]
 
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 use fabric_core::git::GitOid;
 use fabric_core::harness::HarnessKind;
@@ -25,6 +26,7 @@ use fabric_store::diff::git::{
 use fabric_store::diff::{CheckpointDiff, CheckpointDiffError, checkpoint_diff};
 use fabric_store::objects::ChunkParams;
 use fabric_store::policy::IgnorePolicy;
+use fabric_store::review::{CheckpointReview, ReviewDisposition, preview_checkpoint_review};
 use fabric_store::stage_inputs::{CheckpointInputPlan, StageInputsError, stage_checkpoint_inputs};
 use fabric_store::store::Store;
 
@@ -330,6 +332,170 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
     ));
     assert_eq!(journal.head(JOB).unwrap(), head);
     journal.verify().unwrap();
+}
+
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for &(path, contents) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+}
+
+fn review_sources(dir: &Path) -> [PathBuf; 3] {
+    let base_root = dir.join("original-base");
+    let child_root = dir.join("original-child");
+    let target_root = dir.join("original-target");
+    write_files(
+        &base_root,
+        &[
+            ("shared.txt", "original"),
+            ("agreed.txt", "original"),
+            ("removed/original.txt", "original"),
+            ("blocked/original.txt", "original"),
+            ("node_modules/example/cache.txt", "base cache"),
+        ],
+    );
+    write_files(
+        &child_root,
+        &[
+            ("shared.txt", "child"),
+            ("agreed.txt", "same result"),
+            ("incoming.txt", "child only"),
+            ("blocked/original.txt", "original"),
+            ("blocked/incoming.txt", "blocked by target file"),
+            ("node_modules/example/cache.txt", "child cache"),
+        ],
+    );
+    write_files(
+        &target_root,
+        &[
+            ("shared.txt", "target"),
+            ("agreed.txt", "same result"),
+            ("removed/original.txt", "original"),
+            ("removed/target-only.txt", "keep target file"),
+            ("blocked", "target file"),
+            ("node_modules/example/cache.txt", "target cache"),
+        ],
+    );
+    [base_root, child_root, target_root]
+}
+
+fn assert_review_conflicts(preview: &CheckpointReview) {
+    use ReviewDisposition::{AlreadyPresent, Conflict, Incoming};
+
+    assert_eq!(
+        preview
+            .changes
+            .iter()
+            .map(|change| (change.path.as_str(), change.disposition))
+            .collect::<Vec<_>>(),
+        [
+            ("agreed.txt", AlreadyPresent),
+            ("blocked/incoming.txt", Conflict),
+            ("incoming.txt", Incoming),
+            ("removed", Conflict),
+            ("removed/original.txt", Incoming),
+            ("shared.txt", Conflict),
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(preview.child.workspace.join("blocked/incoming.txt")).unwrap(),
+        "blocked by target file"
+    );
+    assert_eq!(
+        fs::read_to_string(preview.target.workspace.join("removed/target-only.txt")).unwrap(),
+        "keep target file"
+    );
+}
+
+#[test]
+fn a_local_review_preserves_both_sides_of_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let [base_root, child_root, target_root] = review_sources(dir.path());
+    let mut store = Store::create(
+        &dir.path().join("store"),
+        ChunkParams::new(64 << 10, 4 << 10, 16 << 10, 64 << 10, 3).unwrap(),
+    )
+    .unwrap();
+    let base = snapshot(&mut store, &base_root, JobId::from_bytes([2; 16]));
+    let candidate = snapshot(&mut store, &child_root, JOB);
+    let target = snapshot(&mut store, &target_root, JobId::from_bytes([3; 16]));
+    let mut journal = Journal::create(&dir.path().join("authority.sqlite"), NODE, 0).unwrap();
+    submit(
+        &mut journal,
+        "create",
+        None,
+        Command::CreateJob {
+            intent: Intent {
+                goal: "update shared files".into(),
+                harness: HarnessKind::Codex,
+                acceptance: Vec::new(),
+            },
+            source: SourceBinding::Snapshot { snapshot: base },
+            policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
+        },
+        1,
+    );
+    let task = journal.job(JOB).unwrap().unwrap().job.primary;
+    submit(
+        &mut journal,
+        "start",
+        Some(JOB),
+        Command::StartAttempt {
+            task,
+            resource: ResourceRef::Node { node: NODE },
+            initial_checkpoint: Some(base),
+        },
+        2,
+    );
+    let token = GrantToken {
+        job: JOB,
+        attempt: AttemptId::from_bytes([2; 16]),
+        generation: Generation::FIRST,
+    };
+    let ack = report_checkpoint(&mut journal, token, candidate, 3);
+    journal.acknowledge(JOB, &ack, 4).unwrap();
+    let head = journal.head(JOB).unwrap();
+    let state = journal.job(JOB).unwrap().unwrap();
+    let pair = state
+        .accepted_checkpoint_pair(token, base, candidate)
+        .unwrap();
+
+    let snapshots = store.snapshots().unwrap();
+    let preview = preview_checkpoint_review(&store, &pair, target, dir.path()).unwrap();
+    assert_eq!(
+        (
+            preview.pair,
+            preview.base.snapshot,
+            preview.target.snapshot,
+            preview.child.snapshot
+        ),
+        (pair, base, target, candidate)
+    );
+    assert_eq!(
+        fs::metadata(&preview.root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_review_conflicts(&preview);
+    for (original, side, shared) in [
+        (base_root, preview.base, "original"),
+        (target_root, preview.target, "target"),
+        (child_root, preview.child, "child"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(original.join("shared.txt")).unwrap(),
+            shared
+        );
+        assert_eq!(
+            fs::read_to_string(side.workspace.join("shared.txt")).unwrap(),
+            shared
+        );
+        assert!(!side.workspace.join("node_modules").exists());
+        assert!(original.join("node_modules/example/cache.txt").is_file());
+    }
+    assert_eq!(store.snapshots().unwrap(), snapshots);
+    assert_eq!(journal.head(JOB).unwrap(), head);
 }
 
 fn git(root: &Path, args: &[&str]) -> String {

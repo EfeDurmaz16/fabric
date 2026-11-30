@@ -22,9 +22,10 @@ use crate::api::{
     API_VERSION, Answer, AuditPage, ClientEnv, Decision, DoctorReport, Event, Exported,
     FidelityName, GcApproval, GcReport, GcWorker, Hello, HelloAnswer, Imported, InspectReport,
     Inspection, JobCreated, JobList, JobLog, JobScopeWire, JobStatus, Lease, ManagedJob,
-    ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired, PeerList, Pong,
-    ProgramWire, PsfExported, Refusal, RegisterClass, Registered, Repaired, Reply, Request,
-    ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Suspended, SystemPath, Welcome,
+    ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired, PeerList,
+    PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered, Repaired,
+    Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Suspended, SystemPath,
+    Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -798,6 +799,21 @@ impl Client {
         {
             Reply::ManagedInspect(reply) => Ok(*reply),
             other => Err(unexpected(Op::ManagedInspect, &other)),
+        }
+    }
+
+    /// Previews initial placement using fresh measurements from registered nodes.
+    pub async fn managed_placement_plan(
+        &self,
+        job: JobId,
+        on_event: impl FnMut(Event),
+    ) -> Result<PlacementPlan, ClientError> {
+        match self
+            .call(&Request::ManagedPlacementPlan { job }, on_event)
+            .await?
+        {
+            Reply::ManagedPlacementPlan(reply) => Ok(*reply),
+            other => Err(unexpected(Op::ManagedPlacementPlan, &other)),
         }
     }
 
