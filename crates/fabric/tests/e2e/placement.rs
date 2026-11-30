@@ -489,6 +489,8 @@ fn capped_runners(
     env: &std::sync::Arc<Env>,
     names: &[&'static str],
 ) -> Fallible<(Node, Vec<Node>)> {
+    use std::fmt::Write as _;
+
     env.install_fake_codex()?;
     let mut authority = Node::new(env, "authority", Wire::TcpTls)?;
     let mut runners = Vec::new();
@@ -499,12 +501,11 @@ fn capped_runners(
         runner.start(None)?;
         runners.push(runner);
     }
-    let limits = runners
-        .iter()
-        .map(|runner| format!("{}=1", runner.id))
-        .collect::<Vec<_>>()
-        .join(",");
-    authority.daemon_env("FABRIC_TEST_RUNNER_CAPACITY", OsString::from(limits));
+    let mut config = "[runner_slots]\n".to_owned();
+    for runner in &runners {
+        writeln!(config, "\"{}\" = 1", runner.id)?;
+    }
+    std::fs::write(authority.state().join("authority.toml"), config)?;
     authority.start(None)?;
     for runner in &runners {
         pair(runner, &authority)?;
@@ -742,4 +743,20 @@ async fn finish_capacity_pool(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+#[test]
+fn e2e_serve_rejects_invalid_authority_config_before_creating_the_socket() -> Fallible {
+    let env = Env::new()?;
+    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+    let config = authority.state().join("authority.toml");
+    let runner = fabric_core::id::NodeId::from_bytes([1; 32]);
+    std::fs::write(&config, format!("[runner_slots]\n\"{runner}\" = 0\n"))?;
+    let error = authority
+        .start(None)
+        .expect_err("serve accepted zero slots");
+    assert!(error.to_string().contains("authority.toml"), "{error}");
+    assert!(!authority.state().join("fabric.sock").exists());
+    assert!(!authority.state().join("node.key").exists());
+    Ok(())
 }

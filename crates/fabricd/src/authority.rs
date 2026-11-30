@@ -28,9 +28,8 @@
 //! ids stay published when `verify` then fails; only a journal that does
 //! not open leaves them unknown, and a lookup then fails closed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +48,7 @@ use fabric_journal::{
 use tokio::sync::{mpsc, oneshot, watch};
 use ulid::Ulid;
 
+use crate::authority_config::RunnerLimits;
 use crate::clock::{mono_ms, now_ms};
 use crate::paths::StateDir;
 
@@ -107,8 +107,6 @@ impl AuthorityError {
         matches!(self, Self::Commit(CommitError::RunnerCapacity { .. }))
     }
 }
-
-type RunnerLimits = HashMap<NodeId, NonZeroU16>;
 
 type Reply<T> = oneshot::Sender<Result<T, AuthorityError>>;
 
@@ -288,7 +286,7 @@ impl Authority {
     /// [`Authority::start_traced`] with no spans, for the tests.
     #[cfg(test)]
     pub(crate) fn start(state: &StateDir, node: NodeId) -> std::io::Result<Authority> {
-        Authority::start_traced(state, node, crate::otel::Tracer::off())
+        Authority::start_traced(state, node, crate::otel::Tracer::off(), None)
     }
 
     /// The authority for `state`, on node `node`, its spans going to
@@ -304,16 +302,14 @@ impl Authority {
         state: &StateDir,
         node: NodeId,
         trace: crate::otel::Tracer,
+        runner_limits: Option<Arc<RunnerLimits>>,
     ) -> std::io::Result<Authority> {
         // A journal whose presence cannot be read is left to the thread,
         // which fails closed on it.
         let journal = !matches!(managed_dir(state).join(FILE_NAME).try_exists(), Ok(false));
         let authority = Authority {
             writer: Arc::new(Mutex::new(Writer::Idle(state.clone(), node))),
-            #[cfg(feature = "faults")]
-            runner_limits: fixture_runner_limits()?,
-            #[cfg(not(feature = "faults"))]
-            runner_limits: None,
+            runner_limits,
             started: Arc::new(watch::channel(None).0),
             #[cfg(test)]
             spawned: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -789,30 +785,6 @@ impl fabric_bridge::Hand<Journal> for Turn {
             }),
         });
     }
-}
-
-/// Private fixture opt-in. Production does not choose runner limits yet.
-#[cfg(feature = "faults")]
-fn fixture_runner_limits() -> std::io::Result<Option<Arc<RunnerLimits>>> {
-    if let Some(value) = std::env::var_os("FABRIC_TEST_RUNNER_CAPACITY") {
-        let invalid = || {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "FABRIC_TEST_RUNNER_CAPACITY expects distinct comma-separated <node-id>=<nonzero-u16> entries",
-            )
-        };
-        let mut limits = HashMap::new();
-        for entry in value.to_str().ok_or_else(invalid)?.split(',') {
-            let (node, limit) = entry.split_once('=').ok_or_else(invalid)?;
-            let node = node.parse().map_err(|_| invalid())?;
-            let limit = limit.parse().map_err(|_| invalid())?;
-            if limits.insert(node, limit).is_some() {
-                return Err(invalid());
-            }
-        }
-        return Ok(Some(Arc::new(limits)));
-    }
-    Ok(None)
 }
 
 /// Where the authority keeps its journal and where standalone jobs live.
