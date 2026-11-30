@@ -50,7 +50,7 @@ fn answer(text: &str) -> Fallible<Value> {
 }
 
 /// The fixture: the authority a, the other node b, a bearer minted on a,
-/// and a managed job of a that the watch reads.
+/// and a parked managed job of a that the watch reads.
 struct Fixture {
     /// Held so the fixture's directory outlives its nodes.
     _env: Arc<Env>,
@@ -86,6 +86,11 @@ impl Fixture {
         a.start(None)?;
         b.start(None)?;
         pair(&b, &a)?;
+        // This job must stay open for subsequent notes, with no harness
+        // observations that can satisfy the watch before the note is sent.
+        let mut offline = Node::new(&env, "offline-watch-pin", Wire::Quic)?;
+        offline.start(None)?;
+        offline.kill()?;
         let minted = a.ok(&["facade", "mint", "--actor", "ab", "--ttl-ms", "86400000"])?;
         let token = minted
             .lines()
@@ -101,6 +106,8 @@ impl Fixture {
             "watched from b",
             "--harness",
             "codex",
+            "--pin",
+            &offline.id,
             "--operation-key",
             "ab-watched",
         ])?;
@@ -120,8 +127,10 @@ impl Fixture {
             eligible: 0,
             counts,
         };
-        let watched = fixture.watched.clone();
-        fixture.placed(&watched, "initial")?;
+        let (_, eligible) = fixture.placed(&fixture.watched, "initial")?;
+        if eligible != 0 {
+            return Err("the watch fixture has an eligible runner".into());
+        }
         Ok(fixture)
     }
 
