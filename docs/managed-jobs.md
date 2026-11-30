@@ -2000,6 +2000,15 @@ source of truth. A future downstream runner needs an explicit read-only
 mount or copy policy for these inputs. Staging does not schedule a job or
 change a target workspace.
 
+An assembled Git consumer snapshot keeps the two worktrees under `a/` and
+`b/`. The generated Git metadata lives separately under `git-state/a` and
+`git-state/b`. A `git-layout.manifest` identifies this layout. To inspect the
+staged version of a file in A, the downstream job can run
+`git --git-dir=git-state/a --work-tree=a show :path`. Read `a/path` for its
+working version. The sidecars come from Fabric's verified restore, including
+its allowlisted Git configuration. Template hooks are excluded. The
+assembled snapshot is refused if capture omits an input entry.
+
 ### Covered writes and the fence
 
 ```rust
