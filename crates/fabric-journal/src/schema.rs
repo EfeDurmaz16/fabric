@@ -10,7 +10,7 @@
 pub const APPLICATION_ID: i32 = 0x4642_524A;
 
 /// The schema version this crate writes and reads.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// The pragmas every connection runs before anything else.
 pub(crate) const CONNECTION_PRAGMAS: &str = "
@@ -325,6 +325,34 @@ CREATE TRIGGER evidence_append_only_delete BEFORE DELETE ON evidence
   BEGIN SELECT RAISE(ABORT, 'evidence is append-only'); END;
 ";
 
+/// Version 5: reservations and immutable admission bindings for checkpoint consumers.
+const V5: &str = "
+CREATE TABLE checkpoint_consumer_plans (
+  op_key       TEXT PRIMARY KEY,
+  child_a      BLOB NOT NULL CHECK (length(child_a) = 16),
+  child_b      BLOB NOT NULL CHECK (length(child_b) = 16),
+  base         BLOB NOT NULL CHECK (length(base) = 32),
+  intent       BLOB NOT NULL CHECK (length(intent) = 32),
+  CHECK (child_a < child_b)
+) STRICT;
+
+CREATE TABLE checkpoint_consumer_admissions (
+  op_key       TEXT PRIMARY KEY REFERENCES checkpoint_consumer_plans(op_key),
+  operation_id BLOB NOT NULL UNIQUE REFERENCES operations(operation_id),
+  selections   BLOB NOT NULL CHECK (length(selections) = 144),
+  snapshot     BLOB NOT NULL CHECK (length(snapshot) = 32)
+) STRICT;
+
+CREATE TRIGGER checkpoint_consumer_plans_no_update BEFORE UPDATE ON checkpoint_consumer_plans
+  BEGIN SELECT RAISE(ABORT, 'checkpoint consumer plans are immutable'); END;
+CREATE TRIGGER checkpoint_consumer_plans_no_delete BEFORE DELETE ON checkpoint_consumer_plans
+  BEGIN SELECT RAISE(ABORT, 'checkpoint consumer plans are immutable'); END;
+CREATE TRIGGER checkpoint_consumer_admissions_no_update BEFORE UPDATE ON checkpoint_consumer_admissions
+  BEGIN SELECT RAISE(ABORT, 'checkpoint consumer admissions are immutable'); END;
+CREATE TRIGGER checkpoint_consumer_admissions_no_delete BEFORE DELETE ON checkpoint_consumer_admissions
+  BEGIN SELECT RAISE(ABORT, 'checkpoint consumer admissions are immutable'); END;
+";
+
 /// A query that prepares only on the version 2 table ADR 0022 completed:
 /// a draft version 2 journal, made by an unreleased build, lacks these.
 pub(crate) const V2_COMPLETE: &str = "SELECT profile, effect_class, purpose, cleans, target_key,
@@ -338,7 +366,7 @@ pub(crate) const V3_COMPLETE: &str = "SELECT program FROM tasks LIMIT 0";
 /// `MIGRATIONS[n - 1]` takes a journal from version `n` to `n + 1`; a new
 /// journal is `V1` and then every migration. Each new version adds one
 /// here and a fixture under `tests/fixtures/v<n>.sqlite`.
-pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4];
+pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5];
 
 #[cfg(test)]
 mod tests {
