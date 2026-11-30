@@ -183,6 +183,7 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
         }
         Reply::ManagedStatus(job) => fabric_client::sentences::managed_job(job),
         Reply::ManagedInspect(inspection) => inspection_lines(inspection),
+        Reply::ManagedPlacementPlan(plan) => placement_plan_lines(plan),
         Reply::Inspect(report) => inspect_lines(report),
         Reply::AuditExport(page) => page
             .records
@@ -659,12 +660,69 @@ fn inspect_lines(report: &fabric_client::api::InspectReport) -> Vec<String> {
     lines
 }
 
+fn candidate_line(candidate: &fabric_client::api::CandidateWire) -> String {
+    use fabric_client::api::{ExclusionWire, RankWire, VerdictWire};
+    let verdict = match &candidate.verdict {
+        VerdictWire::Eligible { rank } => format!(
+            "eligible ({})",
+            rank.iter()
+                .map(|r| match r {
+                    RankWire::Named(name) => name.clone(),
+                    RankWire::Detailed(map) => serde_json::to_string(map).unwrap_or_default(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        VerdictWire::Excluded { reasons } => format!(
+            "excluded ({})",
+            reasons
+                .iter()
+                .map(|r| match r {
+                    ExclusionWire::Named(name) => name.clone(),
+                    ExclusionWire::Detailed(map) => serde_json::to_string(map).unwrap_or_default(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    format!("  {}: {verdict}", candidate.node)
+}
+
+fn placement_plan_lines(plan: &fabric_client::api::PlacementPlan) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "initial placement preview for {} at revision {} (registered nodes only)",
+            plan.job, plan.revision
+        ),
+        match plan.recommended {
+            Some(node) => format!("recommended node: {node}"),
+            None => "no eligible node".to_owned(),
+        },
+    ];
+    for entry in &plan.candidates {
+        let mut line = candidate_line(&entry.candidate);
+        if let Some(measured) = &entry.measurement {
+            use std::fmt::Write as _;
+            let load = measured.load_1m_milli.map_or_else(
+                || "unavailable".to_owned(),
+                |milli| format!("{}.{:03}", milli / 1000, milli % 1000),
+            );
+            let _ = write!(
+                line,
+                ", {}/{}, {} free bytes, load {load}",
+                measured.os, measured.arch, measured.free_disk_bytes,
+            );
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 /// The lines an inspection prints after the job's own: whether it waits
 /// for a placement, each placement with its chosen node and why the rest
 /// were excluded, each continuation with the fidelity achieved, the
 /// notes, and what provider operations block or may remain.
 fn inspection_lines(inspection: &fabric_client::api::Inspection) -> Vec<String> {
-    use fabric_client::api::{ExclusionWire, RankWire, VerdictWire};
     let mut lines = fabric_client::sentences::managed_job(&inspection.job);
     if let Some(consumer) = &inspection.checkpoint_consumer {
         lines.push(format!("consumer base {}", consumer.base));
@@ -691,32 +749,7 @@ fn inspection_lines(inspection: &fabric_client::api::Inspection) -> Vec<String> 
             ),
         });
         for candidate in &placement.candidates {
-            let verdict = match &candidate.verdict {
-                VerdictWire::Eligible { rank } => format!(
-                    "eligible ({})",
-                    rank.iter()
-                        .map(|r| match r {
-                            RankWire::Named(name) => name.clone(),
-                            RankWire::Detailed(map) =>
-                                serde_json::to_string(map).unwrap_or_default(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                VerdictWire::Excluded { reasons } => format!(
-                    "excluded ({})",
-                    reasons
-                        .iter()
-                        .map(|r| match r {
-                            ExclusionWire::Named(name) => name.clone(),
-                            ExclusionWire::Detailed(map) =>
-                                serde_json::to_string(map).unwrap_or_default(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            };
-            lines.push(format!("  {}: {verdict}", candidate.node));
+            lines.push(candidate_line(candidate));
         }
     }
     for continuation in &inspection.continuations {
@@ -1023,6 +1056,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         | Reply::ManagedStatus(_)
         | Reply::ManagedList(_)
         | Reply::ManagedInspect(_)
+        | Reply::ManagedPlacementPlan(_)
         | Reply::Inspect(_)
         | Reply::AuditExport(_)
         // A mint's result is the token and its bearer, shown this once;
@@ -1064,6 +1098,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::JobStatus(_) | Reply::ManagedStatus(_) | Reply::ManagedInspect(_) => {
             json!({ "job": fields })
         }
+        Reply::ManagedPlacementPlan(_) => json!({ "placement_plan": fields }),
         Reply::JobSuspend(_) => json!({ "job": with_job(fields), "outcome": "suspended" }),
         Reply::JobMove(_) => json!({ "job": with_job(fields), "outcome": "moved" }),
         Reply::JobSteal(_) => json!({ "job": with_job(fields), "outcome": "stolen" }),

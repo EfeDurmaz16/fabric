@@ -1,0 +1,67 @@
+{
+  "kind": "managed_placement_plan",
+  "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+  "revision": "8",
+  "decided_at_ms": 1700000000100,
+  "recommended": "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq",
+  "candidates": [
+    {
+      "node": "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq",
+      "verdict": {
+        "eligible": {
+          "rank": [
+            "bundle_chain",
+            "workspace",
+            {
+              "load": 120
+            },
+            "identity"
+          ]
+        }
+      },
+      "probe_ms": 100,
+      "measurement": {
+        "os": "linux",
+        "arch": "aarch64",
+        "free_disk_bytes": "9007199254740993",
+        "load_1m_milli": 120,
+        "measured_at_ms": 1700000000100
+      }
+    },
+    {
+      "node": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba",
+      "verdict": {
+        "excluded": {
+          "reasons": [
+            "no_answer"
+          ]
+        }
+      },
+      "probe_ms": 100,
+      "measurement": null
+    },
+    {
+      "node": "fab1ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambq",
+      "verdict": {
+        "excluded": {
+          "reasons": [
+            {
+              "disk": {
+                "need": "9007199254740993",
+                "free": "9007199254740992"
+              }
+            }
+          ]
+        }
+      },
+      "probe_ms": 90,
+      "measurement": {
+        "os": "linux",
+        "arch": "aarch64",
+        "free_disk_bytes": "9007199254740992",
+        "load_1m_milli": null,
+        "measured_at_ms": 1700000000090
+      }
+    }
+  ]
+}
