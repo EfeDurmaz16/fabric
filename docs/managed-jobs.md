@@ -1996,6 +1996,22 @@ file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
 
+#### Local review of an accepted checkpoint
+
+An authority-side consumer can pass the accepted pair, a separately pinned
+target snapshot and a private scratch parent to
+`fabric_store::review::preview_checkpoint_review`. It restores verified
+`base`, `target` and `child` workspaces under a new private directory, leaving
+the original workspaces and journal untouched. The report retains the job,
+attempt, generation and all three snapshot IDs. It marks each incoming change
+as pending, already present in the target or in conflict. When the child
+replaces a directory, target changes below it also count as conflicts.
+
+Review all three versions through the returned paths, including when there
+are conflicts. Harness state and cache bytes are omitted. The consumer owns
+the review directory and its cleanup. This comparison covers plain workspaces
+and does not apply changes, register approval or publish to GitHub.
+
 #### Local staging for two checkpoint inputs
 
 `fabric_store::stage_inputs::stage_checkpoint_inputs` takes a coordinator's
