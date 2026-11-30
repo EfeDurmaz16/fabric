@@ -5,7 +5,8 @@
 //! `tests/fixtures/v3.sqlite` by `make_v3_fixture` from that, with the M5
 //! commands and observations on top, and `tests/fixtures/v4.sqlite` by
 //! `make_v4_fixture` from that, with an M6 job on top (ADR 0028); the
-//! tests below pin what each holds.
+//! tests below pin what each holds. `make_v5_fixture` migrates that record
+//! and reserves an unadmitted checkpoint consumer plan.
 //! The v1 and v2 makers ran under codec format 1 and cannot be run again
 //! byte for byte by this binary, which writes format 2; they stay as the
 //! record of what the fixtures hold.
@@ -814,6 +815,48 @@ fn the_v2_fixture_holds_what_it_was_made_with() {
         vec![(op(1), None), (op(5), Some(SEARCHED.to_owned()))]
     );
     journal.verify().unwrap();
+}
+
+fn reserve_fixture_consumer(journal: &mut Journal) -> Result<(), CommitError> {
+    journal.reserve_checkpoint_consumer(
+        &OperationKey::parse("fixture-consumer").unwrap(),
+        &fabric_journal::CheckpointConsumerPlan {
+            children: [FIRST, SECOND],
+            base: SnapshotId::of(b"fixture common checkpoint base"),
+            intent: Intent {
+                goal: "inspect both fixture results".into(),
+                harness: HarnessKind::Codex,
+                acceptance: Vec::new(),
+            },
+            policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
+        },
+    )
+}
+
+#[test]
+#[ignore = "makes the v5 fixture; run by hand with FABRIC_JOURNAL_FIXTURE_OUT set"]
+fn make_v5_fixture() {
+    let out = std::env::var_os("FABRIC_JOURNAL_FIXTURE_OUT").unwrap();
+    let path = PathBuf::from(out).join("v5.sqlite");
+    std::fs::copy(fixture(4), &path).unwrap();
+    let mut journal = Journal::open(&path).unwrap();
+    reserve_fixture_consumer(&mut journal).unwrap();
+    journal.verify().unwrap();
+}
+
+#[test]
+fn the_v5_fixture_preserves_a_precommitted_consumer_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    std::fs::copy(fixture(5), &path).unwrap();
+    let mut journal = Journal::open(&path).unwrap();
+    let key = OperationKey::parse("fixture-consumer").unwrap();
+    assert!(matches!(
+        journal.keyed_request(&key, &[0; 32]),
+        Err(CommitError::Domain(DomainError::OperationConflict { key: blocked })) if key == blocked
+    ));
+    assert!(journal.operation(&key).unwrap().is_none());
+    reserve_fixture_consumer(&mut journal).unwrap();
 }
 
 #[test]
