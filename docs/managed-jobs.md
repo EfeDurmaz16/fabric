@@ -1993,6 +1993,22 @@ filesystem permissions or supplemental entries. This path compares the
 result using the stored bundle alone, even if the source repository has
 moved or disappeared.
 
+#### Local staging for two checkpoint inputs
+
+`fabric_store::stage_inputs::stage_checkpoint_inputs` takes a coordinator's
+expected starting snapshot and two job IDs, plus their journal-bound
+checkpoint pairs. It checks both manifests before creating private scratch
+space. The guard exposes `a/` and `b/` in job ID order and an
+`inputs.manifest` identifying the shared base and each job, attempt,
+generation and output snapshot. Reordering the supplied pairs produces
+identical manifest bytes. Dropping the guard removes the scratch directory.
+
+The staging copies omit caches and harness state. Git copies retain each
+repository's index and working tree. The immutable checkpoints remain the
+source of truth. A future downstream runner needs an explicit read-only
+mount or copy policy for these inputs. Staging does not schedule a job or
+change a target workspace.
+
 ### Covered writes and the fence
 
 ```rust
@@ -2365,3 +2381,5 @@ M6 merged `main` with the M5 launch path on 2026-11-09 (`db7f63f`). The code is 
 - **Policy and operator commands.** A job chooses its policy with `recovery` in `ManagedPolicy` (`--recovery` on `fabric managed create` and `fabric facade submit`; `block` when absent). `fabric managed supersede` and `fabric managed recover` (control ops `managed_supersede` and `managed_recover`, api 2, additive; the TS SDK's `managedSupersede` and `managedRecover`) name the job's live attempt unless one is given; recover starts from the newest acknowledged checkpoint unless one is given, under any policy. Facade protocol v1 does not carry them yet.
 - **What the covered write set has behind it.** `JournalOperation`: every report a runner sends, the cut among them. `LedgerAppend`: the node link's managed append, fenced before its body is read; no node holds a managed ledger, so a live append is refused after the fence. `BundlePublish` is covered only as the fenced cut report that makes a bundle the job's checkpoint, and `FacadeOutcome` has no runner writer: the facade's outcomes are the authority's own commands. The claim of ADR 0028 is narrowed to these.
 - **The proof.** `crates/fabric/tests/e2e/partition.rs`: the five scenarios on two daemons behind `fabric-relay`, run by default; `scripts/m6-partition.sh` records them under `docs/evidence/m6/`. The old runner's writes are sent under its node key over the relay, because the runner itself sends nothing once told its grant ended.
+
+The runner-loss regression gives the two daemons independent homes and stores. It checks that the authority acknowledges the snapshot and cut digest reported by the original runner, then names that snapshot in the replacement grant after declaring the attempt unavailable. Before the original daemon returns, the replacement checkout contains the committed revision, staged and unstaged versions of the same file, and an untracked file from the cut. A file written after the acknowledgement stays in the original checkout. This checks the recovery point on one host over QUIC. An off-host run still needs to show the same recovery with the original disk unavailable.
