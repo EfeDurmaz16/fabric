@@ -537,6 +537,9 @@ pub fn managed_job(job: &ManagedJob) -> Vec<String> {
             "attempt {} of task {} at generation {}: {}",
             attempt.attempt, attempt.task, attempt.generation, attempt.status
         ));
+        if let Some(checkpoint) = attempt.initial_checkpoint {
+            lines.push(format!("  started from checkpoint {checkpoint}"));
+        }
     }
     lines
         .into_iter()
