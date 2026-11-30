@@ -2373,6 +2373,8 @@ M6 merged `main` with the M5 launch path on 2026-11-09 (`db7f63f`). The code is 
 - **What the covered write set has behind it.** `JournalOperation`: every report a runner sends, the cut among them. `LedgerAppend`: the node link's managed append, fenced before its body is read; no node holds a managed ledger, so a live append is refused after the fence. `BundlePublish` is covered only as the fenced cut report that makes a bundle the job's checkpoint, and `FacadeOutcome` has no runner writer: the facade's outcomes are the authority's own commands. The claim of ADR 0028 is narrowed to these.
 - **The proof.** `crates/fabric/tests/e2e/partition.rs`: the five scenarios on two daemons behind `fabric-relay`, run by default; `scripts/m6-partition.sh` records them under `docs/evidence/m6/`. The old runner's writes are sent under its node key over the relay, because the runner itself sends nothing once told its grant ended.
 
+The runner-loss regression gives the two daemons independent homes and stores. It checks that the authority acknowledges the snapshot and cut digest reported by the original runner, then names that snapshot in the replacement grant after declaring the attempt unavailable. Before the original daemon returns, the replacement checkout contains the committed revision, staged and unstaged versions of the same file, and an untracked file from the cut. A file written after the acknowledgement stays in the original checkout. This checks the recovery point on one host over QUIC. An off-host run still needs to show the same recovery with the original disk unavailable.
+
 ## Owner checkpoint consumers
 
 A local owner can reserve a plan for two distinct managed jobs that started

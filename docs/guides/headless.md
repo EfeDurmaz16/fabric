@@ -77,6 +77,20 @@ second route and token, and its restored workspace. Each invocation runs after
 the previous turn has completed. Keeping the macOS host available is required
 while the turn runs.
 
+## Choose an authentication boundary
+
+Local Fabric clients use the node's control socket. Remote nodes establish trust through pairing, and callers of the job facade use scoped Fabric tokens. These credentials authorize Fabric operations. Codex authenticates separately on the host that runs its app-server. [Node identity and pairing](../concepts/node.md) · [Job facade](../facade-protocol.md)
+
+| Execution path | Where Codex authenticates | Runner setup |
+| --- | --- | --- |
+| Cloud executor with a local app-server | The local Codex host retains its existing sign-in. | Give the client the sandbox executor capability. Keep the authenticated host available for the turn. |
+| Detached personal Linux runner | The runner has its own Codex sign-in. | Sign in as the dedicated runner user with Codex device authorization if enabled for your account or workspace. |
+| Automated workload with API billing | The approved inference host uses the workload's API credential. | Configure a project-scoped key or a separately supported workload identity integration. Treat API billing and ChatGPT subscription usage as separate choices. |
+
+The OpenAI Sign in with ChatGPT preview documents an application OAuth registration that may be shared across hosts for one user and workspace. Each host has a distinct stable host ID. An eligible application can use its authorized access token with Codex app-server. This path requires a separate application authorization and token lifecycle. Consult the preview's eligibility and approved hosting terms before designing a managed service around it. [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) · [Self-hosted VM guidance](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms) · [Codex app-server](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+
+Fabric checkpoints exclude Codex authentication files. A new runner must establish its own approved inference path before it can resume a job. [What moves](../start/what-moves.md) · [Codex headless login](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
+
 ## Detach a handoff onto a personal Linux runner
 
 Use an always-available Linux host you trust, with SSH key authentication,
