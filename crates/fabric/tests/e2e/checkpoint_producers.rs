@@ -64,8 +64,9 @@ pub(super) fn install_checkpoint_harness(env: &Env) -> Fallible {
     produce-a|produce-b)
         printf 'answer-%s\n' "${prompt#produce-}" > answer.tmp || exit 1
         mv answer.tmp answer.bin || exit 1
-        # All workspace writes finish before the cut. The gate lives
-        # outside the workspace. Release only emits process exit.
+        # Signal after all workspace writes, including any fixture Git commit.
+        # Both the marker and release gate live outside the workspace.
+        : > "$FABRIC_HOME/f7-ready-$prompt" || exit 1
         IFS= read -r release < "$FABRIC_HOME/f7-gate-$prompt" || exit 1
         [ "$release" = release ] || exit 1
         exit 0
@@ -134,9 +135,9 @@ pub(super) async fn produce_on(
     let made = authority.ok(&create)?;
     let job: JobId = made.lines().next().ok_or("producer job missing")?.parse()?;
     let output = env.work(&job.to_string()).join("answer.bin");
-    wait_for(&output, "the producer did not publish its output")?;
+    let ready = runner.state().join(format!("f7-ready-{goal}"));
+    wait_for(&ready, "the producer did not finish its workspace writes")?;
     assert_eq!(fs::read(&output)?, expected);
-    let job_text = job.to_string();
     let start = Instant::now();
     let token = loop {
         let status = client.managed_status(job, |_| {}).await?;
@@ -157,7 +158,7 @@ pub(super) async fn produce_on(
     authority.ok(&[
         "managed",
         "checkpoint",
-        &job_text,
+        &job.to_string(),
         "--operation-key",
         &format!("cut-{goal}"),
     ])?;
