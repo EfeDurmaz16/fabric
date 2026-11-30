@@ -1972,9 +1972,17 @@ It verifies both stored manifests and compares captured filesystem paths by
 content and mode. Additions and deletions use an absent before or after
 version. Versions keep content references, including binary file chunks.
 Harness state, cache paths and modification timestamps are outside the diff.
-The comparison requires a pinned starting snapshot and returns an error if
-either snapshot carries a Git worktree. It runs without writing to the journal
-or materializing either workspace.
+The plain comparison requires that both checkpoints have plain workspaces.
+
+For a pair of Git checkpoints, call `fabric_store::diff::git::git_checkpoint_diff`.
+It reports both checkout commit IDs and compares three pairs of trees: HEAD,
+index and worktree. The index can show a staged edit even when the working
+file equals its base version. The worktree includes any untracked files
+captured in Git, while supplemental paths compare the entries Fabric carried
+outside that tree. Versions identify Git objects and modes without decoding
+file content. Comparison opens the stored bundle chains in temporary Git
+object databases and requires no checkout or remote Git access. Mixed Git
+and plain pairs are refused.
 
 #### Local review of an accepted checkpoint
 
