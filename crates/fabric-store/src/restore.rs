@@ -17,6 +17,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -746,9 +747,9 @@ fn verify_entries(
 /// The longest symlink target restore accepts; longer ones no filesystem can hold.
 const SYMLINK_TARGET_LIMIT: u64 = 4096;
 
-/// The kind of one `git ls-tree` entry.
+/// The Git mode of one path in a tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TreeMode {
+pub enum TreeMode {
     /// A regular file, `100644`.
     File,
     /// An executable file, `100755`.
@@ -772,10 +773,10 @@ impl TreeMode {
 }
 
 /// One entry of `git ls-tree -r`.
-struct TreeItem {
-    mode: TreeMode,
-    oid: GitOid,
-    rel: RelPath,
+pub(crate) struct TreeItem {
+    pub(crate) mode: TreeMode,
+    pub(crate) oid: GitOid,
+    pub(crate) rel: RelPath,
 }
 
 fn parse_tree(bytes: &[u8]) -> Result<Vec<TreeItem>, RestoreError> {
@@ -985,16 +986,11 @@ fn unbundle_chain(
             decoded = store.manifest(*id)?;
             &decoded
         };
-        let state = link.git.as_ref();
-        // The catalog's chain must be the manifests' own.
-        if state.and_then(|g| g.bundle_base) != index.checked_sub(1).map(|below| ids[below]) {
-            return Err(StoreError::ManifestMismatch(*id).into());
-        }
-        let bundle = state.map_or(&[][..], |g| g.bundle.as_slice());
+        let bundle = chain_bundle(link, *id, index.checked_sub(1).map(|below| ids[below]))?;
         let mut written = Vec::new();
         if !bundle.is_empty() {
             let before = pack_files(&pack_dir)?;
-            unbundle(store, bundle, git)?;
+            unbundle(store, bundle, git, store.objects().tmp_dir())?;
             written = pack_files(&pack_dir)?
                 .into_iter()
                 .filter(|name| !before.contains(name))
@@ -1010,6 +1006,87 @@ fn unbundle_chain(
     }
     cache.touch_and_evict();
     Ok(())
+}
+
+/// The catalog's chain must be the manifests' own.
+fn chain_bundle(
+    manifest: &SnapshotManifest,
+    snapshot: SnapshotId,
+    expected_base: Option<SnapshotId>,
+) -> Result<&[ChunkId], RestoreError> {
+    let state = manifest.git.as_ref();
+    if state.and_then(|state| state.bundle_base) != expected_base {
+        return Err(StoreError::ManifestMismatch(snapshot).into());
+    }
+    Ok(state.map_or(&[], |state| state.bundle.as_slice()))
+}
+
+/// A Git object database for reading a checkpoint. No files are checked out.
+pub(crate) struct CheckpointRepository {
+    path: PathBuf,
+    git: Git,
+}
+
+impl CheckpointRepository {
+    pub(crate) fn open(
+        store: &Store,
+        snapshot: SnapshotId,
+        manifest: &SnapshotManifest,
+        state: &GitState,
+    ) -> Result<Self, RestoreError> {
+        let path = durable::temp_path(&std::env::temp_dir());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| io_err(&path, error))?;
+        let repo = Self {
+            git: Git::new(&path),
+            path,
+        };
+        let format = git_object_format(state);
+        repo.git.run(&["init", "-q", "--bare", format])?;
+
+        let ids = chain_ids(store, snapshot, manifest)?;
+        let mut expected_base = None;
+        for id in ids {
+            let decoded;
+            let link = if id == snapshot {
+                manifest
+            } else {
+                decoded = store.manifest(id)?;
+                &decoded
+            };
+            let bundle = chain_bundle(link, id, expected_base)?;
+            if !bundle.is_empty() {
+                unbundle(store, bundle, &repo.git, &repo.path)?;
+            }
+            expected_base = Some(id);
+        }
+        Ok(repo)
+    }
+
+    pub(crate) fn tree(&self, commit: &GitOid) -> Result<Vec<TreeItem>, RestoreError> {
+        if self
+            .git
+            .run_text(&["cat-file", "-t", commit.as_str()])?
+            .trim()
+            != "commit"
+        {
+            return Err(RestoreError::BadTreeOutput {
+                text: format!("object {commit} is not a commit"),
+            });
+        }
+        let output = self.git.run(&["ls-tree", "-r", "-z", commit.as_str()])?;
+        parse_tree(&output)
+    }
+}
+
+impl Drop for CheckpointRepository {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            tracing::warn!(path = %self.path.display(), %error, "could not remove temporary Git object database");
+        }
+    }
 }
 
 /// Copies the files of the first `held` links of `cache`, the ones its
@@ -1075,8 +1152,13 @@ fn pack_files(dir: &Path) -> Result<BTreeSet<String>, RestoreError> {
 }
 
 /// Writes the bundle of `chunks` to a scratch file and unpacks it with `git bundle unbundle`.
-fn unbundle(store: &Store, chunks: &[ChunkId], git: &Git) -> Result<(), RestoreError> {
-    let bundle = TempFile::in_dir(store.objects().tmp_dir());
+fn unbundle(
+    store: &Store,
+    chunks: &[ChunkId],
+    git: &Git,
+    scratch: &Path,
+) -> Result<(), RestoreError> {
+    let bundle = TempFile::in_dir(scratch);
     let path = bundle.path();
     {
         let mut file = fs::File::create(path).map_err(|e| io_err(path, e))?;
@@ -1216,6 +1298,16 @@ fn git_dir(root: &Path) -> PathBuf {
     root.join(".git")
 }
 
+fn git_object_format(state: &GitState) -> &'static str {
+    // A SHA-256 repository cannot unpack into a SHA-1 one; the manifest
+    // holds one object format, read from the width of its ids.
+    if state.index_commit.is_sha256() {
+        "--object-format=sha256"
+    } else {
+        "--object-format=sha1"
+    }
+}
+
 /// Creates the empty repository in the object format of `git_state`, its
 /// `HEAD` on `initial_branch`, and writes its exclude file.
 ///
@@ -1228,13 +1320,7 @@ fn init_repo(
     git_state: &GitState,
     power_loss: bool,
 ) -> Result<(), RestoreError> {
-    // A SHA-256 repository cannot unpack into a SHA-1 one; the manifest
-    // holds one object format, read from the width of its ids.
-    let format = if git_state.index_commit.is_sha256() {
-        "--object-format=sha256"
-    } else {
-        "--object-format=sha1"
-    };
+    let format = git_object_format(git_state);
     let initial = format!("--initial-branch={}", initial_branch(git_state));
     git.run(&["init", "-q", format, &initial])?;
     if let Some(chunks) = &git_state.exclude {
@@ -1291,7 +1377,7 @@ impl WorkCounter {
 /// A recorded mode is written as it is, so its owner execute bit must be
 /// the one the tree records; capture makes them agree, and a manifest
 /// where they differ is refused here, before any file is written.
-fn file_modes<'i>(
+pub(crate) fn file_modes<'i>(
     items: &'i [TreeItem],
     recorded: &[(RelPath, Mode)],
 ) -> Result<HashMap<&'i RelPath, Mode>, RestoreError> {
