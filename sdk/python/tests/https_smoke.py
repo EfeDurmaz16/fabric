@@ -3,7 +3,7 @@
 Run venv/bin/python -I https_smoke.py PATH_TO_FABRIC NPM_CONSUMER_DIRECTORY.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -37,9 +37,9 @@ def issue_certificate(root):
 
 
 @contextmanager
-def gateway(authority, root):
+def gateway(authority, root, listen="127.0.0.1:0"):
     with subprocess.Popen([
-        authority.binary, "gateway", "--authority", authority.id, "--listen", "127.0.0.1:0",
+        authority.binary, "gateway", "--authority", authority.id, "--listen", listen,
         "--cert", root / "server.pem", "--key", root / "server.key",
     ], env=authority.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) as process:
         try:
@@ -60,7 +60,20 @@ def main(binary, consumer):
     with tempfile.TemporaryDirectory(prefix="fht-", dir="/tmp") as directory:
         root = Path(directory).resolve()
         issue_certificate(root)
-        with serve(binary, root / "authority", with_acp_fixture=True) as node, gateway(node, root) as endpoint:
+        with ExitStack() as services:
+            authority = root / "authority"
+            node = services.enter_context(serve(binary, authority, with_acp_fixture=True))
+            endpoint = services.enter_context(gateway(node, root))
+
+            def restart_services(check_outage):
+                services.close()
+                check_outage()
+                restarted = services.enter_context(serve(binary, authority, with_acp_fixture=True, reuse_existing=True))
+                assert restarted.id == node.id
+                reopened = services.enter_context(gateway(restarted, root, urlsplit(endpoint).netloc))
+                assert reopened == endpoint
+                return restarted
+
             # An unregistered destination keeps the job parked without running any harness.
             with serve(binary, root / "destination") as destination:
                 pin = destination.id
@@ -120,11 +133,11 @@ def main(binary, consumer):
             closed = python(reader).watch(job, after=resumed["next"], wait_ms=0)
             assert not closed.events and closed.closed == "finished"
             assert python(reader).inspect(job).state == "cancelled"
-            reconnect(consumer, consumer_env, endpoint, ca, node, root)
-            print("Installed Python, fbrc and Node consumers passed HTTPS lifecycle, replay and reconnect checks.")
+            reconnect(consumer, consumer_env, endpoint, ca, node, root, restart_services)
+            print("Installed Python, fbrc and Node consumers passed HTTPS lifecycle, replay and authority-restart reconnect checks.")
 
 
-def reconnect(consumer, consumer_env, endpoint, ca, node, root):
+def reconnect(consumer, consumer_env, endpoint, ca, node, root, restart_services):
     workspace = root / "work"
     workspace.mkdir()
     (workspace / "README.md").write_text("The reconnect fixture starts from this snapshot.\n")
@@ -195,6 +208,29 @@ def reconnect(consumer, consumer_env, endpoint, ca, node, root):
     assert second_page["lagged"] is False and len(second_page["events"]) == 4, second_page
     events = first_page["events"] + second_page["events"]
     assert [int(event["seq"]) for event in events] == list(range(int(quiet["next"]) + 1, int(second_page["next"]) + 1))
+
+    saved_state = state.read_bytes()
+
+    def check_outage():
+        try:
+            read()
+        except subprocess.CalledProcessError as error:
+            assert not error.stdout
+        else:
+            raise AssertionError("the installed client succeeded while the gateway was offline")
+        assert state.read_bytes() == saved_state
+
+    restarted = restart_services(check_outage)
+    note = "Recorded by the reopened authority"
+    restarted.cli("managed", "note", job, "--decision", note, "--reason", "Authority restart smoke",
+                  "--operation-key", "reconnect-reopened-authority")
+    final = read()
+    assert final["job"] == job and final["after"] == second_page["next"], final
+    assert final["attempts"] == first["attempts"], final
+    assert int(final["events"][0]["seq"]) == int(second_page["next"]) + 1, final
+    assert any(event["event"]["kind"] == "note_recorded" and note in json.dumps(event["event"])
+               for event in final["events"]), final
+    assert final["next"] == final["events"][-1]["seq"], final
 
 
 if __name__ == "__main__":
