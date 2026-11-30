@@ -165,11 +165,19 @@ pub enum Op {
     JobExportPsf,
     /// [`Request::Gc`].
     Gc,
+    /// [`Request::Inspect`].
+    Inspect,
+    /// [`Request::AuditExport`].
+    AuditExport,
+    /// [`Request::ManagedSupersede`].
+    ManagedSupersede,
+    /// [`Request::ManagedRecover`].
+    ManagedRecover,
 }
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 37] = [
+    pub const ALL: [Op; 41] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -207,6 +215,10 @@ impl Op {
         Op::ManagedRegister,
         Op::JobExportPsf,
         Op::Gc,
+        Op::Inspect,
+        Op::AuditExport,
+        Op::ManagedSupersede,
+        Op::ManagedRecover,
     ];
 
     /// The op's name on the wire: the request's `op` and the reply's `kind`.
@@ -250,6 +262,10 @@ impl Op {
             Op::ManagedRegister => "managed_register",
             Op::JobExportPsf => "job_export_psf",
             Op::Gc => "gc",
+            Op::Inspect => "inspect",
+            Op::AuditExport => "audit_export",
+            Op::ManagedSupersede => "managed_supersede",
+            Op::ManagedRecover => "managed_recover",
         }
     }
 }
@@ -814,6 +830,66 @@ pub enum Request {
         )]
         pin: Option<NodeId>,
     },
+    /// The operator takes the grant away from an `unknown` attempt and
+    /// grants nothing (ADR 0028): its covered writes are refused from now
+    /// on, and the job waits with no live attempt.
+    ManagedSupersede {
+        /// The caller's name for this command.
+        operation_key: OperationKey,
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+        /// The revision the caller expects the job to be at; checked when given.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        expected_revision: Option<WorkRevision>,
+        /// The `unknown` attempt; the job's live attempt when absent.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        attempt: Option<AttemptId>,
+        /// Why, for the history.
+        reason: String,
+    },
+    /// The operator recovers an `unknown` attempt (ADR 0028), whatever
+    /// the job's recovery policy: its grant is taken and the task is placed
+    /// again as a failover from an acknowledged checkpoint, never on the
+    /// unavailable node.
+    ManagedRecover {
+        /// The caller's name for this command.
+        operation_key: OperationKey,
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+        /// The revision the caller expects the job to be at; checked when given.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        expected_revision: Option<WorkRevision>,
+        /// The `unknown` attempt; the job's live attempt when absent.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        attempt: Option<AttemptId>,
+        /// The acknowledged checkpoint to start from; the job's newest when absent.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        from: Option<SnapshotId>,
+        /// Why, for the history.
+        reason: String,
+    },
     /// Everything the journal holds about one managed job (M5; the read
     /// surface ADR 0022 carried): the job, its placements, continuations,
     /// notes, provider operations, blockers and residuals. Writes nothing
@@ -910,6 +986,38 @@ pub enum Request {
         job: JobId,
         /// The container directory to create; it must not exist.
         dir: SystemPath,
+    },
+    /// The whole managed state of one job, or of one of its attempts, as
+    /// the journal holds it (ADR 0031): the `inspect --json` schema in
+    /// docs/observability.md. Writes nothing.
+    Inspect {
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+        /// One attempt of the job, which narrows the attempts, the
+        /// generations, the evidence, the provider operations and the
+        /// last report to it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        attempt: Option<AttemptId>,
+    },
+    /// One page of the journal's audit rows made in `[since_ms, until_ms)`,
+    /// in the audit order, after the cursor `after` (ADR 0031). No row
+    /// carries an event body, a raw evidence ref, a provider locator,
+    /// target or reason, or an idempotency key. Writes nothing.
+    AuditExport {
+        /// Unix milliseconds, inclusive; the journal's start when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_ms: Option<u64>,
+        /// Unix milliseconds, exclusive; no end when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_ms: Option<u64>,
+        /// The `next` of the page before; the first page when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     /// Reports what crashed or ended work left on this node, and removes
     /// it when `remove` is set (docs/concepts/residuals.md, ADR 0030). The
@@ -1037,6 +1145,8 @@ impl Request {
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
             | Request::ManagedContinue { .. }
+            | Request::ManagedSupersede { .. }
+            | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }
             | Request::ManagedImport { .. }
             | Request::FacadeMint { .. }
@@ -1044,7 +1154,9 @@ impl Request {
             | Request::FacadeCall { .. }
             | Request::JobRepair { .. }
             | Request::JobExportPsf { .. }
-            | Request::Gc { .. } => None,
+            | Request::Gc { .. }
+            | Request::Inspect { .. }
+            | Request::AuditExport { .. } => None,
         }
     }
 
@@ -1080,6 +1192,8 @@ impl Request {
             Request::ManagedNote { .. } => Op::ManagedNote,
             Request::ManagedCheckpoint { .. } => Op::ManagedCheckpoint,
             Request::ManagedContinue { .. } => Op::ManagedContinue,
+            Request::ManagedSupersede { .. } => Op::ManagedSupersede,
+            Request::ManagedRecover { .. } => Op::ManagedRecover,
             Request::ManagedInspect { .. } => Op::ManagedInspect,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
             Request::ManagedImport { .. } => Op::ManagedImport,
@@ -1089,6 +1203,8 @@ impl Request {
             Request::ManagedRegister { .. } => Op::ManagedRegister,
             Request::JobExportPsf { .. } => Op::JobExportPsf,
             Request::Gc { .. } => Op::Gc,
+            Request::Inspect { .. } => Op::Inspect,
+            Request::AuditExport { .. } => Op::AuditExport,
         }
     }
 }
@@ -1464,6 +1580,10 @@ pub enum Reply {
     ManagedCheckpoint(Box<ManagedOperation>),
     /// For [`Request::ManagedContinue`].
     ManagedContinue(Box<ManagedOperation>),
+    /// For [`Request::ManagedSupersede`].
+    ManagedSupersede(Box<ManagedOperation>),
+    /// For [`Request::ManagedRecover`].
+    ManagedRecover(Box<ManagedOperation>),
     /// For [`Request::ManagedInspect`].
     ManagedInspect(Box<Inspection>),
     /// For [`Request::ManagedSubmit`].
@@ -1482,6 +1602,10 @@ pub enum Reply {
     JobExportPsf(PsfExported),
     /// For [`Request::Gc`].
     Gc(GcReport),
+    /// For [`Request::Inspect`].
+    Inspect(Box<InspectReport>),
+    /// For [`Request::AuditExport`].
+    AuditExport(AuditPage),
 }
 
 impl Reply {
@@ -1517,6 +1641,8 @@ impl Reply {
             Reply::ManagedNote(_) => Op::ManagedNote,
             Reply::ManagedCheckpoint(_) => Op::ManagedCheckpoint,
             Reply::ManagedContinue(_) => Op::ManagedContinue,
+            Reply::ManagedSupersede(_) => Op::ManagedSupersede,
+            Reply::ManagedRecover(_) => Op::ManagedRecover,
             Reply::ManagedInspect(_) => Op::ManagedInspect,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
             Reply::ManagedImport(_) => Op::ManagedImport,
@@ -1526,6 +1652,8 @@ impl Reply {
             Reply::ManagedRegister(_) => Op::ManagedRegister,
             Reply::JobExportPsf(_) => Op::JobExportPsf,
             Reply::Gc(_) => Op::Gc,
+            Reply::Inspect(_) => Op::Inspect,
+            Reply::AuditExport(_) => Op::AuditExport,
         }
     }
 }
@@ -1881,6 +2009,13 @@ pub struct ManagedAttempt {
     /// `granted`, `running`, `succeeded`, `failed`, `cancelled`,
     /// `checkpointed`, `lost` or `unknown`.
     pub status: String,
+    /// The snapshot this attempt started from, when recorded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub initial_checkpoint: Option<SnapshotId>,
     /// The snapshot a checkpointed attempt left.
     #[serde(
         default,
@@ -2016,6 +2151,20 @@ pub struct ManagedPolicy {
     /// the slot is visible, as docs/facade-protocol.md asks.
     #[serde(default, with = "text::option")]
     pub pin: Option<NodeId>,
+    /// What the authority does when an attempt's node goes silent (ADR
+    /// 0028); `block` by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryName>,
+}
+
+/// A job's recovery policy by its name on the wire (ADR 0028).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryName {
+    /// The job waits for an operator with its state visible.
+    Block,
+    /// The authority restarts from an acknowledged checkpoint by itself.
+    RestartFromAcknowledged,
 }
 
 /// A note on a managed job's history (ADR 0024). On the wire it is an
@@ -2335,14 +2484,354 @@ pub struct Inspection {
     pub residuals: Vec<ResidualWire>,
 }
 
+/// The version of the `inspect` schema; a field is only ever added.
+pub const INSPECT_SCHEMA: u32 = 1;
+
+/// The most operations, and the most evidence rows, one `inspect` reply
+/// carries: the newest ones, so the reply stays well under the frame limit
+/// however long the job has run.
+pub const INSPECT_ROWS: u32 = 1_000;
+
+/// The whole managed state of a job, or of one attempt (ADR 0031): the
+/// body of `inspect`. Every list is oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectReport {
+    /// [`INSPECT_SCHEMA`].
+    pub schema: u32,
+    /// The attempt the report is narrowed to, when one was asked for.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub attempt: Option<AttemptId>,
+    /// The job, its tasks with their last receipts, its placements
+    /// (`placements`), its continuations (`continuations`), notes, provider
+    /// operations, blockers and residuals, as `managed_inspect` shows them.
+    #[serde(flatten)]
+    pub inspection: Inspection,
+    /// Every attempt with where it runs and what granted it.
+    pub attempts: Vec<AttemptRecord>,
+    /// One row per generation: the grant that made it and what it superseded.
+    pub generations: Vec<GenerationRecord>,
+    /// The job's newest operations, accepted or rejected, oldest first: at
+    /// most [`INSPECT_ROWS`]; `fabric audit export` holds every one.
+    pub operations: Vec<OperationRecord>,
+    /// How many older operations `operations` leaves out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub operations_omitted: u64,
+    /// The newest evidence rows (checkpoints and exits), oldest first: at
+    /// most [`INSPECT_ROWS`].
+    pub evidence: Vec<EvidenceRecord>,
+    /// How many older evidence rows `evidence` leaves out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub evidence_omitted: u64,
+    /// The newest event a report recorded, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report: Option<ReportRecord>,
+}
+
+/// An attempt as `inspect` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    /// The attempt.
+    #[serde(with = "text")]
+    pub attempt: AttemptId,
+    /// Its task.
+    #[serde(with = "text")]
+    pub task: TaskId,
+    /// Its generation.
+    pub generation: u64,
+    /// `granted`, `running`, `succeeded`, `failed`, `cancelled`,
+    /// `checkpointed`, `lost` or `unknown`.
+    pub status: String,
+    /// The node it runs on.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// The operation that granted it.
+    #[serde(with = "text")]
+    pub granted_by: OperationId,
+    /// The snapshot it started from, 64 lowercase hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_checkpoint: Option<String>,
+    /// The newest checkpoint it left, 64 lowercase hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint: Option<String>,
+    /// Unix milliseconds of its grant.
+    pub granted_ms: u64,
+    /// Unix milliseconds of its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
+}
+
+/// One generation of a job: the grant that made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationRecord {
+    /// The generation.
+    pub generation: u64,
+    /// Its attempt.
+    #[serde(with = "text")]
+    pub attempt: AttemptId,
+    /// The operation that granted it.
+    #[serde(with = "text")]
+    pub granted_by: OperationId,
+    /// That operation's kind: `create_job`, `start_attempt` or `continue`.
+    pub granted_by_kind: String,
+    /// The generation this grant ended, for every grant after the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<u64>,
+}
+
+/// An operation as `inspect` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationRecord {
+    /// The operation.
+    #[serde(with = "text")]
+    pub operation: OperationId,
+    /// The caller's key.
+    pub operation_key: String,
+    /// The command's kind, as the journal names it.
+    pub kind: String,
+    /// `accepted`, `dispatched`, `succeeded`, `failed`, `cancelled`,
+    /// `rejected` or `unknown`.
+    pub status: String,
+    /// The job's revision after it; absent for a rejected one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// The refusal code of a rejected one, as `managed_refused` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+    /// Unix milliseconds of its acceptance or rejection.
+    pub accepted_ms: u64,
+    /// Unix milliseconds of its last change.
+    pub updated_ms: u64,
+}
+
+/// An evidence row as `inspect` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceRecord {
+    /// The event that recorded it.
+    pub seq: u64,
+    /// `checkpoint` or `exit`.
+    pub kind: String,
+    /// The attempt it is evidence of.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub attempt: Option<AttemptId>,
+    /// The job's revision then.
+    pub revision: u64,
+    /// What it refers to: a snapshot id, or how the attempt exited.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// Its digest, 64 lowercase hex: a snapshot's, or a cut's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    /// Unix milliseconds of its event.
+    pub at_ms: u64,
+}
+
+/// The newest event a report recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportRecord {
+    /// Its sequence number.
+    pub seq: u64,
+    /// The event kind, for example `attempt_observed` or `receipts_recorded`.
+    pub kind: String,
+    /// The attempt it names.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub attempt: Option<AttemptId>,
+    /// Unix milliseconds of its commit.
+    pub at_ms: u64,
+}
+
+/// One page of `audit_export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditPage {
+    /// The rows, in the audit order.
+    pub records: Vec<AuditRecord>,
+    /// The cursor of the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// One audit row (ADR 0031). Digests are 64 lowercase hex; times are
+/// Unix milliseconds. The order is `at_ms`, then the type in the order
+/// below, then the row's id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AuditRecord {
+    /// A command the authority accepted or rejected.
+    Operation {
+        /// When.
+        at_ms: u64,
+        /// The operation.
+        #[serde(with = "text")]
+        operation: OperationId,
+        /// The job it named.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        job: Option<JobId>,
+        /// The command's kind.
+        kind: String,
+        /// `accept` or `reject`.
+        decision: String,
+        /// Its status now.
+        status: String,
+        /// The refusal code of a rejected one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refusal: Option<String>,
+        /// SHA-256 of the caller's idempotency key.
+        key_digest: String,
+    },
+    /// An event of the job's chain, without its body.
+    Event {
+        /// When.
+        at_ms: u64,
+        /// Its sequence number.
+        seq: u64,
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+        /// The revision of its batch.
+        revision: u64,
+        /// The operation whose command made it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        operation: Option<OperationId>,
+        /// The event kind.
+        kind: String,
+        /// Its digest.
+        digest: String,
+        /// The previous event's digest; absent for a job's first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prev_digest: Option<String>,
+    },
+    /// A checkpoint or exit evidence row.
+    Evidence {
+        /// When its event was recorded.
+        at_ms: u64,
+        /// That event.
+        seq: u64,
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+        /// The attempt.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        attempt: Option<AttemptId>,
+        /// `checkpoint` or `exit`.
+        kind: String,
+        /// SHA-256 of its ref.
+        ref_digest: String,
+        /// Its own digest, when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+    },
+    /// An effect asked of a provider over the bridge.
+    ProviderOperation {
+        /// When it was dispatched.
+        at_ms: u64,
+        /// The operation.
+        #[serde(with = "text")]
+        operation: OperationId,
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+        /// The task.
+        #[serde(with = "text")]
+        task: TaskId,
+        /// The attempt.
+        #[serde(with = "text")]
+        attempt: AttemptId,
+        /// The generation.
+        generation: u64,
+        /// The worker profile.
+        profile: String,
+        /// The action.
+        action: String,
+        /// `create`, `mutate` or `destroy`.
+        effect_class: String,
+        /// `effect` or `cleanup`.
+        purpose: String,
+        /// Its status.
+        status: String,
+        /// The worker's answer code, when it is a code.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// `none`, `applied`, `pending` or `unknown`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect: Option<String>,
+        /// The journal's digest of its locator.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locator_key: Option<String>,
+    },
+}
+
+/// Exact jobs and operations for a scoped mint. Both fields are required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedGrantWire {
+    /// Operation allowlist, with an empty list granting no rights.
+    pub allow: Vec<fabric_core::managed::facade::FacadeOperation>,
+    /// The jobs covered by the token.
+    pub jobs: GrantJobsWire,
+}
+
+/// Job selection within a scoped mint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GrantJobsWire {
+    /// All owned jobs.
+    Any(AnyWord),
+    /// Explicit list of owned jobs.
+    Jobs(#[serde(with = "text::list")] Vec<JobId>),
+}
+
 /// The jobs a facade token may act on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JobScopeWire {
+    /// Tagged grant. Old authorities refuse this object before minting.
+    Scoped(ScopedGrantWire),
     /// Every job of the owner: the string `any`.
     Any(AnyWord),
     /// These jobs.
     Jobs(#[serde(with = "text::list")] Vec<JobId>),
+}
+
+impl JobScopeWire {
+    /// Convert older mint call shapes to an explicit read-only delegation.
+    /// A server without operation scopes cannot decode the resulting object.
+    #[must_use]
+    pub fn scoped(self) -> ScopedGrantWire {
+        let jobs = match self {
+            Self::Scoped(grant) => return grant,
+            Self::Any(any) => GrantJobsWire::Any(any),
+            Self::Jobs(jobs) => GrantJobsWire::Jobs(jobs),
+        };
+        ScopedGrantWire {
+            jobs,
+            allow: fabric_core::managed::facade::FacadeOperation::read_only()
+                .into_iter()
+                .collect(),
+        }
+    }
 }
 
 /// The nodes a facade token may pin or place on.
@@ -2447,8 +2936,10 @@ impl From<&ManagedState> for ManagedJob {
                         AttemptStatus::Checkpointed { .. } => "checkpointed",
                         AttemptStatus::Lost => "lost",
                         AttemptStatus::Unknown => "unknown",
+                        AttemptStatus::Superseded { .. } => "superseded",
                     }
                     .to_owned(),
+                    initial_checkpoint: attempt.initial_checkpoint,
                     snapshot: match attempt.status {
                         AttemptStatus::Checkpointed { snapshot } => Some(snapshot),
                         _ => None,

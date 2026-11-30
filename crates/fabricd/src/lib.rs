@@ -11,6 +11,7 @@
 //! anything acts on it, so a `kill -9` at any point leaves state the next
 //! command finishes or refuses with the command that resolves it.
 
+mod audit;
 mod authority;
 mod capturer;
 mod carry;
@@ -24,6 +25,8 @@ pub mod error;
 pub mod executor;
 mod facade;
 mod facts;
+#[cfg(test)]
+mod fake_tool;
 mod faults;
 mod gc;
 pub mod harnesses;
@@ -35,10 +38,12 @@ mod managed;
 mod managed_ops;
 pub mod node;
 mod ops;
+pub mod otel;
 mod package;
 pub mod paths;
 mod placement;
 mod psf;
+mod recovery;
 mod report;
 mod runner;
 pub mod secrets;

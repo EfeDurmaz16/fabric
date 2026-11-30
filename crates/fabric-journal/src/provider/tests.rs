@@ -2,10 +2,14 @@
 //! state machine, the replacement barrier, cleanup and abandonment
 //! (docs/managed-jobs.md, ADR 0021 and ADR 0022).
 
-use fabric_core::managed::{Command, Observation, OperationMark, StoredResult};
+use fabric_core::id::SnapshotId;
+use fabric_core::managed::{
+    AttemptStatus, Command, Generation, Observation, OperationMark, StoredResult,
+};
 
 use super::*;
 use crate::tests::{Fixture, create, envelope, start};
+use crate::{AuditKey, AuditRow, OperationRow};
 
 const JOB: JobId = JobId::from_bytes([0x01; 16]);
 const TASK: TaskId = TaskId::from_bytes([1; 16]);
@@ -105,7 +109,7 @@ fn created(f: &mut Fixture, n: u8) {
 /// The job's attempt is lost, so a replacement may be asked for.
 fn lose(f: &mut Fixture) {
     f.journal
-        .mark(
+        .mark_authority(
             JOB,
             OperationId::from_bytes([2; 16]),
             OperationMark::Dispatched,
@@ -113,7 +117,7 @@ fn lose(f: &mut Fixture) {
         )
         .unwrap();
     f.journal
-        .observe(
+        .observe_authority(
             JOB,
             &Observation::Lost {
                 attempt: ATTEMPT,
@@ -928,6 +932,118 @@ fn residuals_list_what_no_cleanup_removed() {
     );
 }
 
+/// A `Recover` is a grant: the M4 replacement barrier refuses it while a
+/// provider effect of the job may still act, exactly as a `StartAttempt`.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the capture, the acknowledgement and the barrier read best in one place"
+)]
+fn a_recover_is_blocked_like_a_start_attempt() {
+    use fabric_core::managed::{CheckpointAck, CutDigest, GrantToken};
+    let mut f = granted();
+    f.journal
+        .mark_authority(
+            JOB,
+            OperationId::from_bytes([2; 16]),
+            OperationMark::Dispatched,
+            3,
+        )
+        .unwrap();
+    let token = GrantToken {
+        job: JOB,
+        attempt: ATTEMPT,
+        generation: Generation::FIRST,
+    };
+    f.journal
+        .observe(
+            &token,
+            None,
+            &Observation::Started {
+                attempt: ATTEMPT,
+                generation: Generation::FIRST,
+            },
+            4,
+        )
+        .unwrap()
+        .unwrap();
+    let snapshot = SnapshotId::of(b"m6 checkpoint");
+    let cut = CutDigest::from_bytes([0x6c; 32]);
+    f.journal
+        .observe(
+            &token,
+            None,
+            &Observation::Captured {
+                attempt: ATTEMPT,
+                generation: Generation::FIRST,
+                snapshot,
+                cut,
+            },
+            5,
+        )
+        .unwrap()
+        .unwrap();
+    f.journal
+        .acknowledge(
+            JOB,
+            &CheckpointAck {
+                attempt: ATTEMPT,
+                generation: Generation::FIRST,
+                snapshot,
+                cut,
+                manifests: 1,
+                chunks: 1,
+                bytes: 10,
+                fetched_from: crate::tests::NODE,
+            },
+            6,
+        )
+        .unwrap();
+    // A create of the attempt is unknown: its resource cannot be named.
+    begin(&mut f, &dispatch(1));
+    to(&mut f, 1, ProviderStatus::Unknown, None);
+    f.journal
+        .observe_authority(
+            JOB,
+            &Observation::ResourceUnavailable {
+                attempt: ATTEMPT,
+                generation: Generation::FIRST,
+                last_heartbeat_ms: None,
+                at_ms: 20_000,
+            },
+            20_000,
+        )
+        .unwrap();
+    let recover = Command::Recover {
+        attempt: ATTEMPT,
+        from: snapshot,
+        reason: "test".into(),
+    };
+    let refused = f.submit("recover-1", Some(JOB), recover.clone()).result;
+    assert_eq!(blocked_by(&refused), Some(op(1)));
+    let s = f.journal.job(JOB).unwrap().unwrap();
+    assert_eq!(s.attempts.len(), 1, "nothing granted behind the barrier");
+    assert_eq!(s.attempts[0].status, AttemptStatus::Unknown);
+    // A supersede grants nothing, so the barrier does not hold it: the
+    // grant is taken away and the cleanup of ADR 0022 can proceed.
+    let answer = f
+        .submit(
+            "supersede-1",
+            Some(JOB),
+            Command::Supersede {
+                attempt: ATTEMPT,
+                reason: "test".into(),
+            },
+        )
+        .result;
+    assert!(matches!(answer, StoredResult::Accepted(_)), "{answer:?}");
+    let s = f.journal.job(JOB).unwrap().unwrap();
+    assert_eq!(s.attempts.len(), 1);
+    assert_eq!(s.attempts[0].status, AttemptStatus::Superseded { by: None });
+    assert_eq!(blocked_by(&replace(&mut f, "start-2")), Some(op(1)));
+    f.journal.verify().unwrap();
+}
+
 /// A destroy the provider answers `not_found` says the provider did not
 /// find the resource, not where it went: it stays `unknown` with that
 /// answer visible on its row, keeps the replacement barrier and holds a
@@ -1027,4 +1143,189 @@ fn an_absent_observe_settles_nothing_but_a_destroy() {
         refusal(f.journal.provider_absent(op(9), &absent, searched, 5)),
         ProviderError::UnknownOperation { .. }
     ));
+}
+
+/// The audit order is one order: every table's rows by `(at_ms, table,
+/// key)`, the same whatever the page size, cut by `[since, until)`, with
+/// no text the worker or the caller wrote.
+#[test]
+fn the_audit_pages_every_table_in_one_order_at_any_page_size() {
+    let mut f = granted();
+    created(&mut f, 1);
+    // A checkpoint cut: an evidence row.
+    let snapshot = fabric_core::id::SnapshotId::of(b"manifest");
+    f.journal
+        .observe_authority(
+            JOB,
+            &Observation::Checkpointed {
+                attempt: ATTEMPT,
+                generation: Generation::FIRST,
+                snapshot,
+                cut: fabric_core::managed::CheckpointCut {
+                    snapshot,
+                    receipts: vec![fabric_core::managed::TaskReceipt {
+                        task: TASK,
+                        class: fabric_core::managed::TaskClass::Harness,
+                        status: fabric_core::managed::ReceiptStatus::Checkpointed { snapshot },
+                        exit: None,
+                        interrupted: true,
+                        workspace: None,
+                    }],
+                    facts: Vec::new(),
+                    evidence: Vec::new(),
+                },
+            },
+            1_500,
+        )
+        .unwrap();
+    // A refused command, stored with its refusal.
+    f.submit(
+        "elsewhere",
+        Some(JobId::from_bytes([9; 16])),
+        Command::CancelJob {
+            reason: "secret reason text".into(),
+        },
+    );
+    let all = f.journal.audit_page(0, u64::MAX, None, 1_000).unwrap();
+    let keys: Vec<AuditKey> = all.iter().map(AuditRow::key).collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(keys, sorted, "not in one strict order");
+    for table in 0..4 {
+        assert!(
+            keys.iter().any(|k| k.table == table),
+            "no row of table {table}"
+        );
+    }
+    assert!(all.iter().any(|r| matches!(
+        r,
+        AuditRow::Operation(OperationRow {
+            refusal: Some(DomainError::UnknownJob { .. }),
+            ..
+        })
+    )));
+    for size in 1..=5 {
+        let mut paged = Vec::new();
+        let mut after = None;
+        // A cursor that does not move on fails here rather than looping.
+        for _ in 0..=all.len() {
+            let page = f.journal.audit_page(0, u64::MAX, after, size).unwrap();
+            let last = page.len() < size as usize;
+            after = page.last().map(AuditRow::key);
+            paged.extend(page);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(paged, all, "page size {size}");
+    }
+    // `[since, until)`: a row made at `until` is out, one at `since` in.
+    let first = keys[0].at_ms;
+    let window = f.journal.audit_page(first, first + 1, None, 1_000).unwrap();
+    assert!(!window.is_empty());
+    assert!(window.iter().all(|r| r.key().at_ms == first));
+    assert!(
+        f.journal
+            .audit_page(first, first, None, 1_000)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// `inspect` reads a job's newest operations and evidence, a bounded
+/// number of each, with how many older rows it left out; the whole history
+/// is the audit export's.
+#[test]
+fn inspect_reads_the_newest_rows_and_counts_the_rest() {
+    let mut f = granted();
+    created(&mut f, 1);
+    created(&mut f, 2);
+    let snapshot = fabric_core::id::SnapshotId::of(b"cut");
+    f.journal
+        .observe_authority(
+            JOB,
+            &Observation::Checkpointed {
+                attempt: ATTEMPT,
+                generation: Generation::FIRST,
+                snapshot,
+                cut: fabric_core::managed::CheckpointCut {
+                    snapshot,
+                    receipts: vec![fabric_core::managed::TaskReceipt {
+                        task: TASK,
+                        class: fabric_core::managed::TaskClass::Harness,
+                        status: fabric_core::managed::ReceiptStatus::Checkpointed { snapshot },
+                        exit: None,
+                        interrupted: false,
+                        workspace: None,
+                    }],
+                    facts: Vec::new(),
+                    evidence: Vec::new(),
+                },
+            },
+            1_500,
+        )
+        .unwrap();
+    // More evidence rows, one per earlier event of the job, so the cut
+    // has an order to keep.
+    let seqs: Vec<i64> = {
+        let mut stmt = f
+            .journal
+            .conn
+            .prepare("SELECT seq FROM events WHERE job_id = ?1 AND seq NOT IN (SELECT seq FROM evidence) ORDER BY seq LIMIT 2")
+            .unwrap();
+        stmt.query_map([JOB.to_bytes()], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(seqs.len(), 2);
+    for (n, seq) in (0x40u8..).zip(seqs) {
+        f.journal
+            .conn
+            .execute(
+                "INSERT INTO evidence (evidence_id, job_id, attempt_id, revision, kind, ref, digest, seq)
+                 VALUES (?1, ?2, ?3, 1, 'exit', 'succeeded', NULL, ?4)",
+                rusqlite::params![[n; 16], JOB.to_bytes(), ATTEMPT.to_bytes(), seq],
+            )
+            .unwrap();
+    }
+    let (operations, total) = f.journal.operation_rows(JOB, u32::MAX).unwrap();
+    assert!(operations.len() >= 2, "{operations:?}");
+    assert_eq!(total, operations.len() as u64);
+    let (evidence, total) = f.journal.evidence_rows(JOB, None, u32::MAX).unwrap();
+    assert!(evidence.len() >= 3, "{evidence:?}");
+    assert_eq!(total, evidence.len() as u64);
+    // Oldest first, each read on its own order, so a cut is the tail.
+    assert!(
+        operations
+            .windows(2)
+            .all(|w| (w[0].accepted_ms, w[0].operation.to_bytes())
+                < (w[1].accepted_ms, w[1].operation.to_bytes())),
+        "{operations:?}"
+    );
+    assert!(
+        evidence.windows(2).all(|w| w[0].seq < w[1].seq),
+        "{evidence:?}"
+    );
+    for limit in 1..=6u32 {
+        let keep = (limit as usize).min(operations.len());
+        let (rows, total) = f.journal.operation_rows(JOB, limit).unwrap();
+        assert_eq!(rows, operations[operations.len() - keep..], "limit {limit}");
+        assert_eq!(total, operations.len() as u64);
+        let keep = (limit as usize).min(evidence.len());
+        let (rows, total) = f.journal.evidence_rows(JOB, None, limit).unwrap();
+        assert_eq!(rows, evidence[evidence.len() - keep..], "limit {limit}");
+        assert_eq!(total, evidence.len() as u64);
+    }
+    let (rows, total) = f
+        .journal
+        .evidence_rows(JOB, Some(AttemptId::from_bytes([0x77; 16])), u32::MAX)
+        .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(total, 0);
+    assert_eq!(
+        f.journal.evidence_rows(JOB, Some(ATTEMPT), 1).unwrap().1,
+        evidence.len() as u64
+    );
 }

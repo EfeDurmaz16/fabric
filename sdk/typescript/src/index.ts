@@ -10,6 +10,8 @@
 //     const status = await client.jobStatus(job, { onEvent: (event) => console.log(event.kind) });
 //   }
 
+export { GatewayError, type GatewayOptions } from "./gateway.ts";
+export { FabricJobs, type JobClientOptions, type JobSpec, type JobEvents, type AcceptedOperation } from "./jobs.ts";
 export {
   type CallOptions,
   type ClientOptions,
@@ -163,6 +165,9 @@ export {
   type GcApproval,
   type GcWorker,
   type GcLabel,
+  type InspectReport,
+  type AuditPage,
+  AuditRecord,
   type RepairOutcome,
   REPAIR_OUTCOME_KINDS,
   ManagedTask,

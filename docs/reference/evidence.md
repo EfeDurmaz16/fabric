@@ -22,6 +22,7 @@ What was run to prove a claim, kept in the repository: gate logs, A/B performanc
 | [m4](../evidence/m4/README.md) | M4 evidence: the seam between Fabric and Capsule |
 | [m4-reconcile](../evidence/m4-reconcile/README.md) | M4 evidence: reconciliation and cleanup in Fabric |
 | [m5](../evidence/m5/README.md) | M5 evidence: intent-first placement and the observed job |
+| [m6](../evidence/m6/README.md) | M6 evidence: loss recovery on the merged tree |
 | [perf-ab](../evidence/perf-ab/README.md) | A/B of main and the M2 branch |
 | [perf-cli-protocol-ops](../evidence/perf-cli-protocol-ops/README.md) | A/B of the cli-protocol-ops work against the anchor |
 | [perf-durability](../evidence/perf-durability/README.md) | Durability flushes: items 3, 12 and 16, and the restore |
@@ -29,5 +30,6 @@ What was run to prove a claim, kept in the repository: gate logs, A/B performanc
 | [perf-launch-hold](../evidence/perf-launch-hold/README.md) | Launch hold: register while the trampoline starts |
 | [perf-node-runtime](../evidence/perf-node-runtime/README.md) | Node runtime: counters, not timings |
 | [perf-store-git](../evidence/perf-store-git/README.md) | The store-git group: counters against the anchor |
+| [pr12](../evidence/pr12/README.md) | PR 12: spans of a managed job through two fabricd processes |
 | [two-mac-gate-pending.md](../evidence/two-mac-gate-pending.md) | Checks that need the second Mac |
 | [usable-from-main](../evidence/usable-from-main/walk.md) | Walk of `main` on one Mac, 2026-11-03 |

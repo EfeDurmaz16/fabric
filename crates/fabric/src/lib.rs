@@ -56,13 +56,20 @@ use fabric_harness::{
 use fabric_net::endpoint::DialOrder;
 use fabricd::harnesses::{HarnessConfig, HarnessEnv, acp_adapter, parse_harness};
 use fabricd::node::{Node, NodeConfig};
+use fabricd::otel::OtlpEndpoint;
 use fabricd::paths::{STATE_DIR_ENV, StateDir};
 use fabricd::tool_env::ToolEnv;
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+mod audit;
+mod codex_checkpoint;
+mod codex_handoff;
+mod codex_runner;
+mod codex_vm;
 pub mod contract;
+mod gateway;
 mod gc;
 mod managed;
 mod psf;
@@ -82,6 +89,8 @@ pub(crate) struct Cli {
 enum Command {
     /// Run the node daemon in the foreground.
     Serve(ServeArgs),
+    /// Serve the scoped job facade over HTTPS for one authority.
+    Gateway(gateway::Args),
     /// Read this node's identity and pair it with other nodes.
     #[command(subcommand)]
     Node(NodeCommand),
@@ -97,6 +106,11 @@ enum Command {
     /// Read Portable Session Format containers.
     #[command(subcommand)]
     Psf(psf::PsfCommand),
+    /// Read a managed job's whole state, or one attempt's, from its authority.
+    Inspect(audit::InspectArgs),
+    /// Export the authority's journal for an audit, as JSON lines.
+    #[command(subcommand)]
+    Audit(audit::AuditCommand),
     /// Print this node's facts, or compare them with a paired node's before a move.
     Doctor {
         /// The node to compare with.
@@ -108,6 +122,11 @@ enum Command {
     },
     /// Report what crashed or ended work left on this node; remove it with --yes.
     Gc(gc::GcArgs),
+    /// Continue a local Codex thread in a Vercel Sandbox (experimental).
+    CodexHandoff(codex_handoff::HandoffArgs),
+    /// Submit and process detached Codex handoffs on a trusted SSH runner.
+    #[command(subcommand)]
+    CodexRunner(codex_runner::RunnerCommand),
 }
 
 #[derive(Debug, Args)]
@@ -118,6 +137,12 @@ struct ServeArgs {
     /// Which wires this node dials: QUIC then TCP+TLS, or only one of them.
     #[arg(long, value_enum, default_value_t = Wire::Auto)]
     wire: Wire,
+    /// Export one OpenTelemetry span per operation as OTLP/HTTP JSON to
+    /// this collector, `http://host:port` (spans go to /v1/traces). Without
+    /// it, `OTEL_EXPORTER_OTLP_ENDPOINT` is read; without both, nothing is
+    /// exported.
+    #[arg(long, value_name = "URL")]
+    otlp_endpoint: Option<OtlpEndpoint>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -530,7 +555,12 @@ pub fn main() -> ExitCode {
         // A closed standard error must not end the command: the
         // subscriber's own report of a failed write would panic there.
         .log_internal_errors(false)
-        .with_max_level(level)
+        .with_max_level(if matches!(cli.command, Command::Gateway(_)) {
+            // Raw network traces can contain credentials even on invalid requests.
+            tracing::level_filters::LevelFilter::OFF
+        } else {
+            level.into()
+        })
         .init();
     let runtime = match runtime_for(&cli.command) {
         Ok(runtime) => runtime,
@@ -586,6 +616,25 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     let client = client(&state);
     match cli.command {
         Command::Serve(args) => serve(state, home, args, run).await,
+        Command::Gateway(args) => gateway::serve(client, args).await,
+        Command::CodexRunner(args) => {
+            if run.modes.json {
+                return Err(contract::Usage(
+                    "Can't use --json with fabric codex-runner.".to_owned(),
+                )
+                .into());
+            }
+            codex_runner::run(args, &home).await
+        }
+        Command::CodexHandoff(args) => {
+            if run.modes.json {
+                return Err(contract::Usage(
+                    "Can't use --json with fabric codex-handoff.".to_owned(),
+                )
+                .into());
+            }
+            codex_handoff::run(args).await
+        }
         Command::Node(command) => {
             let request = match command {
                 NodeCommand::Id => Request::NodeId,
@@ -636,6 +685,8 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
         }
         Command::Psf(command) => psf::run(command, run),
         Command::Gc(args) => gc::run(&client, args, run).await,
+        Command::Inspect(args) => audit::inspect(&client, args, run).await,
+        Command::Audit(command) => audit::audit(&client, command, run).await,
     }
 }
 
@@ -650,12 +701,17 @@ async fn serve(
         Wire::Quic => DialOrder::QuicOnly,
         Wire::TcpTls => DialOrder::TcpOnly,
     };
+    let otlp = match args.otlp_endpoint {
+        Some(endpoint) => Some(endpoint),
+        None => otlp_from_env(run)?,
+    };
     let node = Node::start(NodeConfig {
         state,
         home,
         listen: args.listen,
         dial,
         env: ToolEnv::current(),
+        otlp,
     })?;
     // The node runs until stopped, so its identity is context, on
     // standard error; under `--json` it is the one document.
@@ -679,6 +735,28 @@ async fn serve(
     }
     node.stopping().await;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The endpoint `OTEL_EXPORTER_OTLP_ENDPOINT` names, as OpenTelemetry's
+/// exporters read it. Unset or empty exports nothing; a value this node
+/// cannot post to (an `https` URL) is said once on standard error and
+/// exports nothing, so a variable set for other tools never stops a node.
+fn otlp_from_env(run: &contract::Run) -> Result<Option<OtlpEndpoint>> {
+    let Some(value) = std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT") else {
+        return Ok(None);
+    };
+    let Some(text) = value.to_str().filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    match text.parse::<OtlpEndpoint>() {
+        Ok(endpoint) => Ok(Some(endpoint)),
+        Err(e) => {
+            run.notes().print(&[format!(
+                "OTEL_EXPORTER_OTLP_ENDPOINT is not used: {e}; no spans are exported"
+            )])?;
+            Ok(None)
+        }
+    }
 }
 
 async fn job(

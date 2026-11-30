@@ -263,6 +263,10 @@ pub struct Executor {
     spawns: AtomicU64,
     signals: AtomicU64,
     captures: AtomicU64,
+    /// Whether each process an attempt spawns gets the attempt's W3C
+    /// `TRACEPARENT`, so a provider worker it starts links its spans to the
+    /// attempt's trace (ADR 0031); only while the node exports spans.
+    traceparent: std::sync::atomic::AtomicBool,
     /// Fails the launch record's completion once, for the test of a
     /// spawn that fails after its process exists.
     #[cfg(test)]
@@ -292,9 +296,16 @@ impl Executor {
             spawns: AtomicU64::new(0),
             signals: AtomicU64::new(0),
             captures: AtomicU64::new(0),
+            traceparent: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_completion: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Gives every process an attempt spawns from now on the attempt's
+    /// `TRACEPARENT`.
+    pub(crate) fn set_traceparent(&self, on: bool) {
+        self.traceparent.store(on, Ordering::Relaxed);
     }
 
     /// The attempt's run, or `NotRunning`; the map's lock is released
@@ -505,6 +516,12 @@ impl Executor {
             command.env(key, value);
         }
         drop(env);
+        if self.traceparent.load(Ordering::Relaxed) {
+            command.env(
+                "TRACEPARENT",
+                crate::otel::traceparent(crate::otel::attempt_context(attempt)),
+            );
+        }
         let child = tokio::process::Command::from(command)
             .kill_on_drop(false)
             .spawn()
@@ -2042,7 +2059,6 @@ mod tests {
     /// for the stuck process.
     #[tokio::test]
     async fn a_group_that_outlives_sigkill_keeps_its_record() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let mut child = tokio::process::Command::new("sleep")
             .arg("30")
@@ -2051,8 +2067,7 @@ mod tests {
             .unwrap();
         let pid = child.id().unwrap();
         let ps = dir.path().join("ps");
-        std::fs::write(&ps, format!("#!/bin/sh\necho '{pid} {pid} S'\n")).unwrap();
-        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fake_tool::write(&ps, &format!("#!/bin/sh\necho '{pid} {pid} S'\n"));
         let ps = ps.to_str().unwrap();
         let attempt = AttemptId::from_bytes([7; 16]);
         let record = LaunchRecord {

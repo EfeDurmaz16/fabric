@@ -21,6 +21,30 @@ use crate::{AGENT, setup};
 
 /// The leaf commands whose answer another test holds, and where.
 const ELSEWHERE: &[(&str, &str)] = &[
+    (
+        "codex-handoff",
+        "tests/cli_contract.rs: executor token refusal and JSON contract",
+    ),
+    (
+        "codex-runner accept",
+        "tests/cli_contract.rs: codex_runner_keeps_job_output_on_stdout",
+    ),
+    (
+        "codex-runner serve",
+        "tests/cli_contract.rs: codex_runner_keeps_job_output_on_stdout",
+    ),
+    (
+        "codex-runner status",
+        "tests/cli_contract.rs: codex_runner_keeps_job_output_on_stdout",
+    ),
+    (
+        "codex-runner submit",
+        "tests/cli_contract.rs: codex_runner_keeps_job_output_on_stdout",
+    ),
+    (
+        "gateway",
+        "sdk/python/tests/https_smoke.py: the gateway announces its HTTPS endpoint on stdout",
+    ),
     ("help", "tests/cli_contract.rs: help prints on stdout"),
     ("job run", "headless.rs: the harness owns standard output"),
     (
@@ -44,6 +68,15 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "managed continue",
         "launch.rs: e2e_a_job_submitted_to_a_runs_on_b_and_continues_on_a_with_its_package",
     ),
+    // A supersede and a recover need an attempt the authority lost.
+    (
+        "managed supersede",
+        "partition.rs: captured_but_not_acknowledged_is_never_restarted_and_says_why",
+    ),
+    (
+        "managed recover",
+        "partition.rs: block_policy_waits_until_an_operator_recovers",
+    ),
     (
         "facade checkpoint",
         "placement.rs: e2e_a_submit_runs_on_the_eligible_node_without_naming_it",
@@ -56,6 +89,15 @@ const ELSEWHERE: &[(&str, &str)] = &[
     (
         "psf inspect",
         "psf.rs: e2e_a_psf_export_never_carries_a_workspace_secret_and_imports_back",
+    ),
+    // Both read a journal a scripted managed run filled.
+    (
+        "inspect",
+        "observability.rs: e2e_spans_of_two_daemons_share_a_trace_and_the_audit_export_holds_no_secret",
+    ),
+    (
+        "audit export",
+        "observability.rs: e2e_spans_of_two_daemons_share_a_trace_and_the_audit_export_holds_no_secret",
     ),
     (
         "psf verdicts",
@@ -259,7 +301,16 @@ fn m5_commands_keep_their_streams(
 
     // The facade: a mint prints its token and bearer, a facade message the
     // authority's own JSON on one line.
-    let mint = ["facade", "mint", "--actor", "streams", "--ttl-ms", "600000"];
+    let mint = [
+        "facade",
+        "mint",
+        "--allow",
+        "submit,inspect,watch,cancel",
+        "--actor",
+        "streams",
+        "--ttl-ms",
+        "600000",
+    ];
     let minted = asked.words(a, &mint)?;
     let bearer = minted
         .lines()

@@ -47,6 +47,7 @@ import {
   type JobCreated,
   type JobId,
   type TaskId,
+  type SnapshotId,
   type JobList,
   type JobLog,
   type JobStatus,
@@ -70,6 +71,9 @@ import {
   type GcApproval,
   type GcReport,
   type GcWorker,
+  type InspectReport,
+  type AttemptId,
+  type AuditPage,
   type Counter,
   type NodeId,
   OperationKey,
@@ -421,6 +425,37 @@ export class FabricClient {
     return this.call({ op: "managed_checkpoint", operation_key, job, expected_revision }, options);
   }
 
+  /**
+   * Takes the grant away from a managed job's `unknown` attempt and grants
+   * nothing (ADR 0028); the job's live attempt when none is named.
+   */
+  managedSupersede(
+    operation_key: OperationKey,
+    job: JobId,
+    choice: { expectedRevision?: Counter; attempt?: AttemptId; reason?: string } = {},
+    options?: CallOptions,
+  ): Promise<ManagedOperation> {
+    const { expectedRevision: expected_revision, attempt } = choice;
+    const reason = choice.reason ?? "superseded by the operator";
+    return this.call({ op: "managed_supersede", operation_key, job, expected_revision, attempt, reason }, options);
+  }
+
+  /**
+   * Recovers a managed job's `unknown` attempt from an acknowledged
+   * checkpoint as a failover on another node, whatever its policy (ADR
+   * 0028); the job's newest acknowledged checkpoint when none is named.
+   */
+  managedRecover(
+    operation_key: OperationKey,
+    job: JobId,
+    choice: { expectedRevision?: Counter; attempt?: AttemptId; from?: SnapshotId; reason?: string } = {},
+    options?: CallOptions,
+  ): Promise<ManagedOperation> {
+    const { expectedRevision: expected_revision, attempt, from } = choice;
+    const reason = choice.reason ?? "recovered by the operator";
+    return this.call({ op: "managed_recover", operation_key, job, expected_revision, attempt, from, reason }, options);
+  }
+
   /** Continues a managed job on a newly placed attempt (M5). */
   managedContinue(
     operation_key: OperationKey,
@@ -449,9 +484,10 @@ export class FabricClient {
     jobs: JobScope,
     resources: ResourceScope,
     expiresMs: number,
-    options?: CallOptions,
+    options: CallOptions & { readonly allow?: ReadonlyArray<ClientMessage["type"]> } = {},
   ): Promise<Minted> {
-    return this.call({ op: "facade_mint", actor, jobs, resources, expires_ms: expiresMs }, options);
+    const grant = { jobs, allow: [...(options.allow ?? ["inspect", "watch"])] };
+    return this.call({ op: "facade_mint", actor, jobs: grant, resources, expires_ms: expiresMs }, options);
   }
 
   /** Revokes a facade token. */
@@ -511,6 +547,28 @@ export class FabricClient {
         approvals: options.approvals?.length ? [...options.approvals] : undefined,
         worker: options.worker,
       },
+      options,
+    );
+  }
+
+  /**
+   * The whole managed state of `job`, or of one of its attempts (ADR 0031);
+   * the schema is in docs/observability.md.
+   */
+  inspect(job: JobId, attempt?: AttemptId, options?: CallOptions): Promise<InspectReport> {
+    return this.call({ op: "inspect", job, attempt }, options);
+  }
+
+  /**
+   * One page of the audit rows made in `[sinceMs, untilMs)`, after the
+   * cursor `after` of the page before (ADR 0031).
+   */
+  auditExport(
+    window: { sinceMs?: number; untilMs?: number; after?: string } = {},
+    options?: CallOptions,
+  ): Promise<AuditPage> {
+    return this.call(
+      { op: "audit_export", since_ms: window.sinceMs, until_ms: window.untilMs, after: window.after },
       options,
     );
   }

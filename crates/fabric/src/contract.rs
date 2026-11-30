@@ -61,8 +61,14 @@ const GLOBALS: &[(&str, &str, Option<char>, &str)] = &[
 /// How the root help groups the commands: in the order a user meets them.
 const GROUPS: &[(&str, &[&str])] = &[
     ("Set up a node", &["serve", "node", "doctor", "gc"]),
-    ("Work on jobs", &["job", "psf"]),
-    ("Managed jobs", &["managed", "facade"]),
+    (
+        "Work on jobs",
+        &["job", "psf", "codex-handoff", "codex-runner"],
+    ),
+    (
+        "Managed jobs",
+        &["managed", "facade", "gateway", "inspect", "audit"],
+    ),
 ];
 
 /// The examples each command's help shows, by command path. A placeholder
@@ -84,10 +90,58 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "codex-runner submit",
+        &[(
+            "Submit a saved thread to a running SSH host",
+            "fabric codex-runner submit --host <HOST> --thread <THREAD> --workspace <PATH> --prompt <TEXT>",
+        )],
+    ),
+    (
+        "codex-runner accept",
+        &[(
+            "Receive a submission on the runner",
+            "fabric codex-runner accept",
+        )],
+    ),
+    (
+        "codex-runner serve",
+        &[(
+            "Process jobs on the runner",
+            "fabric codex-runner serve --worker <PATH>",
+        )],
+    ),
+    (
+        "codex-runner status",
+        &[(
+            "Read the runner's durable job state",
+            "fabric codex-runner status <RUNNER_JOB>",
+        )],
+    ),
+    (
+        "codex-handoff",
+        &[
+            (
+                "Run a saved thread in a new Vercel Sandbox and save the result",
+                "fabric codex-handoff --thread <THREAD> --workspace <PATH> --output <OUTPUT> --prompt <TEXT>",
+            ),
+            (
+                "Continue a saved thread on a prepared executor, with its token on stdin",
+                "fabric codex-handoff --thread <THREAD> --executor <EXECUTOR> --cwd <CWD> --prompt <TEXT>",
+            ),
+        ],
+    ),
+    (
         "serve",
         &[(
             "Run the node, listening on one port",
             "fabric serve --listen 0.0.0.0:7777",
+        )],
+    ),
+    (
+        "gateway",
+        &[(
+            "Serve the delegated facade on loopback",
+            "fabric gateway --authority <NODE> --cert <PATH> --key <PATH>",
         )],
     ),
     (
@@ -313,11 +367,57 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "managed supersede",
+        &[(
+            "Take the grant from the job's unknown attempt",
+            "fabric managed supersede <JOB> --reason <TEXT>",
+        )],
+    ),
+    (
+        "managed recover",
+        &[
+            (
+                "Recover the unknown attempt from the newest acknowledged checkpoint",
+                "fabric managed recover <JOB>",
+            ),
+            (
+                "Recover a named attempt from a named checkpoint",
+                "fabric managed recover <JOB> --attempt <ATTEMPT> --from <SNAPSHOT>",
+            ),
+        ],
+    ),
+    (
         "managed inspect",
         &[(
             "Read the job's placements and continuations",
             "fabric managed inspect <JOB>",
         )],
+    ),
+    (
+        "inspect",
+        &[
+            (
+                "Read a managed job's whole state as JSON",
+                "fabric inspect <JOB> --json",
+            ),
+            (
+                "Read one attempt of the job",
+                "fabric inspect <JOB> --attempt <ATTEMPT> --json",
+            ),
+        ],
+    ),
+    (
+        "audit export",
+        &[
+            (
+                "Export one week of the journal as JSON lines",
+                "fabric audit export --since 2026-11-01 --until 2026-11-08",
+            ),
+            (
+                "Export everything as one JSON document",
+                "fabric audit export --json",
+            ),
+        ],
     ),
     (
         "managed import",

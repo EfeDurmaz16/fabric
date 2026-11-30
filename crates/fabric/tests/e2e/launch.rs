@@ -21,7 +21,7 @@ use fabric_client::api::Inspection;
 use fabric_core::id::JobId;
 use serde_json::Value;
 
-use crate::world::{Env, Fallible, Node, Wire, pair};
+use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
 /// How long a step may take to show.
 const WITHIN: Duration = Duration::from_secs(40);
@@ -134,6 +134,105 @@ fn answer(text: &str) -> Fallible<Value> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn e2e_a_paired_runner_finishes_its_turn_after_the_submitter_goes_offline() -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    let gate = env.root.join("finish-turn");
+    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+    let mut runner = Node::new(&env, "runner", Wire::TcpTls)?;
+    let mut submitter = Node::new(&env, "submitter", Wire::TcpTls)?;
+    for node in [&mut authority, &mut runner, &mut submitter] {
+        let home = env.root.join(format!("home-{}", node.name));
+        std::fs::create_dir_all(&home)?;
+        node.daemon_env("HOME", home.into_os_string());
+    }
+    runner.daemon_env("FAKE_CODEX_FINISH_GATE", gate.clone().into_os_string());
+    authority.start(None)?;
+    runner.start(None)?;
+    submitter.start(None)?;
+    pair(&authority, &runner)?;
+    pair(&submitter, &authority)?;
+    let client = Client::new(authority.state().join("fabric.sock"));
+
+    let mint = |actor, operation, scope, value| {
+        crate::facade::minted(&authority.ok(&[
+            "facade", "mint", "--actor", actor, "--allow", operation, scope, value, "--ttl-ms",
+            "600000",
+        ])?)
+    };
+    let (token, bearer) = mint("detached-submit", "submit", "--node", &runner.id)?;
+    let accepted = answer(&submitter.ok(&[
+        "facade",
+        "submit",
+        "--authority",
+        &authority.id,
+        "--token",
+        &bearer,
+        "--empty",
+        "--goal",
+        "finish after the submitter shuts down",
+        "--harness",
+        "codex",
+        "--pin",
+        &runner.id,
+        "--operation-key",
+        "detached-submit",
+    ])?)?;
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let job_text = accepted["job"].as_str().ok_or("no job")?;
+    let job: JobId = job_text.parse()?;
+    let first = until([&authority, &runner], &client, job, "running", |i| {
+        i.job.attempts.last().is_some_and(|a| a.status == "running")
+    })
+    .await?;
+    assert_eq!(
+        first.placements[0].chosen.map(|id| id.to_string()),
+        Some(runner.id.clone())
+    );
+    let attempt = first.job.attempts[0].attempt;
+
+    // The submitting CLI already exited. Shut down its daemon and revoke
+    // its credential before allowing the same attempt to finish.
+    submitter.kill()?;
+    authority.ok(&["facade", "revoke", &token])?;
+    std::fs::write(&gate, [])?;
+    let finished = until(
+        [&authority, &runner],
+        &client,
+        job,
+        "attempt succeeded",
+        |i| {
+            i.job
+                .attempts
+                .last()
+                .is_some_and(|a| a.status == "succeeded")
+        },
+    )
+    .await?;
+    assert_eq!(finished.job.attempts.len(), 1);
+    assert_eq!(finished.job.attempts[0].attempt, attempt);
+
+    let (_, observer_bearer) = mint("detached-observer", "inspect", "--job", job_text)?;
+    let inspect = |bearer| {
+        [
+            "facade",
+            "inspect",
+            "--authority",
+            &authority.id,
+            "--token",
+            bearer,
+            job_text,
+        ]
+    };
+    let refused = runner.fails(&inspect(&bearer))?;
+    assert!(refused.contains("unauthorized/revoked"), "{refused}");
+    let report = answer(&runner.ok(&inspect(&observer_bearer))?)?;
+    assert_eq!(report["type"], "inspection");
+    assert_eq!(report["job"], serde_json::to_value(&finished.job)?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
     reason = "the launch, the cut and the carry read best as one script"
@@ -165,7 +264,9 @@ async fn e2e_a_job_submitted_to_a_runs_on_b_and_continues_on_a_with_its_package(
 
     // (1) Submitted to `a`'s facade from `b`, pinned to `b`: `a` places it
     // and launches it on `b` over the link.
-    let minted = a.ok(&["facade", "mint", "--actor", "e2e", "--ttl-ms", "600000"])?;
+    let minted = a.ok(&[
+        "facade", "mint", "--allow", "submit", "--actor", "e2e", "--ttl-ms", "600000",
+    ])?;
     let token = minted
         .lines()
         .find_map(|l| l.strip_prefix("bearer "))
@@ -447,6 +548,11 @@ async fn e2e_a_handoff_an_escaped_child_blocks_leaves_the_attempt_running_on_b()
         i.job.attempts.last().is_some_and(|x| x.status == "running")
     })
     .await?;
+    // The attempt is visible before the fixture finishes spawning its child.
+    wait_for(
+        &env.home.join("codex-waiting"),
+        "the fixture's child launch",
+    )?;
     let from = first.job.attempts[0].attempt;
     let job_text = job.to_string();
     a.ok(&[

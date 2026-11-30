@@ -13,18 +13,23 @@ Usage: fabric [OPTIONS] <COMMAND>
 Move a development job between your machines and harnesses
 
 Set up a node:
-  serve    Run the node daemon in the foreground
-  node     Read this node's identity and pair it with other nodes
-  doctor   Print this node's facts, or compare them with a paired node's before a move
-  gc       Report what crashed or ended work left on this node; remove it with --yes
+  serve          Run the node daemon in the foreground
+  node           Read this node's identity and pair it with other nodes
+  doctor         Print this node's facts, or compare them with a paired node's before a move
+  gc             Report what crashed or ended work left on this node; remove it with --yes
 
 Work on jobs:
-  job      Make, run, suspend, move and resume jobs
-  psf      Read Portable Session Format containers
+  job            Make, run, suspend, move and resume jobs
+  psf            Read Portable Session Format containers
+  codex-handoff  Continue a local Codex thread in a Vercel Sandbox (experimental)
+  codex-runner   Submit and process detached Codex handoffs on a trusted SSH runner
 
 Managed jobs:
-  managed  Make, cancel and read managed jobs, and the M5 operations on them (experimental)
-  facade   Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
+  managed        Make, cancel and read managed jobs, and the M5 operations on them (experimental)
+  facade         Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
+  gateway        Serve the scoped job facade over HTTPS for one authority
+  inspect        Read a managed job's whole state, or one attempt's, from its authority
+  audit          Export the authority's journal for an audit, as JSON lines
 
 Global Options:
   -d, --debug            Print diagnostic detail on stderr
@@ -55,8 +60,9 @@ Usage: fabric serve [OPTIONS]
 Run the node daemon in the foreground
 
 Options:
-      --listen <ADDR>  Where both transports listen [default: 0.0.0.0:7777]
-      --wire <WIRE>    Which wires this node dials: QUIC then TCP+TLS, or only one of them [default: auto] [possible values: auto, quic, tcp-tls]
+      --listen <ADDR>        Where both transports listen [default: 0.0.0.0:7777]
+      --otlp-endpoint <URL>  Export one OpenTelemetry span per operation as OTLP/HTTP JSON to this collector, `http://host:port` (spans go to /v1/traces). Without it, `OTEL_EXPORTER_OTLP_ENDPOINT` is read; without both, nothing is exported
+      --wire <WIRE>          Which wires this node dials: QUIC then TCP+TLS, or only one of them [default: auto] [possible values: auto, quic, tcp-tls]
 
 Global Options: See `fabric --help`
 
@@ -572,6 +578,147 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-psf-inspect
 ```
 
+### `fabric codex-handoff`
+
+```text
+Usage: fabric codex-handoff [OPTIONS] --thread <THREAD> --prompt <PROMPT>
+Continue a local Codex thread in a Vercel Sandbox (experimental)
+
+Options:
+      --cwd <CWD>
+          Absolute workspace path inside the sandbox
+      --executor <EXECUTOR>
+          WSS URL of a prepared Vercel Sandbox exec-server
+      --model <MODEL>
+          Override the thread's model with one available to the local account
+      --output <OUTPUT>
+          New local directory for the returned checkout archive and answer
+      --prompt <PROMPT>
+          Prompt for the next turn. Pass the executor bearer on stdin
+      --thread <THREAD>
+          ID of an idle Codex thread saved on this machine
+      --vercel-project <VERCEL_PROJECT>
+          Directory linked to the Vercel project for local SDK authentication
+      --worker <WORKER>
+          Capsule worker executable or built .js entry point [default: capsule-bridge-worker]
+      --workspace <WORKSPACE>
+          Idle local Git checkout to checkpoint and send to a new sandbox
+
+Global Options: See `fabric --help`
+
+Examples:
+  Run a saved thread in a new Vercel Sandbox and save the result
+    fabric codex-handoff --thread <THREAD> --workspace <PATH> --output <OUTPUT> --prompt <TEXT>
+
+  Continue a saved thread on a prepared executor, with its token on stdin
+    fabric codex-handoff --thread <THREAD> --executor <EXECUTOR> --cwd <CWD> --prompt <TEXT>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-codex-handoff
+```
+
+### `fabric codex-runner`
+
+```text
+Usage: fabric codex-runner <COMMAND>
+Submit and process detached Codex handoffs on a trusted SSH runner
+
+Commands:
+  submit  Checkpoint and submit a local thread to a runner over SSH
+  accept  Receive a handoff from Fabric on stdin and durably acknowledge it
+  serve   Process the runner's persisted jobs independently of clients
+  status  Read a job's saved state on the runner
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-codex-runner
+```
+
+#### `fabric codex-runner submit`
+
+```text
+Usage: fabric codex-runner submit [OPTIONS] --host <HOST> --thread <THREAD> --workspace <WORKSPACE> --prompt <PROMPT>
+Checkpoint and submit a local thread to a runner over SSH
+
+Options:
+      --host <HOST>            SSH host or alias for the trusted Linux runner
+      --model <MODEL>          Optional model available to the runner account
+      --prompt <PROMPT>        Prompt for the next Codex turn
+      --thread <THREAD>        Saved Codex thread ID on the submitting machine
+      --workspace <WORKSPACE>  Git checkout root to checkpoint
+
+Global Options: See `fabric --help`
+
+Examples:
+  Submit a saved thread to a running SSH host
+    fabric codex-runner submit --host <HOST> --thread <THREAD> --workspace <PATH> --prompt <TEXT>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-codex-runner-submit
+```
+
+#### `fabric codex-runner accept`
+
+```text
+Usage: fabric codex-runner accept [OPTIONS]
+Receive a handoff from Fabric on stdin and durably acknowledge it
+
+Options:
+      --root <ROOT>  Private persistent queue directory
+
+Global Options: See `fabric --help`
+
+Examples:
+  Receive a submission on the runner
+    fabric codex-runner accept
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-codex-runner-accept
+```
+
+#### `fabric codex-runner serve`
+
+```text
+Usage: fabric codex-runner serve [OPTIONS]
+Process the runner's persisted jobs independently of clients
+
+Options:
+      --once
+          Process jobs already queued and then exit
+      --root <ROOT>
+          Private persistent queue directory
+      --vercel-project <VERCEL_PROJECT>
+          Vercel project directory on the runner
+      --worker <WORKER>
+          Capsule worker executable or compiled JavaScript entry point [default: capsule-bridge-worker]
+
+Global Options: See `fabric --help`
+
+Examples:
+  Process jobs on the runner
+    fabric codex-runner serve --worker <PATH>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-codex-runner-serve
+```
+
+#### `fabric codex-runner status`
+
+```text
+Usage: fabric codex-runner status [OPTIONS] <JOB>
+Read a job's saved state on the runner
+
+Arguments:
+  <JOB>  Job ID returned after a durable submission
+
+Options:
+      --root <ROOT>  Private persistent queue directory
+
+Global Options: See `fabric --help`
+
+Examples:
+  Read the runner's durable job state
+    fabric codex-runner status <RUNNER_JOB>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-codex-runner-status
+```
+
 ### `fabric managed`
 
 ```text
@@ -585,6 +732,8 @@ Commands:
   register    Register a build or test task with the program it runs under a task of a job
   checkpoint  Take a checkpoint cut of the job's live attempt; the attempt goes on
   continue    Continue the job on a newly placed attempt: a quiescence, a cut, a placement
+  supersede   Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
+  recover     Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
   inspect     Everything the journal holds about a job: placements, continuations, notes, provider operations
   import      Capture a directory on this node into a snapshot a job can start from, untouched
   status      One managed job: its revision, state, tasks and attempts
@@ -628,6 +777,8 @@ Options:
           The command's key; the same key and arguments again give the same job
       --pin <PIN>
           The one node the job may run on
+      --recovery <POLICY>
+          What the authority does when the job's node goes silent; block by default
       --repo <PATH>
           A repository on this node to clone into the job's workspace
       --secret <SECRETS>
@@ -776,6 +927,58 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-continue
 ```
 
+#### `fabric managed supersede`
+
+```text
+Usage: fabric managed supersede [OPTIONS] <JOB>
+Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
+
+Arguments:
+  <JOB>  The job
+
+Options:
+      --attempt <ATTEMPT>             The unknown attempt; the job's live attempt without it
+      --expected-revision <REVISION>  Refuse unless the job is at this revision
+      --operation-key <KEY>           The command's key; the same key and arguments again give the same answer
+      --reason <TEXT>                 Why, for the history [default: "superseded by the operator"]
+
+Global Options: See `fabric --help`
+
+Examples:
+  Take the grant from the job's unknown attempt
+    fabric managed supersede <JOB> --reason <TEXT>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-supersede
+```
+
+#### `fabric managed recover`
+
+```text
+Usage: fabric managed recover [OPTIONS] <JOB>
+Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
+
+Arguments:
+  <JOB>  The job
+
+Options:
+      --attempt <ATTEMPT>             The unknown attempt; the job's live attempt without it
+      --expected-revision <REVISION>  Refuse unless the job is at this revision
+      --from <SNAPSHOT>               The acknowledged checkpoint to start from; the job's newest without it
+      --operation-key <KEY>           The command's key; the same key and arguments again give the same answer
+      --reason <TEXT>                 Why, for the history [default: "recovered by the operator"]
+
+Global Options: See `fabric --help`
+
+Examples:
+  Recover the unknown attempt from the newest acknowledged checkpoint
+    fabric managed recover <JOB>
+
+  Recover a named attempt from a named checkpoint
+    fabric managed recover <JOB> --attempt <ATTEMPT> --from <SNAPSHOT>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-recover
+```
+
 #### `fabric managed inspect`
 
 ```text
@@ -879,6 +1082,7 @@ Mint a token on this node's authority; the bearer is printed once
 
 Options:
       --actor <ACTOR>            Who acts under the token: 1 to 64 characters of [A-Za-z0-9._-]
+      --allow <ALLOW>            Allowed operations (inspect, watch, submit, cancel, checkpoint, continue). Repeat or comma-separate; explicit grants replace the inspect,watch default [default: inspect,watch]
       --expires-ms <EXPIRES_MS>  When the token stops working, in Unix milliseconds
       --job <JOBS>               A job the token may act on; repeatable; every owned job without it
       --node <NODES>             A node the token may pin or place on; repeatable; any node without it
@@ -944,6 +1148,8 @@ Options:
           The command's key; the same key and arguments again give the same answer
       --pin <PIN>
           The one node the job may run on
+      --recovery <POLICY>
+          What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>
           A secret the tasks need by name ([A-Z0-9_]); repeatable
       --snapshot <SNAPSHOT>
@@ -1086,6 +1292,87 @@ Examples:
     fabric facade continue --authority <NODE> --token <BEARER> <JOB> --pin <NODE>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-facade-continue
+```
+
+### `fabric gateway`
+
+```text
+Usage: fabric gateway [OPTIONS] --authority <AUTHORITY> --cert <CERT> --key <KEY>
+Serve the scoped job facade over HTTPS for one authority
+
+Options:
+      --authority <AUTHORITY>  The only authority that receives facade calls through this listener
+      --cert <CERT>            PEM certificate chain, with the server certificate first
+      --key <KEY>              PEM private key matching the certificate
+      --listen <LISTEN>        TLS listener address. Set a non-loopback address to accept remote clients [default: 127.0.0.1:8443]
+
+Global Options: See `fabric --help`
+
+Examples:
+  Serve the delegated facade on loopback
+    fabric gateway --authority <NODE> --cert <PATH> --key <PATH>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-gateway
+```
+
+### `fabric inspect`
+
+```text
+Usage: fabric inspect [OPTIONS] <JOB>
+Read a managed job's whole state, or one attempt's, from its authority
+
+Arguments:
+  <JOB>  The managed job
+
+Options:
+      --attempt <ATTEMPT>  Narrow the attempts, generations, evidence, provider operations and last report to this attempt of the job
+
+Global Options: See `fabric --help`
+
+Examples:
+  Read a managed job's whole state as JSON
+    fabric inspect <JOB> --json
+
+  Read one attempt of the job
+    fabric inspect <JOB> --attempt <ATTEMPT> --json
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-inspect
+```
+
+### `fabric audit`
+
+```text
+Usage: fabric audit <COMMAND>
+Export the authority's journal for an audit, as JSON lines
+
+Commands:
+  export  Export the journal's operations, events, evidence and provider operations as JSON lines, oldest first; `--json` wraps them as `{"records":[...]}`
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-audit
+```
+
+#### `fabric audit export`
+
+```text
+Usage: fabric audit export [OPTIONS]
+Export the journal's operations, events, evidence and provider operations as JSON lines, oldest first; `--json` wraps them as `{"records":[...]}`
+
+Options:
+      --since <TIME>  The window's start, inclusive: an RFC 3339 time, or a date, which is that day's midnight UTC
+      --until <TIME>  The window's end, exclusive: an RFC 3339 time, or a date, which is that day's midnight UTC, so the day itself is left out
+
+Global Options: See `fabric --help`
+
+Examples:
+  Export one week of the journal as JSON lines
+    fabric audit export --since 2026-11-01 --until 2026-11-08
+
+  Export everything as one JSON document
+    fabric audit export --json
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-audit-export
 ```
 
 ### `fabric help`

@@ -173,6 +173,14 @@ pub(crate) fn policy_from(policy: Option<&ManagedPolicy>) -> Result<JobPolicy, R
     if let Some(ms) = policy.drain_budget_ms {
         out.drain_budget_ms = ms;
     }
+    if let Some(recovery) = policy.recovery {
+        out.recovery = match recovery {
+            fabric_client::api::RecoveryName::Block => fabric_core::managed::RecoveryPolicy::Block,
+            fabric_client::api::RecoveryName::RestartFromAcknowledged => {
+                fabric_core::managed::RecoveryPolicy::RestartFromAcknowledged
+            }
+        };
+    }
     if let Some(allowed) = &policy.allowed_fidelity {
         out.allowed_fidelity = AllowedFidelity {
             native_session: allowed.contains(&FidelityName::NativeSession),
@@ -351,6 +359,9 @@ impl Node {
         let Some(record) = record else {
             return FacadeAnswer::Refused(Refusal::new(RefusalCode::Unauthorized, "unknown_token"));
         };
+        if !record.permits(message.operation()) {
+            return FacadeAnswer::Refused(Refusal::new(RefusalCode::Scope, "operation"));
+        }
         match self.facade_message(&record, message, now_ms).await {
             Ok(answer) => answer,
             Err(refusal) => FacadeAnswer::Refused(refusal),
@@ -569,19 +580,41 @@ impl Node {
             .commits()
             .map_err(|e| authority_refusal(&e))?;
         commits.mark_unchanged();
-        let mut closed: Option<String> = None;
+        let digest = token_digest(&bearer);
         loop {
             let limit = u32::try_from(WATCH_WINDOW + 1).unwrap_or(u32::MAX);
             let read = self
                 .authority
                 .with_journal(false, move |journal| {
+                    // Check the grant and select the page in the same journal turn.
+                    // No revocation can interleave between authorization and the read.
+                    let record = journal.token_by_digest(&digest)?;
+                    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if check_token(
+                        record.as_ref(),
+                        now_ms.saturating_add(elapsed),
+                        JobAsk::Existing(job),
+                        ResourceAsk::Nothing,
+                    ) != TokenCheck::Ok
+                    {
+                        return Ok(None);
+                    }
                     let state = journal.job(job)?.map(|s| s.job.state);
                     let events = journal.events(job, after, limit)?;
-                    Ok((state, events))
+                    Ok(Some((state, events)))
                 })
                 .await;
             let (state, mut events) = match read {
-                Ok(read) => read,
+                Ok(Some(read)) => read,
+                Ok(None) => {
+                    return Ok(FacadeAnswer::Events {
+                        job,
+                        events: Vec::new(),
+                        next: after,
+                        lagged: false,
+                        closed: Some("revoked".to_owned()),
+                    });
+                }
                 Err(AuthorityError::Unavailable(reason))
                     if reason.starts_with("no managed journal") =>
                 {
@@ -610,12 +643,11 @@ impl Node {
                     events,
                     next,
                     lagged,
-                    closed,
+                    closed: None,
                 });
             }
-            if closed.is_none() && matches!(state, JobState::Finished | JobState::Cancelled) {
-                closed = Some("finished".to_owned());
-            }
+            let closed = matches!(state, JobState::Finished | JobState::Cancelled)
+                .then(|| "finished".to_owned());
             if closed.is_some() || tokio::time::Instant::now() >= deadline {
                 return Ok(FacadeAnswer::Events {
                     job,
@@ -632,17 +664,6 @@ impl Node {
                     }
                 }
                 () = tokio::time::sleep_until(deadline.min(expiry)) => {}
-            }
-            let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let live = self.token_record(&bearer).await?;
-            let check = check_token(
-                live.as_ref(),
-                now_ms.saturating_add(elapsed),
-                JobAsk::Existing(job),
-                ResourceAsk::Nothing,
-            );
-            if check != TokenCheck::Ok {
-                closed = Some("revoked".to_owned());
             }
         }
     }
@@ -697,6 +718,7 @@ impl Node {
         &self,
         actor: &str,
         jobs: JobScope,
+        operations: std::collections::BTreeSet<fabric_core::managed::facade::FacadeOperation>,
         resources: ResourceScope,
         expires_ms: u64,
     ) -> Result<Minted, NodeError> {
@@ -715,6 +737,7 @@ impl Node {
             digest: token_digest(&bearer),
             actor,
             jobs,
+            operations: Some(operations),
             resources,
             minted_ms: now,
             expires_ms,
@@ -801,7 +824,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The inspection of `state`, read from the journal in the authority's thread.
-fn read_inspection(journal: &Journal, state: &ManagedState) -> Result<Inspection, AuthorityError> {
+pub(crate) fn read_inspection(
+    journal: &Journal,
+    state: &ManagedState,
+) -> Result<Inspection, AuthorityError> {
     let job = state.job.id;
     let mut managed = ManagedJob::from(state);
     // The last receipt of each task: the newest attempt's receipts first.
@@ -1008,6 +1034,7 @@ fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
             detailed(json!({ "disk": { "need": need, "free": free } }))
         }
         Exclusion::Pin { pinned } => detailed(json!({ "pin": { "pinned": pinned.to_string() } })),
+        Exclusion::Unavailable => ExclusionWire::Named("unavailable".into()),
     }
 }
 
@@ -1021,6 +1048,44 @@ fn attempt_status_name(status: &AttemptStatus) -> &'static str {
         AttemptStatus::Checkpointed { .. } => "checkpointed",
         AttemptStatus::Lost => "lost",
         AttemptStatus::Unknown => "unknown",
+        AttemptStatus::Superseded { .. } => "superseded",
+    }
+}
+
+fn verdict_json(verdict: &fabric_core::managed::FenceVerdict) -> Value {
+    use fabric_core::managed::FenceVerdict;
+    let mut map = object(json!({ "verdict": verdict.name() }));
+    match verdict {
+        FenceVerdict::Stale { current } => {
+            map.insert("current".into(), json!(current.to_string()));
+        }
+        FenceVerdict::Superseded { by } => {
+            map.insert("by".into(), json!(by.map(|g| g.to_string())));
+        }
+        FenceVerdict::NotWritable { status } => {
+            map.insert("status".into(), json!(attempt_status_name(status)));
+        }
+        FenceVerdict::WrongNode { granted, from } => {
+            map.insert("granted".into(), json!(granted.to_string()));
+            map.insert("from".into(), json!(from.to_string()));
+        }
+        _ => {}
+    }
+    Value::Object(map)
+}
+
+fn recovery_block_json(reason: &fabric_core::managed::RecoveryBlock) -> Value {
+    use fabric_core::managed::RecoveryBlock;
+    match reason {
+        RecoveryBlock::OutcomeBlocks { kind } => json!({ "outcome_blocks": { "kind": kind } }),
+        RecoveryBlock::NoAcknowledgedCheckpoint => json!("no_acknowledged_checkpoint"),
+        RecoveryBlock::ReplacementBlocked { blockers } => json!({ "replacement_blocked": {
+            "blockers": blockers.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        } }),
+        RecoveryBlock::EffectInFlight { operation } => json!({ "effect_in_flight": {
+            "operation": operation.to_string(),
+        } }),
+        RecoveryBlock::Refused { refusal } => json!({ "refused": { "refusal": refusal } }),
     }
 }
 
@@ -1101,6 +1166,11 @@ fn policy_json(policy: &JobPolicy) -> Value {
         ),
         disk_bytes: Some(policy.placement.disk_bytes),
         pin: policy.placement.pin,
+        // Named only when it is not the default, so a block job reads as
+        // it did before the field existed.
+        recovery: (policy.recovery
+            == fabric_core::managed::RecoveryPolicy::RestartFromAcknowledged)
+            .then_some(fabric_client::api::RecoveryName::RestartFromAcknowledged),
     })
 }
 
@@ -1298,6 +1368,76 @@ pub(crate) fn event_json(frame: &EventFrame) -> Map<String, Value> {
             "achieved": achieved.name(),
             "package": package.map(|p| hex(&p.0)),
         }),
+        ManagedEvent::CheckpointCaptured {
+            attempt,
+            generation,
+            snapshot,
+            cut,
+        } => json!({
+            "attempt": attempt.to_string(),
+            "generation": generation.to_string(),
+            "snapshot": snapshot.to_string(),
+            "cut": hex(&cut.0),
+        }),
+        ManagedEvent::CheckpointAcknowledged { ack } => json!({
+            "attempt": ack.attempt.to_string(),
+            "generation": ack.generation.to_string(),
+            "snapshot": ack.snapshot.to_string(),
+            "cut": hex(&ack.cut.0),
+            "manifests": ack.manifests.to_string(),
+            "chunks": ack.chunks.to_string(),
+            "bytes": ack.bytes.to_string(),
+            "fetched_from": ack.fetched_from.to_string(),
+        }),
+        ManagedEvent::CoveredWriteRefused {
+            path,
+            attempt,
+            generation,
+            verdict,
+        } => json!({
+            "path": path.name(),
+            "attempt": attempt.to_string(),
+            "generation": generation.to_string(),
+            "verdict": verdict_json(verdict),
+        }),
+        ManagedEvent::AttemptUnavailable {
+            attempt,
+            generation,
+            last_heartbeat_ms,
+            since_ms,
+        } => json!({
+            "attempt": attempt.to_string(),
+            "generation": generation.to_string(),
+            "last_heartbeat_ms": last_heartbeat_ms.map(|ms| ms.to_string()),
+            "since_ms": since_ms.to_string(),
+        }),
+        ManagedEvent::AttemptReachable {
+            attempt,
+            generation,
+        } => json!({
+            "attempt": attempt.to_string(),
+            "generation": generation.to_string(),
+        }),
+        ManagedEvent::GrantSuperseded {
+            attempt,
+            generation,
+            by,
+            reason,
+        } => json!({
+            "attempt": attempt.to_string(),
+            "generation": generation.to_string(),
+            "by": by.map(|g| g.to_string()),
+            "reason": reason,
+        }),
+        ManagedEvent::RecoveryBlocked {
+            attempt,
+            generation,
+            reason,
+        } => json!({
+            "attempt": attempt.to_string(),
+            "generation": generation.to_string(),
+            "reason": recovery_block_json(reason),
+        }),
         ManagedEvent::EffectRequested { operation, request } => json!({
             "operation": operation.to_string(),
             "request": match request {
@@ -1314,6 +1454,11 @@ pub(crate) fn event_json(frame: &EventFrame) -> Map<String, Value> {
                     "pin": pin.map(|n| n.to_string()),
                 } }),
                 EffectRequest::Spawn { task } => json!({ "spawn": { "task": task.to_string() } }),
+                EffectRequest::Recover { task, from, lost } => json!({ "recover": {
+                    "task": task.to_string(),
+                    "from": from.to_string(),
+                    "lost": lost.to_string(),
+                } }),
             },
         }),
     };
@@ -1369,6 +1514,7 @@ mod tests {
             id: TokenId::from_bytes([id; 16]),
             digest: token_digest(&bearer(0)),
             actor: Actor::parse(actor).unwrap(),
+            operations: None,
             jobs: JobScope::AnyOwned,
             resources: ResourceScope::Any,
             minted_ms: NOW - 1_000,
@@ -1428,6 +1574,54 @@ mod tests {
         };
         let answer = node.authority.submit(envelope).await.unwrap();
         assert!(matches!(answer.result, StoredResult::Accepted(_)));
+    }
+
+    #[tokio::test]
+    async fn operation_grants_refuse_mutations_before_dispatch_and_allow_only_named_verbs() {
+        use fabric_core::managed::facade::FacadeOperation;
+        let (_dir, node) = node();
+        let submitter = FacadeTokenRecord {
+            operations: Some([FacadeOperation::Submit].into_iter().collect()),
+            ..any_token(1, "submitter", NOW + 10_000)
+        };
+        seed_token(&node, bearer(1), submitter).await;
+        let (job, _) = accepted(&submit(&node, &hex_of(1), "s", "test").await);
+        let reader = FacadeTokenRecord {
+            operations: Some(FacadeOperation::read_only()),
+            ..any_token(2, "reader", NOW + 10_000)
+        };
+        seed_token(&node, bearer(2), reader).await;
+        let before = node.authority.job(job).await.unwrap().unwrap().job.revision;
+        let read_token = hex_of(2);
+        let job_text = job.to_string();
+        for request in [
+            submit_json(&read_token, "x", "another"),
+            json!({"type":"cancel","facade":1,"token":read_token,"job":job_text,"key":"c","task":null,"expected_revision":null,"reason":"stop"}),
+            json!({"type":"checkpoint","facade":1,"token":read_token,"job":job_text,"key":"p","expected_revision":null}),
+            json!({"type":"continue","facade":1,"token":read_token,"job":job_text,"key":"m","expected_revision":null,"pin":null}),
+        ] {
+            refused_as(
+                &node.facade_answer(&request, NOW).await,
+                RefusalCode::Scope,
+                "operation",
+            );
+        }
+        assert_eq!(jobs_held(&node).await, 1);
+        assert_eq!(
+            node.authority.job(job).await.unwrap().unwrap().job.revision,
+            before
+        );
+        let mut inspect = json!({"type":"inspect","facade":1,"token":read_token,"job":job_text});
+        assert!(matches!(
+            node.facade_answer(&inspect, NOW).await,
+            FacadeAnswer::Inspection(_)
+        ));
+        inspect["token"] = json!(hex_of(1));
+        refused_as(
+            &node.facade_answer(&inspect, NOW).await,
+            RefusalCode::Scope,
+            "operation",
+        );
     }
 
     #[tokio::test]
@@ -1684,7 +1878,7 @@ mod tests {
             .unwrap()
             .clone();
         node.authority
-            .observe(
+            .observe_authority(
                 job,
                 fabric_core::managed::Observation::Started {
                     attempt: attempt.id,
@@ -1931,7 +2125,7 @@ mod tests {
         };
         assert!(!replayed);
         node.authority
-            .observe(
+            .observe_authority(
                 job,
                 fabric_core::managed::Observation::Exited {
                     attempt: first.id,
@@ -2135,15 +2329,31 @@ mod tests {
             .await
             .unwrap();
         assert!(revoked.revoked);
+        note(&node, job, 99).await;
         let answer = tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
             .unwrap()
             .unwrap();
-        let FacadeAnswer::Events { events, closed, .. } = answer else {
+        let FacadeAnswer::Events {
+            events,
+            closed,
+            next: cursor,
+            ..
+        } = answer
+        else {
             panic!("not events: {answer:?}");
         };
+        assert_eq!(cursor, next);
         assert_eq!(closed.as_deref(), Some("revoked"));
         assert!(events.is_empty());
+        let queued = node
+            .facade_watch(bearer(1), NOW + 1_000, job, next, 0, NOW)
+            .await
+            .unwrap();
+        assert!(
+            matches!(queued, FacadeAnswer::Events { events, next: cursor, closed, .. }
+            if events.is_empty() && cursor == next && closed.as_deref() == Some("revoked"))
+        );
         refused_as(
             &submit(&node, &hex_of(1), "k2", "g").await,
             RefusalCode::Unauthorized,
@@ -2190,6 +2400,7 @@ mod tests {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 dial: fabric_net::endpoint::DialOrder::TcpOnly,
                 env: crate::tool_env::ToolEnv::current(),
+                otlp: None,
             })
             .unwrap()
         };
@@ -2258,6 +2469,7 @@ mod tests {
                 id: token["token_id"].as_str().unwrap().parse().unwrap(),
                 digest: token_digest(&bytes),
                 actor: Actor::parse(token["actor"].as_str().unwrap()).unwrap(),
+                operations: None,
                 jobs,
                 resources,
                 minted_ms: now.saturating_sub(1_000),
@@ -2425,5 +2637,109 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 30, "{checked} cases");
+    }
+
+    /// Every M6 event kind renders with its kind and its fields as text
+    /// (ADR 0028), so a facade watch shows a loss and its handling.
+    #[test]
+    fn the_m6_event_kinds_render_with_their_fields() {
+        use fabric_core::id::{JobId, NodeId, SnapshotId};
+        use fabric_core::managed::{
+            AttemptId, CheckpointAck, CoveredPath, CutDigest, FenceVerdict, Generation,
+            RecoveryBlock, WorkRevision,
+        };
+        let attempt = AttemptId::from_bytes([1; 16]);
+        let g1 = Generation::FIRST;
+        let g2 = g1.next().unwrap();
+        let snapshot = SnapshotId::from_bytes([2; 32]);
+        let cut = CutDigest::from_bytes([3; 32]);
+        let node = NodeId::from_bytes([4; 32]);
+        let events = [
+            ManagedEvent::CheckpointCaptured {
+                attempt,
+                generation: g1,
+                snapshot,
+                cut,
+            },
+            ManagedEvent::CheckpointAcknowledged {
+                ack: CheckpointAck {
+                    attempt,
+                    generation: g1,
+                    snapshot,
+                    cut,
+                    manifests: 1,
+                    chunks: 2,
+                    bytes: 3,
+                    fetched_from: node,
+                },
+            },
+            ManagedEvent::CoveredWriteRefused {
+                path: CoveredPath::LedgerAppend,
+                attempt,
+                generation: g1,
+                verdict: FenceVerdict::Superseded { by: Some(g2) },
+            },
+            ManagedEvent::AttemptUnavailable {
+                attempt,
+                generation: g1,
+                last_heartbeat_ms: None,
+                since_ms: 7,
+            },
+            ManagedEvent::AttemptReachable {
+                attempt,
+                generation: g1,
+            },
+            ManagedEvent::GrantSuperseded {
+                attempt,
+                generation: g1,
+                by: Some(g2),
+                reason: "lost".into(),
+            },
+            ManagedEvent::RecoveryBlocked {
+                attempt,
+                generation: g1,
+                reason: RecoveryBlock::NoAcknowledgedCheckpoint,
+            },
+        ];
+        let rendered: Vec<_> = events
+            .into_iter()
+            .map(|event| {
+                event_json(&EventFrame {
+                    job: JobId::from_bytes([5; 16]),
+                    revision: WorkRevision::FIRST,
+                    operation: None,
+                    prev: None,
+                    at_ms: NOW,
+                    event,
+                })
+            })
+            .collect();
+        let kinds: Vec<_> = rendered.iter().map(|m| m["kind"].clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "checkpoint_captured",
+                "checkpoint_acknowledged",
+                "covered_write_refused",
+                "attempt_unavailable",
+                "attempt_reachable",
+                "grant_superseded",
+                "recovery_blocked",
+            ]
+        );
+        for map in &rendered {
+            assert_eq!(map["attempt"], attempt.to_string(), "{map:?}");
+            assert_eq!(map["generation"], "1", "{map:?}");
+        }
+        assert_eq!(rendered[0]["cut"], hex(&[3; 32]));
+        assert_eq!(rendered[1]["fetched_from"], node.to_string());
+        assert_eq!(rendered[1]["chunks"], "2");
+        assert_eq!(rendered[2]["path"], "ledger_append");
+        assert_eq!(rendered[2]["verdict"]["verdict"], "superseded");
+        assert_eq!(rendered[2]["verdict"]["by"], "2");
+        assert_eq!(rendered[3]["since_ms"], "7");
+        assert!(rendered[3].get("last_heartbeat_ms").is_none());
+        assert_eq!(rendered[5]["by"], "2");
+        assert_eq!(rendered[6]["reason"], "no_acknowledged_checkpoint");
     }
 }
