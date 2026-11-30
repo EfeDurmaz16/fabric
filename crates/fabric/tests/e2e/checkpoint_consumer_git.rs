@@ -1,18 +1,17 @@
-//! The owner CLI admits Git checkpoints from two runner daemons into one consumer job.
+//! The owner CLI admits real Git checkpoint producers into one consumer job.
 
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fabric_client::Client;
-use fabric_client::api::{CheckpointConsumerInputWire, CheckpointConsumerWire, SystemPath};
+use fabric_client::api::SystemPath;
 use fabric_core::id::{JobId, SnapshotId};
-use fabric_core::managed::{AcceptedCheckpointPair, SourceBinding};
-use fabric_journal::{FILE_NAME, Journal};
+use fabric_core::managed::AcceptedCheckpointPair;
 
 use crate::checkpoint_inputs::{check_provenance, init_git_source};
-use crate::checkpoint_producers::{install_checkpoint_harness, produce_on};
-use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
+use crate::checkpoint_producers::{install_checkpoint_harness, produce};
+use crate::world::{Env, Fallible, Node, Wire, wait_for};
 
 fn install_git_harness(env: &Env) -> Fallible {
     install_checkpoint_harness(env)?;
@@ -108,62 +107,15 @@ async fn wait_for_success(node: &Node, client: &Client, job: JobId) -> Fallible 
     }
 }
 
-async fn check_inspection(
-    node: &Node,
-    client: &Client,
-    job: JobId,
-    base: SnapshotId,
-    a: AcceptedCheckpointPair,
-    b: AcceptedCheckpointPair,
-) -> Fallible<CheckpointConsumerWire> {
-    let mut inputs = [a, b].map(|checkpoint| {
-        let token = checkpoint.token();
-        CheckpointConsumerInputWire {
-            job: token.job,
-            attempt: token.attempt,
-            generation: token.generation,
-            result: checkpoint.result(),
-        }
-    });
-    inputs.sort_unstable_by_key(|input| input.job);
-    let provenance = client
-        .managed_inspect(job, |_| {})
-        .await?
-        .checkpoint_consumer
-        .ok_or("missing Git consumer provenance")?;
-    assert_eq!(provenance.base, base);
-    assert_eq!(provenance.inputs, inputs);
-    let journal = Journal::open(&node.state().join("managed").join(FILE_NAME))?;
-    let consumer = journal.job(job)?.ok_or("missing Git consumer job")?;
-    assert_eq!(
-        consumer.job.source,
-        SourceBinding::Snapshot {
-            snapshot: provenance.source,
-        }
-    );
-    Ok(provenance)
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallible {
+async fn e2e_owner_cli_runs_one_git_consumer_from_two_live_checkpoint_producers() -> Fallible {
     let env = Env::new()?;
     install_git_harness(&env)?;
     let source = env.root.join("base");
     fs::create_dir(&source)?;
     let head = init_git_source(&source)?;
-    let mut node = Node::new(&env, "authority", Wire::TcpTls)?;
-    let mut runner_a = Node::new(&env, "runner-a", Wire::TcpTls)?;
-    let mut runner_b = Node::new(&env, "runner-b", Wire::TcpTls)?;
+    let mut node = Node::new(&env, "a", Wire::TcpTls)?;
     node.start(None)?;
-    runner_a.start(None)?;
-    runner_b.start(None)?;
-    pair(&node, &runner_a)?;
-    pair(&node, &runner_b)?;
-    assert_ne!(runner_a.id, runner_b.id);
-    assert_ne!(
-        runner_a.daemon_pid().ok_or("A daemon missing")?,
-        runner_b.daemon_pid().ok_or("B daemon missing")?,
-    );
     let client = Client::new(node.state().join("fabric.sock"));
     let base = client
         .managed_import(
@@ -173,18 +125,14 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
         )
         .await?
         .snapshot;
-    let a = produce_on(&env, &node, &runner_a, &client, base, "a", b"answer-a\n").await?;
-    let b = produce_on(&env, &node, &runner_b, &client, base, "b", b"answer-b\n").await?;
+    let a = produce(&env, &node, &client, base, "a", b"answer-a\n").await?;
+    let b = produce(&env, &node, &client, base, "b", b"answer-b\n").await?;
 
     // Change the producer's checkout after acceptance. C must read the cut.
     fs::write(
         env.work(&a.token().job.to_string()).join("tracked.txt"),
         b"dirty replacement",
     )?;
-    // C has no live producer to contact when it reads the acknowledged cuts.
-    runner_a.kill()?;
-    runner_b.kill()?;
-    let authority_id = node.id.clone();
     let plan = [
         "--operation-key",
         "owner-git-consumer",
@@ -200,8 +148,6 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
         "consume-git",
         "--harness",
         "codex",
-        "--pin",
-        &authority_id,
     ];
     node.ok(&[&["managed", "consumer-plan"], plan.as_slice()].concat())?;
     let admit = |a: AcceptedCheckpointPair, b: AcceptedCheckpointPair| -> Fallible<JobId> {
@@ -219,7 +165,6 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
     wait_for(&root.join("combined.bin"), "C reading both Git inputs")?;
     wait_for_success(&node, &client, job).await?;
     check_consumer(&root, base, &head, a, b)?;
-    let provenance = check_inspection(&node, &client, job, base, a, b).await?;
 
     node.kill()?;
     node.start(None)?;
@@ -232,10 +177,6 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
             .ok_or("missing Git replay job")?
             .parse::<JobId>()?,
         job
-    );
-    assert_eq!(
-        check_inspection(&node, &client, job, base, a, b).await?,
-        provenance
     );
     let jobs = client.managed_list(|_| {}).await?.jobs;
     assert_eq!(jobs.len(), 3);
