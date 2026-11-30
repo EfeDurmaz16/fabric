@@ -1,0 +1,284 @@
+//! The journal binds captured workspace output to the attempt that produced it.
+
+#![allow(
+    clippy::unwrap_used,
+    reason = "a failed unwrap inside a test is the test failing"
+)]
+
+use std::fs;
+use std::path::Path;
+
+use fabric_core::harness::HarnessKind;
+use fabric_core::id::{JobId, NodeId, SnapshotId};
+use fabric_core::managed::{
+    AttemptId, CheckpointAck, CheckpointPairError, Command, CutDigest, Envelope, ExitOutcome,
+    Generation, GrantToken, Intent, JobPolicy, ManagedState, NewIds, Observation, OperationId,
+    OperationKey, ResourceRef, RestartPolicy, SourceBinding, StoredResult, TaskId,
+};
+use fabric_journal::Journal;
+use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
+use fabric_store::diff::{CheckpointDiff, CheckpointDiffError, checkpoint_diff};
+use fabric_store::objects::ChunkParams;
+use fabric_store::policy::IgnorePolicy;
+use fabric_store::store::Store;
+
+const NODE: NodeId = NodeId::from_bytes([1; 32]);
+const JOB: JobId = JobId::from_bytes([1; 16]);
+
+fn snapshot(store: &mut Store, root: &Path, job: JobId) -> SnapshotId {
+    let captured = capture(
+        store,
+        &CaptureRequest {
+            root,
+            job_id: job,
+            created_by: NODE,
+            created_at: 1_760_000_000_000,
+            parent: None,
+            policy: &IgnorePolicy::default(),
+            carry_keys: &UnmeasuredKeys,
+            harness_state: None,
+            env_spec: None,
+            allow_large_untracked: false,
+        },
+    )
+    .unwrap();
+    store.publish(&captured.manifest).unwrap()
+}
+
+fn submit(journal: &mut Journal, key: &str, job: Option<JobId>, body: Command, id: u8) {
+    let answer = journal
+        .submit(
+            &Envelope {
+                key: OperationKey::parse(key).unwrap(),
+                job,
+                expected: job.map(|job| journal.job(job).unwrap().unwrap().job.revision),
+                body,
+            },
+            NewIds {
+                job: JOB,
+                task: TaskId::from_bytes([id; 16]),
+                attempt: AttemptId::from_bytes([id; 16]),
+                operation: OperationId::from_bytes([id; 16]),
+                at_ms: u64::from(id),
+            },
+        )
+        .unwrap();
+    assert!(matches!(answer.result, StoredResult::Accepted(_)));
+}
+
+fn report_checkpoint(
+    journal: &mut Journal,
+    token: GrantToken,
+    snapshot: SnapshotId,
+    at_ms: u64,
+) -> CheckpointAck {
+    let cut = CutDigest::from_bytes([3; 32]);
+    journal
+        .observe(
+            &token,
+            Some(NODE),
+            &Observation::Captured {
+                attempt: token.attempt,
+                generation: token.generation,
+                snapshot,
+                cut,
+            },
+            at_ms,
+        )
+        .unwrap()
+        .unwrap();
+    CheckpointAck {
+        attempt: token.attempt,
+        generation: token.generation,
+        snapshot,
+        cut,
+        manifests: 1,
+        chunks: 2,
+        bytes: 13,
+        fetched_from: NODE,
+    }
+}
+
+fn assert_pair_refusals(
+    state: &ManagedState,
+    token: GrantToken,
+    base: SnapshotId,
+    result: SnapshotId,
+) {
+    let wrong_job = GrantToken {
+        job: JobId::from_bytes([2; 16]),
+        ..token
+    };
+    let wrong_attempt = GrantToken {
+        attempt: AttemptId::from_bytes([3; 16]),
+        ..token
+    };
+    let wrong_generation = GrantToken {
+        generation: Generation::new(token.generation.get() + 1).unwrap(),
+        ..token
+    };
+    for (token, base, result, error) in [
+        (wrong_job, base, result, CheckpointPairError::WrongJob),
+        (
+            wrong_attempt,
+            base,
+            result,
+            CheckpointPairError::WrongAttempt,
+        ),
+        (
+            wrong_generation,
+            base,
+            result,
+            CheckpointPairError::WrongAttempt,
+        ),
+        (token, result, result, CheckpointPairError::WrongBase),
+        (token, base, base, CheckpointPairError::UnacknowledgedResult),
+    ] {
+        assert_eq!(
+            state.accepted_checkpoint_pair(token, base, result),
+            Err(error)
+        );
+    }
+}
+
+fn assert_workspace_changes(diff: &CheckpointDiff) {
+    let [added, changed, removed]: &[_; 3] = diff.paths.as_slice().try_into().unwrap();
+    assert_eq!(added.path.as_str(), "added");
+    assert!(added.before.is_none() && added.after.is_some());
+    assert_eq!(changed.path.as_str(), "changed");
+    assert_ne!(
+        changed.before.as_ref().unwrap().kind,
+        changed.after.as_ref().unwrap().kind
+    );
+    assert_eq!(removed.path.as_str(), "removed");
+    assert!(removed.before.is_some() && removed.after.is_none());
+}
+
+fn acknowledged_git_result(
+    journal: &mut Journal,
+    store: &mut Store,
+    workspace: &Path,
+    token: GrantToken,
+) -> SnapshotId {
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(workspace)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let git_result = snapshot(store, workspace, JOB);
+    let git_ack = report_checkpoint(journal, token, git_result, 5);
+    journal.acknowledge(JOB, &git_ack, 6).unwrap();
+    git_result
+}
+
+#[test]
+fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let journal_path = dir.path().join("authority.sqlite");
+    fs::create_dir(&workspace).unwrap();
+    let mut store = Store::create(
+        &dir.path().join("store"),
+        ChunkParams::new(64 << 10, 4 << 10, 16 << 10, 64 << 10, 3).unwrap(),
+    )
+    .unwrap();
+
+    fs::write(workspace.join("changed"), b"before").unwrap();
+    fs::write(workspace.join("removed"), b"gone").unwrap();
+    fs::create_dir(workspace.join("node_modules")).unwrap();
+    fs::write(workspace.join("node_modules/cache.js"), b"before").unwrap();
+    let base = snapshot(&mut store, &workspace, JobId::from_bytes([2; 16]));
+    let mut journal = Journal::create(&journal_path, NODE, 0).unwrap();
+    submit(
+        &mut journal,
+        "create",
+        None,
+        Command::CreateJob {
+            intent: Intent {
+                goal: "update the workspace".into(),
+                harness: HarnessKind::Codex,
+                acceptance: Vec::new(),
+            },
+            source: SourceBinding::Snapshot { snapshot: base },
+            policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
+        },
+        1,
+    );
+    let task = journal.job(JOB).unwrap().unwrap().job.primary;
+    submit(
+        &mut journal,
+        "start",
+        Some(JOB),
+        Command::StartAttempt {
+            task,
+            resource: ResourceRef::Node { node: NODE },
+            initial_checkpoint: Some(base),
+        },
+        2,
+    );
+    let attempt = journal.job(JOB).unwrap().unwrap().attempts[0].clone();
+    let token = GrantToken {
+        job: JOB,
+        attempt: attempt.id,
+        generation: attempt.generation,
+    };
+
+    fs::write(workspace.join("added"), b"new file").unwrap();
+    fs::write(workspace.join("changed"), b"after").unwrap();
+    fs::remove_file(workspace.join("removed")).unwrap();
+    fs::write(workspace.join("node_modules/cache.js"), b"after").unwrap();
+    let result = snapshot(&mut store, &workspace, JOB);
+    assert!(
+        store
+            .manifest(result)
+            .unwrap()
+            .files
+            .iter()
+            .any(|entry| { entry.rel_path.as_str() == "node_modules/cache.js" })
+    );
+    let ack = report_checkpoint(&mut journal, token, result, 3);
+    let state = journal.job(JOB).unwrap().unwrap();
+    assert_eq!(
+        state.accepted_checkpoint_pair(token, base, result),
+        Err(CheckpointPairError::UnacknowledgedResult)
+    );
+    journal.acknowledge(JOB, &ack, 4).unwrap();
+
+    let git_result = acknowledged_git_result(&mut journal, &mut store, &workspace, token);
+    journal
+        .observe(
+            &token,
+            Some(NODE),
+            &Observation::Exited {
+                attempt: attempt.id,
+                generation: attempt.generation,
+                outcome: ExitOutcome::Succeeded,
+            },
+            7,
+        )
+        .unwrap()
+        .unwrap();
+    drop(journal);
+
+    let journal = Journal::open(&journal_path).unwrap();
+    let head = journal.head(JOB).unwrap();
+    let state = journal.job(JOB).unwrap().unwrap();
+    assert_pair_refusals(&state, token, base, result);
+
+    let pair = state.accepted_checkpoint_pair(token, base, result).unwrap();
+    let diff = checkpoint_diff(&store, &pair).unwrap();
+    assert_eq!(diff.pair, pair);
+    assert_workspace_changes(&diff);
+    let git_pair = state
+        .accepted_checkpoint_pair(token, base, git_result)
+        .unwrap();
+    assert!(matches!(
+        checkpoint_diff(&store, &git_pair),
+        Err(CheckpointDiffError::GitWorkspace)
+    ));
+    assert_eq!(journal.head(JOB).unwrap(), head);
+    journal.verify().unwrap();
+}

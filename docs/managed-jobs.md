@@ -1959,6 +1959,23 @@ pub enum VerifyError {
 
 The verifier is driven by the authority's event stream: every committed `Captured` queues one verification; a verification that fails `Unreachable` is retried when the attempt's next heartbeat arrives. As built (2026-11-09): a capture is fetched only while the domain may acknowledge it (`recovery::due`: the job's generation, an attempt not superseded), and one whose fetches failed `MAX_VERIFY_FAILURES` (3) times for another reason is not fetched again by this node; the transfer cannot tell a corrupt chunk from a link that dropped mid-fetch, so the bound replaces a fetch on every heartbeat. The M5 facade `checkpoint` command and the harness drain of ADR 0023 are the two sources of `Captured` in M6; a timer that takes checkpoints is a later gate (ADR 0028, open questions).
 
+#### File changes from an accepted checkpoint
+
+For an authority-side consumer, load the job with `Journal::job` and call
+`ManagedState::accepted_checkpoint_pair(token, base, result)` with the attempt's
+starting snapshot and an acknowledged result snapshot. The pair requires the
+same job, attempt and generation that produced the acknowledged result. It
+remains readable after the attempt ends.
+
+Pass the pair and the authority store to `fabric_store::diff::checkpoint_diff`.
+It verifies both stored manifests and compares captured filesystem paths by
+content and mode. Additions and deletions use an absent before or after
+version. Versions keep content references, including binary file chunks.
+Harness state, cache paths and modification timestamps are outside the diff.
+The comparison requires a pinned starting snapshot and returns an error if
+either snapshot carries a Git worktree. It runs without writing to the journal
+or materializing either workspace.
+
 ### Covered writes and the fence
 
 ```rust
