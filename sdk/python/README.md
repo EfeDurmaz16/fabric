@@ -48,6 +48,14 @@ write one JSON object to stderr (exit 1 for a refused or failed request, 2 for
 invalid input). Persist the operation key before a mutation and the cursor after
 processing an event page.
 
+To reconnect from a new process, use the last fully processed `next` value
+as `cursor`. Keep it with the gateway and job ID so it is used with the same
+job. A replacement bearer with read access to that job can use the same cursor.
+
+```sh
+fbrc --endpoint "$gateway" watch "$job" --after "$cursor" --wait-ms 1000 < "$token_file"
+```
+
 
 ## Inspect and watch
 
