@@ -134,7 +134,7 @@ def main(binary, consumer):
             assert not closed.events and closed.closed == "finished"
             assert python(reader).inspect(job).state == "cancelled"
             reconnect(consumer, consumer_env, endpoint, ca, node, root, restart_services)
-            print("Installed Python, fbrc and Node consumers passed HTTPS lifecycle, replay and authority-restart reconnect checks.")
+            print("Installed Python, fbrc and Node consumers passed HTTPS lifecycle, replay, authority restart and read grant rotation checks.")
 
 
 def reconnect(consumer, consumer_env, endpoint, ca, node, root, restart_services):
@@ -149,8 +149,9 @@ def reconnect(consumer, consumer_env, endpoint, ca, node, root, restart_services
         harness={"kind": "acp", "program": "fabric-fake-agent", "args": []},
         policy={"pin": node.id},
     ).job
-    reader = node.cli("facade", "mint", "--actor", "reconnect-reader", "--ttl-ms", "120000",
-                      "--job", job, "--allow", "inspect", "--allow", "watch")["token"]["bearer"]
+    read_grant = node.cli("facade", "mint", "--actor", "reconnect-reader", "--ttl-ms", "120000",
+                          "--job", job, "--allow", "inspect", "--allow", "watch")["token"]
+    reader = read_grant["bearer"]
 
     observer = FabricClient.from_https(endpoint, reader, ca_file=ca)
     for _ in range(150):
@@ -231,6 +232,31 @@ def reconnect(consumer, consumer_env, endpoint, ca, node, root, restart_services
     assert any(event["event"]["kind"] == "note_recorded" and note in json.dumps(event["event"])
                for event in final["events"]), final
     assert final["next"] == final["events"][-1]["seq"], final
+
+    saved_state = state.read_bytes()
+    saved_cursor = json.loads(saved_state)["cursor"]
+    restarted.cli("facade", "revoke", read_grant["token_id"])
+    replacement = restarted.cli("facade", "mint", "--actor", "replacement-reader", "--ttl-ms", "120000",
+                                "--job", job, "--allow", "inspect", "--allow", "watch")["token"]["bearer"]
+    note = "Recorded while the read grant was replaced"
+    restarted.cli("managed", "note", job, "--decision", note, "--reason", "Read grant rotation smoke",
+                  "--operation-key", "reconnect-rotated-reader")
+    watch = [Path(sys.executable).with_name("fbrc"), "--endpoint", endpoint, "--ca-file", ca,
+             "watch", job, "--after", saved_cursor, "--wait-ms", "0"]
+    old = subprocess.run(watch, input=reader + "\n", cwd=consumer, env=consumer_env,
+                         capture_output=True, text=True, timeout=15)
+    assert old.returncode == 1 and not old.stdout
+    refusal = json.loads(old.stderr)
+    assert (refusal["code"], refusal["reason"]) == ("unauthorized", "revoked"), refusal
+    assert state.read_bytes() == saved_state
+
+    fresh = subprocess.run(watch, input=replacement + "\n", cwd=consumer, env=consumer_env,
+                           capture_output=True, text=True, check=True, timeout=15)
+    page = json.loads(fresh.stdout)
+    assert page["job"] == job, page
+    assert int(page["events"][0]["seq"]) == int(saved_cursor) + 1, page
+    assert any(event["kind"] == "note_recorded" and note in json.dumps(event["data"]) for event in page["events"]), page
+    assert page["next"] == page["events"][-1]["seq"], page
 
 
 if __name__ == "__main__":
