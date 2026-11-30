@@ -1984,6 +1984,22 @@ file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
 
+#### Local staging for two checkpoint inputs
+
+`fabric_store::stage_inputs::stage_checkpoint_inputs` takes a coordinator's
+expected starting snapshot and two job IDs, plus their journal-bound
+checkpoint pairs. It checks both manifests before creating private scratch
+space. The guard exposes `a/` and `b/` in job ID order and an
+`inputs.manifest` identifying the shared base and each job, attempt,
+generation and output snapshot. Reordering the supplied pairs produces
+identical manifest bytes. Dropping the guard removes the scratch directory.
+
+The staging copies omit caches and harness state. Git copies retain each
+repository's index and working tree. The immutable checkpoints remain the
+source of truth. A future downstream runner needs an explicit read-only
+mount or copy policy for these inputs. Staging does not schedule a job or
+change a target workspace.
+
 ### Covered writes and the fence
 
 ```rust
