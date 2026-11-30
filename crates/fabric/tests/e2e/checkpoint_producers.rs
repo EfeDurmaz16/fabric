@@ -1,6 +1,6 @@
 //! Real managed attempts publish complete workspace outputs through a live cut.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use fabric_client::Client;
 use fabric_client::api::SystemPath;
 use fabric_core::id::{JobId, SnapshotId};
-use fabric_core::managed::{AcceptedCheckpointPair, AttemptStatus, GrantToken};
+use fabric_core::managed::{AcceptedCheckpointPair, AttemptStatus, GrantToken, ResourceRef};
 use fabric_journal::{FILE_NAME, Journal};
 use fabric_store::stage_inputs::{CheckpointInputPlan, stage_checkpoint_inputs};
 use fabric_store::store::Store;
@@ -87,26 +87,48 @@ pub(super) async fn produce(
     name: &str,
     expected: &[u8],
 ) -> Fallible<AcceptedCheckpointPair> {
-    let goal = format!("produce-{name}");
-    let gate = node.state().join(format!("f7-gate-{goal}"));
+    produce_on(env, node, node, client, base, name, expected).await
+}
+
+fn producer_gate(runner: &Node, goal: &str) -> Fallible<File> {
+    let gate = runner.state().join(format!("f7-gate-{goal}"));
     if !Command::new("mkfifo").arg(&gate).status()?.success() {
         return Err(format!("could not create release gate {}", gate.display()).into());
     }
     // Holding both ends avoids a blocking writer open if the harness
     // dies early. Only the harness reads from the pipe.
-    let mut release = OpenOptions::new().read(true).write(true).open(gate)?;
-    let made = node.ok(&[
+    Ok(OpenOptions::new().read(true).write(true).open(gate)?)
+}
+
+pub(super) async fn produce_on(
+    env: &Env,
+    authority: &Node,
+    runner: &Node,
+    client: &Client,
+    base: SnapshotId,
+    name: &str,
+    expected: &[u8],
+) -> Fallible<AcceptedCheckpointPair> {
+    let runner_id = runner.id.parse()?;
+    let goal = format!("produce-{name}");
+    let mut release = producer_gate(runner, &goal)?;
+    let base_text = base.to_string();
+    let mut create = vec![
         "managed",
         "create",
         "--snapshot",
-        &base.to_string(),
+        &base_text,
         "--goal",
         &goal,
         "--harness",
         "codex",
         "--operation-key",
         &goal,
-    ])?;
+    ];
+    if authority.id != runner.id {
+        create.extend(["--pin", &runner.id]);
+    }
+    let made = authority.ok(&create)?;
     let job: JobId = made.lines().next().ok_or("producer job missing")?.parse()?;
     let output = env.work(&job.to_string()).join("answer.bin");
     wait_for(&output, "the producer did not publish its output")?;
@@ -125,38 +147,37 @@ pub(super) async fn produce(
             };
         }
         if start.elapsed() > Duration::from_secs(20) {
-            return Err(format!("producer did not start: {status:?}\n{}", node.log()).into());
+            return Err(format!("producer did not start: {status:?}\n{}", authority.log()).into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    node.ok(&[
+    authority.ok(&[
         "managed",
         "checkpoint",
         &job_text,
         "--operation-key",
         &format!("cut-{goal}"),
     ])?;
-    let journal = Journal::open(&node.state().join("managed").join(FILE_NAME))?;
+    let journal = Journal::open(&authority.state().join("managed").join(FILE_NAME))?;
     let start = Instant::now();
     let pair = loop {
         let state = journal.job(job)?.ok_or("producer job missing")?;
         assert_eq!(state.job.generation, token.generation);
-        assert_eq!(
-            state
-                .attempt(token.attempt)
-                .ok_or("producer attempt missing")?
-                .status,
-            AttemptStatus::Running,
-        );
+        let attempt = state
+            .attempt(token.attempt)
+            .ok_or("producer attempt missing")?;
+        assert_eq!(attempt.status, AttemptStatus::Running);
+        assert_eq!(attempt.resource, ResourceRef::Node { node: runner_id });
         if let [checkpoint] = state.checkpoints.as_slice()
-            && checkpoint.ack.is_some()
+            && let Some(ack) = &checkpoint.ack
         {
+            assert_eq!(ack.fetched_from, runner_id);
             break state.accepted_checkpoint_pair(token, base, checkpoint.snapshot)?;
         }
         if start.elapsed() > Duration::from_secs(20) {
             return Err(format!(
                 "producer cut was not acknowledged: {state:?}\n{}",
-                node.log()
+                authority.log()
             )
             .into());
         }
@@ -181,7 +202,7 @@ pub(super) async fn produce(
             return Ok(pair);
         }
         if start.elapsed() > Duration::from_secs(20) {
-            return Err(format!("producer did not succeed: {state:?}\n{}", node.log()).into());
+            return Err(format!("producer did not succeed: {state:?}\n{}", authority.log()).into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
