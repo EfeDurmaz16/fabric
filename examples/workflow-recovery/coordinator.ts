@@ -2,10 +2,11 @@ import { createHash } from "node:crypto";
 import { createHook, getWritable } from "workflow";
 
 type Attempt = { number: number; worker: string };
-type Checkpoint = { workspace: string; digest: string; acknowledgedBy: number };
+type Artifact = { format: "inline"; workspace: string } | { format: "fabric"; snapshot: string };
+type Checkpoint = Artifact & { digest: string; acknowledgedBy: number };
 
 export type Command =
-  | { kind: "checkpoint"; attempt: number; workspace: string }
+  | { kind: "checkpoint"; attempt: number; artifact: Artifact }
   | { kind: "replace"; attempt: number; worker: string }
   | { kind: "publish"; attempt: number; digest: string };
 
@@ -53,17 +54,27 @@ export async function recoveryCoordinator(jobId: string, channel: string, initia
     if (
       command.kind === "checkpoint" &&
       command.attempt === state.checkpoint?.acknowledgedBy &&
-      command.workspace === state.checkpoint.workspace
+      ((command.artifact.format === "inline" &&
+        state.checkpoint.format === "inline" &&
+        command.artifact.workspace === state.checkpoint.workspace) ||
+        (command.artifact.format === "fabric" &&
+          state.checkpoint.format === "fabric" &&
+          command.artifact.snapshot === state.checkpoint.snapshot))
     ) {
       outcome = "duplicate";
     } else if (command.attempt !== state.attempt.number) {
       outcome = "stale";
     } else if (command.kind === "checkpoint") {
-      if (state.checkpoint === null) {
+      if (
+        state.checkpoint === null &&
+        (command.artifact.format === "inline" || /^[a-f0-9]{64}$/.test(command.artifact.snapshot))
+      ) {
         state.checkpoint = {
-          workspace: command.workspace,
+          ...command.artifact,
           acknowledgedBy: command.attempt,
-          digest: await digestWorkspace(command.workspace),
+          digest: command.artifact.format === "fabric"
+            ? command.artifact.snapshot
+            : await digestWorkspace(command.artifact.workspace),
         };
         outcome = "acknowledged";
       }

@@ -69,11 +69,12 @@ test("a replacement worker restores the acknowledged checkpoint and fences a lat
     }
 
     const initial = await readObservation();
-    const checkpointRequest = { kind: "checkpoint", attempt: initial.attempt.number, workspace: first.workspace } as const;
+    const checkpointRequest = { kind: "checkpoint", attempt: initial.attempt.number, artifact: { format: "inline", workspace: first.workspace } } as const;
     const acknowledged = await send(checkpointRequest);
     expect(acknowledged.outcome).toBe("acknowledged");
     expect(acknowledged.checkpoint).toEqual({
       workspace,
+      format: "inline",
       digest: first.digest,
       acknowledgedBy: initial.attempt.number,
     });
@@ -84,14 +85,14 @@ test("a replacement worker restores the acknowledged checkpoint and fences a lat
 
     const replacement = await send({ kind: "replace", attempt: initial.attempt.number, worker: "worker-b" });
     expect(replacement.outcome).toBe("replaced");
-    if (!replacement.checkpoint) throw new Error("Replacement received no checkpoint");
+    if (replacement.checkpoint?.format !== "inline") throw new Error("Replacement received no checkpoint");
     const second = await worker(replacement.checkpoint.workspace);
 
     const retry = await send(checkpointRequest);
     const lateCheckpoint = await send({
       kind: "checkpoint",
       attempt: initial.attempt.number,
-      workspace: "a late write after replacement",
+      artifact: { format: "inline", workspace: "a late write after replacement" },
     });
     expect(lateCheckpoint.outcome).toBe("stale");
     expect(lateCheckpoint.checkpoint).toEqual(acknowledged.checkpoint);
@@ -105,7 +106,8 @@ test("a replacement worker restores the acknowledged checkpoint and fences a lat
     expect({
       stableJobId: observations.every((event) => event.jobId === jobId),
       replacementStartsFromAcknowledgedCheckpoint:
-        second.workspace === acknowledged.checkpoint?.workspace &&
+        acknowledged.checkpoint?.format === "inline" &&
+        second.workspace === acknowledged.checkpoint.workspace &&
         second.digest === acknowledged.checkpoint.digest,
       distinctReplacementAttempt:
         replacement.attempt.number === initial.attempt.number + 1 &&

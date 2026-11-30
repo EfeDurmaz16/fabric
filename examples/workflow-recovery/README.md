@@ -4,7 +4,7 @@ This example runs a second implementation of Fabric's recovery contract using th
 
 ## Run
 
-From this directory with Node 22.12+ and Bun installed:
+From this directory with Node 22.13+, Bun, Git and the repository’s Rust toolchain installed:
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
@@ -21,6 +21,10 @@ cargo test --locked -p fabric --test e2e partition::old_runner_sigkill_then_rest
 
 The Rust authority test and Workflow integration test both assert the six outcomes in [recovery-contract.json](recovery-contract.json). The shared contract covers stable job identity, the acknowledged starting checkpoint, a new attempt, stale publication rejection, exactly one accepted checkpoint and an idempotent retry after replacement. The same acknowledgment is safe to replay. A changed checkpoint or a new result from a retired attempt is rejected.
 
-The Workflow test compiles and runs a real durable workflow. It submits commands via SDK hooks, reads the durable run stream and kills an actual local worker process with SIGKILL. It writes the acknowledged bytes into a fresh worker directory and verifies that the new process reads the same bytes and hash. The test driver injects worker loss and selects the replacement. The Rust authority test additionally restarts and replays the daemon authority. The separate two-daemon test verifies Git workspace restoration with a fake Codex harness.
+The first Workflow test submits commands through private SDK hooks and kills a local worker process with SIGKILL. The replacement reads the same synthetic bytes and hash. The Rust authority test restarts and replays the daemon authority. The separate two-daemon test verifies Git workspace restoration with a fake Codex harness.
 
-The example keeps one small synthetic checkpoint in workflow history. Real workspace objects should stay in the Fabric checkpoint store and enter the workflow by verified reference. The test uses a private hook channel and exposes no HTTP endpoint. Production use would require authenticated runner commands, durable job-to-run binding, real placement and checkpoint storage. Coordinator process restart on the Workflow backend, a hosted World, real cloud or on-prem runners and native harness continuity are outside this test.
+The Workflow host restart test creates a real Git repository with staged, unstaged and untracked changes. It captures and publishes a native Fabric snapshot, then acknowledges only its BLAKE3 manifest ID in Workflow. The driver waits for that acknowledgment, kills the Node host with SIGKILL and removes the source workspace. A second Node process reopens the same disk-backed Local World and continues the original run. It selects a new worker, restores the Fabric snapshot with full store verification and compares Git HEAD, status, staged and unstaged patches, and untracked bytes. Both tests keep the six-outcome recovery contract above.
+
+The restart test builds the small Rust fixture automatically. To use a pre-built binary or write a JSON proof record, set `FABRIC_CHECKPOINT_BIN` or `FABRIC_RECOVERY_RECEIPT`, respectively. Run just the restart fixture with `bun run test -- restart.integration.test.ts`.
+
+The Workflow child uses IPC rather than an HTTP server. The crash occurs after the acknowledgment has been persisted. Hosted World durability, real remote placement, native harness continuity and failures before acknowledgment require separate tests.
