@@ -142,6 +142,8 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_live_checkpoint_producers(
         &a.token().job.to_string(),
         "--child-b",
         &b.token().job.to_string(),
+        "--disk-bytes",
+        "1048576",
         "--goal",
         "consume-git",
         "--harness",
