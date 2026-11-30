@@ -15,10 +15,10 @@
 //! provisions it on the authority, so a failover, which never chooses the
 //! lost node, has the authority to go to.
 
-use std::time::{Duration, Instant};
-
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fabric_client::Client;
 use fabric_client::api::Inspection;
@@ -61,12 +61,21 @@ impl Partition {
     /// daemons hold their harness with `FAKE_CODEX_HOLD`, and only the
     /// runner holds the job's secret.
     pub fn start_with(env: &std::sync::Arc<Env>, fault: Option<&str>) -> Fallible<Partition> {
+        Self::start_nodes(env, fault, false)
+    }
+
+    fn start_nodes(env: &Arc<Env>, fault: Option<&str>, separate_homes: bool) -> Fallible<Self> {
         let mut authority = Node::new(env, "authority", Wire::Quic)?;
         let mut runner = Node::new(env, "runner", Wire::Quic)?;
         authority.fake_node("v22.23.2", "127")?;
         runner.fake_node("v22.23.2", "127")?;
         for node in [&mut authority, &mut runner] {
             node.daemon_env("FAKE_CODEX_HOLD", OsString::from("1"));
+            if separate_homes {
+                let home = isolated_home(node);
+                std::fs::create_dir(&home)?;
+                node.daemon_env("HOME", home.into_os_string());
+            }
         }
         authority.start(fault)?;
         let relay = Relay::start(env, "authority", authority.addr().parse()?)?;
@@ -673,8 +682,69 @@ fn marker(runner: &Node, attempt: AttemptId) -> Fallible<Value> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
+fn isolated_home(node: &Node) -> PathBuf {
+    node.state().with_extension("home")
+}
+
+fn workspace(node: &Node, job: JobId) -> PathBuf {
+    isolated_home(node)
+        .join("fabric/jobs")
+        .join(job.to_string())
+        .join("work")
+}
+
+fn git(env: &Env, node: &Node, dir: &Path, args: &[&str]) -> Fallible<String> {
+    let output = env
+        .command("git", node.state())
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Fabric Test",
+            "-c",
+            "user.email=fabric@example.com",
+        ])
+        .args(args)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&output.stderr)).into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn assert_recovery_cut(p: &Partition, placed: &Placed, next: AttemptId) -> Fallible {
+    let events = event_kinds(
+        &p.authority,
+        &p.authority.id,
+        &placed.token,
+        &placed.job_text(),
+    )?;
+    let at = |kind: &str, attempt: AttemptId| {
+        let attempt = attempt.to_string();
+        events
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e["kind"] == kind && e["attempt"] == attempt)
+            .ok_or_else(|| format!("no {kind} for {attempt}: {events:?}"))
+    };
+    let (capture_pos, captured) = at("checkpoint_captured", placed.first)?;
+    let (ack_pos, ack) = at("checkpoint_acknowledged", placed.first)?;
+    let (lost_pos, _) = at("attempt_unavailable", placed.first)?;
+    let (grant_pos, grant) = at("attempt_granted", next)?;
+    assert!(capture_pos < ack_pos && ack_pos < lost_pos && lost_pos < grant_pos);
+    assert_eq!(ack["fetched_from"], p.runner.id, "{ack}");
+    for field in ["snapshot", "cut"] {
+        let digest = ack[field].as_str().ok_or("missing checkpoint digest")?;
+        assert_eq!(digest.len(), 64, "{ack}");
+        assert_eq!(ack[field], captured[field], "{captured} / {ack}");
+    }
+    assert_eq!(grant["node"], p.authority.id, "{grant}");
+    assert_eq!(grant["initial_checkpoint"], ack["snapshot"], "{grant}");
+    Ok(())
+}
+
 /// Scenario (3), the runner killed: `SIGKILL` to the runner's daemon; the
-/// authority supersedes and regrants on its own node; the runner's daemon
+/// authority supersedes and restores the acknowledged Git workspace in
+/// its own home; a write after the cut is lost. The runner's daemon
 /// starts again in the same state root, stops what its previous run left,
 /// presents the grant it had taken and is answered superseded. It resumes
 /// nothing, and its marker and the authority's journal agree.
@@ -682,9 +752,23 @@ fn marker(runner: &Node, attempt: AttemptId) -> Fallible<Value> {
 async fn old_runner_sigkill_then_restart() -> Fallible {
     let env = Env::new()?;
     env.install_fake_codex()?;
-    let mut p = Partition::start(&env)?;
+    let mut p = Partition::start_nodes(&env, None, true)?;
     let placed = place_on_runner(&p, "m6-kill", "restart_from_acknowledged").await?;
+    let source = workspace(&p.runner, placed.job);
+    let target = workspace(&p.authority, placed.job);
+    assert!(!target.exists(), "the authority already has a workspace");
+    let git_at_source = |args: &[&str]| git(&env, &p.runner, &source, args);
+    git_at_source(&["init", "-q", "-b", "main"])?;
+    std::fs::write(source.join("tracked.txt"), "committed\n")?;
+    git_at_source(&["add", "tracked.txt"])?;
+    git_at_source(&["commit", "-q", "-m", "base"])?;
+    let head = git_at_source(&["rev-parse", "HEAD"])?;
+    std::fs::write(source.join("tracked.txt"), "staged\n")?;
+    git_at_source(&["add", "tracked.txt"])?;
+    std::fs::write(source.join("tracked.txt"), "unstaged\n")?;
+    std::fs::write(source.join("untracked.txt"), "untracked before the cut\n")?;
     acknowledged(&p, &placed).await?;
+    std::fs::write(source.join("after-cut.txt"), "unprotected after the cut\n")?;
     provision(&p.authority)?;
     let group = harness_group(&p.runner, placed.first)?;
     p.runner.kill()?;
@@ -692,7 +776,25 @@ async fn old_runner_sigkill_then_restart() -> Fallible {
         group_alive(group),
         "the orphan harness died with its daemon"
     );
-    recovered_onto_the_authority(&p, &placed).await?;
+    let recovered = recovered_onto_the_authority(&p, &placed).await?;
+    assert_recovery_cut(&p, &placed, recovered.job.attempts[1].attempt)?;
+    let git_at_target = |args: &[&str]| git(&env, &p.authority, &target, args);
+    assert_eq!(git_at_target(&["rev-parse", "HEAD"])?, head);
+    assert_eq!(git_at_target(&["show", ":tracked.txt"])?, "staged\n");
+    assert_eq!(
+        std::fs::read_to_string(target.join("tracked.txt"))?,
+        "unstaged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("untracked.txt"))?,
+        "untracked before the cut\n"
+    );
+    assert_eq!(
+        git_at_target(&["status", "--porcelain=v1", "--untracked-files=all"])?,
+        "MM tracked.txt\n?? untracked.txt\n"
+    );
+    assert!(source.join("after-cut.txt").is_file());
+    assert!(!target.join("after-cut.txt").exists());
     p.runner.start(None)?;
     let started = Instant::now();
     let ended = loop {
