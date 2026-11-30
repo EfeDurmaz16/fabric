@@ -47,7 +47,11 @@ pub enum Point {
     /// The authority's verifier is about to fetch a capture it has not
     /// acknowledged (ADR 0028).
     BeforeAcknowledge,
+    /// The source reported the held portable cut. The authority has yet
+    /// to decide whether to approve its package.
     BeforePortableApproval,
+    /// The authority committed the portable package approval and has
+    /// yet to answer the runner.
     AfterPortableApproval,
     /// A suspend captured the harness state into `harness-state.next` and
     /// has not put it in place yet.
