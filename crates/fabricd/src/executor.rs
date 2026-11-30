@@ -109,6 +109,91 @@ pub struct Quiescence {
     pub blockers: Vec<HandoffBlocker>,
 }
 
+/// A source process group held for a workspace-only cut. Until a stop is
+/// verified, dropping it lifts the process hold.
+pub(crate) struct PortableHold {
+    group: Pid,
+    pid: NonZeroU32,
+    started: String,
+    root: AbsPath,
+    armed: bool,
+}
+
+// The runner owns the child and does not poll its exit while it holds the
+// group. The leader cannot be reaped and its PID reused before this guard
+// lifts the hold, so rollback does not depend on a working ps subprocess.
+impl Drop for PortableHold {
+    fn drop(&mut self) {
+        if self.armed && rustix::process::getpgid(Some(self.group)) == Ok(self.group) {
+            signal_group(self.group, Signal::CONT);
+        }
+    }
+}
+
+/// Whether the source group was verified gone after its termination signal.
+pub(crate) enum ReleaseProof {
+    /// Nothing of the old group can run.
+    Stopped,
+    /// The signal was sent but the group could not be inspected afterward.
+    Unknown,
+}
+
+impl PortableHold {
+    /// Stops the still-held process group and verifies that nothing can run.
+    pub(crate) async fn stop(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<ReleaseProof, String> {
+        tokio::time::timeout_at(deadline, self.revalidate())
+            .await
+            .map_err(|_| "the portable cut hold expired before source release".to_owned())??;
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the portable cut hold expired before source release".into());
+        }
+        let group = self.group;
+        match rustix::process::kill_process_group(group, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        self.armed = false;
+        let pid = group.as_raw_nonzero().get().unsigned_abs();
+        let stopped = tokio::time::timeout(KILL_WAIT, async {
+            loop {
+                if group_states(pid, PS).await?.is_empty() {
+                    return Ok::<_, std::io::Error>(());
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await;
+        Ok(if matches!(stopped, Ok(Ok(()))) {
+            ReleaseProof::Stopped
+        } else {
+            ReleaseProof::Unknown
+        })
+    }
+
+    async fn revalidate(&self) -> Result<(), String> {
+        if strict_writers_under(&self.root)
+            .await?
+            .into_iter()
+            .any(|pid| pid != self.pid.get())
+        {
+            return Err("a process outside the held harness can still write the workspace".into());
+        }
+        let states = group_states(self.pid.get(), PS)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !matches!(states.as_slice(), [(pid, state)] if *pid == self.pid.get() && state.starts_with('T'))
+            || local::process_started(self.pid).await.as_deref() != Some(self.started.as_str())
+            || rustix::process::getpgid(Some(self.group)) != Ok(self.group)
+        {
+            return Err("the approved source group no longer matches the hold".into());
+        }
+        Ok(())
+    }
+}
+
 /// What the executor counted since it started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -756,7 +841,7 @@ impl Executor {
         blockers.extend(group_blockers(&registered, &registered, &root).await);
         let harness_run = match then {
             AfterCut::End => HarnessRun::Stopped,
-            AfterCut::Resume => HarnessRun::Running,
+            AfterCut::Resume | AfterCut::PreparePortable { .. } => HarnessRun::Running,
         };
         let blocked = !blockers.is_empty();
         for at in harnesses {
@@ -836,6 +921,96 @@ impl Executor {
                 }),
             ),
         }
+    }
+
+    /// Freezes spawning and the sole harness before taking a portable cut.
+    /// An attempt with other tasks or an unverified process group is refused.
+    pub(crate) async fn hold_portable(
+        &self,
+        attempt: AttemptId,
+    ) -> Result<(PortableHold, CheckpointCut), String> {
+        let run = self.run(attempt).await.map_err(|error| error.to_string())?;
+        let (pid, group, task, root, started) = {
+            let mut run = run.lock().await;
+            let [harness] = run.tasks.as_slice() else {
+                return Err("the portable switch needs a single harness process".into());
+            };
+            let (pid, task) = (harness.pid, harness.task);
+            if run.frozen || harness.class != TaskClass::Harness || harness.gone {
+                return Err("the harness is not eligible for a portable hold".into());
+            }
+            let group = pid_of(pid).ok_or("the harness group cannot be identified")?;
+            let started = harness
+                .started
+                .clone()
+                .ok_or("the harness start time is unavailable")?;
+            if local::process_started(pid).await.as_deref() != Some(started.as_str())
+                || rustix::process::getpgid(Some(group)) != Ok(group)
+            {
+                return Err("the harness group identity changed".into());
+            }
+            run.frozen = true;
+            (pid, group, task, run.root.clone(), started)
+        };
+        rustix::process::kill_process_group(group, Signal::STOP)
+            .map_err(|error| error.to_string())?;
+        let hold = PortableHold {
+            group,
+            pid,
+            started,
+            root,
+            armed: true,
+        };
+        tokio::time::timeout(KILL_WAIT, async {
+            loop {
+                let states = group_states(pid.get(), PS)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let [(leader, state)] = states.as_slice() else {
+                    return Err("the portable switch cannot safely hold other processes".to_owned());
+                };
+                if *leader != pid.get() {
+                    return Err("the harness group lost its leader".into());
+                }
+                if state.starts_with('T') {
+                    return Ok(());
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .map_err(|_| "the harness could not be held".to_owned())??;
+        if strict_writers_under(&hold.root)
+            .await?
+            .into_iter()
+            .any(|writer| writer != pid.get())
+        {
+            return Err("a process outside the held harness can still write the workspace".into());
+        }
+        self.captures.fetch_add(1, Ordering::Relaxed);
+        let snapshot = self.capturer.capture(attempt).await?;
+        let receipt = TaskReceipt {
+            task,
+            class: TaskClass::Harness,
+            status: ReceiptStatus::Checkpointed { snapshot },
+            exit: None,
+            interrupted: true,
+            workspace: None,
+        };
+        let evidence = vec![EvidenceRef {
+            digest: receipt_digest(&receipt),
+            attempt,
+            kind: EvidenceKind::Receipt,
+        }];
+        Ok((
+            hold,
+            CheckpointCut {
+                snapshot,
+                receipts: vec![receipt],
+                facts: self.capturer.facts(),
+                evidence,
+            },
+        ))
     }
 
     /// Tells the capturer that the cut of `attempt` is recorded, so the
@@ -1116,23 +1291,33 @@ async fn group_members(group: u32) -> Vec<u32> {
 }
 
 async fn group_members_with(group: u32, ps: &str) -> Vec<u32> {
-    let Ok(output) = tokio::process::Command::new(ps)
-        .args(["-axo", "pid=,pgid=,stat="])
-        .output()
+    group_states(group, ps)
         .await
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&output.stdout)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect()
+}
+
+async fn group_states(group: u32, ps: &str) -> std::io::Result<Vec<(u32, String)>> {
+    let output = tokio::process::Command::new(ps)
+        .args(["-axo", "pid=,pgid=,stat="])
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(std::io::Error::other("ps could not inspect the group"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let pid: u32 = fields.next()?.parse().ok()?;
             let group_of: u32 = fields.next()?.parse().ok()?;
             let stat = fields.next().unwrap_or_default();
-            (group_of == group && !stat.starts_with('Z')).then_some(pid)
+            (group_of == group && !stat.starts_with('Z')).then(|| (pid, stat.to_owned()))
         })
-        .collect()
+        .collect())
 }
 
 /// Escaped children in `groups` that are not in `registered`, and
@@ -1168,6 +1353,52 @@ async fn writers_under(root: &AbsPath) -> Vec<(u32, RelPath)> {
     else {
         return Vec::new();
     };
+    parse_writers(root, &output.stdout)
+}
+
+/// The portable hold refuses when the host cannot inspect its writers.
+async fn strict_writers_under(root: &AbsPath) -> Result<Vec<u32>, String> {
+    let lsof = ["/usr/bin/lsof", "/usr/sbin/lsof", "/bin/lsof", "/sbin/lsof"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or(LSOF);
+    let output = tokio::process::Command::new(lsof)
+        .args(["-F", "pfa", "+D", root.as_str()])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| format!("workspace writer inspection is unavailable: {error}"))?;
+    // lsof may exit 1 and still report matching descriptors when other
+    // paths under +D have no matches. Diagnostics indicate a failed scan.
+    if (!output.status.success() && output.status.code() != Some(1)) || !output.stderr.is_empty() {
+        return Err("workspace writer inspection did not complete".into());
+    }
+    let fields = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "workspace writer inspection returned unexpected fields")?;
+    let mut process = None;
+    let mut file = false;
+    let mut writers = Vec::new();
+    for line in fields.lines() {
+        if let Some(pid) = line.strip_prefix('p') {
+            process = Some(
+                pid.parse::<u32>()
+                    .map_err(|_| "workspace writer inspection returned an invalid pid")?,
+            );
+            file = false;
+        } else if let Some(descriptor) = line.strip_prefix('f') {
+            file = !descriptor.is_empty();
+        } else if matches!(line, "aw" | "au") {
+            if !file {
+                return Err("workspace writer inspection returned an unknown descriptor".into());
+            }
+            writers
+                .push(process.ok_or("workspace writer inspection returned an unowned descriptor")?);
+        }
+    }
+    Ok(writers)
+}
+
+fn parse_writers(root: &AbsPath, output: &[u8]) -> Vec<(u32, RelPath)> {
     // `lsof` prints resolved paths; the root may be reached through a link.
     let mut roots = vec![root.as_str().to_owned()];
     if let Ok(real) = std::fs::canonicalize(root.as_str())
@@ -1178,7 +1409,7 @@ async fn writers_under(root: &AbsPath) -> Vec<(u32, RelPath)> {
     }
     let mut writers = Vec::new();
     let (mut pid, mut access) = (None::<u32>, None::<char>);
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in String::from_utf8_lossy(output).lines() {
         match line.split_at_checked(1) {
             Some(("p", rest)) => pid = rest.parse().ok(),
             Some(("a", rest)) => access = rest.chars().next(),

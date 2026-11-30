@@ -13,8 +13,9 @@ use super::lifecycle::{CheckpointCut, HandoffBlocker, OutcomePolicy, TaskClass};
 use super::model::{
     Attempt, AttemptStatus, Checkpoint, CheckpointAck, Command, CommandKind, Dedupe, DomainError,
     EffectRequest, Envelope, ExitOutcome, JobState, ManagedEvent, ManagedJob, ManagedState, NewIds,
-    Observation, Operation, OperationMark, OperationProgress, OperationStatus, RecoveryBlock,
-    RecoveryPolicy, ResourceRef, SourceBinding, Task, TaskKind, TaskOutcome, TaskState, Transition,
+    Observation, Operation, OperationMark, OperationProgress, OperationStatus, PortableCut,
+    RecoveryBlock, RecoveryPolicy, ResourceRef, SourceBinding, Task, TaskKind, TaskOutcome,
+    TaskState, Transition,
 };
 use super::package::{Fidelity, TEXT_MAX_BYTES};
 use crate::credential::looks_like_credential;
@@ -526,6 +527,15 @@ fn command_events(
             class,
             program,
         } => {
+            if let Some(blocked) = state
+                .live_attempt()
+                .and_then(|attempt| portable_switch_of(state, attempt))
+                && state.portable_cut(blocked.id).is_some()
+            {
+                return Err(DomainError::EffectInFlight {
+                    operation: blocked.id,
+                });
+            }
             if state.task(*parent).is_none() || *kind == TaskKind::Primary {
                 return Err(DomainError::BadParent { task: *parent });
             }
@@ -834,6 +844,119 @@ pub fn apply_observation(
         Observation::Unknown { operation } => {
             return mark_operation(job, *operation, OperationMark::Unknown);
         }
+        Observation::PortableCutPrepared {
+            attempt,
+            generation,
+            operation,
+            cut,
+        } => {
+            let found = job
+                .attempt(*attempt)
+                .ok_or(DomainError::UnknownAttempt { attempt: *attempt })?;
+            if let Some(stale) = check_generation(job, found, *generation)? {
+                return transition(stale);
+            }
+            if portable_switch_of(job, found).is_none_or(|pending| pending.id != *operation) {
+                return Err(DomainError::BadEnvelope);
+            }
+            let snapshot = cut.snapshot;
+            let digest = cut.digest();
+            if let Some(prepared) = job.portable_cut(*operation) {
+                return if prepared.attempt == *attempt
+                    && prepared.snapshot == snapshot
+                    && prepared.cut == digest
+                {
+                    Ok(unchanged(job))
+                } else {
+                    Err(DomainError::BadEnvelope)
+                };
+            }
+            if !found.status.may_run() || job.checkpoint(snapshot).is_some() {
+                return Err(DomainError::BadEnvelope);
+            }
+            cut_covers(job, found, cut)?;
+            return transition(vec![
+                ManagedEvent::CheckpointCaptured {
+                    attempt: *attempt,
+                    generation: *generation,
+                    snapshot,
+                    cut: digest,
+                },
+                ManagedEvent::CheckpointCutRecorded {
+                    attempt: *attempt,
+                    snapshot,
+                    cut: digest,
+                    receipts: cut.receipts.clone(),
+                },
+                ManagedEvent::PortableCutPrepared {
+                    prepared: PortableCut {
+                        operation: *operation,
+                        attempt: *attempt,
+                        generation: *generation,
+                        snapshot,
+                        cut: digest,
+                        package: None,
+                    },
+                },
+            ]);
+        }
+        Observation::PortableCutApproved { operation, package } => {
+            let cut = job
+                .portable_cut(*operation)
+                .ok_or(DomainError::UnknownOperation {
+                    operation: *operation,
+                })?;
+            if cut.package.as_ref() == Some(package) {
+                return Ok(unchanged(job));
+            }
+            let found = job
+                .attempt(cut.attempt)
+                .ok_or(DomainError::UnknownAttempt {
+                    attempt: cut.attempt,
+                })?;
+            if job
+                .operation(*operation)
+                .is_none_or(|op| op.status != OperationStatus::Dispatched)
+                || cut.package.is_some()
+                || !found.status.may_run()
+                || portable_switch_of(job, found).is_none_or(|pending| pending.id != *operation)
+                || job
+                    .checkpoint(cut.snapshot)
+                    .is_none_or(|held| held.ack.is_none())
+                || package.job != job.job.id
+                || package.workspace.bundle_head != cut.snapshot
+            {
+                return Err(DomainError::BadEnvelope);
+            }
+            return one(
+                job,
+                ManagedEvent::PortableCutApproved {
+                    operation: *operation,
+                    package: package.clone(),
+                },
+            );
+        }
+        Observation::PortableCutAborted {
+            attempt,
+            generation,
+            operation,
+        } => {
+            let found = job
+                .attempt(*attempt)
+                .ok_or(DomainError::UnknownAttempt { attempt: *attempt })?;
+            if let Some(stale) = check_generation(job, found, *generation)? {
+                return transition(stale);
+            }
+            let Some(op) = portable_switch_of(job, found).filter(|o| o.id == *operation) else {
+                return Ok(unchanged(job));
+            };
+            let mut events = vec![ManagedEvent::HandoffBlocked {
+                attempt: *attempt,
+                blockers: vec![HandoffBlocker::HarnessSwitchPreflight { reason: "the prepared portable cut was not approved in time or could not be validated".into() }],
+            }];
+            events.extend(settle(op, OperationMark::Failed));
+            return transition(events);
+        }
         Observation::Captured {
             attempt,
             generation,
@@ -912,6 +1035,17 @@ pub fn apply_observation(
                     status: OperationMark::Succeeded,
                 });
                 return transition(events);
+            }
+            if let Some(portable) = portable_switch_of(job, found) {
+                let approved = job.portable_cut(portable.id);
+                if !approved.is_some_and(|prepared| {
+                    prepared.attempt == *attempt
+                        && prepared.snapshot == *snapshot
+                        && prepared.cut == cut.digest()
+                        && prepared.package.is_some()
+                }) {
+                    return Err(DomainError::BadEnvelope);
+                }
             }
             let ended = AttemptStatus::Checkpointed {
                 snapshot: *snapshot,
@@ -1039,6 +1173,11 @@ pub fn apply_observation(
             if *achieved == Fidelity::NewNativeSessionWithPackage && package.is_none() {
                 return Err(DomainError::MissingPackage { attempt: *attempt });
             }
+            if let Some(approved) = job.portable_cut(found.granted_by)
+                && approved.package.as_ref().map(|work| work.digest()) != *package
+            {
+                return Err(DomainError::BadEnvelope);
+            }
             let mut events = vec![ManagedEvent::ContinuationRecorded {
                 attempt: *attempt,
                 from: *from,
@@ -1151,6 +1290,18 @@ pub fn apply_observation(
     transition(events)
 }
 
+/// An explicit switch waiting for release from this source.
+fn portable_switch_of<'a>(
+    job: &'a ManagedState,
+    attempt: &Attempt,
+) -> Option<&'a OperationProgress> {
+    job.operations.iter().rev().find(|op| {
+        matches!(op.status, OperationStatus::Dispatched | OperationStatus::Unknown)
+            && matches!(job.request(op.id), Some(EffectRequest::ContinueWithHarness { task, .. }) if *task == attempt.task)
+            && !job.attempts.iter().any(|a| a.granted_by == op.id)
+    })
+}
+
 /// The cancel of `kind` whose stop was sent: dispatched, or of unknown
 /// outcome (its node was not reached, or a restart came between).
 fn cancel_in_flight(job: &ManagedState, kind: CommandKind) -> Option<&OperationProgress> {
@@ -1190,6 +1341,23 @@ fn place(
     open_task(job, task)?;
     if let Some(live) = job.live_attempt() {
         return Err(DomainError::AttemptStillLive { attempt: live.id });
+    }
+    if op.status == OperationStatus::Dispatched
+        && matches!(
+            job.request(operation),
+            Some(EffectRequest::ContinueWithHarness { .. })
+        )
+        && !job.portable_cut(operation).is_some_and(|cut| {
+            cut.package.is_some()
+                && job.attempt(cut.attempt).is_some_and(|source| {
+                    source.status
+                        == AttemptStatus::Checkpointed {
+                            snapshot: cut.snapshot,
+                        }
+                })
+        })
+    {
+        return Err(DomainError::BadEnvelope);
     }
     let recover = match job.request(operation) {
         Some(EffectRequest::Recover { from, lost, .. }) if op.kind == CommandKind::Recover => {
@@ -1595,6 +1763,14 @@ pub fn mark_operation(
     let op = job
         .operation(operation)
         .ok_or(DomainError::UnknownOperation { operation })?;
+    // An explicit release is reconciled from its durable preparation, not
+    // from the older transport answer to the hold instruction.
+    if mark == OperationMark::Unknown
+        && op.status == OperationStatus::Dispatched
+        && job.portable_cut(operation).is_some()
+    {
+        return Ok(unchanged(job));
+    }
     // A grant is dispatched only while its attempt is the current,
     // untouched grant; replay keeps the plain status rule, so stored
     // histories are read as before.
@@ -1721,6 +1897,7 @@ pub fn apply_batch(
                 checkpoints: Vec::new(),
                 requests: Vec::new(),
                 cuts: Vec::new(),
+                portable_cuts: Vec::new(),
             });
             continue;
         }
@@ -2056,6 +2233,37 @@ fn apply_one(s: &mut ManagedState, event: &ManagedEvent) -> Result<(), DomainErr
         } => {
             known_attempt(s, *attempt, "a cut")?;
             s.cuts.push((*attempt, *snapshot));
+        }
+        ManagedEvent::PortableCutPrepared { prepared } => {
+            known_attempt(s, prepared.attempt, "portable cut")?;
+            if prepared.package.is_some()
+                || s.portable_cut(prepared.operation).is_some()
+                || !s
+                    .checkpoint(prepared.snapshot)
+                    .is_some_and(|cut| cut.attempt == prepared.attempt && cut.cut == prepared.cut)
+            {
+                return Err(broken("invalid prepared portable cut"));
+            }
+            s.portable_cuts.push(prepared.clone());
+        }
+        ManagedEvent::PortableCutApproved { operation, package } => {
+            let Some(cut) = s.portable_cut(*operation) else {
+                return Err(broken("approval without a prepared portable cut"));
+            };
+            if cut.package.is_some()
+                || s.checkpoint(cut.snapshot)
+                    .is_none_or(|cut| cut.ack.is_none())
+                || package.workspace.bundle_head != cut.snapshot
+                || package.job != job
+            {
+                return Err(broken("invalid portable approval"));
+            }
+            let cut = s
+                .portable_cuts
+                .iter_mut()
+                .find(|cut| cut.operation == *operation)
+                .ok_or_else(|| broken("approval without a prepared portable cut"))?;
+            cut.package = Some(package.clone());
         }
         ManagedEvent::HandoffBlocked { attempt, .. } => {
             known_attempt(s, *attempt, "blockers")?;

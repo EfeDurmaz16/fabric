@@ -244,6 +244,36 @@ async fn place_handoff(
     operation: OperationId,
     task: TaskId,
 ) -> Result<(), AuthorityError> {
+    if state
+        .operation(operation)
+        .is_some_and(|op| op.status == OperationStatus::Dispatched)
+        && matches!(
+            state.request(operation),
+            Some(EffectRequest::ContinueWithHarness { .. })
+        )
+        && let Some(source) = state
+            .attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.task == task)
+        && !state.portable_cut(operation).is_some_and(|cut| {
+            cut.attempt == source.id
+                && cut.package.is_some()
+                && source.status
+                    == AttemptStatus::Checkpointed {
+                        snapshot: cut.snapshot,
+                    }
+        })
+    {
+        return block_switch(
+            authority,
+            state.job.id,
+            operation,
+            source.id,
+            "the source ended without releasing the prepared portable cut",
+        )
+        .await;
+    }
     let start = match continue_start(state, task) {
         Ok(start) => start,
         Err(e) => {
@@ -260,11 +290,12 @@ async fn place_handoff(
     if matches!(
         state.request(operation),
         Some(EffectRequest::ContinueWithHarness { .. })
-    ) && let Some(previous) = state
-        .attempts
-        .iter()
-        .rev()
-        .find(|attempt| attempt.task == task)
+    ) && state.portable_cut(operation).is_none()
+        && let Some(previous) = state
+            .attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.task == task)
         && !can_build_package(authority, state.job.id, previous.id, start.from).await?
     {
         return block_switch(
@@ -451,6 +482,7 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
 /// when the attempt has ended since, or for a continue with none live.
 fn instruction_for(
     state: &ManagedState,
+    operation: OperationId,
     request: &EffectRequest,
 ) -> Option<(AttemptId, Instruction)> {
     let stop = |reason: &String| Instruction::Stop {
@@ -468,16 +500,22 @@ fn instruction_for(
                     },
                 )
             }),
-        EffectRequest::Continue { task, .. } | EffectRequest::ContinueWithHarness { task, .. } => {
-            live_of(state, *task).map(|a| {
-                (
-                    a.id,
-                    Instruction::Checkpoint {
-                        then: AfterCut::End,
-                    },
-                )
-            })
-        }
+        EffectRequest::Continue { task, .. } => live_of(state, *task).map(|a| {
+            (
+                a.id,
+                Instruction::Checkpoint {
+                    then: AfterCut::End,
+                },
+            )
+        }),
+        EffectRequest::ContinueWithHarness { task, .. } => live_of(state, *task).map(|a| {
+            (
+                a.id,
+                Instruction::Checkpoint {
+                    then: AfterCut::PreparePortable { operation },
+                },
+            )
+        }),
         EffectRequest::CancelJob { reason } => state.live_attempt().map(|a| (a.id, stop(reason))),
         EffectRequest::CancelTask { task, reason } => {
             live_of(state, *task).map(|a| (a.id, stop(reason)))
@@ -527,7 +565,7 @@ async fn dispatch_effect(
     let Some(request) = state.request(effect.operation).cloned() else {
         return Ok(());
     };
-    let Some((attempt, instruction)) = instruction_for(&state, &request) else {
+    let Some((attempt, instruction)) = instruction_for(&state, effect.operation, &request) else {
         if let Some((task, _)) = request.continuation() {
             seen.placed.insert((effect.job, effect.operation));
             return place_handoff(authority, link, &state, effect.operation, task).await;
@@ -715,11 +753,12 @@ async fn resend(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
             let Some(request) = state.request(op.id) else {
                 continue;
             };
-            let target = instruction_for(&state, request).and_then(|(attempt, instruction)| {
-                let token = token_of(&state, attempt)?;
-                let ResourceRef::Node { node } = state.attempt(attempt)?.resource;
-                Some((node, token, instruction))
-            });
+            let target =
+                instruction_for(&state, op.id, request).and_then(|(attempt, instruction)| {
+                    let token = token_of(&state, attempt)?;
+                    let ResourceRef::Node { node } = state.attempt(attempt)?.resource;
+                    Some((node, token, instruction))
+                });
             let outcome = match target {
                 Some((node, token, instruction)) => {
                     instruct(

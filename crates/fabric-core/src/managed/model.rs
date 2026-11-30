@@ -12,7 +12,7 @@ use super::launch::{Program, ProgramError};
 use super::lifecycle::{
     CheckpointCut, CutDigest, DrainBudget, HandoffBlocker, TaskClass, TaskReceipt,
 };
-use super::package::{AllowedFidelity, Fidelity, PackageDigest, TEXT_MAX_BYTES};
+use super::package::{AllowedFidelity, Fidelity, PackageDigest, TEXT_MAX_BYTES, WorkPackage};
 use super::placement::{DEFAULT_DISK_BYTES, PlacementDecision};
 use super::secret_ref::SecretRef;
 use super::source::{CommitId, GitUri};
@@ -276,6 +276,23 @@ pub struct Checkpoint {
     pub cut: CutDigest,
     /// What the authority verified, once it did.
     pub ack: Option<CheckpointAck>,
+}
+
+/// The frozen source and exact package, if approved, of a portable cutover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableCut {
+    /// The requested harness switch.
+    pub operation: OperationId,
+    /// The source attempt.
+    pub attempt: AttemptId,
+    /// The source grant generation.
+    pub generation: Generation,
+    /// The snapshot made while the source was held.
+    pub snapshot: SnapshotId,
+    /// The digest of the source's cut and receipts.
+    pub cut: CutDigest,
+    /// The exact authority-approved package for the target.
+    pub package: Option<Box<WorkPackage>>,
 }
 
 /// Where a managed job is in its life.
@@ -1042,6 +1059,33 @@ pub enum Observation {
         /// The missing prerequisite.
         reason: String,
     },
+    /// A live source has paused and published its portable cut.
+    PortableCutPrepared {
+        /// The source attempt.
+        attempt: AttemptId,
+        /// The source grant generation.
+        generation: Generation,
+        /// The requested harness switch.
+        operation: OperationId,
+        /// The workspace-only cut.
+        cut: CheckpointCut,
+    },
+    /// The authority accepted a package for this exact cut.
+    PortableCutApproved {
+        /// The requested harness switch.
+        operation: OperationId,
+        /// The canonical package.
+        package: Box<WorkPackage>,
+    },
+    /// A source did not receive approval and was resumed.
+    PortableCutAborted {
+        /// The source attempt.
+        attempt: AttemptId,
+        /// The source grant generation.
+        generation: Generation,
+        /// The requested harness switch.
+        operation: OperationId,
+    },
 }
 
 /// A command or an observation with the caller's key and expectations.
@@ -1286,6 +1330,18 @@ pub enum ManagedEvent {
         /// Why.
         reason: RecoveryBlock,
     },
+    /// The portable cutover's source published a cut while held.
+    PortableCutPrepared {
+        /// The prepared source and snapshot.
+        prepared: PortableCut,
+    },
+    /// The authority pinned the portable cutover's exact package.
+    PortableCutApproved {
+        /// The operation with the prepared cut.
+        operation: OperationId,
+        /// The canonical package.
+        package: Box<WorkPackage>,
+    },
 }
 
 impl ManagedEvent {
@@ -1316,6 +1372,8 @@ impl ManagedEvent {
             ManagedEvent::AttemptReachable { .. } => "attempt_reachable",
             ManagedEvent::GrantSuperseded { .. } => "grant_superseded",
             ManagedEvent::RecoveryBlocked { .. } => "recovery_blocked",
+            ManagedEvent::PortableCutPrepared { .. } => "portable_cut_prepared",
+            ManagedEvent::PortableCutApproved { .. } => "portable_cut_approved",
         }
     }
 }
@@ -1604,6 +1662,9 @@ pub struct ManagedState {
     /// order recorded; M5. A continue starts from the newest of its task.
     #[serde(default)]
     pub cuts: Vec<(AttemptId, crate::id::SnapshotId)>,
+    /// Portable switch approvals folded from their journal events.
+    #[serde(default)]
+    pub portable_cuts: Vec<PortableCut>,
 }
 
 impl ManagedState {
@@ -1642,6 +1703,14 @@ impl ManagedState {
             .iter()
             .find(|(id, _)| *id == operation)
             .map(|(_, r)| r)
+    }
+
+    /// The exact cut prepared for this explicit harness switch.
+    #[must_use]
+    pub fn portable_cut(&self, operation: OperationId) -> Option<&PortableCut> {
+        self.portable_cuts
+            .iter()
+            .find(|cut| cut.operation == operation)
     }
 
     /// The dispatched operation of `kind`, if one is: the effect whose

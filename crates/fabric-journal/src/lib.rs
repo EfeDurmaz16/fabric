@@ -1101,7 +1101,7 @@ impl Journal {
                 continue;
             };
             for op in &state.operations {
-                if op.status == OperationStatus::Dispatched {
+                if op.status == OperationStatus::Dispatched && state.portable_cut(op.id).is_none() {
                     self.mark_authority(job, op.id, OperationMark::Unknown, at_ms)?;
                     out.unknown.push((job, op.id));
                 }

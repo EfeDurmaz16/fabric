@@ -1417,6 +1417,16 @@ pub(crate) fn event_json(frame: &EventFrame) -> Map<String, Value> {
             "by": by.map(|g| g.to_string()),
             "reason": reason,
         }),
+        ManagedEvent::PortableCutPrepared { prepared } => json!({
+            "operation": prepared.operation.to_string(),
+            "attempt": prepared.attempt.to_string(),
+            "snapshot": prepared.snapshot.to_string(),
+        }),
+        ManagedEvent::PortableCutApproved { operation, package } => json!({
+            "operation": operation.to_string(),
+            "snapshot": package.workspace.bundle_head.to_string(),
+            "package": package.digest().to_string(),
+        }),
         ManagedEvent::RecoveryBlocked {
             attempt,
             generation,

@@ -222,6 +222,9 @@ impl SpanOp {
             O::Lost { .. } => "observe.lost",
             O::Unknown { .. } => "observe.unknown",
             O::Captured { .. } => "observe.captured",
+            O::PortableCutPrepared { .. } => "observe.portable_cut_prepared",
+            O::PortableCutApproved { .. } => "observe.portable_cut_approved",
+            O::PortableCutAborted { .. } => "observe.portable_cut_aborted",
             O::ResourceUnavailable { .. } => "observe.resource_unavailable",
             O::ResourceReachable { .. } => "observe.resource_reachable",
         })

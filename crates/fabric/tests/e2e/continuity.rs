@@ -421,6 +421,262 @@ async fn switch_harnesses(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_portable_switch_rejects_a_final_package_without_ending_the_source() -> Fallible {
+    portable_fault(Some("before_portable_approval:hold"), "20000", false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_portable_switch_ignores_an_approval_that_arrives_after_source_resumed() -> Fallible {
+    portable_fault(Some("after_portable_approval:hold"), "4000", false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_portable_switch_replays_a_durable_approval_after_authority_restart() -> Fallible {
+    portable_fault(Some("after_portable_approval:hold"), "20000", true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_portable_switch_does_not_hold_a_source_with_a_running_child() -> Fallible {
+    portable_fault(None, "4000", false).await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the fault boundary is part of the live handoff scenario"
+)]
+async fn portable_fault(fault: Option<&str>, budget: &str, restart: bool) -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    env.install_fake_claude()?;
+    let mut worker = Node::new(&env, "portable-source", Wire::TcpTls)?;
+    let mut authority = Node::new(&env, "portable-authority", Wire::TcpTls)?;
+    let source_home = env.root.join("portable-source-home");
+    let target_home = env.root.join("portable-target-home");
+    for (node, home) in [(&mut worker, &source_home), (&mut authority, &target_home)] {
+        std::fs::create_dir_all(home)?;
+        node.daemon_env("HOME", home.clone().into_os_string());
+    }
+    worker.daemon_env("FAKE_CODEX_HOLD", OsString::from("1"));
+    worker.start(None)?;
+    authority.start(fault)?;
+    pair(&authority, &worker)?;
+    if restart {
+        // Restore the source's reporting path after the authority's incoming
+        // connection dies. The standard fixture pairs in one direction only.
+        worker.ok(&["node", "add", &authority.id, &authority.addr()])?;
+    }
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let made = authority.ok(&[
+        "managed",
+        "create",
+        "--empty",
+        "--goal",
+        "resume the original turn on rejection",
+        "--harness",
+        "codex",
+        "--pin",
+        &worker.id,
+        "--drain-budget",
+        budget,
+        "--operation-key",
+        "create-portable",
+    ])?;
+    let job: JobId = made.lines().next().ok_or("no job")?.parse()?;
+    let id = job.to_string();
+    let first = until(&authority, &client, job, "source running", |inspection| {
+        inspection
+            .job
+            .attempts
+            .first()
+            .is_some_and(|attempt| attempt.status == "running")
+    })
+    .await?;
+    let attempt = first.job.attempts[0].attempt;
+    wait_for(&source_home.join("codex-args"), "the original Codex turn")?;
+    let record = worker
+        .state()
+        .join("runs")
+        .join("records")
+        .join(attempt.to_string())
+        .join(format!("{}.json", first.job.primary_task));
+    let launch_record: serde_json::Value = serde_json::from_slice(&std::fs::read(record)?)?;
+    let pid = launch_record["pid"]
+        .as_u64()
+        .ok_or("no running pid")?
+        .to_string();
+    let process_state = || -> Fallible<String> {
+        let result = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()?;
+        if !result.status.success() {
+            return Err("the original process is gone".into());
+        }
+        Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+    };
+
+    authority.ok(&[
+        "managed",
+        "checkpoint",
+        &id,
+        "--operation-key",
+        "old-checkpoint",
+    ])?;
+    until_report(
+        &authority,
+        &client,
+        job,
+        "previous acknowledgement",
+        |report| {
+            report
+                .evidence
+                .iter()
+                .any(|entry| entry.kind == "checkpoint_ack")
+        },
+    )
+    .await?;
+    if fault.is_none() {
+        authority.ok(&[
+            "managed",
+            "register",
+            &id,
+            "--parent",
+            &first.job.primary_task.to_string(),
+            "--class",
+            "test",
+            "--label",
+            "slow child",
+            "--operation-key",
+            "register-portable-child",
+            "--",
+            "sleep",
+            "30",
+        ])?;
+        let start = Instant::now();
+        while runs(&worker, &attempt.to_string()) < 2 {
+            if start.elapsed() > WITHIN {
+                return Err(format!("the child did not start: {}", worker.log()).into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    authority.ok(&[
+        "managed",
+        "continue",
+        &id,
+        "--target-harness",
+        "claude",
+        "--pin",
+        &authority.id,
+        "--operation-key",
+        "switch-portable",
+    ])?;
+    let signal = authority.signal();
+    if fault.is_some() {
+        wait_for(&signal, "portable approval fault")?;
+        assert!(
+            process_state()?.starts_with('T'),
+            "the old grant is held while preparing"
+        );
+        let pending = client.inspect(job, None).await?;
+        assert_eq!(pending.attempts.len(), 1);
+        assert!(!target_home.join("claude-args").exists());
+    }
+    if restart {
+        let late_question = "Can this new note change the approved package?";
+        authority.ok(&[
+            "managed",
+            "note",
+            &id,
+            "--question",
+            late_question,
+            "--operation-key",
+            "note-after-approval",
+        ])?;
+        authority.kill()?;
+        authority.start(None)?;
+        let done = until_report(
+            &authority,
+            &client,
+            job,
+            "continued after authority replay",
+            |report| report.inspection.continuations.len() == 1 && report.attempts.len() == 2,
+        )
+        .await?;
+        assert_eq!(done.attempts[0].attempt, attempt);
+        assert_eq!(done.attempts[0].status, "checkpointed");
+        assert_eq!(
+            done.attempts[1].initial_checkpoint,
+            done.attempts[0].last_checkpoint
+        );
+        wait_for(
+            &target_home.join("claude-args"),
+            "target after approval replay",
+        )?;
+
+        let target_package = target_home
+            .join("fabric")
+            .join("jobs")
+            .join(&id)
+            .join(format!("package-{}.json", done.attempts[1].attempt));
+        let package = std::fs::read_to_string(target_package)?;
+        assert!(
+            !package.contains(late_question),
+            "the target must get the immutable approved package"
+        );
+        assert!(
+            done.operations
+                .iter()
+                .any(|op| op.operation_key == "note-after-approval" && op.status == "succeeded")
+        );
+        return Ok(());
+    }
+    let reject_package = fault.is_some_and(|point| point.starts_with("before"));
+    if reject_package {
+        // Populate the exact prepared revision after preflight. Each note
+        // fits individually, but the combined work package does not.
+        let question = "review scope ".repeat(1250);
+        for i in 0..18 {
+            authority.ok(&[
+                "managed",
+                "note",
+                &id,
+                "--question",
+                &question,
+                "--operation-key",
+                &format!("late-question-{i}"),
+            ])?;
+        }
+        std::fs::remove_file(&signal)?;
+    }
+    let aborted = until_report(&authority, &client, job, "same source resumed", |report| {
+        report
+            .operations
+            .iter()
+            .any(|op| op.operation_key == "switch-portable" && op.status == "failed")
+    })
+    .await?;
+    assert_eq!(aborted.attempts.len(), 1);
+    assert_eq!(aborted.attempts[0].attempt, attempt);
+    assert_eq!(aborted.attempts[0].status, "running");
+    assert!(!process_state()?.starts_with('T'));
+    if reject_package {
+        assert!(
+            authority
+                .log()
+                .contains("the exact portable work package was refused")
+        );
+    } else if fault.is_some() {
+        // Allow the already-durable approval to produce its late reply.
+        std::fs::remove_file(&signal)?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!process_state()?.starts_with('T'));
+        assert_eq!(client.inspect(job, None).await?.attempts.len(), 1);
+    }
+    assert!(!target_home.join("claude-args").exists());
+    Ok(())
+}
+
 /// Where the rollouts of the fake Codex's threads are under `home`.
 fn sessions(home: &Path) -> PathBuf {
     home.join(".codex").join("sessions")
