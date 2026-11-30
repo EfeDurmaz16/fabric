@@ -33,6 +33,9 @@ jobs:
           # The commit message check needs the base branch.
           fetch-depth: 0
 
+      - name: Test stacked PR promotion
+        run: python3 .github/scripts/test-promote-stacked-prs.py
+
       - name: Prove the hygiene script fires
         run: scripts/test-check-hygiene.sh
 
