@@ -198,7 +198,9 @@ impl Env {
     /// and answers three seconds later. With `FAKE_CODEX_LATE_STDERR` set
     /// it leaves a process behind that writes `codex: late diagnostics` to
     /// its standard error half a second after the turn ends, with its
-    /// standard output already closed.
+    /// standard output already closed. `FAKE_CODEX_BURST_DELAY` gives each
+    /// managed job its own thread and waits that many seconds before
+    /// completing its turn.
     pub fn install_fake_codex(&self) -> Fallible {
         self.install(
             "codex",
@@ -220,6 +222,7 @@ impl Env {
                  if [ \"$2\" = resume ]; then thread=\"$3\"; resume=1; fi\n\
                  prompt=\n\
                  while [ $# -gt 0 ]; do if [ \"$1\" = -- ]; then prompt=\"$2\"; fi; shift; done\n\
+                 if [ -n \"$FAKE_CODEX_BURST_DELAY\" ]; then thread=$(basename \"$(dirname \"$(pwd -P)\")\"); fi\n\
                  dir=\"$HOME/.codex/sessions/2026/10/21\"\n\
                  mkdir -p \"$dir\"\n\
                  file=\"$dir/rollout-2026-10-21T10-00-00-$thread.jsonl\"\n\
@@ -254,6 +257,7 @@ impl Env {
                  if [ -n \"$FAKE_CODEX_LATE_STDERR\" ]; then\n\
                    ( exec >/dev/null; sleep 0.5; echo 'codex: late diagnostics' >&2 ) &\n\
                  fi\n\
+                 if [ -n \"$FAKE_CODEX_BURST_DELAY\" ]; then sleep \"$FAKE_CODEX_BURST_DELAY\"; fi\n\
                  echo '{{\"type\":\"turn.started\"}}'\n\
                  printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"codex did: %s\"}}}}\\n' \"$prompt\"\n\
                  echo '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1}}}}'\n",
