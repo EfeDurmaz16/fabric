@@ -2680,6 +2680,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_claude_codex_handoff_offers_only_portable_fidelity_in_both_directions() {
+        let here = PathLayout {
+            home: AbsPath::parse("/home/u").unwrap(),
+            root: AbsPath::parse("/home/u/fabric/jobs/j/work").unwrap(),
+        };
+        let only_native = AllowedFidelity {
+            new_native_session_with_package: false,
+            ..AllowedFidelity::DEFAULT
+        };
+        for (source, target) in [
+            (HarnessKind::ClaudeCode, HarnessKind::Codex),
+            (HarnessKind::Codex, HarnessKind::ClaudeCode),
+        ] {
+            let mut advert = codex_advert(&here);
+            advert.harnesses[0].kind = target.clone();
+            let captured = CapturedSession {
+                harness: source,
+                session: SessionId::parse("019f233e-bb33-7342-85fa-f2d33b14368a").unwrap(),
+                layout: here.clone(),
+                writer: None,
+            };
+
+            let (offered, restored) = continuation_offer(
+                &target,
+                AllowedFidelity::DEFAULT,
+                Some(&captured),
+                &here,
+                &advert,
+            );
+            assert_eq!(
+                offered,
+                [
+                    Fidelity::NewNativeSessionWithPackage,
+                    Fidelity::WorkspaceOnly
+                ]
+            );
+            assert!(restored.is_none());
+            assert_eq!(
+                AllowedFidelity::DEFAULT.highest(&offered),
+                Ok(Fidelity::NewNativeSessionWithPackage)
+            );
+            assert!(only_native.highest(&offered).is_err());
+        }
+    }
+
     /// A native session is offered, and its session restored, only for the
     /// same harness, root and home, a version not older than its writer,
     /// and a continuation that allows it; anything else offers the package.

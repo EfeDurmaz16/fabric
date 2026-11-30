@@ -13,9 +13,10 @@ use fabric_core::git::GitOid;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
-    AttemptId, CheckpointAck, CheckpointPairError, Command, CutDigest, Envelope, ExitOutcome,
-    Generation, GrantToken, Intent, JobPolicy, ManagedState, NewIds, Observation, OperationId,
-    OperationKey, ResourceRef, RestartPolicy, SourceBinding, StoredResult, TaskId,
+    AcceptedCheckpointPair, AttemptId, CheckpointAck, CheckpointPairError, Command, CutDigest,
+    Envelope, ExitOutcome, Generation, GrantToken, Intent, JobPolicy, ManagedState, NewIds,
+    Observation, OperationId, OperationKey, ResourceRef, RestartPolicy, SourceBinding,
+    StoredResult, TaskId,
 };
 use fabric_journal::Journal;
 use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
@@ -26,6 +27,7 @@ use fabric_store::policy::IgnorePolicy;
 use fabric_store::review_git::{
     GitReviewError, GitReviewSide, GitReviewStatus, preview_git_checkpoint_review,
 };
+use fabric_store::stage_inputs::{CheckpointInputPlan, StageInputsError, stage_checkpoint_inputs};
 use fabric_store::store::Store;
 
 const NODE: NodeId = NodeId::from_bytes([1; 32]);
@@ -64,13 +66,13 @@ fn submit(journal: &mut Journal, key: &str, job: Option<JobId>, body: Command, i
     let answer = journal
         .submit(
             &Envelope {
-                key: OperationKey::parse(key).unwrap(),
+                key: OperationKey::parse(&format!("{key}-{id}")).unwrap(),
                 job,
                 expected: job.map(|job| journal.job(job).unwrap().unwrap().job.revision),
                 body,
             },
             NewIds {
-                job: JOB,
+                job: job.unwrap_or_else(|| JobId::from_bytes([id; 16])),
                 task: TaskId::from_bytes([id; 16]),
                 attempt: AttemptId::from_bytes([id; 16]),
                 operation: OperationId::from_bytes([id; 16]),
@@ -189,7 +191,8 @@ fn acknowledged_git_result(
     git_result
 }
 
-fn start_at(journal: &mut Journal, base: SnapshotId) -> GrantToken {
+fn start_at(journal: &mut Journal, base: SnapshotId, first_id: u8) -> GrantToken {
+    let job = JobId::from_bytes([first_id; 16]);
     submit(
         journal,
         "create",
@@ -203,23 +206,23 @@ fn start_at(journal: &mut Journal, base: SnapshotId) -> GrantToken {
             source: SourceBinding::Snapshot { snapshot: base },
             policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
         },
-        1,
+        first_id,
     );
-    let task = journal.job(JOB).unwrap().unwrap().job.primary;
+    let task = journal.job(job).unwrap().unwrap().job.primary;
     submit(
         journal,
         "start",
-        Some(JOB),
+        Some(job),
         Command::StartAttempt {
             task,
             resource: ResourceRef::Node { node: NODE },
             initial_checkpoint: Some(base),
         },
-        2,
+        first_id + 1,
     );
-    let attempt = journal.job(JOB).unwrap().unwrap().attempts[0].clone();
+    let attempt = journal.job(job).unwrap().unwrap().attempts[0].clone();
     GrantToken {
-        job: JOB,
+        job,
         attempt: attempt.id,
         generation: attempt.generation,
     }
@@ -243,7 +246,7 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
     fs::write(workspace.join("node_modules/cache.js"), b"before").unwrap();
     let base = snapshot(&mut store, &workspace, JobId::from_bytes([2; 16]));
     let mut journal = Journal::create(&journal_path, NODE, 0).unwrap();
-    let token = start_at(&mut journal, base);
+    let token = start_at(&mut journal, base, 1);
     fs::write(workspace.join("added"), b"new file").unwrap();
     fs::write(workspace.join("changed"), b"after").unwrap();
     fs::remove_file(workspace.join("removed")).unwrap();
@@ -351,7 +354,7 @@ fn git_checkpoints_compare_commit_index_and_worktree_without_a_checkout() {
     let base_oid = GitOid::parse(git(&root, &["rev-parse", "HEAD"]).trim()).unwrap();
     let base = snapshot(&mut store, &root, JOB);
     let mut journal = Journal::create(&dir.path().join("authority.sqlite"), NODE, 0).unwrap();
-    let token = start_at(&mut journal, base);
+    let token = start_at(&mut journal, base, 1);
 
     fs::write(root.join("committed.txt"), b"committed").unwrap();
     git(&root, &["commit", "-qam", "result"]);
@@ -483,4 +486,111 @@ fn git_review_stages_clean_changes_and_keeps_all_three_index_stages_on_conflict(
     );
     assert!(!root.exists());
     assert_eq!(journal.head(JOB).unwrap(), head);
+}
+
+fn acknowledged_pair(
+    journal: &mut Journal,
+    store: &mut Store,
+    token: GrantToken,
+    base: SnapshotId,
+    workspace: &Path,
+) -> AcceptedCheckpointPair {
+    let result = snapshot(store, workspace, token.job);
+    let ack = report_checkpoint(journal, token, result, 10);
+    journal.acknowledge(token.job, &ack, 11).unwrap();
+    journal
+        .job(token.job)
+        .unwrap()
+        .unwrap()
+        .accepted_checkpoint_pair(token, base, result)
+        .unwrap()
+}
+
+#[test]
+fn two_checkpoint_inputs_are_isolated_and_available_to_a_local_consumer() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&scratch).unwrap();
+    let mut store = Store::create(
+        &dir.path().join("store"),
+        ChunkParams::new(64 << 10, 4 << 10, 16 << 10, 64 << 10, 3).unwrap(),
+    )
+    .unwrap();
+    let mut journal = Journal::create(&dir.path().join("authority.sqlite"), NODE, 0).unwrap();
+    let base = snapshot(&mut store, &source, JobId::from_bytes([9; 16]));
+    let a = start_at(&mut journal, base, 1);
+    let b = start_at(&mut journal, base, 3);
+    fs::write(source.join("answer.bin"), [0, 1, 255]).unwrap();
+    fs::create_dir(source.join("node_modules")).unwrap();
+    fs::write(source.join("node_modules/cache.js"), b"cache").unwrap();
+    let first = acknowledged_pair(&mut journal, &mut store, a, base, &source);
+    fs::write(source.join("answer.bin"), [0, 2, 254]).unwrap();
+    let second = acknowledged_pair(&mut journal, &mut store, b, base, &source);
+    git(&source, &["init", "-q", "--initial-branch=main"]);
+    let mixed = acknowledged_pair(&mut journal, &mut store, b, base, &source);
+    let plan = CheckpointInputPlan {
+        base,
+        jobs: [b.job, a.job],
+    };
+
+    assert!(matches!(
+        stage_checkpoint_inputs(&store, &scratch, plan, [first, first]),
+        Err(StageInputsError::Jobs)
+    ));
+    let wrong_base = CheckpointInputPlan {
+        base: first.result(),
+        ..plan
+    };
+    assert!(matches!(
+        stage_checkpoint_inputs(&store, &scratch, wrong_base, [first, second]),
+        Err(StageInputsError::Base)
+    ));
+    assert!(matches!(
+        stage_checkpoint_inputs(&store, &scratch, plan, [first, mixed]),
+        Err(StageInputsError::WorkspaceType)
+    ));
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let staged = stage_checkpoint_inputs(&store, &scratch, plan, [second, first]).unwrap();
+    let replay = stage_checkpoint_inputs(&store, &scratch, plan, [first, second]).unwrap();
+    assert_eq!(staged.ordered(), &[first, second]);
+    let manifest = fs::read_to_string(staged.root().join("inputs.manifest")).unwrap();
+    let expected = format!(
+        "fabric-checkpoint-inputs-v1\nbase {base}\na {} {} {} {}\nb {} {} {} {}\n",
+        a.job,
+        a.attempt,
+        a.generation.get(),
+        first.result(),
+        b.job,
+        b.attempt,
+        b.generation.get(),
+        second.result()
+    );
+    assert_eq!(manifest, expected);
+    assert_eq!(
+        fs::read(replay.root().join("inputs.manifest")).unwrap(),
+        manifest.as_bytes()
+    );
+
+    let bytes_a = fs::read(staged.root().join("a/answer.bin")).unwrap();
+    let bytes_b = fs::read(staged.root().join("b/answer.bin")).unwrap();
+    assert_eq!(
+        [bytes_a.as_slice(), bytes_b.as_slice()].concat(),
+        [0, 1, 255, 0, 2, 254]
+    );
+    assert!(!staged.root().join("a/node_modules/cache.js").exists());
+    fs::write(staged.root().join("a/answer.bin"), b"changed copy").unwrap();
+    assert_eq!(
+        fs::read(staged.root().join("b/answer.bin")).unwrap(),
+        bytes_b
+    );
+    assert_eq!(
+        fs::read(replay.root().join("a/answer.bin")).unwrap(),
+        bytes_a
+    );
+    drop(staged);
+    drop(replay);
+    assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
 }
