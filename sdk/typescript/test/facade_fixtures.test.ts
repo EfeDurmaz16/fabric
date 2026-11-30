@@ -286,3 +286,14 @@ describe("facade protocol v1 fixtures", () => {
     expect(checked).toBeGreaterThanOrEqual(10);
   });
 });
+
+test("inspection preserves the attempt starting checkpoint", () => {
+  const fixture = JSON.parse(readFileSync(join(ROOT, "cases/inspection_continued.json"), "utf8"));
+  const [source, resumed] = fixture.message.job.attempts;
+  resumed.initial_checkpoint = source.snapshot;
+  const answer = readAnswer(fixture.message);
+  if (answer.type !== "inspection") throw new Error("expected inspection");
+  expect(answer.inspection.job.attempts[0]?.initial_checkpoint).toBeUndefined();
+  expect(answer.inspection.job.attempts[1]?.initial_checkpoint).toBe(source.snapshot);
+  expect(writeAnswer(answer)).toEqual(fixture.message);
+});

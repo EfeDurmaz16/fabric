@@ -1469,6 +1469,7 @@ export const ManagedAttempt = z.object({
   task: TaskId,
   generation: Counter,
   status: UnicodeText,
+  initial_checkpoint: optional(SnapshotId),
   snapshot: optional(SnapshotId),
 });
 export type ManagedAttempt = z.infer<typeof ManagedAttempt>;
