@@ -114,7 +114,13 @@ pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen
                         } else {
                             place_create(authority, link, &effect).await
                         };
-                        if placed.is_err() {
+                        if let Err(error) = &placed {
+                            if error.runner_capacity() {
+                                // The operation remains accepted. A later commit wakes dispatch.
+                                tracing::info!(job = %effect.job, operation = %effect.operation,
+                                    "managed placement deferred at runner capacity");
+                                continue;
+                            }
                             seen.failed.insert((effect.job, effect.operation));
                         }
                         placed
@@ -154,7 +160,7 @@ async fn place_create(
     let task = ask.task;
     crate::faults::hit(crate::faults::Point::BeforePlacement).await;
     let decision = link.place(&state.job, &ask).await;
-    tracing::info!(job = %effect.job, chosen = ?decision.chosen.map(|n| n.to_string()), "placed");
+    let chosen = decision.chosen;
     authority
         .observe_authority(
             effect.job,
@@ -165,6 +171,7 @@ async fn place_create(
             },
         )
         .await?;
+    tracing::info!(job = %effect.job, chosen = ?chosen.map(|n| n.to_string()), "placed");
     Ok(())
 }
 
@@ -198,7 +205,7 @@ async fn place_failover(
         snapshot: Some(from),
     };
     let decision = link.place(&state.job, &ask).await;
-    tracing::info!(job = %effect.job, lost = %lost, chosen = ?decision.chosen.map(|n| n.to_string()), "failover placed");
+    let chosen = decision.chosen;
     authority
         .observe_authority(
             effect.job,
@@ -209,6 +216,7 @@ async fn place_failover(
             },
         )
         .await?;
+    tracing::info!(job = %effect.job, lost = %lost, chosen = ?chosen.map(|n| n.to_string()), "failover placed");
     Ok(())
 }
 
@@ -273,7 +281,7 @@ async fn place_handoff(
         }
         None => link.place(&state.job, &ask).await,
     };
-    tracing::info!(job = %state.job.id, chosen = ?decision.chosen.map(|n| n.to_string()), "continue placed");
+    let chosen = decision.chosen;
     authority
         .observe_authority(
             state.job.id,
@@ -284,6 +292,7 @@ async fn place_handoff(
             },
         )
         .await?;
+    tracing::info!(job = %state.job.id, chosen = ?chosen.map(|n| n.to_string()), "continue placed");
     Ok(())
 }
 
@@ -312,10 +321,13 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
             if live_of(&state, *task).is_some() {
                 continue;
             }
-            seen.placed.insert((state.job.id, op.id));
             if let Err(e) = place_handoff(authority, link, &state, op.id, *task).await {
+                if e.runner_capacity() {
+                    continue;
+                }
                 tracing::warn!(job = %state.job.id, operation = %op.id, error = %e, "a continue was not placed");
             }
+            seen.placed.insert((state.job.id, op.id));
         }
     }
 }

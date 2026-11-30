@@ -31,17 +31,20 @@ mod crash_tests;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::Command;
 use fabric_core::managed::{
     AcceptedOperation, Attempt, AttemptId, AttemptStatus, CheckpointAck, CommandKind, CoveredPath,
-    CutDigest, DomainError, Envelope, EventDigest, EventFrame, EventSeq, FenceVerdict, Fidelity,
-    GrantToken, ManagedEvent, ManagedState, NewIds, Note, Observation, Operation, OperationId,
-    OperationKey, OperationMark, OperationStatus, PackageDigest, PlacementDecision, RecoveryBlock,
-    RequestDigest, StoredResult, TaskReceipt, Transition, WorkRevision, acknowledge,
-    apply_observation, fence, mark_operation, record_recovery_block, replay, request_digest,
+    CutDigest, DomainError, EffectRequest, Envelope, EventDigest, EventFrame, EventSeq,
+    FenceVerdict, Fidelity, GrantToken, ManagedEvent, ManagedState, NewIds, Note, Observation,
+    Operation, OperationId, OperationKey, OperationMark, OperationStatus, PackageDigest,
+    PlacementDecision, RecoveryBlock, RequestDigest, ResourceRef, StoredPart, StoredResult,
+    TaskReceipt, TaskState, Transition, WorkRevision, acknowledge, apply_observation,
+    continue_start, fence, mark_operation, record_recovery_block, replay, request_digest,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -149,6 +152,14 @@ pub enum CommitError {
         /// The job.
         job: JobId,
     },
+    /// The authority's opt-in managed attempt limit was reached. No write occurred.
+    #[error("managed runner {node} reached its limit of {limit} attempt slots")]
+    RunnerCapacity {
+        /// The configured target.
+        node: NodeId,
+        /// The authority's limit.
+        limit: NonZeroU16,
+    },
 }
 
 impl From<rusqlite::Error> for CommitError {
@@ -227,6 +238,8 @@ pub struct Recovery {
 pub struct Journal {
     conn: Connection,
     path: PathBuf,
+    /// The authority's opt-in limits. Occupancy is derived from attempts.
+    runner_limits: Option<Arc<HashMap<NodeId, NonZeroU16>>>,
     /// The last refusal recorded per attempt and covered path while this
     /// journal is open, so a runner that keeps writing under a grant it
     /// lost grows the job's history by one event per verdict, not one per
@@ -239,6 +252,61 @@ impl std::fmt::Debug for Journal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Journal({})", self.path.display())
     }
+}
+
+/// Runs inside the same immediate transaction that would insert the grants.
+fn check_runner_capacity(
+    tx: &rusqlite::Transaction<'_>,
+    limits: Option<&HashMap<NodeId, NonZeroU16>>,
+    transition: &Transition,
+) -> Result<(), CommitError> {
+    let Some(limits) = limits else {
+        return Ok(());
+    };
+    let mut occupied = HashMap::<NodeId, u64>::new();
+    for event in &transition.events {
+        let ManagedEvent::AttemptGranted {
+            resource: ResourceRef::Node { node },
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if limits.contains_key(node) {
+            *occupied.entry(*node).or_default() += 1;
+        }
+    }
+    if occupied.is_empty() {
+        return Ok(());
+    }
+    // Supersession fences writes. It cannot prove the old process stopped.
+    // Group stored bytes, then decode. Older journal formats can encode
+    // the same runner with a different prefix.
+    let mut stmt = tx.prepare_cached(
+        "SELECT resource, count(*) FROM attempts
+         WHERE status IN ('granted', 'running', 'unknown', 'superseded')
+         GROUP BY resource",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let bytes: Vec<u8> = row.get(0)?;
+        let ResourceRef::Node { node } =
+            ResourceRef::from_stored(&bytes).map_err(|e| CommitError::Corrupt {
+                job: None,
+                reason: format!("attempt resource: {e}"),
+            })?;
+        if let Some(count) = occupied.get_mut(&node) {
+            *count = count.saturating_add(project::get_u64(row, 1)?);
+        }
+    }
+    for (node, count) in occupied {
+        if let Some(&limit) = limits.get(&node)
+            && count > u64::from(limit.get())
+        {
+            return Err(CommitError::RunnerCapacity { node, limit });
+        }
+    }
+    Ok(())
 }
 
 fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -438,6 +506,7 @@ impl Journal {
             conn,
             path: path.to_owned(),
             refused: HashMap::new(),
+            runner_limits: None,
         })
     }
 
@@ -465,6 +534,12 @@ impl Journal {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Configures private, authority-scoped limits before serving commands.
+    #[doc(hidden)]
+    pub fn set_runner_limits(&mut self, limits: Option<Arc<HashMap<NodeId, NonZeroU16>>>) {
+        self.runner_limits = limits;
     }
 
     /// Applies a command once.
@@ -546,6 +621,7 @@ impl Journal {
                 (result, bytes)
             }
             Ok(transition) => {
+                check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
                 let job = state.as_ref().map_or(ids.job, |s| s.job.id);
                 let result = StoredResult::Accepted(AcceptedOperation {
                     operation: ids.operation,
@@ -812,6 +888,7 @@ impl Journal {
         if transition.events.is_empty() {
             return Ok(Ok(transition));
         }
+        check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
         write_transition(&tx, Some(state), &transition, None, at_ms)?;
         tx.commit()?;
         Ok(Ok(transition))
@@ -831,6 +908,7 @@ impl Journal {
         if transition.events.is_empty() {
             return Ok(transition);
         }
+        check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
         write_transition(&tx, Some(state), &transition, None, at_ms)?;
         tx.commit()?;
         Ok(transition)
@@ -1072,7 +1150,9 @@ impl Journal {
     /// committed change per operation or attempt it touches.
     ///
     /// An operation left `dispatched` becomes `unknown` and is never
-    /// dispatched again, and so does a provider operation (ADR 0021),
+    /// dispatched again. With runner admission enabled, a continue with
+    /// a valid restart point and no grant can still await placement.
+    /// A dispatched provider operation becomes unknown (ADR 0021),
     /// listed in `provider_unknown`. An attempt left `granted` or `running` becomes
     /// `lost` only when `probe` verifies its group is gone, and `running`
     /// only when `probe` verifies it runs; `CannotTell` leaves it as it
@@ -1102,6 +1182,22 @@ impl Journal {
             };
             for op in &state.operations {
                 if op.status == OperationStatus::Dispatched {
+                    // An opt-in capacity wait may follow a committed cut.
+                    // When no attempt remains live and no grant was written
+                    // for this continue, dispatch can place it without
+                    // repeating the cut or any runner-side effect.
+                    if self.runner_limits.is_some()
+                        && state.live_attempt().is_none()
+                        && !state.attempts.iter().any(|a| a.granted_by == op.id)
+                        && matches!(
+                            state.request(op.id),
+                            Some(EffectRequest::Continue { task, .. })
+                                if state.task(*task).is_some_and(|t| t.state == TaskState::Open)
+                                    && continue_start(&state, *task).is_ok()
+                        )
+                    {
+                        continue;
+                    }
                     self.mark_authority(job, op.id, OperationMark::Unknown, at_ms)?;
                     out.unknown.push((job, op.id));
                 }

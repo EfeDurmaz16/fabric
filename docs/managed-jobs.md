@@ -862,6 +862,23 @@ The report has the job revision, the recommended node (or `null`), and each cand
 
 Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
 
+### Managed runner admission fixture
+
+An internal authority fixture can opt a named runner into a limit on
+simultaneous managed attempt grants. The journal checks and reserves within
+the grant transaction, including for explicit `StartAttempt`. A full target
+leaves automatic placement pending for a later authority commit. An
+explicit journal start returns a transient error and can retry with the same
+key. An opted-in continuation that has finished its cut and committed no
+replacement grant can resume placement after reopening the journal.
+
+Granted, running, unknown and superseded attempts occupy slots. A recorded
+exit, ended cut or verified loss frees a slot. Supersession fences writes,
+and keeps the original slot charged because the runner may still be
+executing. The working fixture uses
+one authority and a named local runner. The cap has no shipped configuration
+and this slice keeps the existing target selection.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:

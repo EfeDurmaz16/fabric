@@ -196,7 +196,8 @@ impl Env {
     /// and answers three seconds later. With `FAKE_CODEX_LATE_STDERR` set
     /// it leaves a process behind that writes `codex: late diagnostics` to
     /// its standard error half a second after the turn ends, with its
-    /// standard output already closed.
+    /// standard output already closed. `FAKE_CODEX_TEST_EXIT_FILE` waits
+    /// for `.fake-codex-exit` in the workspace before completing.
     pub fn install_fake_codex(&self) -> Fallible {
         self.install(
             "codex",
@@ -246,6 +247,11 @@ impl Env {
                  fi\n\
                  if [ -n \"$FAKE_CODEX_LATE_STDERR\" ]; then\n\
                    ( exec >/dev/null; sleep 0.5; echo 'codex: late diagnostics' >&2 ) &\n\
+                 fi\n\
+                 if [ -n \"$FAKE_CODEX_TEST_EXIT_FILE\" ]; then\n\
+                   while [ ! -f .fake-codex-exit ]; do sleep 0.05; done\n\
+                   status=$(cat .fake-codex-exit)\n\
+                   [ \"$status\" = 0 ] || exit \"$status\"\n\
                  fi\n\
                  echo '{{\"type\":\"turn.started\"}}'\n\
                  printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"codex did: %s\"}}}}\\n' \"$prompt\"\n\
