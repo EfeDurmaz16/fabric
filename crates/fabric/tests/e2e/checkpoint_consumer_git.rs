@@ -1,17 +1,22 @@
 //! The owner CLI admits Git checkpoints from two runner daemons into one consumer job.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fabric_client::Client;
 use fabric_client::api::{CheckpointConsumerInputWire, CheckpointConsumerWire, SystemPath};
 use fabric_core::id::{JobId, SnapshotId};
-use fabric_core::managed::{AcceptedCheckpointPair, SourceBinding};
+use fabric_core::managed::{
+    AcceptedCheckpointPair, AttemptStatus, CheckpointPairError, GrantToken, ManagedState,
+    ResourceRef, SourceBinding,
+};
 use fabric_journal::{FILE_NAME, Journal};
 
 use crate::checkpoint_inputs::{check_provenance, init_git_source};
-use crate::checkpoint_producers::{install_checkpoint_harness, produce_on};
+use crate::checkpoint_producers::{install_checkpoint_harness, produce_on, producer_gate};
+use crate::partition::{SITE, isolated_home, provision, workspace};
 use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
 fn install_git_harness(env: &Env) -> Fallible {
@@ -176,14 +181,308 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
     let a = produce_on(&env, &node, &runner_a, &client, base, "a", b"answer-a\n").await?;
     let b = produce_on(&env, &node, &runner_b, &client, base, "b", b"answer-b\n").await?;
 
+    runner_a.kill()?;
+    runner_b.kill()?;
+    verify_single_consumer(&env, &mut node, base, &head, [a, b], None).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the outage and recovery timeline reads as one scenario"
+)]
+async fn e2e_recovers_one_git_producer_while_the_other_runs_then_admits_once() -> Fallible {
+    let env = Env::new()?;
+    install_branching_harness(&env)?;
+    let source = env.root.join("base");
+    fs::create_dir(&source)?;
+    let head = init_git_source(&source)?;
+    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+    let mut runner_a = Node::new(&env, "runner-a", Wire::TcpTls)?;
+    let mut runner_b = Node::new(&env, "runner-b", Wire::TcpTls)?;
+    authority.start(None)?;
+    for runner in [&mut runner_a, &mut runner_b] {
+        let home = isolated_home(runner);
+        fs::create_dir(&home)?;
+        runner.daemon_env("HOME", home.into_os_string());
+        runner.start(None)?;
+        pair(&authority, runner)?;
+    }
+    provision(&runner_a)?;
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let base = client
+        .managed_import(
+            SystemPath::parse(source.to_str().ok_or("non-UTF-8 base")?)?,
+            Vec::new(),
+            |_| {},
+        )
+        .await?
+        .snapshot;
+    let mut first_a_gate = producer_gate(&runner_a, "branch-a")?;
+    let mut resume_a_gate = producer_gate(&authority, "branch-a-resume")?;
+    let mut next_a_gate = producer_gate(&authority, "branch-a")?;
+    let mut progress_b_gate = producer_gate(&runner_b, "branch-b-progress")?;
+    let mut finish_b_gate = producer_gate(&runner_b, "branch-b")?;
+
+    let a = create_branch(
+        &authority,
+        base,
+        "branch-a",
+        &["--secret", SITE, "--recovery", "restart_from_acknowledged"],
+    )?;
+    let b = create_branch(&authority, base, "branch-b", &["--pin", &runner_b.id])?;
+    let a_source = workspace(&runner_a, a);
+    let b_source = workspace(&runner_b, b);
+    wait_for(&a_source.join("answer.bin"), "A's pre-recovery write")?;
+    wait_for(&b_source.join("answer.bin"), "B's initial write")?;
+    assert_eq!(
+        fs::read(a_source.join("answer.bin"))?,
+        b"a-before-recovery\n"
+    );
+    assert_eq!(fs::read(b_source.join("answer.bin"))?, b"b-before-outage\n");
+    let journal = Journal::open(&authority.state().join("managed").join(FILE_NAME))?;
+    let initial_a = branch_attempt(&journal, a, &runner_a, base).await?;
+    let initial_b = branch_attempt(&journal, b, &runner_b, base).await?;
+    let stale = cut_branch(&authority, &journal, initial_a, base, "before-loss").await?;
+
+    // This write is deliberately after the cut. It must stay on the lost runner.
+    fs::write(a_source.join("answer.bin"), b"unprotected local edit\n")?;
+    provision(&authority)?;
+    let a_target = env.work(&a.to_string());
+    assert!(!a_target.exists());
+    runner_a.kill()?;
+    assert!(runner_a.daemon_pid().is_none());
+    progress_b_gate.write_all(b"release\n")?;
+    wait_for(
+        &runner_b.state().join("branch-b-progress"),
+        "B's progress after A's worker died",
+    )?;
+    assert_eq!(
+        branch_attempt(&journal, b, &runner_b, base).await?,
+        initial_b
+    );
+    // Let the orphaned fixture exit without publishing any further work.
+    first_a_gate.write_all(b"release\n")?;
+
+    resume_a_gate.write_all(b"release\n")?;
+    let recovered = branch_attempt(&journal, a, &authority, stale.result()).await?;
+    assert!(recovered.generation > initial_a.generation);
+    let recovered_state = journal.job(a)?.ok_or("missing recovered A")?;
+    assert_eq!(recovered_state.attempts.len(), 2);
+    assert_eq!(
+        recovered_state
+            .attempt(initial_a.attempt)
+            .ok_or("missing old attempt")?
+            .status,
+        AttemptStatus::Superseded {
+            by: Some(recovered.generation)
+        },
+    );
+    wait_for(
+        &authority.state().join("branch-a-restored"),
+        "A restoring its checkpoint",
+    )?;
+    assert_eq!(fs::read(a_target.join("answer.bin"))?, b"answer-a\n");
+    assert_eq!(
+        fs::read(a_source.join("answer.bin"))?,
+        b"unprotected local edit\n"
+    );
+    assert_eq!(fs::read(b_source.join("answer.bin"))?, b"answer-b\n");
+    assert_eq!(
+        branch_attempt(&journal, b, &runner_b, base).await?,
+        initial_b
+    );
+    let result_a = cut_branch(&authority, &journal, recovered, base, "after-restore").await?;
+    let result_b = cut_branch(&authority, &journal, initial_b, base, "after-a-loss").await?;
+    assert_eq!(
+        journal
+            .job(a)?
+            .ok_or("missing recovered A")?
+            .accepted_recovered_checkpoint_pair(recovered, result_b.result(), result_a.result()),
+        Err(CheckpointPairError::WrongBase),
+    );
+    next_a_gate.write_all(b"release\n")?;
+    finish_b_gate.write_all(b"release\n")?;
+    for token in [recovered, initial_b] {
+        wait_for_branch(&journal, token.job, Duration::from_secs(20), |state| {
+            (state.job.generation == token.generation
+                && state.attempt(token.attempt)?.status == AttemptStatus::Succeeded)
+                .then_some(())
+        })
+        .await?;
+    }
+
+    runner_b.kill()?;
+    verify_single_consumer(
+        &env,
+        &mut authority,
+        base,
+        &head,
+        [result_a, result_b],
+        Some(stale),
+    )
+    .await
+}
+
+fn install_branching_harness(env: &Env) -> Fallible {
+    install_git_harness(env)?;
+    let script = fs::read_to_string(env.bin().join("codex"))?;
+    let anchor = "case \"$prompt\" in";
+    let branching = r#"case "$prompt" in
+    branch-a)
+        if [ -f answer.bin ]; then
+            IFS= read -r release < "$FABRIC_HOME/f7-gate-branch-a-resume" || exit 1
+            [ "$release" = release ] || exit 1
+            [ "$(cat answer.bin)" = a-before-recovery ] || exit 1
+            [ "$(git show :tracked.txt)" = index-a ] || exit 1
+            [ "$(cat tracked.txt)" = worktree-a ] || exit 1
+            printf 'answer-a\n' > answer.tmp && mv answer.tmp answer.bin || exit 1
+            touch "$FABRIC_HOME/branch-a-restored" || exit 1
+        else
+            printf 'index-a\n' > tracked.txt && git add tracked.txt || exit 1
+            printf 'worktree-a\n' > tracked.txt || exit 1
+            printf 'a-before-recovery\n' > answer.tmp && mv answer.tmp answer.bin || exit 1
+        fi
+        ;;
+    branch-b)
+        printf 'index-b\n' > tracked.txt && git add tracked.txt || exit 1
+        printf 'worktree-b\n' > tracked.txt || exit 1
+        printf 'b-before-outage\n' > answer.tmp && mv answer.tmp answer.bin || exit 1
+        IFS= read -r release < "$FABRIC_HOME/f7-gate-branch-b-progress" || exit 1
+        [ "$release" = release ] || exit 1
+        printf 'answer-b\n' > answer.tmp && mv answer.tmp answer.bin || exit 1
+        touch "$FABRIC_HOME/branch-b-progress" || exit 1
+        ;;
+esac
+case "$prompt" in
+    branch-a|branch-b)
+        IFS= read -r release < "$FABRIC_HOME/f7-gate-$prompt" || exit 1
+        [ "$release" = release ] || exit 1
+        exit 0
+        ;;
+esac
+"#;
+    assert!(script.contains(anchor));
+    env.install(
+        "codex",
+        &script.replacen(anchor, &format!("{branching}{anchor}"), 1),
+    )
+}
+
+fn create_branch(
+    authority: &Node,
+    base: SnapshotId,
+    name: &str,
+    policy: &[&str],
+) -> Fallible<JobId> {
+    let base = base.to_string();
+    let mut args = vec![
+        "managed",
+        "create",
+        "--snapshot",
+        &base,
+        "--goal",
+        name,
+        "--harness",
+        "codex",
+        "--disk-bytes",
+        "1048576",
+        "--operation-key",
+        name,
+    ];
+    args.extend_from_slice(policy);
+    Ok(authority
+        .ok(&args)?
+        .lines()
+        .next()
+        .ok_or("branch job missing")?
+        .parse()?)
+}
+
+async fn wait_for_branch<T>(
+    journal: &Journal,
+    job: JobId,
+    limit: Duration,
+    ready: impl Fn(&ManagedState) -> Option<T>,
+) -> Fallible<T> {
+    let start = Instant::now();
+    loop {
+        let state = journal.job(job)?.ok_or("producer job missing")?;
+        if let Some(value) = ready(&state) {
+            return Ok(value);
+        }
+        if start.elapsed() > limit {
+            return Err(
+                format!("branch did not reach expected state after {limit:?}: {state:?}").into(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn branch_attempt(
+    journal: &Journal,
+    job: JobId,
+    runner: &Node,
+    from: SnapshotId,
+) -> Fallible<GrantToken> {
+    let resource = ResourceRef::Node {
+        node: runner.id.parse()?,
+    };
+    wait_for_branch(journal, job, Duration::from_mins(1), |state| {
+        let attempt = state.attempts.last()?;
+        (attempt.status == AttemptStatus::Running
+            && attempt.resource == resource
+            && attempt.initial_checkpoint == Some(from))
+        .then_some(GrantToken {
+            job,
+            attempt: attempt.id,
+            generation: attempt.generation,
+        })
+    })
+    .await
+}
+
+async fn cut_branch(
+    authority: &Node,
+    journal: &Journal,
+    token: GrantToken,
+    base: SnapshotId,
+    key: &str,
+) -> Fallible<AcceptedCheckpointPair> {
+    authority.ok(&[
+        "managed",
+        "checkpoint",
+        &token.job.to_string(),
+        "--operation-key",
+        key,
+    ])?;
+    wait_for_branch(journal, token.job, Duration::from_secs(20), |state| {
+        let result = state.checkpoints.iter().find_map(|checkpoint| {
+            (checkpoint.attempt == token.attempt && checkpoint.generation == token.generation)
+                .then_some(checkpoint.ack.as_ref()?.snapshot)
+        })?;
+        state
+            .accepted_recovered_checkpoint_pair(token, base, result)
+            .ok()
+    })
+    .await
+}
+
+async fn verify_single_consumer(
+    env: &Env,
+    node: &mut Node,
+    base: SnapshotId,
+    head: &str,
+    [a, b]: [AcceptedCheckpointPair; 2],
+    stale: Option<AcceptedCheckpointPair>,
+) -> Fallible {
+    let client = Client::new(node.state().join("fabric.sock"));
     // Change the producer's checkout after acceptance. C must read the cut.
     fs::write(
         env.work(&a.token().job.to_string()).join("tracked.txt"),
         b"dirty replacement",
     )?;
-    // C has no live producer to contact when it reads the acknowledged cuts.
-    runner_a.kill()?;
-    runner_b.kill()?;
     let authority_id = node.id.clone();
     let plan = [
         "--operation-key",
@@ -204,6 +503,16 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
         &authority_id,
     ];
     node.ok(&[&["managed", "consumer-plan"], plan.as_slice()].concat())?;
+    if let Some(stale) = stale {
+        let inputs = ["--input-a", &input_arg(stale), "--input-b", &input_arg(b)];
+        let refusal =
+            node.fails(&[&["managed", "consumer-admit"], plan.as_slice(), &inputs].concat())?;
+        assert!(
+            refusal.contains("not the current successful primary attempt"),
+            "{refusal}"
+        );
+        assert_eq!(client.managed_list(|_| {}).await?.jobs.len(), 2);
+    }
     let admit = |a: AcceptedCheckpointPair, b: AcceptedCheckpointPair| -> Fallible<JobId> {
         let inputs = ["--input-a", &input_arg(a), "--input-b", &input_arg(b)];
         let created =
@@ -217,9 +526,9 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
     let job = admit(a, b)?;
     let root = env.work(&job.to_string());
     wait_for(&root.join("combined.bin"), "C reading both Git inputs")?;
-    wait_for_success(&node, &client, job).await?;
-    check_consumer(&root, base, &head, a, b)?;
-    let provenance = check_inspection(&node, &client, job, base, a, b).await?;
+    wait_for_success(node, &client, job).await?;
+    check_consumer(&root, base, head, a, b)?;
+    let provenance = check_inspection(node, &client, job, base, a, b).await?;
 
     node.kill()?;
     node.start(None)?;
@@ -234,7 +543,7 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
         job
     );
     assert_eq!(
-        check_inspection(&node, &client, job, base, a, b).await?,
+        check_inspection(node, &client, job, base, a, b).await?,
         provenance
     );
     let jobs = client.managed_list(|_| {}).await?.jobs;
@@ -245,6 +554,6 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
         .ok_or("missing Git consumer")?;
     assert_eq!(consumer.attempts.len(), 1);
     assert_eq!(consumer.attempts[0].status, "succeeded");
-    assert_eq!(fs::read(source.join("tracked.txt"))?, b"base");
+    assert_eq!(fs::read(env.root.join("base/tracked.txt"))?, b"base");
     Ok(())
 }
