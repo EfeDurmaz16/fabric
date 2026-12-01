@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, constants, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { ModalClient } from "modal";
@@ -8,6 +8,7 @@ import { ModalClient } from "modal";
 const [environment, helperPath] = process.argv.slice(2);
 assert(environment && helperPath, "usage: node demo.mjs MODAL_ENV CHECKPOINT_BINARY");
 const helper = resolve(helperPath);
+await access(helper, constants.X_OK);
 const client = new ModalClient();
 const app = await client.apps.fromName("fabric-checkpoint-demo", {
   environment,
@@ -19,9 +20,11 @@ const work = await mkdtemp(join(tmpdir(), "fabric-modal-checkpoint-"));
 const observe = "git rev-parse HEAD; git ls-files --stage; git status --porcelain=v1; sha256sum staged unstaged untracked";
 
 async function run(sandbox, script) {
-  const process = await sandbox.exec(["sh", "-eu", "-c", script]);
+  const command = await sandbox.exec(["sh", "-eu", "-c", script]);
   const [exit, stdout, stderr] = await Promise.all([
-    process.wait(), process.stdout.readText(), process.stderr.readText(),
+    command.wait(),
+    command.stdout.readText(),
+    command.stderr.readText(),
   ]);
   assert.equal(exit, 0, stderr);
   return stdout;
@@ -69,7 +72,7 @@ try {
     return { id: vm.sandboxId, git };
   });
 
-  execFileSync("tar", ["xzf", archive, "-C", source]);
+  execFileSync("tar", ["xzf", archive, "-C", source, "--no-same-owner"]);
   const snapshot = execFileSync(helper, [source, target, join(work, "store")], {
     encoding: "utf8",
   }).trim();
@@ -83,7 +86,7 @@ try {
       test ! -e /tmp/only-on-a
       mkdir /tmp/workspace
       cd /tmp/workspace
-      tar xzf /tmp/workspace.tgz
+      tar --no-same-owner -xzf /tmp/workspace.tgz
       ${observe}
     `);
     assert.equal(after, before.git, "restored workspace differs from VM A");
