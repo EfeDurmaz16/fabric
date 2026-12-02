@@ -133,6 +133,17 @@ fn answer(text: &str) -> Fallible<Value> {
     Ok(serde_json::from_str(&text[start..])?)
 }
 
+/// Release the fixture only once the complete challenge is visible to its process.
+fn release_resident_challenge(gate: &Path, job: &str) -> Fallible<u128> {
+    let challenge = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let pending = gate.with_extension("pending");
+    std::fs::write(&pending, format!("job={job}\nchallenge={challenge}\n"))?;
+    std::fs::rename(pending, gate)?;
+    Ok(challenge)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_a_paired_runner_finishes_its_turn_after_the_submitter_goes_offline() -> Fallible {
     let env = Env::new()?;
@@ -201,12 +212,7 @@ async fn e2e_a_paired_runner_finishes_its_turn_after_the_submitter_goes_offline(
         .join(job_text)
         .join("work/resident-result.txt");
     assert!(!result.exists());
-    let challenge = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let pending = gate.with_extension("pending");
-    std::fs::write(&pending, format!("job={job_text}\nchallenge={challenge}\n"))?;
-    std::fs::rename(pending, &gate)?;
+    let challenge = release_resident_challenge(&gate, job_text)?;
     let finished = until(
         [&authority, &runner],
         &client,
