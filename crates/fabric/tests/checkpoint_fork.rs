@@ -1,7 +1,7 @@
 //! Exercise the offline checkpoint fork through the installed CLI surface.
 
 use std::fs;
-use std::os::unix::{ffi::OsStrExt, fs::symlink};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 
@@ -75,17 +75,8 @@ fn fork_preserves_dirty_git_and_plain_workspaces() -> anyhow::Result<()> {
         )?;
         let id = store.publish(&captured.manifest)?;
         drop(store);
-        let invalid = tmp.path().join(std::ffi::OsStr::from_bytes(b"fork-\xff"));
-        fs::create_dir(&invalid)?;
-        let invalid_out = Command::new(env!("CARGO_BIN_EXE_fabric"))
-            .env("FABRIC_HOME", tmp.path().join("state"))
-            .args(["--json", "checkpoint-fork", &id.to_string(), "--parent"])
-            .arg(&invalid)
-            .arg("--store")
-            .arg(&store_path)
-            .output()?;
-        assert!(!invalid_out.status.success());
-        assert!(fs::read_dir(&invalid)?.next().is_none());
+        #[cfg(target_os = "linux")]
+        check_non_utf8_parent(tmp.path(), id, &store_path)?;
         let out = Command::new(env!("CARGO_BIN_EXE_fabric"))
             .env("FABRIC_HOME", tmp.path().join("state"))
             .args(["--json", "checkpoint-fork", &id.to_string(), "--parent"])
@@ -118,5 +109,28 @@ fn fork_preserves_dirty_git_and_plain_workspaces() -> anyhow::Result<()> {
         assert_eq!(fs::read(b.join("note"))?, b"dirty");
         assert_eq!(fs::read(root.join("note"))?, b"dirty");
     }
+    Ok(())
+}
+
+// Linux filesystems accept undecodable filename bytes. APFS rejects those
+// names at mkdir time, before the CLI can ever receive the test directory.
+#[cfg(target_os = "linux")]
+fn check_non_utf8_parent(
+    tmp: &Path,
+    id: fabric_core::id::SnapshotId,
+    store_path: &Path,
+) -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let invalid = tmp.join(std::ffi::OsStr::from_bytes(b"fork-\xff"));
+    fs::create_dir(&invalid)?;
+    let invalid_out = Command::new(env!("CARGO_BIN_EXE_fabric"))
+        .env("FABRIC_HOME", tmp.join("state"))
+        .args(["--json", "checkpoint-fork", &id.to_string(), "--parent"])
+        .arg(&invalid)
+        .arg("--store")
+        .arg(store_path)
+        .output()?;
+    assert!(!invalid_out.status.success());
+    assert!(fs::read_dir(&invalid)?.next().is_none());
     Ok(())
 }
