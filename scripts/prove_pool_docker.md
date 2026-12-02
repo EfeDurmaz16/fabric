@@ -1,6 +1,6 @@
 # Verify a Docker pool locally
 
-Use Node 22.13 or newer, Python 3, an accessible local Docker Engine and a locally cached BusyBox image with a repository digest. Build the Capsule checkout at commit `2efe16f7d60d38ff86802131ec14d76aa70de0c6` from [Capsule PR 375](https://github.com/EfeDurmaz16/capsule/pull/375) with `pnpm install --frozen-lockfile` and `pnpm exec tsc -b packages/docker` in the Capsule root. From the Fabric root run
+Use Node 22.13 or newer, Python 3, an accessible local Docker Engine and a locally cached BusyBox image with a repository digest. Build the Capsule checkout at commit `52568dd77d1ff282ff2b5c3687a6568bae11f5c6` from [Capsule PR 375](https://github.com/EfeDurmaz16/capsule/pull/375) with `pnpm install --frozen-lockfile` and `pnpm --filter @capsule-sdk/docker... run build` in the Capsule root. From the Fabric root run
 
 ```sh
 node scripts/prove_pool_docker.mjs /path/to/capsule/packages/docker/dist/index.js 'busybox@sha256:<cached-manifest-digest>'
