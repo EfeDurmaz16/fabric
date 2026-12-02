@@ -1,6 +1,18 @@
 # Fabric
 
-Fabric moves a coding-agent job from one machine to another and lets you pick it up where it stopped.
+Fabric runs coding agent jobs on compatible workers and keeps their work portable. Submit a job with its requirements, let Fabric choose among the machines you have registered, and pick up from a checkpoint when the job needs to move.
+
+## Try Fabric
+
+On macOS or Linux, clone this repository and run the placement demo from its root. You need the [pinned Rust toolchain](rust-toolchain.toml), Git, Bash, and `jq`.
+
+```sh
+bash examples/first-placement/run.sh
+```
+
+The demo starts two local workers and submits two jobs without naming either machine. It prints which worker ran each job and why the other worker was ruled out. See the [placement walkthrough](examples/first-placement/README.md) for the details. It uses a local fixture agent and needs no model login or cloud account.
+
+To run a real agent on your workstation, [install Fabric](#install) and follow [One Mac, first run](#one-mac-first-run). To try workspace recovery across two cloud VMs, follow the [Modal checkpoint walkthrough](docs/guides/modal-handoff.md).
 
 ## What moves, what does not
 
@@ -87,32 +99,27 @@ sequenceDiagram
 
 ## Install
 
-There is no release yet. From the first tag on (`v0.1.0`, [docs/release.md](docs/release.md)), every release ships unsigned `fabric` and `fabric-sync` binaries for macOS on Apple silicon, macOS on Intel and Linux on x86_64 (glibc 2.35 or newer), with sha256 checksums, a CycloneDX SBOM and a GitHub build attestation for each archive.
+Each [GitHub release](https://github.com/EfeDurmaz16/fabric/releases) ships `fabric` and `fabric-sync` for macOS on Apple silicon and Intel, and Linux on x86_64 (glibc 2.35 or newer). Releases include checksums, a CycloneDX SBOM, and a GitHub build attestation for each archive. See [the release process](docs/release.md) for details.
 
-With Homebrew, on a Mac or on Linux:
-
-```sh
-brew install EfeDurmaz16/tap/fabric-node
-fabric --version
-brew install EfeDurmaz16/tap/fabric-sync   # optional: the store alone, see Sync alone
-```
-
-Or download the archive for your platform from [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases), check it and put the binary on your `PATH`:
+If the release page has the version you want, download and verify the archive for your platform:
 
 ```sh
 tag=v0.1.0                    # the release to install
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
 base=https://github.com/EfeDurmaz16/fabric/releases/download/$tag
-curl -LO "$base/fabric-$target.tar.gz" -LO "$base/fabric-$target.tar.gz.sha256"
+curl --fail --location --remote-name "$base/fabric-$target.tar.gz" \
+  --remote-name "$base/fabric-$target.tar.gz.sha256"
 shasum -a 256 -c "fabric-$target.tar.gz.sha256"
 # Optional: built by this repository's release workflow from that tag.
 gh attestation verify "fabric-$target.tar.gz" -R EfeDurmaz16/fabric \
   --signer-workflow EfeDurmaz16/fabric/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 tar -xzf "fabric-$target.tar.gz"
 mkdir -p ~/.local/bin && cp "fabric-$target/fabric" ~/.local/bin/
+export PATH="$HOME/.local/bin:$PATH"
+fabric --version
 ```
 
-**macOS Gatekeeper.** The binaries are not signed by an Apple Developer ID or notarized. Homebrew and `curl` do not mark what they download as quarantined, so both ways above run without a prompt. A file downloaded with a web browser is quarantined, and macOS refuses to open it with a message that Apple could not verify it. Clear the attribute on the extracted binary and run it again:
+**macOS Gatekeeper.** The binaries are unsigned and lack notarization. If macOS blocks an archive you downloaded using a browser, verify it first and clear quarantine on the extracted binary:
 
 ```sh
 xattr -d com.apple.quarantine fabric-aarch64-apple-darwin/fabric
@@ -126,12 +133,11 @@ To build from source instead, with Rust from [rustup.rs](https://rustup.rs): `ca
 
 This is the walk a new checkout of `main` was taken through on 2026-11-03 on one Mac, and again on 2026-11-08 after M4 merged ([docs/evidence/usable-from-main/walk.md](docs/evidence/usable-from-main/walk.md) has every command and what it printed). It needs `git` on the `PATH`, and Codex or Claude Code logged in for a real turn.
 
-Build the binary and start a node in a state directory of your own. `FABRIC_HOME` names the state directory (`~/.fabric` without it); keep the path short, because the control socket `fabric.sock` lives in it and a Unix socket path has a small limit, which `serve` reports before it listens. Leave `serve` running in its terminal; every other command talks to it.
+Install Fabric using either method above. Start a node in a state directory of your own. `FABRIC_HOME` names the state directory (`~/.fabric` without it). Use a short path so the control socket path fits. Leave `serve` running in its terminal.
 
 ```sh
-cargo build --release -p fabric --locked
 export FABRIC_HOME=/tmp/fabric-try                   # a short path you own
-target/release/fabric serve --listen 127.0.0.1:7777  # Ctrl-C stops it
+fabric serve --listen 127.0.0.1:7777  # Ctrl-C stops it
 ```
 
 In another terminal, with the same `FABRIC_HOME`:
@@ -151,7 +157,7 @@ Every command prints its answer on standard output and everything else (progress
 
 The headless turn prints the answer and a last line `codex session <thread>` (or `claude-code session <id>`); the resume continues that session, and the `continuing ... session` line names the model, effort and sandbox it carried. Pick the harness `doctor` says is logged in. `claude.login` is what `claude` itself answers when the node asks it, so a node started from a shell whose `claude` login has lapsed, or over SSH, where the Keychain is closed to it, says `no`, and a headless Claude turn then fails with Claude's own `Failed to authenticate` message; log `claude` in from that shell, or start the node from the desktop session, and run it again.
 
-A managed job (ADR 0019) lives in the journal, not a ledger. Every command takes an operation key, and the same key asks the same command again:
+A managed job (ADR 0019) lives in the journal. The `--repo` form below records the job without starting an attempt. For a managed job that runs, use the [placement walkthrough](examples/first-placement/README.md). Reusing the operation key repeats the original command safely:
 
 ```sh
 fabric managed create --repo <a git repository> --goal "managed: say hello" --harness codex --operation-key k1
