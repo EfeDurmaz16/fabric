@@ -1326,11 +1326,20 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
 }
 
 #[test]
+fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
+    check_pinned_continue(false);
+}
+
+#[test]
+fn runner_capacity_respects_harness_switch_destination() {
+    check_pinned_continue(true);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the test follows a single handoff through two grants and reopen"
 )]
-fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
+fn check_pinned_continue(switch_harness: bool) {
     use fabric_core::managed::placement::{Candidate, PlacementKind, Verdict};
     use fabric_core::managed::{
         AllowedFidelity, CheckpointCut, ExitOutcome, ReceiptStatus, TaskClass,
@@ -1357,19 +1366,22 @@ fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
         },
     );
     let source = f.journal.job(job).unwrap().unwrap().attempts.remove(0);
-    let operation = accepted(&f.submit(
-        "move",
-        Some(job),
-        Command::Continue {
-            task,
-            fidelity: AllowedFidelity::DEFAULT,
-            pin: Some(NODE),
-        },
-    ))
-    .operation;
-    f.journal
-        .mark_authority(job, operation, OperationMark::Dispatched, 1_500)
-        .unwrap();
+    let submit_continue =
+        |f: &mut Fixture, command| accepted(&f.submit("move", Some(job), command)).operation;
+    let dispatched = (!switch_harness).then(|| {
+        let operation = submit_continue(
+            &mut f,
+            Command::Continue {
+                task,
+                fidelity: AllowedFidelity::DEFAULT,
+                pin: Some(NODE),
+            },
+        );
+        f.journal
+            .mark_authority(job, operation, OperationMark::Dispatched, 1_500)
+            .unwrap();
+        operation
+    });
     let snapshot = SnapshotId::of(b"capacity cut");
     f.journal
         .observe_authority(
@@ -1396,6 +1408,17 @@ fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
         )
         .unwrap();
 
+    let operation = dispatched.unwrap_or_else(|| {
+        submit_continue(
+            &mut f,
+            Command::ContinueWithHarness {
+                task,
+                target_harness: HarnessKind::ClaudeCode,
+                fidelity: AllowedFidelity::PACKAGE_ONLY,
+                pin: Some(NODE),
+            },
+        )
+    });
     let placement = Observation::Placed {
         operation,
         task,
@@ -1403,10 +1426,12 @@ fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
             kind: PlacementKind::PlannedHandoff,
             decided_at_ms: 1_700,
             chosen: Some(NODE),
-            candidates: vec![Candidate {
-                node: NODE,
-                verdict: Verdict::Eligible { rank: vec![] },
-            }],
+            candidates: [NODE, NodeId::from_bytes([5; 32])]
+                .map(|node| Candidate {
+                    node,
+                    verdict: Verdict::Eligible { rank: vec![] },
+                })
+                .to_vec(),
         },
     };
     assert!(matches!(

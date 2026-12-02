@@ -467,7 +467,10 @@ fn choose_placement(
     {
         defer_pinned_probe(tx, state, *operation, decision, limits, at_ms)?;
         let pin = match state.request(*operation) {
-            Some(EffectRequest::Continue { pin: Some(pin), .. }) => Some(*pin),
+            Some(
+                EffectRequest::Continue { pin: Some(pin), .. }
+                | EffectRequest::ContinueWithHarness { pin: Some(pin), .. },
+            ) => Some(*pin),
             _ => state.job.policy.placement.pin,
         };
         let first_eligible = decision
@@ -1361,10 +1364,10 @@ impl Journal {
                         && state.live_attempt().is_none()
                         && !state.attempts.iter().any(|a| a.granted_by == op.id)
                         && matches!(
-                            state.request(op.id),
-                            Some(EffectRequest::Continue { task, .. })
-                                if state.task(*task).is_some_and(|t| t.state == TaskState::Open)
-                                    && continue_start(&state, *task).is_ok()
+                            state.request(op.id).and_then(EffectRequest::continuation),
+                            Some((task, _))
+                                if state.task(task).is_some_and(|t| t.state == TaskState::Open)
+                                    && continue_start(&state, task).is_ok()
                         )
                     {
                         continue;
