@@ -2024,6 +2024,20 @@ pub struct ManagedAttempt {
     /// `granted`, `running`, `succeeded`, `failed`, `cancelled`,
     /// `checkpointed`, `lost` or `unknown`.
     pub status: String,
+    /// Fabric node named in the grant. Assignment alone does not establish launch.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub assigned_runner: Option<NodeId>,
+    /// Sequence of the first accepted running observation for this grant, when inspected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub running_observation_seq: Option<EventSeq>,
     /// The snapshot this attempt started from, when recorded.
     #[serde(
         default,
@@ -3000,6 +3014,10 @@ impl From<&ManagedState> for ManagedJob {
                         AttemptStatus::Superseded { .. } => "superseded",
                     }
                     .to_owned(),
+                    assigned_runner: Some(match attempt.resource {
+                        fabric_core::managed::ResourceRef::Node { node } => node,
+                    }),
+                    running_observation_seq: None,
                     initial_checkpoint: attempt.initial_checkpoint,
                     snapshot: match attempt.status {
                         AttemptStatus::Checkpointed { snapshot } => Some(snapshot),
