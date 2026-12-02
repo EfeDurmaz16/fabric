@@ -572,11 +572,26 @@ async fn dispatch_effect(
     let (Some(token), Some(found)) = (token_of(&state, attempt), state.attempt(attempt)) else {
         return Ok(());
     };
-    if matches!(request, EffectRequest::ContinueWithHarness { .. })
-        && let Some(reason) =
+    if matches!(request, EffectRequest::ContinueWithHarness { .. }) {
+        if !matches!(
+            instruction,
+            Instruction::Checkpoint { then: AfterCut::PreparePortable { operation } }
+                if operation == effect.operation
+        ) {
+            return block_switch(
+                authority,
+                effect.job,
+                effect.operation,
+                attempt,
+                "the runner must hold the exact portable checkpoint before releasing a live source",
+            )
+            .await;
+        }
+        if let Some(reason) =
             switch_blocker(authority, link, &state, effect.operation, found).await?
-    {
-        return block_switch(authority, effect.job, effect.operation, attempt, reason).await;
+        {
+            return block_switch(authority, effect.job, effect.operation, attempt, reason).await;
+        }
     }
     let ResourceRef::Node { node: target } = found.resource;
     authority

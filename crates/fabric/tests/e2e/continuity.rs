@@ -221,12 +221,12 @@ async fn until_report(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fallible {
+async fn e2e_a_live_codex_source_survives_a_switch_request() -> Fallible {
     switch_harnesses("codex", "claude", true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_a_managed_switch_starts_codex_with_the_claude_work_package() -> Fallible {
+async fn e2e_a_live_claude_source_survives_a_switch_request() -> Fallible {
     switch_harnesses("claude", "codex", false).await
 }
 
@@ -357,6 +357,22 @@ async fn switch_harnesses(
         work(&homes[0]).join("work").join("fixture.txt"),
         "updated after preflight checkpoint",
     )?;
+    // Keep a descriptor open in the changed workspace. Even an eligible target and
+    // an earlier acknowledged checkpoint must not release this running source.
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(work(&homes[0]).join("work").join("fixture.txt"))?;
+    switch("switch-with-writer", &target.id)?;
+    until_report(&source, &client, job, "source remains running", |report| {
+        kept_running(report, "switch-with-writer")
+    })
+    .await?;
+    assert!(!homes[1].join(format!("{next_harness}-args")).exists());
+    assert_eq!(
+        std::fs::read_to_string(work(&homes[0]).join("work").join("fixture.txt"))?,
+        "updated after preflight checkpoint"
+    );
+    drop(writer);
     switch("switch-with-ack", &target.id)?;
     let after = until(&source, &client, job, "continued with the package", |i| {
         !i.continuations.is_empty()
