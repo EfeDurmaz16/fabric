@@ -1,0 +1,50 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from reconcile_pool import reconcile
+
+
+class PoolTest(unittest.TestCase):
+    def test_reserve_restart_enroll_and_drain(self):
+        snapshot = dict(pool="team/linux", revision=1, min_warm=0, maximum=4,
+                        budget_units=3, worker_cost_units=2, idle_grace_seconds=30,
+                        labels={"network": "public"}, workers={}, verified_absent=[],
+                        queued={"a": {}, "b": {}, "c": {"network": "private"}})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pool.db"
+
+            def run():
+                db = sqlite3.connect(path)
+                try:
+                    return reconcile(db, snapshot)
+                finally:
+                    db.close()
+
+            first, = run()
+            self.assertEqual(first["action"], "sandbox.create")
+            self.assertEqual(run(), [first])
+            snapshot.update(revision=2, queued={"c": {"network": "private"}})
+            self.assertEqual(run(), [first])
+            worker = first["key"]
+            snapshot.update(revision=3, workers={worker: {"state": "busy"}})
+            self.assertEqual(run(), [])
+            snapshot.update(revision=4, workers={worker: {"state": "idle", "idle_seconds": 5}})
+            self.assertEqual(run(), [])
+            snapshot["revision"] = 5
+            snapshot["workers"][worker]["idle_seconds"] = 31
+            drain, = run()
+            self.assertEqual((drain["action"], drain["worker"]), ("drain", worker))
+            snapshot.update(revision=6, min_warm=1, workers={})
+            self.assertEqual(run(), [drain])
+            snapshot.update(revision=7, verified_absent=[worker])
+            replacement, = run()
+            self.assertNotEqual(replacement["key"], first["key"])
+            snapshot["revision"] = 6
+            with self.assertRaises(ValueError):
+                run()
+
+
+if __name__ == "__main__":
+    unittest.main()
