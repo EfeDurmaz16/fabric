@@ -22,6 +22,10 @@ use crate::{AGENT, setup};
 /// The leaf commands whose answer another test holds, and where.
 const ELSEWHERE: &[(&str, &str)] = &[
     (
+        "checkpoint-fork",
+        "tests/checkpoint_fork.rs: verified offline workspace copies",
+    ),
+    (
         "codex-handoff",
         "tests/cli_contract.rs: executor token refusal and JSON contract",
     ),

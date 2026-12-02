@@ -63,7 +63,13 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Set up a node", &["serve", "node", "doctor", "gc"]),
     (
         "Work on jobs",
-        &["job", "psf", "codex-handoff", "codex-runner"],
+        &[
+            "job",
+            "checkpoint-fork",
+            "psf",
+            "codex-handoff",
+            "codex-runner",
+        ],
     ),
     (
         "Managed jobs",
@@ -88,6 +94,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "fabric job move <JOB> --to <NODE>",
             ),
         ],
+    ),
+    (
+        "checkpoint-fork",
+        &[(
+            "Restore two workspace copies in a new directory",
+            "fabric checkpoint-fork <SNAPSHOT> --parent <PATH>",
+        )],
     ),
     (
         "codex-runner submit",

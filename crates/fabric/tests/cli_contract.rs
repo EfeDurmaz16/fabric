@@ -232,7 +232,7 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "token_id" | "TOKEN_ID" => "01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned(),
         "parent" | "TASK" => "01JABCDEFGHJKMNPQRSTVWXYZ2".to_owned(),
         "attempt" | "ATTEMPT" => "01JABCDEFGHJKMNPQRSTVWXYZ3".to_owned(),
-        "SNAPSHOT" => "cd".repeat(32),
+        "snapshot" | "SNAPSHOT" => "cd".repeat(32),
         "since" | "until" | "TIME" => "2026-11-08".to_owned(),
         "class" => "build".to_owned(),
         "argv" => "true".to_owned(),
@@ -702,6 +702,11 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             continue;
         }
 
+        if path == ["checkpoint-fork"] {
+            let doc = error_document(&sandbox.run(&args), &name);
+            assert_eq!(doc["reason"], "failed", "{name}: {doc}");
+            continue;
+        }
         // Both listeners can start without a daemon.
         if path == ["serve"] || path == ["gateway"] {
             continue;
