@@ -304,7 +304,13 @@ async fn e2e_compare_acknowledged_candidates_and_select_one_for_later_tests() ->
     assert!(first.get("selected").is_none());
     let candidates = &first["candidates"];
     assert_ne!(candidates[0]["patch_base64"], candidates[1]["patch_base64"]);
+    let first_copy = Path::new(candidates[1]["checkout"].as_str().ok_or("no checkout")?);
+    fs::write(
+        first_copy.join("tracked.txt"),
+        b"modified by an independent test",
+    )?;
     let winner = candidates[1]["candidate"].as_str().ok_or("missing ID")?;
+    assert!(compare(&["--choose", "unknown", "--operation-key", "bad"]).is_err());
     let second = compare(&["--choose", winner, "--operation-key", "review-b"])?;
     assert_eq!(second["selected"]["result"], b.result().to_string());
     assert_eq!(second["selected"]["input"], picks[1]);
