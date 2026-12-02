@@ -1191,10 +1191,10 @@ impl Journal {
                         && state.live_attempt().is_none()
                         && !state.attempts.iter().any(|a| a.granted_by == op.id)
                         && matches!(
-                            state.request(op.id),
-                            Some(EffectRequest::Continue { task, .. })
-                                if state.task(*task).is_some_and(|t| t.state == TaskState::Open)
-                                    && continue_start(&state, *task).is_ok()
+                            state.request(op.id).and_then(EffectRequest::continuation),
+                            Some((task, _))
+                                if state.task(task).is_some_and(|t| t.state == TaskState::Open)
+                                    && continue_start(&state, task).is_ok()
                         )
                     {
                         continue;

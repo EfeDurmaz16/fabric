@@ -1425,6 +1425,7 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `managed_note` | `operation_key`, `job`, optional `expected_revision`, `note` | `ManagedOperation` |
 | `managed_checkpoint` | `operation_key`, `job`, optional `expected_revision` | `ManagedOperation` |
 | `managed_continue` | `operation_key`, `job`, optional `expected_revision`, optional `fidelity`, optional `pin` | `ManagedOperation` |
+| `managed_continue_with_harness` | The same fields as `managed_continue` and required `target_harness` (`{"kind":"claude_code"}` or `{"kind":"codex"}`) | `ManagedOperation` |
 | `managed_inspect` | `job` | `Inspection`: the `ManagedJob` of M2 with each task's `class` and last receipt, `placements`, `continuations`, `provider_operations`, `blockers`, `residuals`, `notes`, `parked: bool`; the read writes nothing and sends nothing to a worker (ADR 0022, selection 6) |
 | `managed_import` | `path`, optional `export_allowlist` | `{ snapshot }` |
 | `facade_mint` | `actor`, `jobs`, `resources`, `expires_ms` | `{ token_id, bearer }`; the bearer is shown once and never stored |
@@ -1432,6 +1433,17 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `facade_call` | `authority` (a node id; this node's own is allowed), `message` (one facade request as docs/facade-protocol.md defines it) | `{ message }`: the authority's answer, unchanged |
 
 The same `Inspection` object is the body of the facade's `inspection`. Every counter travels as a canonical decimal string. CLI: `fabric managed create` gains `--git <uri> --commit <id>`, `--snapshot <id>`, `--empty`, `--import <dir>`, `--acceptance <text>` (repeatable), `--drain-budget <ms>`, `--allow-fidelity <name>` (repeatable), `--secret <NAME>` (repeatable), `--export <path>` (repeatable), `--pin <node>`; `fabric managed cancel [--task <id>]`, `note`, `checkpoint`, `continue`, `inspect`; `fabric facade mint|revoke|submit|inspect|watch|cancel|checkpoint|continue --authority <node>`.
+
+### Switch between Claude Code and Codex
+
+When a task is already stopped at a restartable checkpoint, request a fresh session for the same job on a node that advertises the target harness:
+
+```sh
+fabric managed continue "$JOB_ID" --target-harness codex --pin "$NODE_ID" --operation-key switch-to-codex
+fabric managed inspect "$JOB_ID"
+```
+
+Use `--target-harness claude` for the reverse direction. The fidelity policy must permit `new_native_session_with_package`. A successful switch reports the achieved fidelity and portable package digest. A request to switch a running source leaves it running and records a `handoff_blocked` event. A previously acknowledged checkpoint cannot authorize releasing subsequent live work.
 
 ### M5 acceptance mapped to tests
 
