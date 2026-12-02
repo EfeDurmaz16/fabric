@@ -1996,6 +1996,41 @@ file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
 
+#### Local review of an accepted checkpoint
+
+An authority-side consumer can pass the accepted pair, a separately pinned
+target snapshot and a private scratch parent to
+`fabric_store::review::preview_checkpoint_review`. It restores verified
+`base`, `target` and `child` workspaces under a new private directory, leaving
+the original workspaces and journal untouched. The report retains the job,
+attempt, generation and all three snapshot IDs. It marks each incoming change
+as pending, already present in the target or in conflict. When the child
+replaces a directory, target changes below it also count as conflicts.
+
+Review all three versions through the returned paths, including when there
+are conflicts. Harness state and cache bytes are omitted. The consumer owns
+the review directory and its cleanup. This comparison covers plain workspaces
+and does not apply changes, register approval or publish to GitHub.
+
+#### Detached Git review of an accepted commit
+
+An authority-side consumer can pass an accepted pair, a pinned target
+snapshot and a private scratch parent to
+`fabric_store::review_git::preview_git_checkpoint_review`. It uses stored
+Git objects to stage one accepted child commit in a new target checkout
+with a detached HEAD. A conflict leaves the index's base, target and child
+stages available to inspect. The accepted child is also restored separately,
+so its workspace remains intact if Git cannot stage the change cleanly.
+
+The base, child and target must have committed checkouts with clean Git
+indexes and worktrees. The child must have the pinned base as its only
+parent and the target must descend from that base. The preview refuses
+Git replacement refs, supplemental child changes and permissions Git cannot
+represent. The checkpoint diff still distinguishes committed, staged,
+unstaged, untracked and supplemental changes. No branch moves, and the
+original source workspaces and authority journal are untouched. The local
+caller owns the preview directory and its cleanup.
+
 #### Local staging for two checkpoint inputs
 
 `fabric_store::stage_inputs::stage_checkpoint_inputs` takes a coordinator's
