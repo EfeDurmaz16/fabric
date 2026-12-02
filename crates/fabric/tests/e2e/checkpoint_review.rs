@@ -261,3 +261,59 @@ async fn e2e_owner_git_preview_preserves_all_three_index_stages() -> Fallible {
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_compare_acknowledged_candidates_and_select_one_for_later_tests() -> Fallible {
+    let env = Env::new()?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fabric"), env.bin().join("fabric"))?;
+    before_answer(
+        &env,
+        r#"        cp answer.tmp tracked.txt || exit 1
+        git -c user.name=Fabric -c user.email=fabric@localhost commit -qam candidate || exit 1"#,
+    )?;
+    let mut node = Node::new(&env, "authority", Wire::TcpTls)?;
+    node.start(None)?;
+    let client = Client::new(node.state().join("fabric.sock"));
+    let source = env.root.join("git-source");
+    fs::create_dir(&source)?;
+    init_git_source(&source)?;
+    fs::write(source.join(".gitignore"), b"answer.bin\n")?;
+    fs::write(source.join(".fabricignore"), b"answer.bin\n")?;
+    git(&source, &["add", ".gitignore", ".fabricignore"])?;
+    git(&source, &["commit", "-qm", "exclude fixture signal"])?;
+    let base = import(&client, &source).await?;
+    let a = produce(&env, &node, &client, base, "a", b"answer-a\n").await?;
+    let b = produce(&env, &node, &client, base, "b", b"answer-b\n").await?;
+    let picks = [a, b].map(|pair| input(pair, pair.token().generation.get(), pair.result()));
+    let compare = |extra: &[&str]| -> Fallible<serde_json::Value> {
+        let output = env
+            .command("python3", node.state())
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/compare-checkpoints.py"
+            ))
+            .args(["--base", &base.to_string(), "--input", &picks[0], &picks[1]])
+            .args(extra)
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let first = compare(&[])?;
+    assert!(first.get("selected").is_none());
+    let candidates = &first["candidates"];
+    assert_ne!(candidates[0]["patch_base64"], candidates[1]["patch_base64"]);
+    let winner = candidates[1]["candidate"].as_str().ok_or("missing ID")?;
+    let second = compare(&["--choose", winner, "--operation-key", "review-b"])?;
+    assert_eq!(second["selected"]["result"], b.result().to_string());
+    assert_eq!(second["selected"]["input"], picks[1]);
+    let checked = Path::new(
+        second["candidates"][1]["checkout"]
+            .as_str()
+            .ok_or("no checkout")?,
+    );
+    assert_eq!(fs::read(checked.join("tracked.txt"))?, b"answer-b\n");
+    assert_eq!(fs::read(source.join("tracked.txt"))?, b"base");
+    Ok(())
+}

@@ -2082,6 +2082,37 @@ directory. The owner removes it when finished. This operation leaves source
 workspaces and the journal intact. It records no review decision and pushes
 no changes.
 
+#### Compare competing Git checkpoints
+
+On the authority, with this branch's `fabric` on PATH, pass two acknowledged
+results from the same clean Git base. Each child must contain a single clean
+commit directly on that base, as required by Git review.
+
+```sh
+scripts/compare-checkpoints.py --base "$base" --input "$input_a" "$input_b" > comparison.json
+jq -r '.candidates[1].patch_base64' comparison.json | base64 -d
+```
+
+Each entry includes the exact result snapshot, authority candidate ID, binary
+Git patch (base64) and private detached checkout. Run independent checks on
+the checkouts. Repeat the comparison to get fresh copies when tests change.
+The two producer attempts do not run again. Keep both candidates unselected
+by stopping here. To select the second candidate after inspecting it:
+
+```sh
+winner=$(jq -r '.candidates[1].candidate' comparison.json)
+scripts/compare-checkpoints.py --base "$base" --input "$input_a" "$input_b" \
+  --choose "$winner" --operation-key "$approval_key" > choice.json
+jq -r '.selected.result' choice.json
+```
+
+Selection rebuilds the previews and asks the authority to approve the exact
+candidate. Use the emitted snapshot as the downstream input. The command
+does not submit a downstream job, merge a branch or publish an output.
+Each successful preview creates a private directory on the authority. Remove
+the review directories after testing. A separate approval key permits another
+choice later. Approval records are historical and do not confer exclusivity.
+
 ### Covered writes and the fence
 
 ```rust
