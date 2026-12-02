@@ -84,7 +84,7 @@ export async function recoveryCoordinator(jobId: string, channel: string, initia
         state.attempt = { number: state.attempt.number + 1, worker: command.worker };
         outcome = "replaced";
       }
-    } else if (state.checkpoint && command.digest === state.checkpoint.digest) {
+    } else if (command.kind === "publish" && state.checkpoint && command.digest === state.checkpoint.digest) {
       outcome = "published";
     }
 

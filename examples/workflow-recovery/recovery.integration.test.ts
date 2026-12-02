@@ -99,6 +99,11 @@ test("a replacement worker restores the acknowledged checkpoint and fences a lat
     expect(lateCheckpoint.checkpoint).toEqual(acknowledged.checkpoint);
 
     const stale = await send({ kind: "publish", attempt: initial.attempt.number, digest: first.digest });
+    // Hook payloads arrive at runtime even when the sender is not TypeScript.
+    const unknown = await send({
+      kind: "unexpected", attempt: replacement.attempt.number, digest: second.digest,
+    } as unknown as Command);
+    expect(unknown.outcome).toBe("invalid");
     const published = await send({ kind: "publish", attempt: replacement.attempt.number, digest: second.digest });
     expect(published.outcome).toBe("published");
     expect(await run.returnValue).toEqual(published);
