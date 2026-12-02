@@ -22,7 +22,7 @@ Both nodes need the same user name and the same home path, and `git` on the `PAT
 
 ## Start here
 
-1. [Install](start/install.md): build the binary from source. There is no release yet.
+1. [Install](start/install.md): download a GitHub release archive when available, or build the binary from source.
 2. [First move](start/first-move.md): one job, suspended and resumed on one Mac, then moved to a second one.
 3. [What moves and what does not](start/what-moves.md): the table above, row by row.
 
