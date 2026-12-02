@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use fabric_client::Client;
 use fabric_client::api::{EvidenceRecord, InspectReport, Inspection};
-use fabric_core::id::{JobId, NodeId, SnapshotId};
+use fabric_core::id::{JobId, NodeId};
 
 use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
@@ -221,12 +221,12 @@ async fn until_report(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_a_managed_switch_starts_claude_with_the_codex_work_package() -> Fallible {
+async fn e2e_a_live_codex_source_survives_a_switch_request() -> Fallible {
     switch_harnesses("codex", "claude", true).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn e2e_a_managed_switch_starts_codex_with_the_claude_work_package() -> Fallible {
+async fn e2e_a_live_claude_source_survives_a_switch_request() -> Fallible {
     switch_harnesses("claude", "codex", false).await
 }
 
@@ -331,16 +331,10 @@ async fn switch_harnesses(
     ])?;
     let checkpoint_for_source =
         |record: &EvidenceRecord| record.kind == "checkpoint_ack" && record.attempt == Some(first);
-    let preflight = until_report(&source, &client, job, "acknowledged checkpoint", |report| {
+    until_report(&source, &client, job, "acknowledged checkpoint", |report| {
         report.evidence.iter().any(checkpoint_for_source)
     })
     .await?;
-    let earlier = &preflight
-        .evidence
-        .iter()
-        .find(|record| checkpoint_for_source(record))
-        .ok_or("no preflight checkpoint")?
-        .reference;
     if check_refusals {
         let absent = NodeId::from_bytes([0x42; 32]).to_string();
         switch("switch-without-target", &absent)?;
@@ -358,66 +352,15 @@ async fn switch_harnesses(
         "updated after preflight checkpoint",
     )?;
     switch("switch-with-ack", &target.id)?;
-    let after = until(&source, &client, job, "continued with the package", |i| {
-        !i.continuations.is_empty()
+    until_report(&source, &client, job, "source remains running", |report| {
+        kept_running(report, "switch-with-ack")
     })
     .await?;
-    let cont = &after.continuations[0];
-    assert_eq!(after.continuations.len(), 1);
-    assert_eq!(cont.from, first);
-    assert_ne!(cont.attempt, first);
-    assert_eq!(cont.achieved, "new_native_session_with_package");
-    let digest = cont
-        .package
-        .as_deref()
-        .ok_or("no recorded package digest")?;
-    let report = client.inspect(job, None).await?;
-    assert_eq!(report.attempts.len(), 2);
-    let departed = &report.attempts[0];
-    let next = &report.attempts[1];
-    assert_eq!(departed.status, "checkpointed");
-    assert_eq!(next.attempt, cont.attempt);
-    assert_eq!(next.node.to_string(), target.id);
-    assert_eq!(next.generation, departed.generation + 1);
-    let switch_operation = report
-        .operations
-        .iter()
-        .find(|operation| operation.operation_key == "switch-with-ack")
-        .ok_or("no switch operation")?;
-    assert_eq!(next.granted_by, switch_operation.operation);
-    assert_eq!(switch_operation.status, "succeeded");
-    let final_cut = departed.last_checkpoint.as_deref().ok_or("no final cut")?;
-    assert_ne!(final_cut, earlier.as_str());
-    assert_eq!(next.initial_checkpoint.as_deref(), Some(final_cut));
-    let args = homes[1].join(format!("{next_harness}-args"));
-    wait_for(&args, "the target harness turn")?;
-    let args = std::fs::read_to_string(args)?;
-    if next_harness == "claude" {
-        assert!(args.lines().any(|arg| arg == "--session-id"), "{args}");
-        assert!(!args.lines().any(|arg| arg == "--resume"), "{args}");
-        assert!(!homes[1].join(".codex").exists());
-    } else {
-        assert_eq!(args.lines().next(), Some("exec"), "{args}");
-        assert!(!args.lines().any(|arg| arg == "resume"), "{args}");
-        assert!(!homes[1].join(".claude").exists());
-    }
-    assert!(
-        args.contains(goal) && args.contains(&format!("package-{}.json", cont.attempt)),
-        "{args}"
-    );
-    let job_root = work(&homes[1]);
+    assert!(!homes[1].join(format!("{next_harness}-args")).exists());
     assert_eq!(
-        std::fs::read_to_string(job_root.join("work").join("fixture.txt"))?,
+        std::fs::read_to_string(work(&homes[0]).join("work").join("fixture.txt"))?,
         "updated after preflight checkpoint"
     );
-    let bytes = std::fs::read(job_root.join(format!("package-{}.json", cont.attempt)))?;
-    let package: serde_json::Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(package["intent"]["goal"], goal);
-    assert_eq!(package["job"], id);
-    assert_eq!(package["workspace"]["bundle_head"], final_cut);
-    let mut domain_and_json = b"fabric.managed.package.v1\0".to_vec();
-    domain_and_json.extend(bytes);
-    assert_eq!(SnapshotId::of(&domain_and_json).to_string(), digest);
     Ok(())
 }
 

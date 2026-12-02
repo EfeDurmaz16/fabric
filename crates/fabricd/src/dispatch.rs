@@ -363,48 +363,6 @@ async fn block_switch(
     Ok(())
 }
 
-/// Preflight an explicit live switch while its existing session can still run.
-async fn switch_blocker(
-    authority: &Authority,
-    link: &dyn Link,
-    state: &ManagedState,
-    operation: OperationId,
-    attempt: &Attempt,
-) -> Result<Option<&'static str>, AuthorityError> {
-    if attempt.status != AttemptStatus::Running {
-        return Ok(Some("the source attempt is not confirmed running"));
-    }
-    let Some(snapshot) = state
-        .acknowledged()
-        .into_iter()
-        .find(|ack| ack.attempt == attempt.id && ack.generation == attempt.generation)
-        .map(|ack| ack.snapshot)
-    else {
-        return Ok(Some(
-            "take a managed checkpoint and wait for acknowledgement before switching",
-        ));
-    };
-    if !can_build_package(authority, state.job.id, attempt.id, Some(snapshot)).await? {
-        return Ok(Some(
-            "the acknowledged checkpoint does not have a portable work package",
-        ));
-    }
-    let ask = PlacementAsk {
-        task: attempt.task,
-        kind: PlacementKind::PlannedHandoff,
-        required_layout: None,
-        current: None,
-        snapshot: Some(snapshot),
-    };
-    let job = continuation_job(state, operation, attempt.task);
-    Ok(link
-        .place(&job, &ask)
-        .await
-        .chosen
-        .is_none()
-        .then_some("no eligible node advertises the target harness"))
-}
-
 /// Every continue that is dispatched, whose attempt has ended at its cut
 /// and that granted nothing yet, placed once per process.
 async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
@@ -534,11 +492,15 @@ async fn dispatch_effect(
     let (Some(token), Some(found)) = (token_of(&state, attempt), state.attempt(attempt)) else {
         return Ok(());
     };
-    if matches!(request, EffectRequest::ContinueWithHarness { .. })
-        && let Some(reason) =
-            switch_blocker(authority, link, &state, effect.operation, found).await?
-    {
-        return block_switch(authority, effect.job, effect.operation, attempt, reason).await;
+    if matches!(request, EffectRequest::ContinueWithHarness { .. }) {
+        return block_switch(
+            authority,
+            effect.job,
+            effect.operation,
+            attempt,
+            "the runner must hold the exact portable checkpoint before releasing a live source",
+        )
+        .await;
     }
     let ResourceRef::Node { node: target } = found.resource;
     authority

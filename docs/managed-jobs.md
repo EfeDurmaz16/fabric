@@ -1419,17 +1419,14 @@ The same `Inspection` object is the body of the facade's `inspection`. Every cou
 
 ### Switch between Claude Code and Codex
 
-Use a daemon that supports the local `managed_continue_with_harness` operation. While the source is running, take a checkpoint and wait for the authority's `checkpoint_acknowledged` watch event. Then request a fresh session for the same job:
+When a task is already stopped at a restartable checkpoint, request a fresh session for the same job on a node that advertises the target harness:
 
 ```sh
-fabric managed checkpoint "$JOB_ID" --operation-key switch-checkpoint
 fabric managed continue "$JOB_ID" --target-harness codex --pin "$NODE_ID" --operation-key switch-to-codex
 fabric managed inspect "$JOB_ID"
 ```
 
-Use `--target-harness claude` for the reverse direction. The job's fidelity policy must permit `new_native_session_with_package`. The authority refuses the switch before asking the source to end if the source is unconfirmed, the checkpoint cannot yield a package, or placement finds no eligible target. Those refusals are recorded as `handoff_blocked` watch events. Retry a refused switch with a new operation key after addressing the blocker.
-
-A successful switch reports `new_native_session_with_package` and a package digest for the new attempt. It starts from the final handoff cut. The final package and placement are checked again after the source stops. If the package is no longer buildable or the target disappears, the operation fails or the job parks at the final cut. Preflight checks the acknowledged checkpoint while the source runs. A staged cutover would be needed to validate the exact final package before stopping the source. Subsequent continuations without a target use the last granted harness. The watch event `effect_requested` carries the requested target under `continue.target_harness`. In `managed inspect`, the job's harness still describes its original intent.
+Use `--target-harness claude` for the reverse direction. The fidelity policy must permit `new_native_session_with_package`. A successful switch reports the achieved fidelity and portable package digest. A request to switch a running source leaves it running and records a `handoff_blocked` event. A previously acknowledged checkpoint cannot authorize releasing subsequent live work.
 
 ### M5 acceptance mapped to tests
 
