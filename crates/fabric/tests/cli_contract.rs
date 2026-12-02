@@ -232,7 +232,7 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "token_id" | "TOKEN_ID" => "01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned(),
         "parent" | "TASK" => "01JABCDEFGHJKMNPQRSTVWXYZ2".to_owned(),
         "attempt" | "ATTEMPT" => "01JABCDEFGHJKMNPQRSTVWXYZ3".to_owned(),
-        "snapshot" | "SNAPSHOT" => "cd".repeat(32),
+        "SNAPSHOT" => "cd".repeat(32),
         "since" | "until" | "TIME" => "2026-11-08".to_owned(),
         "class" => "build".to_owned(),
         "argv" => "true".to_owned(),
@@ -246,6 +246,7 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "host" | "HOST" => "runner.example.invalid".to_owned(),
         "RUNNER_JOB" => "job-example0000000000000".to_owned(),
         "OUTPUT" => sandbox.path("output").display().to_string(),
+        "snapshot" => sample("SNAPSHOT", sandbox),
         other => panic!("tests/cli_contract.rs has no sample for {other:?}; add one to `sample`"),
     }
 }
