@@ -39,3 +39,23 @@ Run the request and receipt tests with Node 22 or later:
 ```sh
 node --test examples/capability-step/run.test.mjs
 ```
+
+## Why the operator supplies one worker
+
+A grant may list several nodes. Facade v1 still requires the submit request
+to pin one of them: without a pin, submission asks for permission to run
+anywhere and the authority refuses it with `scope/resource`. Fabric checks
+eligibility at placement time for the supplied pin. The owner-socket
+`managed_placement_plan` previews an existing job and its policy, so a preview
+of the parent cannot establish eligibility for this new child.
+
+Pool scheduling needs a child submission policy that carries the approved
+node set. The authority must intersect it with the grant and enforce it during
+placement and recovery. Its idempotency record must bind the canonical set to
+one logical request so retries return the previously selected child. Picking a
+different pin after an uncertain reply changes this example's operation key
+and can run the same dependent step twice. Retain the original pin when retrying.
+
+See the [request-to-resource mapping](../../crates/fabric-client/src/facade.rs),
+[resource scope check](../../crates/fabric-core/src/managed/facade.rs) and
+[placement planner](../../crates/fabricd/src/placement.rs).
