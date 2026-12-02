@@ -462,6 +462,13 @@ impl AllowedFidelity {
         workspace_only: false,
     };
 
+    /// Only a fresh native session supplied with a work package.
+    pub const PACKAGE_ONLY: Self = Self {
+        native_session: false,
+        new_native_session_with_package: true,
+        workspace_only: false,
+    };
+
     /// Whether nothing is allowed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
