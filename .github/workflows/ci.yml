@@ -33,6 +33,9 @@ jobs:
           # The commit message check needs the base branch.
           fetch-depth: 0
 
+      - name: Test stacked PR promotion
+        run: python3 .github/scripts/test-promote-stacked-prs.py
+
       - name: Prove the hygiene script fires
         run: scripts/test-check-hygiene.sh
 
@@ -145,6 +148,9 @@ jobs:
       # and resumed, then the move broken at every named fault point.
       - name: End-to-end
         run: cargo test -p fabric --test e2e --locked
+
+      - name: First placement walkthrough
+        run: bash examples/first-placement/run.sh
 
       # The hot paths against crates/fabric/tests/e2e/budget.toml, with a
       # table in the step summary. A process count that differs from the
