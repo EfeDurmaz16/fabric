@@ -744,6 +744,17 @@ pub enum Command {
         /// Why, for the history.
         reason: String,
     },
+    /// Continue into a fresh Claude or Codex session with a work package.
+    ContinueWithHarness {
+        /// The primary task.
+        task: TaskId,
+        /// The fidelities the caller permits.
+        fidelity: AllowedFidelity,
+        /// A node to pin it to.
+        pin: Option<NodeId>,
+        /// The other harness.
+        target_harness: HarnessKind,
+    },
 }
 
 impl Command {
@@ -759,7 +770,7 @@ impl Command {
             Command::CancelTask { .. } => CommandKind::CancelTask,
             Command::RecordNote { .. } => CommandKind::RecordNote,
             Command::Checkpoint { .. } => CommandKind::Checkpoint,
-            Command::Continue { .. } => CommandKind::Continue,
+            Command::Continue { .. } | Command::ContinueWithHarness { .. } => CommandKind::Continue,
             Command::Supersede { .. } => CommandKind::Supersede,
             Command::Recover { .. } => CommandKind::Recover,
         }
@@ -865,6 +876,27 @@ pub enum EffectRequest {
         /// The node the superseded attempt ran on; never chosen.
         lost: NodeId,
     },
+    /// Cut, place and create a fresh session on the target harness with a work package.
+    ContinueWithHarness {
+        /// The primary task.
+        task: TaskId,
+        /// A node to pin it to.
+        pin: Option<NodeId>,
+        /// The other harness.
+        target_harness: HarnessKind,
+    },
+}
+
+impl EffectRequest {
+    /// The task and fidelity of a continuation.
+    #[must_use]
+    pub fn continuation(&self) -> Option<(TaskId, AllowedFidelity)> {
+        match self {
+            Self::Continue { task, fidelity, .. } => Some((*task, *fidelity)),
+            Self::ContinueWithHarness { task, .. } => Some((*task, AllowedFidelity::PACKAGE_ONLY)),
+            _ => None,
+        }
+    }
 }
 
 /// How an attempt's process ended.
@@ -1000,6 +1032,15 @@ pub enum Observation {
         attempt: AttemptId,
         /// Its generation.
         generation: Generation,
+    },
+    /// The authority's preflight refused an explicit harness switch.
+    HarnessSwitchBlocked {
+        /// The continuation that was refused.
+        operation: OperationId,
+        /// The source attempt.
+        attempt: AttemptId,
+        /// The missing prerequisite.
+        reason: String,
     },
 }
 
@@ -1636,6 +1677,34 @@ impl ManagedState {
     #[must_use]
     pub fn attempt(&self, id: AttemptId) -> Option<&Attempt> {
         self.attempts.iter().find(|a| a.id == id)
+    }
+
+    /// The effective harness for a task's attempt, including previous switches.
+    #[must_use]
+    pub fn attempt_harness(&self, attempt: &Attempt) -> &HarnessKind {
+        self.attempts
+            .iter()
+            .rev()
+            .filter(|prior| prior.task == attempt.task && prior.generation <= attempt.generation)
+            .find_map(|prior| match self.request(prior.granted_by) {
+                Some(EffectRequest::ContinueWithHarness { target_harness, .. }) => {
+                    Some(target_harness)
+                }
+                _ => None,
+            })
+            .unwrap_or(&self.job.intent.harness)
+    }
+
+    /// The most recent attempt's effective harness, or the original intent.
+    #[must_use]
+    pub fn task_harness(&self, task: TaskId) -> &HarnessKind {
+        self.attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.task == task)
+            .map_or(&self.job.intent.harness, |attempt| {
+                self.attempt_harness(attempt)
+            })
     }
 
     /// The operation with this id.

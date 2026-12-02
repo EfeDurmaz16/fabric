@@ -215,7 +215,7 @@ impl SpanOp {
             O::Started { .. } => "observe.started",
             O::Checkpointed { .. } => "observe.checkpointed",
             O::Receipts { .. } => "observe.receipts",
-            O::HandoffBlocked { .. } => "observe.handoff_blocked",
+            O::HandoffBlocked { .. } | O::HarnessSwitchBlocked { .. } => "observe.handoff_blocked",
             O::Placed { .. } => "observe.placed",
             O::Continued { .. } => "observe.continued",
             O::Exited { .. } => "observe.exited",

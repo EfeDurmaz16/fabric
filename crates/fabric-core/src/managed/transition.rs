@@ -9,7 +9,7 @@
 
 use super::frame::request_digest;
 use super::ids::{AttemptId, Generation, OperationId, TaskId, WorkRevision};
-use super::lifecycle::{CheckpointCut, OutcomePolicy, TaskClass};
+use super::lifecycle::{CheckpointCut, HandoffBlocker, OutcomePolicy, TaskClass};
 use super::model::{
     Attempt, AttemptStatus, Checkpoint, CheckpointAck, Command, CommandKind, Dedupe, DomainError,
     EffectRequest, Envelope, ExitOutcome, JobState, ManagedEvent, ManagedJob, ManagedState, NewIds,
@@ -359,6 +359,7 @@ fn open_effects<'a>(
             let mine = match request {
                 EffectRequest::Checkpoint { attempt } => *attempt == old.id,
                 EffectRequest::Continue { task, .. }
+                | EffectRequest::ContinueWithHarness { task, .. }
                 | EffectRequest::CancelTask { task, .. }
                 | EffectRequest::Recover { task, .. } => *task == old.task,
                 EffectRequest::CancelJob { .. } => true,
@@ -385,6 +386,7 @@ fn settle_superseded(
         match request {
             EffectRequest::Checkpoint { .. }
             | EffectRequest::Continue { .. }
+            | EffectRequest::ContinueWithHarness { .. }
             | EffectRequest::Spawn { .. }
             | EffectRequest::Recover { .. } => {
                 events.extend(settle(op, OperationMark::Failed));
@@ -659,7 +661,14 @@ fn command_events(
             task,
             fidelity,
             pin,
+        }
+        | Command::ContinueWithHarness {
+            task,
+            fidelity,
+            pin,
+            ..
         } => {
+            use crate::harness::HarnessKind::{ClaudeCode, Codex};
             open_task(state, *task)?;
             if fidelity.is_empty() {
                 return Err(DomainError::FidelityRefused {
@@ -678,15 +687,46 @@ fn command_events(
                 // here when it has none (`continue_start`).
                 continue_start(state, *task)?;
             }
+            let request = if let Command::ContinueWithHarness { target_harness, .. } = body {
+                if *task != state.job.primary
+                    || !matches!(
+                        (state.task_harness(*task), target_harness),
+                        (ClaudeCode, Codex) | (Codex, ClaudeCode)
+                    )
+                {
+                    return Err(DomainError::BadPolicy {
+                        field: "target_harness".into(),
+                    });
+                }
+                if live_of(state, *task).is_none() && continue_start(state, *task)?.from.is_none() {
+                    return Err(bad_policy("target_harness.checkpoint"));
+                }
+                let needed = Fidelity::NewNativeSessionWithPackage;
+                for allowed in [*fidelity, state.job.policy.allowed_fidelity] {
+                    if !allowed.allows(needed) {
+                        return Err(DomainError::FidelityRefused {
+                            allowed,
+                            offered: vec![needed],
+                        });
+                    }
+                }
+                EffectRequest::ContinueWithHarness {
+                    task: *task,
+                    pin: *pin,
+                    target_harness: target_harness.clone(),
+                }
+            } else {
+                EffectRequest::Continue {
+                    task: *task,
+                    fidelity: *fidelity,
+                    pin: *pin,
+                }
+            };
             (
                 true,
                 vec![ManagedEvent::EffectRequested {
                     operation: ids.operation,
-                    request: EffectRequest::Continue {
-                        task: *task,
-                        fidelity: *fidelity,
-                        pin: *pin,
-                    },
+                    request,
                 }],
             )
         }
@@ -910,6 +950,38 @@ pub fn apply_observation(
                 receipts: receipts.clone(),
             }]);
         }
+        Observation::HarnessSwitchBlocked {
+            operation,
+            attempt,
+            reason,
+        } => {
+            let op = job
+                .operation(*operation)
+                .ok_or(DomainError::UnknownOperation {
+                    operation: *operation,
+                })?;
+            let from = job
+                .attempt(*attempt)
+                .ok_or(DomainError::UnknownAttempt { attempt: *attempt })?;
+            if !matches!(job.request(*operation), Some(EffectRequest::ContinueWithHarness { task, .. }) if *task == from.task)
+            {
+                return Err(DomainError::BadEnvelope);
+            }
+            if !matches!(
+                op.status,
+                OperationStatus::Accepted | OperationStatus::Dispatched
+            ) {
+                return Ok(unchanged(job));
+            }
+            let mut events = vec![ManagedEvent::HandoffBlocked {
+                attempt: *attempt,
+                blockers: vec![HandoffBlocker::HarnessSwitchPreflight {
+                    reason: reason.clone(),
+                }],
+            }];
+            events.extend(settle(op, OperationMark::Failed));
+            return transition(events);
+        }
         Observation::HandoffBlocked {
             attempt,
             generation,
@@ -954,10 +1026,10 @@ pub fn apply_observation(
             if job.attempt(*from).is_none() || *from == *attempt {
                 return Err(DomainError::UnknownAttempt { attempt: *from });
             }
-            let requested = match job.request(found.granted_by) {
-                Some(EffectRequest::Continue { fidelity, .. }) => *fidelity,
-                _ => job.job.policy.allowed_fidelity,
-            };
+            let requested = job
+                .request(found.granted_by)
+                .and_then(EffectRequest::continuation)
+                .map_or(job.job.policy.allowed_fidelity, |(_, fidelity)| fidelity);
             if !requested.allows(*achieved) {
                 return Err(DomainError::FidelityRefused {
                     allowed: requested,

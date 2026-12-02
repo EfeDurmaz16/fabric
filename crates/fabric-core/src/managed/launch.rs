@@ -566,7 +566,8 @@ impl Report {
             | Observation::Lost { .. }
             | Observation::Unknown { .. }
             | Observation::ResourceUnavailable { .. }
-            | Observation::ResourceReachable { .. } => None,
+            | Observation::ResourceReachable { .. }
+            | Observation::HarnessSwitchBlocked { .. } => None,
         }
     }
 
