@@ -268,8 +268,8 @@ async fn e2e_compare_acknowledged_candidates_and_select_one_for_later_tests() ->
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fabric"), env.bin().join("fabric"))?;
     before_answer(
         &env,
-        r#"        cp answer.tmp tracked.txt || exit 1
-        git -c user.name=Fabric -c user.email=fabric@localhost commit -qam candidate || exit 1"#,
+        r"        cp answer.tmp tracked.txt || exit 1
+        git -c user.name=Fabric -c user.email=fabric@localhost commit -qam candidate || exit 1",
     )?;
     let mut node = Node::new(&env, "authority", Wire::TcpTls)?;
     node.start(None)?;
