@@ -34,13 +34,13 @@ LAYERS = (
     Layer(90, "f0c34e705d78b8b2c7dee5367bd64e48ef51b9a0", 88),
     Layer(91, "67b408457b09107b4982b07b81bfe51150c620b7", 90),
     Layer(92, "74d8639c190857d08aff477d91fdf7b04bcb3126", 90),
-    Layer(83, "8fe68256995d9e4c8670b99dc021609039331ae9", 82),
-    Layer(84, "0786d7fa3b4c8d1c72c4194043bb78db72fc8420", 83, (76,)),
-    Layer(85, "c35164130cc146bfeffc2b34f65d38e3c4a25d8d", 84),
-    Layer(116, "c7b20c12328e5a53a7fdcd6e0333a67ee70ca444", 85),
-    Layer(86, "dac77fb66e5d12e9771b11849380005fd8207a30", 85),
-    Layer(106, "96aa3942e5caa4f68fa5ef393bf7e5524759f11e", 86),
-    Layer(117, "1be3f733c206cd2cd5345e71f63833df2688d401", 106),
+    Layer(83, "53ad14d36ace8788ab4c310b19813d8eb60159ab", 82),
+    Layer(84, "bac3c584c1eae8f91f4adb0265a56051f823aab8", 83, (76,)),
+    Layer(85, "2931824c11ac826649410bda993de5c61eb60bb3", 84),
+    Layer(116, "a8a22cda469d8eacfe10be584a8acd55664192eb", 85),
+    Layer(86, "1588fb7b04f5c2eb0a9ee6cbf21f658b53809ba5", 85),
+    Layer(106, "fbfb642ecbc5a2b7fe5d234a93be5b354da2bc4d", 86),
+    Layer(117, "68dab176ff6d7a2a0a8f8e3e8df92c80a6cac953", 106),
 )
 
 # A successor can contain the reviewed parent without containing the parent's
@@ -48,7 +48,7 @@ LAYERS = (
 APPROVED_HEADS = {layer.number: layer.head for layer in LAYERS}
 APPROVED_HEADS.update({
     76: "2992b36606bcc4e03aa4fa65f54996a6744889c6",
-    82: "e0686d5f8146b5e0030e915a3f6443c3a1ad4133",
+    82: "b112ac72957b295cee641f6e455835f569b11278",
     87: "d053f1234384e1cfc65b55d3c609ba3f3ed11215",
     94: "76bbdb9125663c71c3fe53796c1ec6c676c2f938",
 })
