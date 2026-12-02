@@ -62,3 +62,29 @@ Reconnecting an external job client, restoring after host loss, cancellation,
 and a second real workload remain separate checks for an independent
 integration. Fabric's existing [ACP round-trip tests](../../crates/fabric-harness/tests/acp_roundtrip.rs)
 exercise ACP protocol behavior under synthetic conditions.
+
+## Verify OpenCode's ACP session lifecycle on macOS
+
+With the [OpenCode 1.18.34 release](https://github.com/anomalyco/opencode/releases/tag/v1.18.34)
+already installed, run the opt-in test from the Fabric checkout on a host
+that permits `/usr/bin/sandbox-exec`:
+
+```sh
+FABRIC_TEST_OPENCODE=/absolute/path/to/opencode \
+  cargo test --locked -p fabric-harness --test acp_roundtrip \
+  installed_opencode_reopens_an_acp_session_after_disconnect -- --ignored
+```
+
+Fabric's ACP adapter negotiates v1 with `opencode acp --pure`, creates a
+session, closes the connection, waits for OpenCode to exit successfully, and
+reopens the same persisted session in a fresh agent process. The test uses a
+temporary home and XDG directories, an explicit child environment, and a
+loopback-only macOS sandbox. It sends no prompts and needs no provider
+credentials. See [OpenCode's ACP transport and session reference](https://opencode.ai/docs/cli/acp/)
+and [ACP v1 stdio transport](https://agentclientprotocol.com/protocol/v1/transports).
+
+The same-host reopen uses OpenCode's existing SQLite database. Generic
+`acp:<program>` snapshot capture requires paths named for the individual
+session, so this check cannot establish continuity after shipping OpenCode's
+state to another workspace or host. An in-flight prompt cancellation and
+two completed turns against an independent agent remain separate checks.
