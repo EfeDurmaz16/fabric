@@ -36,15 +36,17 @@ The attestation proves where an archive was built, not that the code is safe; th
 
 ## How a release is cut
 
-1. On a branch, bump `version` in `[workspace.package]` in `Cargo.toml`, the one place it lives; every crate, `fabric --version` and the tag follow it. Update the version in `docs/cli-contract.md`'s examples if they name it. Merge the PR once its checks pass, including the `Release` workflow, which builds every archive on a pull request too.
-2. Tag the merge commit on `main` and push the tag:
+1. Check `version` in `[workspace.package]` in `Cargo.toml`. The first release is already set to `0.1.0`. For later releases, bump it in a PR and update any versioned examples in `docs/cli-contract.md`. Merge the PR after its checks pass, including the `Release` workflow that builds and tests every archive.
+2. Fetch `main` and tag the exact commit on `origin/main` that was approved for release. Replace `MERGE_COMMIT_SHA` with that commit's SHA:
 
    ```sh
-   git tag v0.1.0 && git push origin v0.1.0
+   git fetch origin main
+   git tag v0.1.0 MERGE_COMMIT_SHA
+   git push origin refs/tags/v0.1.0
    ```
 
 3. The workflow runs `plan`, builds the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.2.0-rc.1`, is published as a prerelease.
-4. Within the hour, the tap's `update-formula` workflow pulls `fabric-node.rb` and `fabric-sync.rb` into `EfeDurmaz16/homebrew-tap` after checking every archive against the checksums, its formula and its attestation, then installs both with `brew` on a clean Mac. To pull it at once, run that workflow by hand. Prereleases are not pulled.
+4. Once the release is published, the GitHub archives are ready to install. Homebrew also needs the [tap setup](https://github.com/EfeDurmaz16/fabric/tree/main/packaging/homebrew-tap). After setup, the tap workflow checks the release checksums and attestations before updating the tap. A separate job installs both formulae on a clean Mac. The workflow runs hourly and can be run manually.
 
 ## Changing the pipeline
 
