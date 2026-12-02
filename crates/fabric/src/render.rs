@@ -704,18 +704,6 @@ fn placement_plan_lines(plan: &fabric_client::api::PlacementPlan) -> Vec<String>
 /// notes, and what provider operations block or may remain.
 fn inspection_lines(inspection: &fabric_client::api::Inspection) -> Vec<String> {
     let mut lines = fabric_client::sentences::managed_job(&inspection.job);
-    for attempt in &inspection.job.attempts {
-        if let Some(node) = attempt.assigned_runner {
-            let evidence = attempt.running_observation_seq.map_or_else(
-                || "no running observation recorded".to_owned(),
-                |seq| format!("running observed at event {seq}"),
-            );
-            lines.push(format!(
-                "attempt {} assigned to {node}: {evidence}",
-                attempt.attempt
-            ));
-        }
-    }
     if inspection.parked {
         lines.push("parked: no node was eligible at the last placement; nothing runs".to_owned());
     }
@@ -732,6 +720,18 @@ fn inspection_lines(inspection: &fabric_client::api::Inspection) -> Vec<String> 
         });
         for candidate in &placement.candidates {
             lines.push(candidate_line(candidate));
+        }
+    }
+    for attempt in &inspection.job.attempts {
+        if let Some(node) = attempt.assigned_runner {
+            let evidence = attempt.running_observation_seq.map_or_else(
+                || "no running observation recorded".to_owned(),
+                |seq| format!("running observed at event {seq}"),
+            );
+            lines.push(format!(
+                "attempt {} assigned to {node}: {evidence}",
+                attempt.attempt
+            ));
         }
     }
     for continuation in &inspection.continuations {
