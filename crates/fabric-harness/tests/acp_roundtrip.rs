@@ -113,6 +113,110 @@ fn adapter(home: &Path, policy: PermissionPolicy) -> AcpHarness {
         .with_policy(policy)
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires OpenCode 1.18.34 and a host that permits a loopback-only child sandbox"]
+async fn installed_opencode_reopens_an_acp_session_after_disconnect() {
+    const LOOPBACK_ONLY: &str = r#"(version 1)
+(allow default)
+(deny network*)
+(allow network* (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))"#;
+
+    let executable = PathBuf::from(
+        std::env::var_os("FABRIC_TEST_OPENCODE").expect("set FABRIC_TEST_OPENCODE to OpenCode"),
+    );
+    assert!(executable.is_absolute(), "use an absolute executable path");
+    let sandbox_args = [
+        "-p",
+        LOOPBACK_ONLY,
+        executable.to_str().expect("UTF-8 executable path"),
+    ];
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let work = root.join("workspace");
+    std::fs::create_dir(&work).unwrap();
+    let isolated_env = [
+        ("HOME", root.to_str().unwrap().to_owned()),
+        ("XDG_CONFIG_HOME", root.join("config").display().to_string()),
+        ("XDG_DATA_HOME", root.join("data").display().to_string()),
+        ("XDG_CACHE_HOME", root.join("cache").display().to_string()),
+        ("XDG_STATE_HOME", root.join("state").display().to_string()),
+        ("PATH", "/usr/bin:/bin".to_owned()),
+        ("OPENCODE_DISABLE_MODELS_FETCH", "1".to_owned()),
+        ("OPENCODE_DISABLE_AUTOUPDATE", "1".to_owned()),
+        ("OPENCODE_DISABLE_LSP_DOWNLOAD", "1".to_owned()),
+        ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "1".to_owned()),
+        (
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"share":"disabled","autoupdate":false}"#.to_owned(),
+        ),
+    ];
+    let version = tokio::time::timeout(
+        TIMEOUT,
+        tokio::process::Command::new("/usr/bin/sandbox-exec")
+            .args(sandbox_args)
+            .arg("--version")
+            .env_clear()
+            .envs(isolated_env.iter().map(|(name, value)| (*name, value)))
+            .current_dir(&work)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        version.status.success(),
+        "OpenCode version check failed: {}",
+        String::from_utf8_lossy(&version.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "1.18.34");
+
+    let environment: Vec<_> = isolated_env
+        .into_iter()
+        .map(|(name, value)| (EnvVarName::parse(name).unwrap(), value))
+        .collect();
+    let adapter = AcpHarness::new(
+        ProgramName::parse("sandbox-exec").unwrap(),
+        sandbox_args
+            .into_iter()
+            .chain(["acp", "--pure"])
+            .map(str::to_owned)
+            .collect(),
+        abs(&root),
+        OsString::from("/usr/bin"),
+    );
+
+    let mut fresh =
+        tokio::time::timeout(TIMEOUT, adapter.launch_acp(&work, None, None, &environment))
+            .await
+            .unwrap()
+            .expect("OpenCode initializes and creates a session");
+    let session = fresh.running.session().cloned().unwrap();
+    drop(fresh.client);
+    let exit = tokio::time::timeout(TIMEOUT, fresh.running.child_mut().wait())
+        .await
+        .expect("OpenCode exits when Fabric closes ACP stdin")
+        .unwrap();
+    assert!(exit.success());
+
+    let mut reopened = tokio::time::timeout(
+        TIMEOUT,
+        adapter.launch_acp(&work, Some(session.clone()), None, &environment),
+    )
+    .await
+    .unwrap()
+    .expect("OpenCode reopens the persisted session in a fresh ACP process");
+    assert_eq!(reopened.running.session(), Some(&session));
+    drop(reopened.client);
+    let exit = tokio::time::timeout(TIMEOUT, reopened.running.child_mut().wait())
+        .await
+        .expect("reopened OpenCode exits when Fabric closes ACP stdin")
+        .unwrap();
+    assert!(exit.success());
+}
+
 fn state(home: &Path, session: &SessionId) -> Value {
     let path = home
         .join(".fake-agent/sessions")
