@@ -1,6 +1,6 @@
 # Request one capability from a parent job
 
-An operator maps the public fixture capability `fixture-echo` to one trusted
+An operator maps the public fixture capability `fixture-echo` to a trusted
 Fabric node with the bundled ACP fake agent installed. A caller can send one
 of two public strings to a separate managed job on that node. The child gets
 an empty workspace and a new harness session. Only a successful attempt
@@ -37,24 +37,45 @@ restrictions are refused before submission.
 Run the request and receipt tests with Node 22 or later:
 
 ```sh
-node --test examples/capability-step/run.test.mjs
+node --test examples/capability-step/*.test.mjs
 ```
 
-## Why the operator supplies one worker
+## Choose from an operator-approved pool
 
-A grant may list several nodes. Facade v1 still requires the submit request
-to pin one of them: without a pin, submission asks for permission to run
-anywhere and the authority refuses it with `scope/resource`. Fabric checks
-eligibility at placement time for the supplied pin. The owner-socket
-`managed_placement_plan` previews an existing job and its policy, so a preview
-of the parent cannot establish eligibility for this new child.
+On Node 22.13 or later, copy both `run.mjs` and `pool.mjs` into the
+application. Supply an operator-owned inventory and a persistent SQLite
+path in a private directory shared by every invocation for that authority.
+Keep these paths outside caller control. Grant the app submit access only
+to the approved nodes. Callers send the same request JSON as before.
 
-Pool scheduling needs a child submission policy that carries the approved
-node set. The authority must intersect it with the grant and enforce it during
-placement and recovery. Its idempotency record must bind the canonical set to
-one logical request so retries return the previously selected child. Picking a
-different pin after an uncertain reply changes this example's operation key
-and can run the same dependent step twice. Retain the original pin when retrying.
+```sh
+node run.mjs "$FABRIC_HOME/fabric.sock" "$authority" --pool inventory.json bindings.sqlite request.json < grant.token
+```
+
+The operator writes the snapshot after verifying each node's identity and
+fixture executable. `observedAtMs` is the time of those observations, not
+the time the file is copied. Node IDs below are placeholders.
+
+```json
+{"authority":"<authority node ID>","capability":"fixture-echo","observedAtMs":0,"workers":["<node A ID>","<node B ID>"]}
+```
+
+The wrapper accepts observations less than 60 seconds old and refuses future
+timestamps. It uses a stable hash of the authority and request to distribute
+different requests among the canonically sorted node IDs. A SQLite write
+transaction binds the chosen node and the full set before submit. Concurrent
+callers, process restarts and lost replies reuse the same pin and operation
+key. A fresh snapshot may reorder the same set. Changing the set blocks that
+request, including on retry. Keep the binding database across inventory
+changes. Switching between explicit and pooled modes for the same logical
+step can choose another pin and create another job.
+
+The inventory is an operator assertion, not a reservation or a live load
+measurement. Fabric checks current eligibility when placing the pinned job.
+The wrapper never retries another node when the chosen one is unavailable.
+A grant may list several nodes, but unpinned submit on such a grant is
+refused with `scope/resource`. Native pool scheduling would require a
+set-valued policy enforced during placement and recovery.
 
 See the [request-to-resource mapping](../../crates/fabric-client/src/facade.rs),
 [resource scope check](../../crates/fabric-core/src/managed/facade.rs) and

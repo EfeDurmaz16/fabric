@@ -10,13 +10,17 @@ const harness = { kind: "acp", program: "fabric-fake-agent", args: [] };
 
 // The worker is chosen by the operator, outside the request. Only these two
 // public fixtures may leave the caller. No parent workspace or token is input.
-export async function runStep(jobs, worker, request, { polls = 60, interval = 500 } = {}) {
+function checkRequest(request) {
   if (!request || Object.keys(request).sort().join(",") !== "capability,input,output,parent" ||
       request.capability !== capability || request.output !== "status-only" ||
       !["amber fox", "blue jay"].includes(request.input) || typeof request.parent !== "string" ||
       !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(request.parent)) {
     throw new Error("Unsupported capability, input, parent or output constraint");
   }
+}
+
+export async function runStep(jobs, worker, request, { polls = 60, interval = 500 } = {}) {
+  checkRequest(request);
   await jobs.inspect(request.parent);
   const inputDigest = digest(request.input);
   const goal = JSON.stringify({ capability, input: request.input, inputDigest });
@@ -51,9 +55,21 @@ export async function runStep(jobs, worker, request, { polls = 60, interval = 50
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [socketPath, authority, worker, requestFile, ...extra] = process.argv.slice(2);
-  if (!requestFile || extra.length) throw new Error("Usage: node run.mjs SOCKET AUTHORITY WORKER REQUEST.json < token");
+  const [socketPath, authority, target, ...args] = process.argv.slice(2);
+  const pooled = target === "--pool";
+  if (!socketPath || !authority || !target || args.length !== (pooled ? 3 : 1)) {
+    throw new Error("Usage: node run.mjs SOCKET AUTHORITY (WORKER | --pool INVENTORY.json BINDINGS.sqlite) REQUEST.json < token");
+  }
   const { FabricJobs, NodeId } = await import("@fabric-jobs/client");
   const jobs = new FabricJobs({ socketPath, authority: NodeId.parse(authority), token: readFileSync(0, "utf8").trim() });
-  console.log(JSON.stringify(await runStep(jobs, NodeId.parse(worker), JSON.parse(readFileSync(requestFile, "utf8")))));
+  const request = JSON.parse(readFileSync(args.at(-1), "utf8"));
+  checkRequest(request);
+  let worker;
+  if (pooled) {
+    const { chooseWorker } = await import("./pool.mjs");
+    worker = chooseWorker(args[1], authority, JSON.parse(readFileSync(args[0], "utf8")), request);
+  } else {
+    worker = NodeId.parse(target);
+  }
+  console.log(JSON.stringify(await runStep(jobs, worker, request)));
 }
