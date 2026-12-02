@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use fabric_core::git::GitOid;
-use fabric_core::id::SnapshotId;
 use fabric_core::managed::{AcceptedCheckpointPair, AcceptedGitCheckpoint, CommitId};
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::{GitHead, GitState, Mode, SnapshotManifest};
@@ -116,8 +115,22 @@ pub fn git_checkpoint_diff(
         return Err(GitCheckpointDiffError::ObjectFormatMismatch);
     }
 
-    let base_trees = Trees::read(store, pair.base(), &base, base_git)?;
-    let result_trees = Trees::read(store, pair.result(), &result, result_git)?;
+    let base_objects = CheckpointRepository::open(store, pair.base(), &base, base_git)?;
+    let result_objects = CheckpointRepository::open(store, pair.result(), &result, result_git)?;
+    compare_verified_git(
+        pair,
+        (&base, base_git, &base_objects),
+        (&result, result_git, &result_objects),
+    )
+}
+
+pub(crate) fn compare_verified_git(
+    pair: &AcceptedCheckpointPair,
+    (base, base_git, base_objects): (&SnapshotManifest, &GitState, &CheckpointRepository),
+    (result, result_git, result_objects): (&SnapshotManifest, &GitState, &CheckpointRepository),
+) -> Result<GitCheckpointDiff, GitCheckpointDiffError> {
+    let base_trees = Trees::read(base_objects, base_git, Some(&base_git.worktree_modes))?;
+    let result_trees = Trees::read(result_objects, result_git, Some(&result_git.worktree_modes))?;
     Ok(GitCheckpointDiff {
         pair: *pair,
         base_head: base_trees.head,
@@ -125,7 +138,7 @@ pub fn git_checkpoint_diff(
         committed: compare(&base_trees.committed, result_trees.committed),
         index: compare(&base_trees.index, result_trees.index),
         worktree: compare(&base_trees.worktree, result_trees.worktree),
-        supplemental: compare_workspace_entries(&base, &result),
+        supplemental: compare_workspace_entries(base, result),
     })
 }
 
@@ -157,7 +170,7 @@ pub fn git_source_checkpoint_diff(
                 source,
             })?;
     let base = versions(&base_items, None)?;
-    let trees = Trees::read_from(&repo, git, None)?;
+    let trees = Trees::read(&repo, git, None)?;
     Ok(GitSourceCheckpointDiff {
         proof: proof.clone(),
         result_head: trees.head,
@@ -179,16 +192,6 @@ struct Trees {
 
 impl Trees {
     fn read(
-        store: &Store,
-        snapshot: SnapshotId,
-        manifest: &SnapshotManifest,
-        state: &GitState,
-    ) -> Result<Self, RestoreError> {
-        let repo = CheckpointRepository::open(store, snapshot, manifest, state)?;
-        Self::read_from(&repo, state, Some(&state.worktree_modes))
-    }
-
-    fn read_from(
         repo: &CheckpointRepository,
         state: &GitState,
         captured_modes: Option<&[(RelPath, Mode)]>,
@@ -209,7 +212,7 @@ impl Trees {
     }
 }
 
-fn head_commit(state: &GitState) -> Option<GitOid> {
+pub(crate) fn head_commit(state: &GitState) -> Option<GitOid> {
     match &state.head {
         GitHead::Detached(oid) => Some(oid.clone()),
         GitHead::Branch(branch) => {
