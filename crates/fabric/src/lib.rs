@@ -618,7 +618,7 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     let state = state_dir(&home)?;
     let client = client(&state);
     match cli.command {
-        Command::CheckpointFork(args) => checkpoint_fork::run(args, &state.store(), run),
+        Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
         Command::Serve(args) => serve(state, home, args, run).await,
         Command::Gateway(args) => gateway::serve(client, args).await,
         Command::CodexRunner(args) => {

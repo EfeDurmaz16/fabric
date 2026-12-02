@@ -1,6 +1,7 @@
 //! Exercise the offline checkpoint fork through the installed CLI surface.
 
 use std::fs;
+use std::os::unix::{ffi::OsStrExt, fs::symlink};
 use std::path::Path;
 use std::process::Command;
 
@@ -48,6 +49,12 @@ fn fork_preserves_dirty_git_and_plain_workspaces() -> anyhow::Result<()> {
             fs::write(root.join("tracked"), "unstaged")?;
         }
         fs::write(root.join("note"), "dirty")?;
+        if !use_git {
+            fs::create_dir(root.join("sub"))?;
+            symlink("sub", root.join("sub-alias"))?;
+            symlink("sub-alias/../note", root.join("note-link"))?;
+            symlink("not-yet-created", root.join("dangling"))?;
+        }
         let store_path = tmp.path().join("store");
         let mut store =
             Store::create(&store_path, ChunkParams::new(65536, 4096, 16384, 65536, 3)?)?;
@@ -68,6 +75,17 @@ fn fork_preserves_dirty_git_and_plain_workspaces() -> anyhow::Result<()> {
         )?;
         let id = store.publish(&captured.manifest)?;
         drop(store);
+        let invalid = tmp.path().join(std::ffi::OsStr::from_bytes(b"fork-\xff"));
+        fs::create_dir(&invalid)?;
+        let invalid_out = Command::new(env!("CARGO_BIN_EXE_fabric"))
+            .env("FABRIC_HOME", tmp.path().join("state"))
+            .args(["--json", "checkpoint-fork", &id.to_string(), "--parent"])
+            .arg(&invalid)
+            .arg("--store")
+            .arg(&store_path)
+            .output()?;
+        assert!(!invalid_out.status.success());
+        assert!(fs::read_dir(&invalid)?.next().is_none());
         let out = Command::new(env!("CARGO_BIN_EXE_fabric"))
             .env("FABRIC_HOME", tmp.path().join("state"))
             .args(["--json", "checkpoint-fork", &id.to_string(), "--parent"])
@@ -87,6 +105,10 @@ fn fork_preserves_dirty_git_and_plain_workspaces() -> anyhow::Result<()> {
         let b = Path::new(doc["b"].as_str().unwrap());
         for fork in [a, b] {
             assert_eq!(fs::read(fork.join("note"))?, b"dirty");
+            if !use_git {
+                assert_eq!(fs::read(fork.join("note-link"))?, b"dirty");
+                assert!(fork.join("dangling").is_symlink());
+            }
             if use_git {
                 assert_eq!(git(fork, &["show", ":tracked"])?, b"staged");
                 assert_eq!(fs::read(fork.join("tracked"))?, b"unstaged");
