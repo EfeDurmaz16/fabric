@@ -36,15 +36,17 @@ The attestation proves where an archive was built, not that the code is safe; th
 
 ## How a release is cut
 
-1. On a branch, bump `version` in `[workspace.package]` in `Cargo.toml`, the one place it lives; every crate, `fabric --version` and the tag follow it. Update the version in `docs/cli-contract.md`'s examples if they name it. Merge the PR once its checks pass, including the `Release` workflow, which builds every archive on a pull request too.
-2. Tag the merge commit on `main` and push the tag:
+1. Check `version` in `[workspace.package]` in `Cargo.toml`. The first release is already set to `0.1.0`. For later releases, bump it in a PR and update any versioned examples in `docs/cli-contract.md`. Merge the PR after its checks pass, including the `Release` workflow that builds and tests every archive.
+2. Fetch `main` and tag the exact commit on `origin/main` that was approved for release. Replace `MERGE_COMMIT_SHA` with that commit's SHA:
 
    ```sh
-   git tag v0.1.0 && git push origin v0.1.0
+   git fetch origin main
+   git tag v0.1.0 MERGE_COMMIT_SHA
+   git push origin refs/tags/v0.1.0
    ```
 
 3. The workflow runs `plan`, builds the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.2.0-rc.1`, is published as a prerelease.
-4. Within the hour, the tap's `update-formula` workflow pulls `fabric-node.rb` and `fabric-sync.rb` into `EfeDurmaz16/homebrew-tap` after checking every archive against the checksums, its formula and its attestation, then installs both with `brew` on a clean Mac. To pull it at once, run that workflow by hand. Prereleases are not pulled.
+4. Once the release is published, the GitHub archives are ready to install. Homebrew also needs the [tap setup](https://github.com/EfeDurmaz16/fabric/tree/main/packaging/homebrew-tap). After setup, the tap workflow checks the release checksums and attestations before updating the tap. A separate job installs both formulae on a clean Mac. The workflow runs hourly and can be run manually.
 
 ## Changing the pipeline
 
@@ -59,3 +61,43 @@ The tap's files are in `packaging/homebrew-tap`; its README says how the formula
 - The install commands in `README.md`, `docs/start/install.md` and the tap's `TAP.md`.
 
 The binary's own names, such as `FABRIC_HOME`, are in the code and change with it, not with the pipeline.
+
+## SDK registry releases
+
+The `SDK release` workflow prepares both client packages and tests them together
+against the HTTPS gateway. Start it from the Actions tab, select one registry
+and enter that SDK's exact manifest version. Leave `publish` unchecked to build
+only. Download the run's `sdk-packages` artifact to inspect the npm tarball in
+`npm/` and the Python wheel and sdist in `pypi/`.
+
+Before enabling publication, restrict the GitHub environments `npm` and
+`pypi` to the main branch and configure the required release reviewers.
+For each registry, grant the matching environment and workflow filename
+`sdk-release.yml` in `EfeDurmaz16/fabric` permission to publish:
+
+- **npm.** Verify control of the `@fabric-jobs` scope. npm requires a package to
+  exist before it can trust a workflow. For the first version, the scope owner
+  can run an artifact-only build on main and publish that exact tarball with
+  interactive 2FA using `npm publish ./npm/fabric-jobs-client-<version>.tgz --access public --ignore-scripts`.
+  For a prerelease, add `--tag next`. This manual bootstrap has no CI provenance. Configure the GitHub Actions
+  trusted publisher on the resulting package for subsequent releases.
+  [npm trust prerequisites](https://docs.npmjs.com/cli/commands/npm-trust/)
+- **PyPI.** Configure a pending trusted publisher for `fabric-jobs` under
+  the publishing account before the first release. Its first successful use
+  creates the project. [PyPI first publication](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+
+When the registry is configured, dispatch from main with `publish` checked.
+The selected upload job uses its environment's OIDC identity and the archives
+tested in that run. npm prereleases receive the `next` tag and stable versions
+receive `latest`. Each dispatch targets one registry, so the other can be
+released independently. If an upload is interrupted, compare the registry
+digests with the downloaded artifacts before retrying. Preserve an existing
+version and its contents. For a partial PyPI upload, recover the missing file
+from the same verified artifacts.
+
+Verify the released version in a fresh Node project with
+`npm install @fabric-jobs/client@<version>` or a fresh virtual environment with
+`python -m pip install fabric-jobs==<version>`. Use the installed client to
+inspect a job at a compatible gateway. See the
+[first-job walkthrough](https://github.com/EfeDurmaz16/fabric/blob/3c7c776d/examples/first-https-job/README.md)
+for an operator setup.
