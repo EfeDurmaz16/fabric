@@ -862,6 +862,19 @@ The report has the job revision, the recommended node (or `null`), and each cand
 
 Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
 
+#### Compare a preview with an operator assignment
+
+Capture a preview when the operator chooses a runner. From the checkout root, pass the job ID and the node ID from the operator's assignment record to the comparison script:
+
+```sh
+fabric --json managed placement-plan "$JOB_ID" |
+  python3 examples/shadow-placement/compare.py "$JOB_ID" "$ASSIGNED_NODE"
+```
+
+For replay, feed a saved CLI JSON response to the same script on stdin. The script checks the job ID, compares the two targets and prints the authority revision, decision time, and each target's verdict. Observation age is measured at the preview decision time. A null age means the probe supplied no usable timestamp. A null verdict means the target was absent from the preview. A null recommendation yields `no_recommendation`.
+
+The comparison runs offline and prints to stdout. The assignment is operator-supplied. A preview collected later reflects the later pool state and cannot establish what the scheduler would have selected at the original assignment time.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:
