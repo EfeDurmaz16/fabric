@@ -29,11 +29,12 @@ class Layer:
 
 
 LAYERS = (
-    Layer(95, "54b62d896e15bff795ff9e932b871aded2effe6f", 94),
-    Layer(88, "ee8bec711dbfc4e5f496866835da99d7dd1b918e", 87),
-    Layer(90, "f0c34e705d78b8b2c7dee5367bd64e48ef51b9a0", 88),
-    Layer(91, "67b408457b09107b4982b07b81bfe51150c620b7", 90),
-    Layer(92, "74d8639c190857d08aff477d91fdf7b04bcb3126", 90),
+    Layer(89, "7bf1d9af55e4f4ea8f7629d68eb5be0c68dceddb", 66),
+    Layer(95, "4b78fc7c0c79e961d4d23dd5b3586482d2a4d2d4", 94),
+    Layer(88, "2e746804905bc4251149d0cd982c89c8baaae588", 87),
+    Layer(90, "b4758d1ff7bec39287df5ed86e9c909e04a833b6", 88),
+    Layer(91, "7099ba72619cc4a7a61420f60a716639409c6e77", 90),
+    Layer(92, "deab78a43ed43b1e8c4b3850256fe9a45e10f217", 90),
     Layer(83, "53ad14d36ace8788ab4c310b19813d8eb60159ab", 82),
     Layer(84, "bac3c584c1eae8f91f4adb0265a56051f823aab8", 83, (76,)),
     Layer(85, "2931824c11ac826649410bda993de5c61eb60bb3", 84),
@@ -43,13 +44,18 @@ LAYERS = (
     Layer(117, "68dab176ff6d7a2a0a8f8e3e8df92c80a6cac953", 106),
 )
 
+# These reviewed PRs require a manual merge after every applicable check completes.
+# New PRs retain the normal protected auto-merge behavior.
+MANUAL_MERGE_PRS = frozenset({83, 84, 85, 86, 88, 89, 90, 91, 92, 95, 106, 116, 117})
+
 # A successor can contain the reviewed parent without containing the parent's
 # later GitHub-generated integration commit. That commit must be on main.
 APPROVED_HEADS = {layer.number: layer.head for layer in LAYERS}
 APPROVED_HEADS.update({
+    66: "3ba00fdcfabae3d9777c4437b48697b89d42f36f",
     76: "2992b36606bcc4e03aa4fa65f54996a6744889c6",
     82: "b112ac72957b295cee641f6e455835f569b11278",
-    87: "d053f1234384e1cfc65b55d3c609ba3f3ed11215",
+    87: "2faab76a07bc888fb1d8458f323a187516f53b72",
     94: "76bbdb9125663c71c3fe53796c1ec6c676c2f938",
 })
 
@@ -192,6 +198,9 @@ def promote(layer: Layer) -> None:
             } }""",
             id=pr["node_id"],
         )
+    if layer.number in MANUAL_MERGE_PRS:
+        print(f"#{layer.number} ready for manual verification on {head}")
+        return
     result = graphql(
         """mutation($id:ID!, $sha:GitObjectID!) {
             enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$sha,mergeMethod:MERGE}) {
