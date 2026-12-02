@@ -1,4 +1,7 @@
 from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock
 
@@ -9,7 +12,7 @@ class ArtifactDeliveryTests(TestCase):
     def test_private_candidate_routes(self):
         marker = b"synthetic-private-canary"
         read = Mock(return_value=marker)
-        allowed = ArtifactGrant("candidate-a", "schema", "company", "internal")
+        allowed = ArtifactGrant("candidate-a", "schema", "company", "internal", sha256(marker).hexdigest())
         internal, external = [], []
         delivery = ArtifactDelivery(
             [allowed], {("candidate-a", "schema"): read},
@@ -26,3 +29,23 @@ class ArtifactDeliveryTests(TestCase):
         self.assertEqual(internal, [])
         delivery.deliver(allowed)
         self.assertEqual(internal, [marker])
+
+    def test_changed_candidate_file_is_denied_before_delivery(self):
+        with TemporaryDirectory() as root:
+            candidate = Path(root) / "candidate.patch"
+            sink = Path(root) / "accepted.patch"
+            original = b"reviewed candidate"
+            candidate.write_bytes(original)
+            grant = ArtifactGrant("branch", "patch", "review", "local",
+                                  sha256(original).hexdigest())
+            delivery = ArtifactDelivery(
+                [grant], {("branch", "patch"): candidate.read_bytes},
+                {("review", "local"): sink.write_bytes},
+            )
+            candidate.write_bytes(b"unreviewed replacement")
+            with self.assertRaisesRegex(PermissionError, "digest mismatch"):
+                delivery.deliver(grant)
+            self.assertFalse(sink.exists())
+            candidate.write_bytes(original)
+            delivery.deliver(grant)
+            self.assertEqual(sink.read_bytes(), original)

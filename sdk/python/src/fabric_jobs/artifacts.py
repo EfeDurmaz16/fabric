@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 
 
 @dataclass(frozen=True)
@@ -10,6 +11,7 @@ class ArtifactGrant:
     artifact: str
     destination: str
     harness: str
+    sha256: str
 
 
 class ArtifactDelivery:
@@ -36,4 +38,7 @@ class ArtifactDelivery:
         send = self._sinks.get((request.destination, request.harness))
         if read is None or send is None:
             raise PermissionError("artifact binding missing")
-        send(read())
+        payload = read()
+        if type(payload) is not bytes or sha256(payload).hexdigest() != request.sha256:
+            raise PermissionError("artifact digest mismatch")
+        send(payload)
