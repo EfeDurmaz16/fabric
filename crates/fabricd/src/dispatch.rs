@@ -35,7 +35,7 @@ use fabric_core::managed::placement::{CurrentPlacement, PlacementKind};
 use fabric_core::managed::{
     Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedState,
     Observation, OperationId, OperationMark, OperationStatus, ReceiptStatus, ResourceRef,
-    SourceBinding, TaskClass, TaskId, TaskReceipt, continue_start,
+    TaskClass, TaskId, TaskReceipt, continue_start,
 };
 
 use crate::authority::{Authority, AuthorityError, PendingEffect};
@@ -149,19 +149,10 @@ async fn place_create(
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(());
     };
-    let snapshot = match &state.job.source {
-        SourceBinding::Repository { .. } => return Ok(()),
-        SourceBinding::Snapshot { snapshot } => Some(*snapshot),
-        SourceBinding::Git { .. } | SourceBinding::Empty => None,
+    let Some(ask) = PlacementAsk::initial(&state.job) else {
+        return Ok(());
     };
-    let task = state.job.primary;
-    let ask = PlacementAsk {
-        task,
-        kind: PlacementKind::Initial,
-        required_layout: None,
-        current: None,
-        snapshot,
-    };
+    let task = ask.task;
     crate::faults::hit(crate::faults::Point::BeforePlacement).await;
     let decision = link.place(&state.job, &ask).await;
     tracing::info!(job = %effect.job, chosen = ?decision.chosen.map(|n| n.to_string()), "placed");

@@ -1,0 +1,29 @@
+name: Promote stacked pull requests
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-stacked-prs
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Promote approved PRs
+        env:
+          GH_TOKEN: ${{ secrets.STACK_PROMOTION_TOKEN }}
+        run: python3 .github/scripts/promote-stacked-prs.py

@@ -7,6 +7,8 @@
 //! accepted before a crash that is placed once after the restart.
 
 use std::ffi::OsString;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -46,7 +48,16 @@ fn world(
     a.start(None)?;
     b.start(None)?;
     pair(&b, &a)?;
-    let token = bearer(&a.ok(&["facade", "mint", "--actor", "e2e", "--ttl-ms", "600000"])?)?;
+    let token = bearer(&a.ok(&[
+        "facade",
+        "mint",
+        "--allow",
+        "submit,inspect,watch,cancel,checkpoint",
+        "--actor",
+        "e2e",
+        "--ttl-ms",
+        "600000",
+    ])?)?;
     Ok((a, b, token))
 }
 
@@ -133,6 +144,86 @@ fn exclusions(candidate: &Value) -> Vec<String> {
 
 fn eligible(candidate: &Value) -> bool {
     candidate["verdict"].get("eligible").is_some()
+}
+
+#[test]
+fn e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing() -> Fallible {
+    let env = Env::new()?;
+    let (mut a, b, token) = world(&env, &[])?;
+    let secret = "PLACEMENT_PREVIEW_FIXTURE_UNSET_941";
+    let job = submit(&b, &a, &token, "preview-parked", &["--secret", secret])?;
+    let before = placed(&b, &a, &token, &job)?;
+    assert_eq!(before["parked"], true, "{before}");
+
+    let result = a.ok(&["--json", "managed", "placement-plan", &job])?;
+    let output: Value = serde_json::from_str(&result)?;
+    let plan = &output["placement_plan"];
+    assert_eq!(plan["job"], job, "{plan}");
+    assert_eq!(plan["revision"], before["job"]["revision"], "{plan}");
+    assert!(
+        plan.get("recommended").is_some_and(Value::is_null),
+        "{plan}"
+    );
+    for id in [&a.id, &b.id] {
+        let entry = candidate(plan, id)?;
+        assert_eq!(exclusions(entry), ["secret"], "{entry}");
+        assert_eq!(
+            entry["verdict"]["excluded"]["reasons"][0]["secret"]["name"],
+            secret
+        );
+        assert!(
+            entry["measurement"]["free_disk_bytes"].is_string(),
+            "{entry}"
+        );
+    }
+    // A second preview sees newly available credentials without re-running placement.
+    let secrets = b.state().join("secrets");
+    std::fs::create_dir_all(&secrets)?;
+    let value = "placement-preview-test-value";
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(secrets.join(secret))?
+        .write_all(value.as_bytes())?;
+    let result = a.ok(&["--json", "managed", "placement-plan", &job])?;
+    assert!(!result.contains(value), "an advert leaked a credential");
+    let output: Value = serde_json::from_str(&result)?;
+    let plan = &output["placement_plan"];
+    assert_eq!(plan["recommended"], b.id, "{plan}");
+    let words = a.run(&["managed", "placement-plan", &job])?;
+    assert!(words.status.success(), "{words:?}");
+    assert!(words.stderr.is_empty(), "{words:?}");
+    assert!(String::from_utf8(words.stdout)?.contains(&format!("recommended node: {}", b.id)));
+    assert!(eligible(candidate(plan, &b.id)?), "{plan}");
+    assert_eq!(exclusions(candidate(plan, &a.id)?), ["secret"], "{plan}");
+    assert_eq!(placed(&b, &a, &token, &job)?, before);
+
+    // Drop the open session while keeping a dialable, running peer in the book.
+    a.ok(&["node", "add", &b.id, &b.addr()])?;
+    a.kill()?;
+    a.start(None)?;
+    let before: Value = serde_json::from_str(&a.ok(&["--json", "node", "ls"])?)?;
+    assert_eq!(before["peers"][0]["node"], b.id, "{before}");
+    assert_eq!(before["peers"][0]["connected"], false, "{before}");
+    let output: Value =
+        serde_json::from_str(&a.ok(&["--json", "managed", "placement-plan", &job])?)?;
+    let entry = candidate(&output["placement_plan"], &b.id)?;
+    assert_eq!(exclusions(entry), ["no_answer"], "{entry}");
+    assert!(
+        entry.get("measurement").is_some_and(Value::is_null),
+        "{entry}"
+    );
+    let after: Value = serde_json::from_str(&a.ok(&["--json", "node", "ls"])?)?;
+    assert_eq!(after, before, "a preview dialed the disconnected peer");
+
+    // A redundant self-pair produces no peer advert but keeps the authority's measurement.
+    a.ok(&["node", "add", &a.id])?;
+    let output: Value =
+        serde_json::from_str(&a.ok(&["--json", "managed", "placement-plan", &job])?)?;
+    let entry = candidate(&output["placement_plan"], &a.id)?;
+    assert!(entry["measurement"].is_object(), "{entry}");
+    Ok(())
 }
 
 #[test]
@@ -299,7 +390,16 @@ fn e2e_a_submit_runs_on_the_eligible_node_without_naming_it() -> Fallible {
     a.start(None)?;
     b.start(None)?;
     pair(&b, &a)?;
-    let token = bearer(&a.ok(&["facade", "mint", "--actor", "e2e", "--ttl-ms", "600000"])?)?;
+    let token = bearer(&a.ok(&[
+        "facade",
+        "mint",
+        "--allow",
+        "submit,inspect,watch,cancel,checkpoint",
+        "--actor",
+        "e2e",
+        "--ttl-ms",
+        "600000",
+    ])?)?;
     let job = submit(&b, &a, &token, "submit-run", &[])?;
     let inspection = attempt_is(&b, &a, &token, &job, "running")?;
     let chosen = inspection["placements"][0]["chosen"]
@@ -360,7 +460,16 @@ fn e2e_a_create_accepted_before_a_crash_is_placed_once_after_the_restart() -> Fa
     a.start(Some("before_placement"))?;
     b.start(None)?;
     pair(&b, &a)?;
-    let token = bearer(&a.ok(&["facade", "mint", "--actor", "e2e", "--ttl-ms", "600000"])?)?;
+    let token = bearer(&a.ok(&[
+        "facade",
+        "mint",
+        "--allow",
+        "submit,inspect,watch,cancel,checkpoint",
+        "--actor",
+        "e2e",
+        "--ttl-ms",
+        "600000",
+    ])?)?;
     let job = submit(&b, &a, &token, "submit-crash", &[])?;
     let started = Instant::now();
     while !a.signal().exists() {

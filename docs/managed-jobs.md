@@ -850,6 +850,18 @@ Status: proposed with ADRs 0023 to 0027, 2026-11-03; parts P03 to P05 built on 2
 
 Acceptance (roadmap M5): submit without choosing a machine; the same job observed after a reconnect; a planned handoff with child-task outcomes and the fidelity actually achieved.
 
+### Preview runner placement
+
+Run this on the managed job's authority to see which registered runners could start its primary task under the current initial-placement policy.
+
+```sh
+fabric --json managed placement-plan JOB_ID
+```
+
+The report has the job revision, the recommended node (or `null`), and each candidate's rank or exclusions. Candidates that answered include their measured platform, free disk on the Fabric state volume, and one-minute load. A failed disk measurement is reported as zero free bytes, matching the scheduler's conservative value. A disconnected or silent node has `no_answer` and a `null` measurement. Free disk and the values in a disk exclusion are decimal strings to preserve precision. The report includes up to 64 candidates and applies the scheduler's ranking and filters. Scheduling can dial paired peers.
+
+Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:
@@ -1974,6 +1986,91 @@ pub enum VerifyError {
 
 The verifier is driven by the authority's event stream: every committed `Captured` queues one verification; a verification that fails `Unreachable` is retried when the attempt's next heartbeat arrives. As built (2026-11-09): a capture is fetched only while the domain may acknowledge it (`recovery::due`: the job's generation, an attempt not superseded), and one whose fetches failed `MAX_VERIFY_FAILURES` (3) times for another reason is not fetched again by this node; the transfer cannot tell a corrupt chunk from a link that dropped mid-fetch, so the bound replaces a fetch on every heartbeat. The M5 facade `checkpoint` command and the harness drain of ADR 0023 are the two sources of `Captured` in M6; a timer that takes checkpoints is a later gate (ADR 0028, open questions).
 
+#### File changes from an accepted checkpoint
+
+For an authority-side consumer, load the job with `Journal::job` and call
+`ManagedState::accepted_checkpoint_pair(token, base, result)` with the attempt's
+starting snapshot and an acknowledged result snapshot. The pair requires the
+same job, attempt and generation that produced the acknowledged result. It
+remains readable after the attempt ends.
+
+Pass the pair and the authority store to `fabric_store::diff::checkpoint_diff`.
+It verifies both stored manifests and compares captured filesystem paths by
+content and mode. Additions and deletions use an absent before or after
+version. Versions keep content references, including binary file chunks.
+Harness state, cache paths and modification timestamps are outside the diff.
+The plain comparison requires that both checkpoints have plain workspaces.
+
+For a pair of Git checkpoints, call `fabric_store::diff::git::git_checkpoint_diff`.
+It reports both checkout commit IDs and compares three pairs of trees: HEAD,
+index and worktree. The index can show a staged edit even when the working
+file equals its base version. The worktree includes any untracked files
+captured in Git, while supplemental paths compare the entries Fabric carried
+outside that tree. Versions identify Git objects and modes without decoding
+file content. Comparison opens the stored bundle chains in temporary Git
+object databases and requires no checkout or remote Git access. Mixed Git
+and plain pairs are refused.
+
+#### Local review of an accepted checkpoint
+
+An authority-side consumer can pass the accepted pair, a separately pinned
+target snapshot and a private scratch parent to
+`fabric_store::review::preview_checkpoint_review`. It restores verified
+`base`, `target` and `child` workspaces under a new private directory, leaving
+the original workspaces and journal untouched. The report retains the job,
+attempt, generation and all three snapshot IDs. It marks each incoming change
+as pending, already present in the target or in conflict. When the child
+replaces a directory, target changes below it also count as conflicts.
+
+Review all three versions through the returned paths, including when there
+are conflicts. Harness state and cache bytes are omitted. The consumer owns
+the review directory and its cleanup. This comparison covers plain workspaces
+and does not apply changes, register approval or publish to GitHub.
+
+#### Detached Git review of an accepted commit
+
+An authority-side consumer can pass an accepted pair, a pinned target
+snapshot and a private scratch parent to
+`fabric_store::review_git::preview_git_checkpoint_review`. It uses stored
+Git objects to stage one accepted child commit in a new target checkout
+with a detached HEAD. A conflict leaves the index's base, target and child
+stages available to inspect. The accepted child is also restored separately,
+so its workspace remains intact if Git cannot stage the change cleanly.
+
+The base, child and target must have committed checkouts with clean Git
+indexes and worktrees. The child must have the pinned base as its only
+parent and the target must descend from that base. The preview refuses
+Git replacement refs, supplemental child changes and permissions Git cannot
+represent. The checkpoint diff still distinguishes committed, staged,
+unstaged, untracked and supplemental changes. No branch moves, and the
+original source workspaces and authority journal are untouched. The local
+caller owns the preview directory and its cleanup.
+
+#### Local staging for two checkpoint inputs
+
+`fabric_store::stage_inputs::stage_checkpoint_inputs` takes a coordinator's
+expected starting snapshot and two job IDs, plus their journal-bound
+checkpoint pairs. It checks both manifests before creating private scratch
+space. The guard exposes `a/` and `b/` in job ID order and an
+`inputs.manifest` identifying the shared base and each job, attempt,
+generation and output snapshot. Reordering the supplied pairs produces
+identical manifest bytes. Dropping the guard removes the scratch directory.
+
+The staging copies omit caches and harness state. Git copies retain each
+repository's index and working tree. The immutable checkpoints remain the
+source of truth. A future downstream runner needs an explicit read-only
+mount or copy policy for these inputs. Staging does not schedule a job or
+change a target workspace.
+
+An assembled Git consumer snapshot keeps the two worktrees under `a/` and
+`b/`. The generated Git metadata lives separately under `git-state/a` and
+`git-state/b`. A `git-layout.manifest` identifies this layout. To inspect the
+staged version of a file in A, the downstream job can run
+`git --git-dir=git-state/a --work-tree=a show :path`. Read `a/path` for its
+working version. The sidecars come from Fabric's verified restore, including
+its allowlisted Git configuration. Template hooks are excluded. The
+assembled snapshot is refused if capture omits an input entry.
+
 ### Covered writes and the fence
 
 ```rust
@@ -2346,3 +2443,5 @@ M6 merged `main` with the M5 launch path on 2026-11-09 (`db7f63f`). The code is 
 - **Policy and operator commands.** A job chooses its policy with `recovery` in `ManagedPolicy` (`--recovery` on `fabric managed create` and `fabric facade submit`; `block` when absent). `fabric managed supersede` and `fabric managed recover` (control ops `managed_supersede` and `managed_recover`, api 2, additive; the TS SDK's `managedSupersede` and `managedRecover`) name the job's live attempt unless one is given; recover starts from the newest acknowledged checkpoint unless one is given, under any policy. Facade protocol v1 does not carry them yet.
 - **What the covered write set has behind it.** `JournalOperation`: every report a runner sends, the cut among them. `LedgerAppend`: the node link's managed append, fenced before its body is read; no node holds a managed ledger, so a live append is refused after the fence. `BundlePublish` is covered only as the fenced cut report that makes a bundle the job's checkpoint, and `FacadeOutcome` has no runner writer: the facade's outcomes are the authority's own commands. The claim of ADR 0028 is narrowed to these.
 - **The proof.** `crates/fabric/tests/e2e/partition.rs`: the five scenarios on two daemons behind `fabric-relay`, run by default; `scripts/m6-partition.sh` records them under `docs/evidence/m6/`. The old runner's writes are sent under its node key over the relay, because the runner itself sends nothing once told its grant ended.
+
+The runner-loss regression gives the two daemons independent homes and stores. It checks that the authority acknowledges the snapshot and cut digest reported by the original runner, then names that snapshot in the replacement grant after declaring the attempt unavailable. Before the original daemon returns, the replacement checkout contains the committed revision, staged and unstaged versions of the same file, and an untracked file from the cut. A file written after the acknowledgement stays in the original checkout. This checks the recovery point on one host over QUIC. An off-host run still needs to show the same recovery with the original disk unavailable.
