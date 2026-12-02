@@ -1,0 +1,59 @@
+// Run with Node 22 in an application with @fabric-jobs/client installed.
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+
+const digest = (text) => createHash("sha256").update(text, "utf8").digest("hex");
+const capability = "fixture-echo";
+const harness = { kind: "acp", program: "fabric-fake-agent", args: [] };
+
+// The worker is chosen by the operator, outside the request. Only these two
+// public fixtures may leave the caller. No parent workspace or token is input.
+export async function runStep(jobs, worker, request, { polls = 60, interval = 500 } = {}) {
+  if (!request || Object.keys(request).sort().join(",") !== "capability,input,output,parent" ||
+      request.capability !== capability || request.output !== "status-only" ||
+      !["amber fox", "blue jay"].includes(request.input) || typeof request.parent !== "string" ||
+      !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(request.parent)) {
+    throw new Error("Unsupported capability, input, parent or output constraint");
+  }
+  await jobs.inspect(request.parent);
+  const inputDigest = digest(request.input);
+  const goal = JSON.stringify({ capability, input: request.input, inputDigest });
+  const key = digest(JSON.stringify([request.parent, worker, goal, request.output]));
+  const accepted = await jobs.submit({
+    goal, harness, acceptance: [], source: { kind: "empty" },
+    policy: { pin: worker, recovery: "block" },
+  }, { key });
+  for (let i = 0; i < polls; i++) {
+    const { job, parked, placements } = await jobs.inspect(accepted.job);
+    if (job.goal !== goal || job.harness.kind !== harness.kind ||
+        job.harness.program !== harness.program || job.harness.args.length !== 0) {
+      throw new Error("Child intent differs from requested step");
+    }
+    if (parked && placements.at(-1)?.chosen === null) throw new Error("The requested worker is ineligible");
+    const attempt = job.attempts.findLast((a) => a.task === job.primary_task);
+    if (attempt?.status === "succeeded" && job.state !== "cancelled") {
+      if (job.attempts.length !== 1 || placements.length !== 1 ||
+          placements[0].chosen !== worker ||
+          !placements[0].candidates.some((c) => c.node === worker && c.verdict.eligible)) {
+        throw new Error("Cannot attribute the result to the requested worker");
+      }
+      return { parent: request.parent, child: job.job, attempt: attempt.attempt,
+        worker, capability, inputDigest, status: "succeeded" };
+    }
+    if (job.state !== "active" || ["lost", "unknown", "failed", "cancelled"].includes(attempt?.status)) {
+      throw new Error("Child ended without an accepted result");
+    }
+    if (i + 1 < polls) await delay(interval);
+  }
+  throw new Error("Polling expired. Repeat the identical request to observe the same job.");
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [socketPath, authority, worker, requestFile, ...extra] = process.argv.slice(2);
+  if (!requestFile || extra.length) throw new Error("Usage: node run.mjs SOCKET AUTHORITY WORKER REQUEST.json < token");
+  const { FabricJobs, NodeId } = await import("@fabric-jobs/client");
+  const jobs = new FabricJobs({ socketPath, authority: NodeId.parse(authority), token: readFileSync(0, "utf8").trim() });
+  console.log(JSON.stringify(await runStep(jobs, NodeId.parse(worker), JSON.parse(readFileSync(requestFile, "utf8")))));
+}
