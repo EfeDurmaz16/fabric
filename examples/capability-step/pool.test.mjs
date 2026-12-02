@@ -31,3 +31,9 @@ test("concurrent processes persist one binding; refresh accepts the same set onl
     assert.throws(() => chooseWorker(path, authority, inventory, req, now), /stale/);
   }
 });
+
+test("replay requires a durable binding database", () => {
+  for (const path of ["", ":memory:", "file::memory:"]) {
+    assert.throws(() => chooseWorker(path, authority, inventory, req, 2010), /persistent filesystem path/);
+  }
+});

@@ -31,7 +31,7 @@ export async function runStep(jobs, worker, request, { polls = 60, interval = 50
   }, { key });
   for (let i = 0; i < polls; i++) {
     const { job, parked, placements } = await jobs.inspect(accepted.job);
-    if (job.goal !== goal || job.harness.kind !== harness.kind ||
+    if (job.job !== accepted.job || job.goal !== goal || job.harness.kind !== harness.kind ||
         job.harness.program !== harness.program || job.harness.args.length !== 0) {
       throw new Error("Child intent differs from requested step");
     }

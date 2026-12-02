@@ -49,6 +49,6 @@ test("reject unsupported restrictions and non-fixture input before submission", 
 test("reject parked, different worker, altered goal, or ambiguous execution", async () => {
   for (const change of [
     (v) => { v.parked = true; v.placements[0].chosen = null; }, (v) => { v.placements[0].chosen = "other"; },
-    (v) => { v.job.goal += "!"; }, (v) => { v.job.attempts.push(v.job.attempts[0]); },
+    (v) => { v.job.job = "other-child"; }, (v) => { v.job.goal += "!"; }, (v) => { v.job.attempts.push(v.job.attempts[0]); },
   ]) await assert.rejects(runStep(fixture(change), "worker", request));
 });

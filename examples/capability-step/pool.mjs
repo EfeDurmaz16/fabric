@@ -6,6 +6,9 @@ const nodeId = /^fab1[a-z2-7]{51}[aq]$/;
 const maxAgeMs = 60_000;
 
 export function chooseWorker(databasePath, authority, inventory, request, now = Date.now()) {
+  if (typeof databasePath !== "string" || !databasePath.trim() || databasePath === ":memory:" || databasePath.startsWith("file:")) {
+    throw new Error("Use a persistent filesystem path for worker bindings");
+  }
   if (!nodeId.test(authority) || inventory?.authority !== authority ||
       inventory.capability !== request.capability || !Number.isSafeInteger(inventory.observedAtMs) ||
       inventory.observedAtMs > now || now - inventory.observedAtMs >= maxAgeMs ||
