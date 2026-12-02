@@ -7,6 +7,18 @@ from reconcile_pool import reconcile
 
 
 class PoolTest(unittest.TestCase):
+    def test_replace_terminal_create_that_never_enrolled(self):
+        snapshot = dict(pool="team/linux", revision=1, min_warm=1, maximum=1,
+                        budget_units=1, worker_cost_units=1, idle_grace_seconds=0,
+                        labels={}, workers={}, verified_absent=[], queued={})
+        with sqlite3.connect(":memory:") as db:
+            first, = reconcile(db, snapshot)
+            snapshot.update(revision=2, verified_absent=[first["key"]])
+            replacement, = reconcile(db, snapshot)
+            self.assertEqual(replacement["action"], "sandbox.create")
+            self.assertNotEqual(replacement["key"], first["key"])
+            self.assertEqual(reconcile(db, snapshot), [replacement])
+
     def test_reserve_restart_enroll_and_drain(self):
         snapshot = dict(pool="team/linux", revision=1, min_warm=0, maximum=4,
                         budget_units=3, worker_cost_units=2, idle_grace_seconds=30,

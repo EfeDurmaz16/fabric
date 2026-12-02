@@ -2,7 +2,9 @@
 
 Run python3 scripts/reconcile_pool.py STATE.sqlite SNAPSHOT.json. The consumer
 must deduplicate operation keys and report each enrolled worker's create key.
-A drain completes only when its key appears in verified_absent after deletion.
+verified_absent contains original create keys whose absence is final: the
+dispatcher has closed the create and verified no resource can still appear.
+An in-flight create or a transient lookup miss must not be reported here.
 Snapshots are complete, monotonic observations from a trusted pool owner.
 There is one job slot per worker. No provider calls are made by this command.
 """
@@ -74,6 +76,8 @@ def reconcile(db, snapshot):
         for key in snapshot["verified_absent"]:
             if key in workers:
                 raise ValueError("absent worker also present")
+            db.execute("UPDATE intents SET done=1 WHERE pool=? AND action='sandbox.create' "
+                       "AND key=?", (pool, key))
             db.execute("UPDATE intents SET done=1 WHERE pool=? AND action='drain' AND worker=?",
                        (pool, key))
 
