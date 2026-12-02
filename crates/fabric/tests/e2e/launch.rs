@@ -195,7 +195,18 @@ async fn e2e_a_paired_runner_finishes_its_turn_after_the_submitter_goes_offline(
     // its credential before allowing the same attempt to finish.
     submitter.kill()?;
     authority.ok(&["facade", "revoke", &token])?;
-    std::fs::write(&gate, [])?;
+    let result = env
+        .root
+        .join("home-runner/fabric/jobs")
+        .join(job_text)
+        .join("work/resident-result.txt");
+    assert!(!result.exists());
+    let challenge = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let pending = gate.with_extension("pending");
+    std::fs::write(&pending, format!("job={job_text}\nchallenge={challenge}\n"))?;
+    std::fs::rename(pending, &gate)?;
     let finished = until(
         [&authority, &runner],
         &client,
@@ -209,6 +220,10 @@ async fn e2e_a_paired_runner_finishes_its_turn_after_the_submitter_goes_offline(
         },
     )
     .await?;
+    assert_eq!(
+        std::fs::read_to_string(result)?,
+        format!("challenge={challenge}\njob={job_text}\n")
+    );
     assert_eq!(finished.job.attempts.len(), 1);
     assert_eq!(finished.job.attempts[0].attempt, attempt);
 
