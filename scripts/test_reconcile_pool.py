@@ -7,6 +7,23 @@ from reconcile_pool import reconcile
 
 
 class PoolTest(unittest.TestCase):
+    def test_lost_worker_occupies_slot_until_confirmed_absent(self):
+        snapshot = dict(pool="team/linux", revision=1, min_warm=0, maximum=1,
+                        budget_units=1, worker_cost_units=1, idle_grace_seconds=0,
+                        labels={}, workers={}, verified_absent=[], queued={"job": {}})
+        with sqlite3.connect(":memory:") as db:
+            first, = reconcile(db, snapshot)
+            key = first["key"]
+            snapshot.update(revision=2, workers={key: {"state": "busy"}})
+            self.assertEqual(reconcile(db, snapshot), [])
+            snapshot.update(revision=3, workers={})
+            self.assertEqual(reconcile(db, snapshot), [])
+            snapshot.update(revision=4, workers={key: {"state": "unknown"}})
+            self.assertEqual(reconcile(db, snapshot), [])
+            snapshot.update(revision=5, workers={}, verified_absent=[key])
+            replacement, = reconcile(db, snapshot)
+            self.assertNotEqual(replacement["key"], key)
+
     def test_replace_terminal_create_that_never_enrolled(self):
         snapshot = dict(pool="team/linux", revision=1, min_warm=1, maximum=1,
                         budget_units=1, worker_cost_units=1, idle_grace_seconds=0,
@@ -48,9 +65,11 @@ class PoolTest(unittest.TestCase):
             snapshot["workers"][worker]["idle_seconds"] = 31
             drain, = run()
             self.assertEqual((drain["action"], drain["worker"]), ("drain", worker))
-            snapshot.update(revision=6, min_warm=1, workers={})
+            snapshot.update(revision=6, workers={worker: {"state": "busy"}})
+            self.assertEqual(run(), [])
+            snapshot.update(revision=7, min_warm=1, workers={})
             self.assertEqual(run(), [drain])
-            snapshot.update(revision=7, verified_absent=[worker])
+            snapshot.update(revision=8, verified_absent=[worker])
             replacement, = run()
             self.assertNotEqual(replacement["key"], first["key"])
             snapshot["revision"] = 6
