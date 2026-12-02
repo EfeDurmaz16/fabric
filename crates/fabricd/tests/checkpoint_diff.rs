@@ -25,6 +25,9 @@ use fabric_store::diff::{CheckpointDiff, CheckpointDiffError, checkpoint_diff};
 use fabric_store::objects::ChunkParams;
 use fabric_store::policy::IgnorePolicy;
 use fabric_store::review::{CheckpointReview, ReviewDisposition, preview_checkpoint_review};
+use fabric_store::review_git::{
+    GitReviewError, GitReviewSide, GitReviewStatus, preview_git_checkpoint_review,
+};
 use fabric_store::stage_inputs::{CheckpointInputPlan, StageInputsError, stage_checkpoint_inputs};
 use fabric_store::store::Store;
 
@@ -557,6 +560,97 @@ fn git_checkpoints_compare_commit_index_and_worktree_without_a_checkout() {
     assert_eq!(binary.after.as_ref().unwrap().oid, binary_oid);
     assert_eq!(diff.supplemental.len(), 1);
     assert_eq!(diff.supplemental[0].path.as_str(), "ignored.log");
+    assert!(matches!(
+        preview_git_checkpoint_review(&store, &pair, base, dir.path()),
+        Err(GitReviewError::Uncommitted(GitReviewSide::Child))
+    ));
+}
+
+#[test]
+fn git_review_stages_clean_changes_and_keeps_all_three_index_stages_on_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("original");
+    fs::create_dir(&root).unwrap();
+    let mut store = Store::create(
+        &dir.path().join("store"),
+        ChunkParams::new(64 << 10, 4 << 10, 16 << 10, 64 << 10, 3).unwrap(),
+    )
+    .unwrap();
+    git(&root, &["init", "-q", "--initial-branch=main"]);
+    fs::write(root.join("shared.txt"), b"base\n").unwrap();
+    git(&root, &["add", "shared.txt"]);
+    git(&root, &["commit", "-qm", "base"]);
+    let base = snapshot(&mut store, &root, JOB);
+    git(&root, &["checkout", "-qb", "child"]);
+    fs::write(root.join("shared.txt"), b"child\n").unwrap();
+    git(&root, &["commit", "-qam", "child commit"]);
+    let child = snapshot_from(&mut store, &root, JOB, Some(base));
+    git(&root, &["checkout", "-q", "main"]);
+    fs::write(root.join("shared.txt"), b"target\n").unwrap();
+    git(&root, &["commit", "-qam", "target commit"]);
+    let target = snapshot(&mut store, &root, JOB);
+
+    let mut journal = Journal::create(&dir.path().join("authority.sqlite"), NODE, 0).unwrap();
+    let token = start_at(&mut journal, base, 1);
+    let ack = report_checkpoint(&mut journal, token, child, 3);
+    journal.acknowledge(JOB, &ack, 4).unwrap();
+    let state = journal.job(JOB).unwrap().unwrap();
+    let pair = state.accepted_checkpoint_pair(token, base, child).unwrap();
+    let head = journal.head(JOB).unwrap();
+    let refs = git(&root, &["show-ref"]);
+    let contained = preview_git_checkpoint_review(&store, &pair, target, &root).unwrap_err();
+    assert!(
+        matches!(&contained, GitReviewError::InsideWorkspace(path) if *path == fs::canonicalize(&root).unwrap()),
+        "{contained}"
+    );
+
+    let clean = preview_git_checkpoint_review(&store, &pair, base, dir.path()).unwrap();
+    assert_eq!(clean.status, GitReviewStatus::Staged);
+    assert_eq!(git(&clean.checkout, &["show", ":shared.txt"]), "child\n");
+    assert!(git(&clean.checkout, &["ls-files", "--unmerged"]).is_empty());
+    assert_eq!(
+        git(&clean.checkout, &["rev-parse", "HEAD"]).trim(),
+        clean.target_commit.as_str()
+    );
+    assert_eq!(
+        git(&clean.checkout, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "HEAD"
+    );
+
+    // The second review uses stored objects even when the original checkout is unavailable.
+    let moved = dir.path().join("offline");
+    fs::rename(&root, &moved).unwrap();
+    let conflicted = preview_git_checkpoint_review(&store, &pair, target, dir.path()).unwrap();
+    assert_eq!(conflicted.status, GitReviewStatus::Conflicted);
+    assert_eq!(conflicted.diff.pair, pair);
+    assert_eq!(conflicted.target_snapshot, target);
+    assert_eq!(
+        fs::metadata(&conflicted.root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        git(&conflicted.checkout, &["rev-parse", "HEAD"]).trim(),
+        conflicted.target_commit.as_str()
+    );
+    for (revision, contents) in [
+        (":1:shared.txt", "base\n"),
+        (":2:shared.txt", "target\n"),
+        (":3:shared.txt", "child\n"),
+    ] {
+        assert_eq!(git(&conflicted.checkout, &["show", revision]), contents);
+    }
+    assert_eq!(
+        fs::read_to_string(conflicted.child.join("shared.txt")).unwrap(),
+        "child\n"
+    );
+    assert_eq!(git(&moved, &["show-ref"]), refs);
+    assert_eq!(git(&moved, &["status", "--porcelain=v1"]), "");
+    assert_eq!(
+        fs::read_to_string(moved.join("shared.txt")).unwrap(),
+        "target\n"
+    );
+    assert!(!root.exists());
+    assert_eq!(journal.head(JOB).unwrap(), head);
 }
 
 fn acknowledged_pair(

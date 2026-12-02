@@ -1,6 +1,6 @@
 # Install
 
-There is no release yet. From the first tag on, `brew install EfeDurmaz16/tap/fabric-node` and unsigned binaries for three platforms on GitHub Releases are the quick way in; the [README](https://github.com/EfeDurmaz16/fabric#install) has both and the macOS Gatekeeper note, and [Releases](../release.md) says what a release holds. This page builds from source, which works today.
+Check [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases) for an archive for your platform. The [README](https://github.com/EfeDurmaz16/fabric#install) shows how to verify and install it, including the macOS Gatekeeper step. If an archive is unavailable, build from source below. Homebrew requires the separate tap to be [set up and populated](https://github.com/EfeDurmaz16/fabric/tree/main/packaging/homebrew-tap).
 
 ## Needs
 
@@ -27,10 +27,11 @@ The binary is `target/release/fabric`. Copy it to a directory on your `PATH` tha
 ```sh
 mkdir -p ~/.local/bin
 cp target/release/fabric ~/.local/bin/fabric
+export PATH="$HOME/.local/bin:$PATH"
 fabric --version
 ```
 
-If `fabric` is not found, that directory is not on your `PATH` yet. Add it for zsh, the default shell on a Mac, and open a new terminal:
+To keep that directory on your `PATH` in future zsh sessions, add it to your shell configuration:
 
 ```sh
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
