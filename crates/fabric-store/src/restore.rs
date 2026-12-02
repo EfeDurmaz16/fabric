@@ -1045,24 +1045,12 @@ impl CheckpointRepository {
         };
         let format = git_object_format(state);
         repo.git.run(&["init", "-q", "--bare", format])?;
-
-        let ids = chain_ids(store, snapshot, manifest)?;
-        let mut expected_base = None;
-        for id in ids {
-            let decoded;
-            let link = if id == snapshot {
-                manifest
-            } else {
-                decoded = store.manifest(id)?;
-                &decoded
-            };
-            let bundle = chain_bundle(link, id, expected_base)?;
-            if !bundle.is_empty() {
-                unbundle(store, bundle, &repo.git, &repo.path)?;
-            }
-            expected_base = Some(id);
-        }
+        load_checkpoint_objects(store, snapshot, manifest, &repo.git, &repo.path)?;
         Ok(repo)
+    }
+
+    pub(crate) fn git(&self) -> &Git {
+        &self.git
     }
 
     pub(crate) fn tree(&self, commit: &GitOid) -> Result<Vec<TreeItem>, RestoreError> {
@@ -1079,6 +1067,32 @@ impl CheckpointRepository {
         let output = self.git.run(&["ls-tree", "-r", "-z", commit.as_str()])?;
         parse_tree(&output)
     }
+}
+
+/// Load a verified bundle chain without copying any refs or using the bundle cache.
+pub(crate) fn load_checkpoint_objects(
+    store: &Store,
+    snapshot: SnapshotId,
+    manifest: &SnapshotManifest,
+    git: &Git,
+    scratch: &Path,
+) -> Result<(), RestoreError> {
+    let mut expected_base = None;
+    for id in chain_ids(store, snapshot, manifest)? {
+        let decoded;
+        let link = if id == snapshot {
+            manifest
+        } else {
+            decoded = store.manifest(id)?;
+            &decoded
+        };
+        let bundle = chain_bundle(link, id, expected_base)?;
+        if !bundle.is_empty() {
+            unbundle(store, bundle, git, scratch)?;
+        }
+        expected_base = Some(id);
+    }
+    Ok(())
 }
 
 impl Drop for CheckpointRepository {
