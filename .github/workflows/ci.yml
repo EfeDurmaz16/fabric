@@ -33,6 +33,9 @@ jobs:
           # The commit message check needs the base branch.
           fetch-depth: 0
 
+      - name: Test stacked PR promotion
+        run: python3 .github/scripts/test-promote-stacked-prs.py
+
       - name: Prove the hygiene script fires
         run: scripts/test-check-hygiene.sh
 
@@ -114,7 +117,7 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       # Only main saves the cache, so parallel PR branches do not evict it.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -145,6 +148,9 @@ jobs:
       # and resumed, then the move broken at every named fault point.
       - name: End-to-end
         run: cargo test -p fabric --test e2e --locked
+
+      - name: First placement walkthrough
+        run: bash examples/first-placement/run.sh
 
       # The hot paths against crates/fabric/tests/e2e/budget.toml, with a
       # table in the step summary. A process count that differs from the
@@ -230,7 +236,7 @@ jobs:
         working-directory: .
         run: rustup toolchain install --no-self-update
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -297,7 +303,7 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install --no-self-update
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -347,7 +353,7 @@ jobs:
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install --no-self-update
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

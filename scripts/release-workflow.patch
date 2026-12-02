@@ -52,7 +52,7 @@
 -            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 -            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 -          fi
-       - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
          with:
            key: ${{ join(matrix.targets, '-') }}
            cache-provider: ${{ matrix.cache_provider }}
@@ -86,10 +86,14 @@
        # Get all the local artifacts for the global tasks to use (for e.g. checksums)
        - name: Fetch local artifacts
          uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-@@ -260,6 +270,8 @@
+@@ -258,8 +268,10 @@
+       - build-local-artifacts
+       - build-global-artifacts
        - custom-release-smoke
-     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-     if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-release-smoke.result == 'skipped' || needs.custom-release-smoke.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+-    # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
+-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-release-smoke.result == 'skipped' || needs.custom-release-smoke.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
++    # A public release requires all builds and the clean runner smoke tests.
++    if: ${{ needs.plan.outputs.publishing == 'true' && needs.plan.result == 'success' && needs.build-global-artifacts.result == 'success' && needs.custom-release-smoke.result == 'success' && needs.build-local-artifacts.result == 'success' }}
 +    permissions:
 +      "contents": "write"
      env:

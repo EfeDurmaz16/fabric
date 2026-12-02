@@ -983,18 +983,37 @@ pub(crate) fn placement_wire(seq: EventSeq, decision: &PlacementDecision) -> Pla
         candidates: decision
             .candidates
             .iter()
-            .map(|candidate| CandidateWire {
-                node: candidate.node,
-                verdict: match &candidate.verdict {
-                    Verdict::Eligible { rank } => VerdictWire::Eligible {
-                        rank: rank.iter().map(rank_wire).collect(),
-                    },
-                    Verdict::Excluded { reasons } => VerdictWire::Excluded {
-                        reasons: reasons.iter().map(exclusion_wire).collect(),
-                    },
-                },
-            })
+            .map(|candidate| candidate_wire(candidate, exclusion_wire))
             .collect(),
+    }
+}
+
+/// A live candidate verdict with exact disk counts for JavaScript clients.
+pub(crate) fn preview_candidate_wire(
+    candidate: &fabric_core::managed::placement::Candidate,
+) -> CandidateWire {
+    candidate_wire(candidate, |reason| match reason {
+        Exclusion::Disk { need, free } => ExclusionWire::Detailed(object(json!({
+            "disk": { "need": need.to_string(), "free": free.to_string() }
+        }))),
+        other => exclusion_wire(other),
+    })
+}
+
+fn candidate_wire(
+    candidate: &fabric_core::managed::placement::Candidate,
+    exclusion: impl Fn(&Exclusion) -> ExclusionWire,
+) -> CandidateWire {
+    CandidateWire {
+        node: candidate.node,
+        verdict: match &candidate.verdict {
+            Verdict::Eligible { rank } => VerdictWire::Eligible {
+                rank: rank.iter().map(rank_wire).collect(),
+            },
+            Verdict::Excluded { reasons } => VerdictWire::Excluded {
+                reasons: reasons.iter().map(exclusion).collect(),
+            },
+        },
     }
 }
 
