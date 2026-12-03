@@ -225,14 +225,26 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         }
         "goal" | "prompt" | "reason" | "note" | "TEXT" | "label" | "question" => "demo".to_owned(),
         "addr" | "HOST:PORT" => "127.0.0.1:7777".to_owned(),
-        "KEY" => "retry-1".to_owned(),
+        "operation_key" | "KEY" => "retry-1".to_owned(),
         "REVISION" => "3".to_owned(),
         "token" | "BEARER" => "ab".repeat(32),
         "actor" | "ACTOR" => "e2e".to_owned(),
         "token_id" | "TOKEN_ID" => "01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned(),
         "parent" | "TASK" => "01JABCDEFGHJKMNPQRSTVWXYZ2".to_owned(),
         "attempt" | "ATTEMPT" => "01JABCDEFGHJKMNPQRSTVWXYZ3".to_owned(),
-        "SNAPSHOT" => "cd".repeat(32),
+        "child_a" | "JOB_A" => "01JABCDEFGHJKMNPQRSTVWXYZ4".to_owned(),
+        "child_b" | "JOB_B" => "01JABCDEFGHJKMNPQRSTVWXYZ5".to_owned(),
+        "input_a" | "INPUT_A" => format!(
+            "{}:01JABCDEFGHJKMNPQRSTVWXYZ6:1:{}",
+            sample("JOB_A", sandbox),
+            "ab".repeat(32),
+        ),
+        "input_b" | "INPUT_B" => format!(
+            "{}:01JABCDEFGHJKMNPQRSTVWXYZ7:1:{}",
+            sample("JOB_B", sandbox),
+            "ef".repeat(32),
+        ),
+        "base" | "SNAPSHOT" => "cd".repeat(32),
         "since" | "until" | "TIME" => "2026-11-08".to_owned(),
         "class" => "build".to_owned(),
         "argv" => "true".to_owned(),
@@ -246,6 +258,7 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "host" | "HOST" => "runner.example.invalid".to_owned(),
         "RUNNER_JOB" => "job-example0000000000000".to_owned(),
         "OUTPUT" => sandbox.path("output").display().to_string(),
+        "snapshot" => sample("SNAPSHOT", sandbox),
         other => panic!("tests/cli_contract.rs has no sample for {other:?}; add one to `sample`"),
     }
 }
@@ -664,7 +677,7 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
         // A key the CLI makes for a changing command is in its failure, for a retry.
         let mints_a_key = find(&path)
             .get_arguments()
-            .any(|arg| arg.get_id() == "operation_key");
+            .any(|arg| arg.get_id() == "operation_key" && !arg.is_required_set());
 
         // A relative state directory fails every command before it does anything.
         add_option(&mut args, "--json");
@@ -702,6 +715,11 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             continue;
         }
 
+        if path == ["checkpoint-fork"] {
+            let doc = error_document(&sandbox.run(&args), &name);
+            assert_eq!(doc["reason"], "failed", "{name}: {doc}");
+            continue;
+        }
         // Both listeners can start without a daemon.
         if path == ["serve"] || path == ["gateway"] {
             continue;

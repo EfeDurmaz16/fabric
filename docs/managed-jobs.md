@@ -875,6 +875,23 @@ For replay, feed a saved CLI JSON response to the same script on stdin. The scri
 
 The comparison runs offline and prints to stdout. The assignment is operator-supplied. A preview collected later reflects the later pool state and cannot establish what the scheduler would have selected at the original assignment time.
 
+### Managed runner admission fixture
+
+An internal authority fixture can opt a named runner into a limit on
+simultaneous managed attempt grants. The journal checks and reserves within
+the grant transaction, including for explicit `StartAttempt`. A full target
+leaves automatic placement pending for a later authority commit. An
+explicit journal start returns a transient error and can retry with the same
+key. An opted-in continuation that has finished its cut and committed no
+replacement grant can resume placement after reopening the journal.
+
+Granted, running, unknown and superseded attempts occupy slots. A recorded
+exit, ended cut or verified loss frees a slot. Supersession fences writes,
+and keeps the original slot charged because the runner may still be
+executing. The working fixture uses
+one authority and a named local runner. The cap has no shipped configuration
+and this slice keeps the existing target selection.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:
@@ -1421,6 +1438,7 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `managed_note` | `operation_key`, `job`, optional `expected_revision`, `note` | `ManagedOperation` |
 | `managed_checkpoint` | `operation_key`, `job`, optional `expected_revision` | `ManagedOperation` |
 | `managed_continue` | `operation_key`, `job`, optional `expected_revision`, optional `fidelity`, optional `pin` | `ManagedOperation` |
+| `managed_continue_with_harness` | The same fields as `managed_continue` and required `target_harness` (`{"kind":"claude_code"}` or `{"kind":"codex"}`) | `ManagedOperation` |
 | `managed_inspect` | `job` | `Inspection`: the `ManagedJob` of M2 with each task's `class` and last receipt, `placements`, `continuations`, `provider_operations`, `blockers`, `residuals`, `notes`, `parked: bool`; the read writes nothing and sends nothing to a worker (ADR 0022, selection 6) |
 | `managed_import` | `path`, optional `export_allowlist` | `{ snapshot }` |
 | `facade_mint` | `actor`, `jobs`, `resources`, `expires_ms` | `{ token_id, bearer }`; the bearer is shown once and never stored |
@@ -1428,6 +1446,17 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `facade_call` | `authority` (a node id; this node's own is allowed), `message` (one facade request as docs/facade-protocol.md defines it) | `{ message }`: the authority's answer, unchanged |
 
 The same `Inspection` object is the body of the facade's `inspection`. Every counter travels as a canonical decimal string. CLI: `fabric managed create` gains `--git <uri> --commit <id>`, `--snapshot <id>`, `--empty`, `--import <dir>`, `--acceptance <text>` (repeatable), `--drain-budget <ms>`, `--allow-fidelity <name>` (repeatable), `--secret <NAME>` (repeatable), `--export <path>` (repeatable), `--pin <node>`; `fabric managed cancel [--task <id>]`, `note`, `checkpoint`, `continue`, `inspect`; `fabric facade mint|revoke|submit|inspect|watch|cancel|checkpoint|continue --authority <node>`.
+
+### Switch between Claude Code and Codex
+
+When a task is already stopped at a restartable checkpoint, request a fresh session for the same job on a node that advertises the target harness:
+
+```sh
+fabric managed continue "$JOB_ID" --target-harness codex --pin "$NODE_ID" --operation-key switch-to-codex
+fabric managed inspect "$JOB_ID"
+```
+
+Use `--target-harness claude` for the reverse direction. The fidelity policy must permit `new_native_session_with_package`. A successful switch reports the achieved fidelity and portable package digest. A request to switch a running source leaves it running and records a `handoff_blocked` event. A previously acknowledged checkpoint cannot authorize releasing subsequent live work.
 
 ### M5 acceptance mapped to tests
 
@@ -2009,6 +2038,15 @@ file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
 
+A Git-source attempt with no starting checkpoint uses
+`ManagedState::accepted_git_checkpoint(token, result)` and
+`fabric_store::diff::git::git_source_checkpoint_diff`. The base commit comes
+from the journal's pinned Git source. The result's stored bundle chain must
+contain that commit. The clean Git base supplies Git modes, with no captured
+filesystem permissions or supplemental entries. This path compares the
+result using the stored bundle alone, even if the source repository has
+moved or disappeared.
+
 #### Local review of an accepted checkpoint
 
 An authority-side consumer can pass the accepted pair, a separately pinned
@@ -2443,3 +2481,36 @@ M6 merged `main` with the M5 launch path on 2026-11-09 (`db7f63f`). The code is 
 - **The proof.** `crates/fabric/tests/e2e/partition.rs`: the five scenarios on two daemons behind `fabric-relay`, run by default; `scripts/m6-partition.sh` records them under `docs/evidence/m6/`. The old runner's writes are sent under its node key over the relay, because the runner itself sends nothing once told its grant ended.
 
 The runner-loss regression gives the two daemons independent homes and stores. It checks that the authority acknowledges the snapshot and cut digest reported by the original runner, then names that snapshot in the replacement grant after declaring the attempt unavailable. Before the original daemon returns, the replacement checkout contains the committed revision, staged and unstaged versions of the same file, and an untracked file from the cut. A file written after the acknowledgement stays in the original checkout. This checks the recovery point on one host over QUIC. An off-host run still needs to show the same recovery with the original disk unavailable.
+
+## Owner checkpoint consumers
+
+A local owner can reserve a plan for two distinct managed jobs that started
+from the same snapshot. Use the same plan flags for admission and retry.
+
+```sh
+fabric managed consumer-plan --operation-key compare-results \
+  --child-a "$job_a" --child-b "$job_b" --base "$base" \
+  --goal "Compare the answers in a/ and b/" --harness codex
+
+fabric managed consumer-admit --operation-key compare-results \
+  --child-a "$job_a" --child-b "$job_b" --base "$base" \
+  --goal "Compare the answers in a/ and b/" --harness codex \
+  --input-a "$job_a:$attempt_a:$generation_a:$result_a" \
+  --input-b "$job_b:$attempt_b:$generation_b:$result_b"
+```
+
+Each selected result must be an authority-acknowledged checkpoint of the
+child's current successful primary attempt. Take the child's managed
+checkpoint before its successful exit. An ordinary successful exit produces
+no checkpoint on its own. The source assembler supports plain workspaces.
+It stages the results under `a/` and `b/` in child job ID order and includes
+their exact provenance in `inputs.manifest`. The consumer receives copies
+through ordinary snapshot placement.
+
+The reservation owns its operation key. Admission rechecks both results
+before committing a single job and its placement. The same plan and results
+return that job after a restart, including when the results are supplied in
+reverse order. A modified plan or different result under an admitted key
+conflicts. Admission takes result identities, and the daemon constructs the
+source. These API v2 capabilities use the same-user Unix control socket.
+Facade tokens and peer requests cannot reserve or admit consumers.

@@ -13,23 +13,24 @@ Usage: fabric [OPTIONS] <COMMAND>
 Move a development job between your machines and harnesses
 
 Set up a node:
-  serve          Run the node daemon in the foreground
-  node           Read this node's identity and pair it with other nodes
-  doctor         Print this node's facts, or compare them with a paired node's before a move
-  gc             Report what crashed or ended work left on this node; remove it with --yes
+  serve            Run the node daemon in the foreground
+  node             Read this node's identity and pair it with other nodes
+  doctor           Print this node's facts, or compare them with a paired node's before a move
+  gc               Report what crashed or ended work left on this node; remove it with --yes
 
 Work on jobs:
-  job            Make, run, suspend, move and resume jobs
-  psf            Read Portable Session Format containers
-  codex-handoff  Continue a local Codex thread in a Vercel Sandbox (experimental)
-  codex-runner   Submit and process detached Codex handoffs on a trusted SSH runner
+  job              Make, run, suspend, move and resume jobs
+  checkpoint-fork  Restore two independent workspace copies from one local checkpoint (offline)
+  psf              Read Portable Session Format containers
+  codex-handoff    Continue a local Codex thread in a Vercel Sandbox (experimental)
+  codex-runner     Submit and process detached Codex handoffs on a trusted SSH runner
 
 Managed jobs:
-  managed        Make, cancel and read managed jobs, and the M5 operations on them (experimental)
-  facade         Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
-  gateway        Serve the scoped job facade over HTTPS for one authority
-  inspect        Read a managed job's whole state, or one attempt's, from its authority
-  audit          Export the authority's journal for an audit, as JSON lines
+  managed          Make, cancel and read managed jobs, and the M5 operations on them (experimental)
+  facade           Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
+  gateway          Serve the scoped job facade over HTTPS for one authority
+  inspect          Read a managed job's whole state, or one attempt's, from its authority
+  audit            Export the authority's journal for an audit, as JSON lines
 
 Global Options:
   -d, --debug            Print diagnostic detail on stderr
@@ -546,6 +547,28 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-job-import
 ```
 
+### `fabric checkpoint-fork`
+
+```text
+Usage: fabric checkpoint-fork [OPTIONS] --parent <PARENT> <SNAPSHOT>
+Restore two independent workspace copies from one local checkpoint (offline)
+
+Arguments:
+  <SNAPSHOT>  The exact snapshot digest to restore twice
+
+Options:
+      --parent <PARENT>  Existing directory in which to create a private fork directory
+      --store <STORE>    Existing store, offline. Defaults to this node's store
+
+Global Options: See `fabric --help`
+
+Examples:
+  Restore two workspace copies in a new directory
+    fabric checkpoint-fork <SNAPSHOT> --parent <PATH>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-checkpoint-fork
+```
+
 ### `fabric psf`
 
 ```text
@@ -727,6 +750,8 @@ Make, cancel and read managed jobs, and the M5 operations on them (experimental)
 
 Commands:
   create          Make a managed job from a repository, a git revision, a snapshot, an imported directory or nothing
+  consumer-plan   Reserve a consumer plan for two distinct child jobs
+  consumer-admit  Admit one downstream job from two exact acknowledged child results
   cancel          Cancel a managed job, or one task of it; a live attempt is stopped first
   note            Record a decision with its reason, a question, or an answer on a job's history
   register        Register a build or test task with the program it runs under a task of a job
@@ -794,6 +819,100 @@ Examples:
     fabric managed create --repo <PATH> --goal <TEXT> --operation-key <KEY>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-create
+```
+
+#### `fabric managed consumer-plan`
+
+```text
+Usage: fabric managed consumer-plan [OPTIONS] --operation-key <KEY> --child-a <JOB> --child-b <JOB> --base <SNAPSHOT> --goal <TEXT>
+Reserve a consumer plan for two distinct child jobs
+
+Options:
+      --acceptance <ACCEPTANCE>
+          What the work must satisfy, in your words; repeatable
+      --allow-fidelity <ALLOW_FIDELITY>
+          A continuation fidelity to allow, by its name on the fidelity ladder; repeatable
+      --base <SNAPSHOT>
+          Starting snapshot shared by both attempts
+      --child-a <JOB>
+          A child job
+      --child-b <JOB>
+          A distinct child job
+      --disk-bytes <DISK_BYTES>
+          The free disk a node needs to run the job, in bytes
+      --drain-budget <DRAIN_BUDGET>
+          How long a quiescence may take, in milliseconds (1000 to 600000)
+      --export <EXPORT>
+          A workspace path that may leave the node although it looks like a secret; repeatable
+      --goal <TEXT>
+          What the downstream job must do
+      --harness <HARNESS>
+          The downstream job's harness [default: claude]
+      --operation-key <KEY>
+          A stable key shared by the plan and every admission retry
+      --pin <PIN>
+          The one node the job may run on
+      --recovery <POLICY>
+          What the authority does when the job's node goes silent; block by default
+      --secret <SECRETS>
+          A secret the tasks need by name ([A-Z0-9_]); repeatable
+
+Global Options: See `fabric --help`
+
+Examples:
+  Reserve one downstream job for two checkpoint producers
+    fabric managed consumer-plan --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-consumer-plan
+```
+
+#### `fabric managed consumer-admit`
+
+```text
+Usage: fabric managed consumer-admit [OPTIONS] --operation-key <KEY> --child-a <JOB> --child-b <JOB> --base <SNAPSHOT> --goal <TEXT> --input-a <INPUT> --input-b <INPUT>
+Admit one downstream job from two exact acknowledged child results
+
+Options:
+      --acceptance <ACCEPTANCE>
+          What the work must satisfy, in your words; repeatable
+      --allow-fidelity <ALLOW_FIDELITY>
+          A continuation fidelity to allow, by its name on the fidelity ladder; repeatable
+      --base <SNAPSHOT>
+          Starting snapshot shared by both attempts
+      --child-a <JOB>
+          A child job
+      --child-b <JOB>
+          A distinct child job
+      --disk-bytes <DISK_BYTES>
+          The free disk a node needs to run the job, in bytes
+      --drain-budget <DRAIN_BUDGET>
+          How long a quiescence may take, in milliseconds (1000 to 600000)
+      --export <EXPORT>
+          A workspace path that may leave the node although it looks like a secret; repeatable
+      --goal <TEXT>
+          What the downstream job must do
+      --harness <HARNESS>
+          The downstream job's harness [default: claude]
+      --input-a <INPUT>
+          An exact JOB:ATTEMPT:GENERATION:RESULT input
+      --input-b <INPUT>
+          The other exact JOB:ATTEMPT:GENERATION:RESULT input
+      --operation-key <KEY>
+          A stable key shared by the plan and every admission retry
+      --pin <PIN>
+          The one node the job may run on
+      --recovery <POLICY>
+          What the authority does when the job's node goes silent; block by default
+      --secret <SECRETS>
+          A secret the tasks need by name ([A-Z0-9_]); repeatable
+
+Global Options: See `fabric --help`
+
+Examples:
+  Run the reserved job with both acknowledged checkpoints
+    fabric managed consumer-admit --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT> --input-a <INPUT_A> --input-b <INPUT_B>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-consumer-admit
 ```
 
 #### `fabric managed cancel`
@@ -918,6 +1037,8 @@ Options:
           The command's key; the same key and arguments again give the same answer
       --pin <PIN>
           The one node the new attempt may run on
+      --target-harness <HARNESS>
+          Switch between Claude Code and Codex using a portable work package
 
 Global Options: See `fabric --help`
 

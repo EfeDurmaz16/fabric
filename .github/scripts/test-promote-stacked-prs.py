@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("promote-stacked-prs.py")
 controller = runpy.run_path(str(SCRIPT), run_name="__stack_promotion_test__")
@@ -42,6 +43,41 @@ class PromotionTest(unittest.TestCase):
             self.assertEqual(patches, [("--method", "PATCH", "-f", "base=main")])
         finally:
             env.update(original)
+
+    def test_reviewed_wave_retargets_and_marks_ready_without_arming_auto_merge(self):
+        layer = next(item for item in controller["LAYERS"] if item.number == 83)
+        parent = {"number": layer.parent, "merged": True, "merge_commit_sha": "merged",
+                  "head": {"ref": "parent", "sha": "reviewed-parent"}, "base": {"ref": "main"}}
+        child = {"state": "open", "head": {"sha": layer.head, "repo": {"full_name": controller["REPO"]}},
+                 "base": {"ref": "parent"}, "node_id": "child", "draft": True}
+        calls = []
+
+        def pull(number, *args):
+            if number == layer.parent:
+                return parent
+            if args:
+                self.assertEqual(args, ("--method", "PATCH", "-f", "base=main"))
+                calls.append("retarget")
+                child["base"]["ref"] = "main"
+            return child
+
+        def update(path, *args):
+            self.assertTrue(path.endswith("/update-branch"))
+            self.assertIn(f"expected_head_sha={layer.head}", args)
+            calls.append("fresh CI head")
+            child["head"]["sha"] = "integration"
+
+        def graphql(query, **fields):
+            self.assertIn("markPullRequestReadyForReview", query)
+            self.assertEqual(fields, {"id": "child"})
+            calls.append("ready")
+
+        with patch.dict(env, pull=pull, review=lambda _: (True, False), refresh=lambda _: "tip",
+                        git=lambda *args: child["head"]["sha"], ancestor=lambda a, b: a != "tip",
+                        authorized_update=lambda a, b, t: (a, b, t) == (layer.head, "integration", "tip"),
+                        clean_merge=lambda *args: "tree", api=update, graphql=graphql), patch("time.sleep"):
+            controller["promote"](layer)
+        self.assertEqual(calls, ["retarget", "fresh CI head", "ready"])
 
     def test_integration_commit_must_contain_the_clean_merge_tree(self):
         with tempfile.TemporaryDirectory() as tmp:

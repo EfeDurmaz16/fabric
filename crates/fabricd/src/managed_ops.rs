@@ -131,6 +131,14 @@ impl Node {
                     .await?;
                 Ok(Reply::ManagedSubmit(Box::new(operation)))
             }
+            Request::ManagedConsumerPlan(request) => {
+                self.reserve_checkpoint_consumer(*request).await?;
+                Ok(Reply::ManagedConsumerPlan)
+            }
+            Request::ManagedConsumerAdmit(request) => {
+                let operation = self.admit_checkpoint_consumer(*request).await?;
+                Ok(Reply::ManagedConsumerAdmit(Box::new(operation)))
+            }
             Request::ManagedCancel {
                 operation_key,
                 job,
@@ -238,6 +246,41 @@ impl Node {
                     })
                     .await?;
                 Ok(Reply::ManagedCheckpoint(Box::new(operation)))
+            }
+            Request::ManagedContinueWithHarness {
+                operation_key,
+                job,
+                expected_revision,
+                fidelity,
+                pin,
+                target_harness,
+            } => {
+                refuse_secret_kind(&target_harness)?;
+                let request = request_digest(&[
+                    b"continue_with_harness",
+                    &job.to_bytes(),
+                    &revision_bytes(expected_revision),
+                    &fidelity_bytes(fidelity.as_deref()),
+                    &pin.map(|p| p.to_bytes().to_vec()).unwrap_or_default(),
+                    target_harness.to_string().as_bytes(),
+                ]);
+                let key = operation_key.clone();
+                let operation = self
+                    .managed_submit_derived(operation_key, request, job, move |state| {
+                        Ok(Envelope {
+                            key,
+                            job: Some(job),
+                            expected: expected_revision,
+                            body: Command::ContinueWithHarness {
+                                task: state.job.primary,
+                                fidelity: allowance(fidelity.as_deref(), &state.job.policy),
+                                pin,
+                                target_harness,
+                            },
+                        })
+                    })
+                    .await?;
+                Ok(Reply::ManagedContinue(Box::new(operation)))
             }
             Request::ManagedContinue {
                 operation_key,

@@ -21,14 +21,15 @@ use anyhow::{Result, anyhow};
 use clap::{Args, Subcommand};
 use fabric_client::Client;
 use fabric_client::api::{
-    AnyWord, FidelityName, JobScopeWire, ManagedPolicy, ManagedSource, NoteWire, ProgramWire,
-    RecoveryName, RegisterClass, Reply, Request, ResourceScopeWire, SecretRefWire,
+    AnyWord, FidelityName, JobScopeWire, ManagedConsumerAdmitRequest, ManagedConsumerPlan,
+    ManagedConsumerPlanRequest, ManagedConsumerSelection, ManagedPolicy, ManagedSource, NoteWire,
+    ProgramWire, RecoveryName, RegisterClass, Reply, Request, ResourceScopeWire, SecretRefWire,
 };
 use fabric_client::facade::{Bearer, ClientMessage, Submit};
 use fabric_core::env::EnvVarName;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
-use fabric_core::managed::{AttemptId, EventSeq, OperationKey, TaskId, WorkRevision};
+use fabric_core::managed::{AttemptId, EventSeq, Generation, OperationKey, TaskId, WorkRevision};
 use fabric_core::path::RelPath;
 
 use crate::{Notes, ask, contract, harness_arg, repository, system_path};
@@ -160,13 +161,71 @@ impl PolicyArgs {
     }
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct ConsumerPlanArgs {
+    /// A stable key shared by the plan and every admission retry.
+    #[arg(long, value_parser = operation_key_arg, value_name = "KEY")]
+    operation_key: OperationKey,
+    /// A child job.
+    #[arg(long, value_name = "JOB")]
+    child_a: JobId,
+    /// A distinct child job.
+    #[arg(long, value_name = "JOB")]
+    child_b: JobId,
+    /// Starting snapshot shared by both attempts.
+    #[arg(long, value_name = "SNAPSHOT")]
+    base: SnapshotId,
+    /// What the downstream job must do.
+    #[arg(long, value_name = "TEXT")]
+    goal: String,
+    /// The downstream job's harness.
+    #[arg(long, default_value = "claude", value_parser = harness_arg, value_name = "HARNESS")]
+    harness: HarnessKind,
+    #[command(flatten)]
+    policy: PolicyArgs,
+}
+
+impl ConsumerPlanArgs {
+    fn into_plan(self) -> (OperationKey, ManagedConsumerPlan) {
+        let policy = self.policy.policy();
+        (
+            self.operation_key,
+            ManagedConsumerPlan {
+                child_a: self.child_a,
+                child_b: self.child_b,
+                base: self.base,
+                goal: self.goal,
+                harness: self.harness,
+                acceptance: self.policy.acceptance,
+                policy,
+            },
+        )
+    }
+}
+
+fn consumer_selection(text: &str) -> Result<ManagedConsumerSelection, String> {
+    let fields: Vec<_> = text.split(':').collect();
+    let [job, attempt, generation, result] = fields.as_slice() else {
+        return Err("expected JOB:ATTEMPT:GENERATION:RESULT".to_owned());
+    };
+    let generation = generation
+        .parse::<Generation>()
+        .map_err(|err| err.to_string())?;
+    Ok(ManagedConsumerSelection {
+        job: job.parse::<JobId>().map_err(|err| err.to_string())?,
+        attempt: attempt
+            .parse::<AttemptId>()
+            .map_err(|err| err.to_string())?,
+        generation,
+        result: result
+            .parse::<SnapshotId>()
+            .map_err(|err| err.to_string())?,
+    })
+}
+
 /// Make, cancel and read managed jobs.
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "clap flattens the source and policy flags into the variants; one command is parsed per run"
-)]
 pub(crate) enum ManagedCommand {
     /// Make a managed job from a repository, a git revision, a snapshot, an imported directory or nothing.
     Create {
@@ -183,6 +242,19 @@ pub(crate) enum ManagedCommand {
         /// The command's key; the same key and arguments again give the same job.
         #[arg(long, value_parser = operation_key_arg, value_name = "KEY")]
         operation_key: Option<OperationKey>,
+    },
+    /// Reserve a consumer plan for two distinct child jobs.
+    ConsumerPlan(ConsumerPlanArgs),
+    /// Admit one downstream job from two exact acknowledged child results.
+    ConsumerAdmit {
+        #[command(flatten)]
+        plan: ConsumerPlanArgs,
+        /// An exact JOB:ATTEMPT:GENERATION:RESULT input.
+        #[arg(long, value_parser = consumer_selection, value_name = "INPUT")]
+        input_a: ManagedConsumerSelection,
+        /// The other exact JOB:ATTEMPT:GENERATION:RESULT input.
+        #[arg(long, value_parser = consumer_selection, value_name = "INPUT")]
+        input_b: ManagedConsumerSelection,
     },
     /// Cancel a managed job, or one task of it; a live attempt is stopped first.
     Cancel {
@@ -275,6 +347,9 @@ pub(crate) enum ManagedCommand {
         /// A fidelity this continuation may achieve; repeatable; the job's allowance without it.
         #[arg(long = "allow-fidelity", value_parser = fidelity_arg)]
         allow_fidelity: Vec<FidelityName>,
+        /// Switch between Claude Code and Codex using a portable work package.
+        #[arg(long, value_parser = harness_arg, value_name = "HARNESS")]
+        target_harness: Option<HarnessKind>,
         /// The one node the new attempt may run on.
         #[arg(long)]
         pin: Option<NodeId>,
@@ -655,6 +730,25 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
                 },
             }
         }
+        ManagedCommand::ConsumerPlan(plan) => {
+            let (operation_key, plan) = plan.into_plan();
+            Request::ManagedConsumerPlan(Box::new(ManagedConsumerPlanRequest {
+                operation_key,
+                plan,
+            }))
+        }
+        ManagedCommand::ConsumerAdmit {
+            plan,
+            input_a,
+            input_b,
+        } => {
+            let (operation_key, plan) = plan.into_plan();
+            Request::ManagedConsumerAdmit(Box::new(ManagedConsumerAdmitRequest {
+                operation_key,
+                plan,
+                inputs: [input_a, input_b],
+            }))
+        }
         ManagedCommand::Cancel {
             job,
             task,
@@ -718,16 +812,31 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
         ManagedCommand::Continue {
             job,
             allow_fidelity,
+            target_harness,
             pin,
             expected_revision,
             operation_key,
-        } => Request::ManagedContinue {
-            operation_key: key_for(operation_key, notes, &mut minted)?,
-            job,
-            expected_revision,
-            fidelity: (!allow_fidelity.is_empty()).then_some(allow_fidelity),
-            pin,
-        },
+        } => {
+            let operation_key = key_for(operation_key, notes, &mut minted)?;
+            let fidelity = (!allow_fidelity.is_empty()).then_some(allow_fidelity);
+            match target_harness {
+                Some(target_harness) => Request::ManagedContinueWithHarness {
+                    operation_key,
+                    job,
+                    expected_revision,
+                    fidelity,
+                    pin,
+                    target_harness,
+                },
+                None => Request::ManagedContinue {
+                    operation_key,
+                    job,
+                    expected_revision,
+                    fidelity,
+                    pin,
+                },
+            }
+        }
         ManagedCommand::Supersede {
             job,
             attempt,

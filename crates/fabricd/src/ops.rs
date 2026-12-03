@@ -186,10 +186,13 @@ impl Node {
             request @ (Request::ManagedCreate { .. }
             | Request::ManagedCancel { .. }
             | Request::ManagedSubmit { .. }
+            | Request::ManagedConsumerPlan(_)
+            | Request::ManagedConsumerAdmit(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
             | Request::ManagedContinue { .. }
+            | Request::ManagedContinueWithHarness { .. }
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }
