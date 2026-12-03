@@ -12,6 +12,21 @@ env = controller["promote"].__globals__
 
 
 class PromotionTest(unittest.TestCase):
+    def test_branch_summary_requires_enabled_protection_and_every_context(self):
+        contexts = sorted(controller["REQUIRED"])
+        branch = {"protected": True, "protection": {"enabled": True, "required_status_checks": {
+            "enforcement_level": "non_admins", "contexts": contexts,
+        }}}
+        with patch.dict(env, api=lambda route: branch):
+            controller["require_protected_main"]()
+            contexts.pop()
+            with self.assertRaisesRegex(SystemExit, "missing required CI checks"):
+                controller["require_protected_main"]()
+            contexts[:] = sorted(controller["REQUIRED"])
+            branch["protection"]["enabled"] = False
+            with self.assertRaisesRegex(SystemExit, "missing required CI checks"):
+                controller["require_protected_main"]()
+
     def test_parent_approved_head_can_differ_from_merged_head(self):
         layer = controller["LAYERS"][0]
         original_parent = controller["APPROVED_HEADS"][layer.parent]

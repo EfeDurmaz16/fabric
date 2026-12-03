@@ -31,10 +31,10 @@ class Layer:
 LAYERS = (
     Layer(89, "7bf1d9af55e4f4ea8f7629d68eb5be0c68dceddb", 66),
     Layer(95, "4b78fc7c0c79e961d4d23dd5b3586482d2a4d2d4", 94),
-    Layer(88, "2e746804905bc4251149d0cd982c89c8baaae588", 87),
-    Layer(90, "b4758d1ff7bec39287df5ed86e9c909e04a833b6", 88),
-    Layer(91, "7099ba72619cc4a7a61420f60a716639409c6e77", 90),
-    Layer(92, "deab78a43ed43b1e8c4b3850256fe9a45e10f217", 90),
+    Layer(88, "9dcc6858f08d135f5c817930f8a29e6f16faa722", 87),
+    Layer(90, "c8163d353b128fed50738155a6bb41bf4d01af16", 88),
+    Layer(91, "a4ae63831d08dcd3e9ded734841eb02ddae1407f", 90),
+    Layer(92, "8d46fe6f9c11d406f2fd852bf48b70a72b81aad4", 90),
     Layer(83, "53ad14d36ace8788ab4c310b19813d8eb60159ab", 82),
     Layer(84, "bac3c584c1eae8f91f4adb0265a56051f823aab8", 83, (76,)),
     Layer(85, "2931824c11ac826649410bda993de5c61eb60bb3", 84),
@@ -55,7 +55,7 @@ APPROVED_HEADS.update({
     66: "3ba00fdcfabae3d9777c4437b48697b89d42f36f",
     76: "2992b36606bcc4e03aa4fa65f54996a6744889c6",
     82: "b112ac72957b295cee641f6e455835f569b11278",
-    87: "2faab76a07bc888fb1d8458f323a187516f53b72",
+    87: "db0d07c0986e55ceae3afa34f2f2a39e3892347e",
     94: "76bbdb9125663c71c3fe53796c1ec6c676c2f938",
 })
 
@@ -214,19 +214,25 @@ def promote(layer: Layer) -> None:
     print(f"#{layer.number} armed for protected auto-merge")
 
 
+def require_protected_main() -> None:
+    # The branch summary exposes required contexts without Administration permission.
+    branch = api(f"repos/{REPO}/branches/{BRANCH}")
+    protection = branch.get("protection") or {}
+    required = protection.get("required_status_checks") or {}
+    contexts = required.get("contexts") or []
+    if (branch.get("protected") is not True or protection.get("enabled") is not True
+            or required.get("enforcement_level") not in ("non_admins", "everyone")
+            or not REQUIRED <= set(contexts)):
+        raise SystemExit("Fabric main is missing required CI checks")
+
+
 def main() -> None:
     if os.environ.get("GITHUB_REPOSITORY") != REPO or os.environ.get("GITHUB_REF") != f"refs/heads/{BRANCH}":
         raise SystemExit("This controller runs only from Fabric main")
     if not os.environ.get("GH_TOKEN"):
         print("STACK_PROMOTION_TOKEN is unset. No pull requests changed.")
         return
-    rule = graphql(
-        """{ repository(owner:"EfeDurmaz16",name:"fabric") { ref(qualifiedName:"refs/heads/main") {
-            branchProtectionRule { requiresStatusChecks requiredStatusCheckContexts }
-        } } }"""
-    )["repository"]["ref"]["branchProtectionRule"]
-    if not rule or not rule["requiresStatusChecks"] or not REQUIRED <= set(rule["requiredStatusCheckContexts"]):
-        raise SystemExit("Fabric main is missing required CI checks")
+    require_protected_main()
     failed = []
     for layer in LAYERS:
         try:
