@@ -28,8 +28,9 @@
 //! ids stay published when `verify` then fails; only a journal that does
 //! not open leaves them unknown, and a lookup then fails closed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -43,8 +44,10 @@ use fabric_core::managed::{
     recovery_decision,
 };
 use fabric_journal::{
-    Answer, Blocker, CommitError, FILE_NAME, Journal, KeyedRequest, Liveness, OpenError,
+    Answer, Blocker, CheckpointConsumerPlan, CheckpointConsumerState, CheckpointSelection,
+    CommitError, FILE_NAME, Journal, KeyedRequest, Liveness, OpenError,
 };
+use fabric_store::stage_inputs::CheckpointConsumerSource;
 use tokio::sync::{mpsc, oneshot, watch};
 use ulid::Ulid;
 
@@ -100,7 +103,14 @@ impl AuthorityError {
             _ => None,
         }
     }
+
+    /// The journal declined to reserve capacity and committed nothing.
+    pub(crate) fn runner_capacity(&self) -> bool {
+        matches!(self, Self::Commit(CommitError::RunnerCapacity { .. }))
+    }
 }
+
+type RunnerLimits = HashMap<NodeId, NonZeroU16>;
 
 type Reply<T> = oneshot::Sender<Result<T, AuthorityError>>;
 
@@ -127,6 +137,19 @@ fn deliver<T: Send + 'static>(reply: oneshot::Sender<T>, value: T) -> Deliver {
 
 enum Call {
     Submit(Envelope<Command>, Reply<Answer>),
+    PrepareConsumer(
+        OperationKey,
+        CheckpointConsumerPlan,
+        [CheckpointSelection; 2],
+        Reply<ConsumerPreparation>,
+    ),
+    AdmitConsumer(
+        OperationKey,
+        CheckpointConsumerPlan,
+        CheckpointConsumerSource,
+        NewIds,
+        Reply<Answer>,
+    ),
     Observe(JobId, Observation, Reply<Transition>),
     Mark(JobId, OperationId, OperationMark, Reply<Transition>),
     /// An executor's report behind the fence (ADR 0028).
@@ -171,6 +194,12 @@ enum Call {
     /// (`Authority::read_journal`): `gc` reads its live set and its
     /// residuals in one such call, so both are of one state (ADR 0030).
     Read(ReadWork),
+}
+
+/// An owner replay, or the validated inputs and identity for source assembly.
+pub(crate) enum ConsumerPreparation {
+    Replay(Answer),
+    Assemble([fabric_core::managed::AcceptedCheckpointPair; 2], NewIds),
 }
 
 /// An accepted operation whose effect the node has not asked for yet: a
@@ -226,6 +255,7 @@ enum Ids {
 #[derive(Debug, Clone)]
 pub(crate) struct Authority {
     writer: Arc<Mutex<Writer>>,
+    runner_limits: Option<Arc<RunnerLimits>>,
     /// The commit counter once the thread runs, `None` before: what the
     /// node's dispatch waits on without starting the thread itself.
     started: Arc<watch::Sender<Option<watch::Receiver<u64>>>>,
@@ -301,6 +331,10 @@ impl Authority {
         let journal = !matches!(managed_dir(state).join(FILE_NAME).try_exists(), Ok(false));
         let authority = Authority {
             writer: Arc::new(Mutex::new(Writer::Idle(state.clone(), node))),
+            #[cfg(feature = "faults")]
+            runner_limits: fixture_runner_limits()?,
+            #[cfg(not(feature = "faults"))]
+            runner_limits: None,
             started: Arc::new(watch::channel(None).0),
             #[cfg(test)]
             spawned: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -327,6 +361,7 @@ impl Authority {
                 dir: managed_dir(state),
                 jobs: state.jobs(),
                 node: *node,
+                runner_limits: self.runner_limits.clone(),
                 trace: self.trace.clone(),
             },
         };
@@ -477,6 +512,30 @@ impl Authority {
         answer
             .await
             .map_err(|_| AuthorityError::Unavailable("its thread ended".into()))?
+    }
+
+    pub(crate) async fn prepare_consumer(
+        &self,
+        key: OperationKey,
+        plan: CheckpointConsumerPlan,
+        inputs: [CheckpointSelection; 2],
+    ) -> Result<ConsumerPreparation, AuthorityError> {
+        if self.idle() {
+            return Err(CommitError::ConsumerUnreserved { key }.into());
+        }
+        self.call(|reply| Call::PrepareConsumer(key, plan, inputs, reply))
+            .await
+    }
+
+    pub(crate) async fn admit_consumer(
+        &self,
+        key: OperationKey,
+        plan: CheckpointConsumerPlan,
+        source: CheckpointConsumerSource,
+        ids: NewIds,
+    ) -> Result<Answer, AuthorityError> {
+        self.call(|reply| Call::AdmitConsumer(key, plan, source, ids, reply))
+            .await
     }
 
     /// Applies a command once (ADR 0019): the same key and command get
@@ -777,11 +836,33 @@ impl fabric_bridge::Hand<Journal> for Turn {
     }
 }
 
+/// Private fixture opt-in. Production does not choose runner limits yet.
+#[cfg(feature = "faults")]
+fn fixture_runner_limits() -> std::io::Result<Option<Arc<RunnerLimits>>> {
+    if let Some(value) = std::env::var_os("FABRIC_TEST_RUNNER_CAPACITY") {
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "FABRIC_TEST_RUNNER_CAPACITY expects <node-id>=<nonzero-u16>",
+            )
+        };
+        let (node, limit) = value
+            .to_str()
+            .and_then(|text| text.split_once('='))
+            .ok_or_else(invalid)?;
+        let node = node.parse().map_err(|_| invalid())?;
+        let limit = limit.parse().map_err(|_| invalid())?;
+        return Ok(Some(Arc::new(HashMap::from([(node, limit)]))));
+    }
+    Ok(None)
+}
+
 /// Where the authority keeps its journal and where standalone jobs live.
 struct Place {
     dir: PathBuf,
     jobs: PathBuf,
     node: NodeId,
+    runner_limits: Option<Arc<RunnerLimits>>,
     /// Where the spans of what the thread records on its own go.
     trace: crate::otel::Tracer,
 }
@@ -837,6 +918,7 @@ fn open_existing(place: &Place, ids: &watch::Sender<Ids>) -> Holder {
             return stopped(&e);
         }
     };
+    journal.set_runner_limits(place.runner_limits.clone());
     match journal.verify() {
         Ok(report) => tracing::info!(
             jobs = report.jobs,
@@ -926,6 +1008,42 @@ fn serve(
                 Holder::Open(journal) => Ok(Some(journal)),
                 Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
             }),
+            Call::PrepareConsumer(key, plan, inputs, reply) => {
+                let answer = consumer_journal(&mut holder, &key).and_then(|journal| {
+                    Ok(match journal.checkpoint_consumer(&key, &plan, inputs)? {
+                        CheckpointConsumerState::Admitted(answer) => {
+                            ConsumerPreparation::Replay(answer)
+                        }
+                        CheckpointConsumerState::Prepare(pairs) => {
+                            ConsumerPreparation::Assemble(pairs, new_ids(place, journal)?)
+                        }
+                    })
+                });
+                let _ = reply.send(answer);
+            }
+            Call::AdmitConsumer(key, plan, source, fresh, reply) => {
+                let (snapshot, pairs) = source.into_parts();
+                let answer = consumer_journal(&mut holder, &key).and_then(|journal| {
+                    if place.standalone(fresh.job) {
+                        return Err(AuthorityError::Standalone(fresh.job));
+                    }
+                    Ok(journal.admit_checkpoint_consumer(&key, &plan, pairs, snapshot, fresh)?)
+                });
+                if let Ok(Answer {
+                    result: StoredResult::Accepted(accepted),
+                    replayed: false,
+                    ..
+                }) = &answer
+                {
+                    ids.send_modify(|ids| {
+                        if let Ids::Known(set) = ids {
+                            set.insert(accepted.job);
+                        }
+                    });
+                    bump();
+                }
+                let _ = reply.send(answer);
+            }
             Call::Submit(envelope, reply) => {
                 let answer = submit(place, &mut holder, &envelope);
                 bump();
@@ -957,7 +1075,9 @@ fn serve(
                 if let Ok(t) = &answer {
                     note(place, &mut presence, job, &t.events, mono_ms());
                 }
-                bump();
+                if !answer.as_ref().is_err_and(AuthorityError::runner_capacity) {
+                    bump();
+                }
                 let _ = reply.send(answer);
             }
             Call::Mark(job, operation, mark, reply) => {
@@ -1538,14 +1658,29 @@ fn submit(
             "the journal did not open".into(),
         ));
     };
-    let ids = NewIds {
+    let ids = new_ids(place, journal)?;
+    Ok(journal.submit(envelope, ids)?)
+}
+
+fn new_ids(place: &Place, journal: &Journal) -> Result<NewIds, AuthorityError> {
+    Ok(NewIds {
         job: fresh_job(place, journal)?,
         task: TaskId::from_bytes(ulid()),
         attempt: AttemptId::from_bytes(ulid()),
         operation: OperationId::from_bytes(ulid()),
         at_ms: now_ms(),
-    };
-    Ok(journal.submit(envelope, ids)?)
+    })
+}
+
+fn consumer_journal<'a>(
+    holder: &'a mut Holder,
+    key: &OperationKey,
+) -> Result<&'a mut Journal, AuthorityError> {
+    match holder {
+        Holder::Open(journal) => Ok(journal),
+        Holder::Absent => Err(CommitError::ConsumerUnreserved { key: key.clone() }.into()),
+        Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
+    }
 }
 
 /// Makes the journal and its private directory for the first managed command.
@@ -1569,7 +1704,9 @@ fn create(place: &Place) -> Result<Journal, AuthorityError> {
         }
     })?;
     tracing::info!(path = %place.journal().display(), "made the managed journal");
-    Ok(Journal::create(&place.journal(), place.node, now_ms())?)
+    let mut journal = Journal::create(&place.journal(), place.node, now_ms())?;
+    journal.set_runner_limits(place.runner_limits.clone());
+    Ok(journal)
 }
 
 /// A job id neither a standalone job nor a managed one has.

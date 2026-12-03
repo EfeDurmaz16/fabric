@@ -99,7 +99,9 @@ pub mod secret_ref;
 pub mod source;
 mod transition;
 
-pub use checkpoint_pair::{AcceptedCheckpointPair, CheckpointPairError};
+pub use checkpoint_pair::{
+    AcceptedCheckpointPair, AcceptedGitCheckpoint, CheckpointPairError, GitCheckpointProofError,
+};
 pub use fence::{CoveredPath, FenceVerdict, fence};
 pub use frame::{
     EventFrame, FrameError, MANAGED_FORMAT, MANAGED_FORMAT_V1, StoredPart, request_digest, v1,

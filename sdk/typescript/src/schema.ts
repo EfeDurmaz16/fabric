@@ -53,6 +53,8 @@ export const OPS = [
   "managed_inspect",
   "managed_placement_plan",
   "managed_submit",
+  "managed_consumer_plan",
+  "managed_consumer_admit",
   "managed_import",
   "facade_mint",
   "facade_revoke",
@@ -1234,6 +1236,23 @@ export const GcKept = z.object({
   reason: UnicodeText,
 });
 
+const ManagedConsumerPlan = z.strictObject({
+  child_a: JobId,
+  child_b: JobId,
+  base: SnapshotId,
+  goal: Goal,
+  harness: RequestHarness,
+  acceptance: optional(z.array(UnicodeText)),
+  policy: optional(ManagedPolicy),
+});
+
+const ManagedConsumerSelection = z.strictObject({
+  job: JobId,
+  attempt: AttemptId,
+  generation: Counter,
+  result: SnapshotId,
+});
+
 export const Request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("node_id") }),
   z.object({ op: z.literal("node_add"), node: NodeId, addr: optional(UnicodeText) }),
@@ -1338,6 +1357,17 @@ export const Request = z.discriminatedUnion("op", [
     acceptance: optional(z.array(UnicodeText)),
     source: ManagedSource,
     policy: optional(ManagedPolicy),
+  }),
+  z.strictObject({
+    op: z.literal("managed_consumer_plan"),
+    operation_key: OperationKey,
+    plan: ManagedConsumerPlan,
+  }),
+  z.strictObject({
+    op: z.literal("managed_consumer_admit"),
+    operation_key: OperationKey,
+    plan: ManagedConsumerPlan,
+    inputs: z.tuple([ManagedConsumerSelection, ManagedConsumerSelection]),
   }),
   z.object({
     op: z.literal("managed_import"),
@@ -1595,6 +1625,8 @@ export const Reply = z.discriminatedUnion("kind", [
     })),
   }),
   z.object({ kind: z.literal("managed_submit"), ...managedOperation }),
+  z.object({ kind: z.literal("managed_consumer_plan") }),
+  z.object({ kind: z.literal("managed_consumer_admit"), ...managedOperation }),
   z.object({ kind: z.literal("managed_import"), snapshot: SnapshotId }),
   z.object({ kind: z.literal("facade_mint"), token_id: UnicodeText, bearer: z.string().regex(HEX_32, "not 64 lowercase hex") }),
   z.object({ kind: z.literal("facade_revoke"), revoked: z.boolean() }),
@@ -1651,6 +1683,7 @@ export type ManagedOperation = ReplyTo<
   | "managed_supersede"
   | "managed_recover"
   | "managed_submit"
+  | "managed_consumer_admit"
 >;
 export type ManagedInspection = ReplyTo<"managed_inspect">;
 export type ManagedPlacementPlan = ReplyTo<"managed_placement_plan">;
