@@ -830,6 +830,12 @@ pub(crate) fn read_inspection(
 ) -> Result<Inspection, AuthorityError> {
     let job = state.job.id;
     let mut managed = ManagedJob::from(state);
+    let observations = journal.running_observations(job)?;
+    for attempt in &mut managed.attempts {
+        attempt.running_observation_seq = observations
+            .get(&(attempt.attempt, attempt.generation))
+            .copied();
+    }
     // The last receipt of each task: the newest attempt's receipts first.
     let mut receipts: Vec<(fabric_core::managed::TaskId, TaskReceipt)> = Vec::new();
     for attempt in state.attempts.iter().rev() {
@@ -1905,6 +1911,10 @@ mod tests {
             .last()
             .unwrap()
             .clone();
+        let inspection = node.inspect(job).await.unwrap();
+        let grant = inspection.job.attempts.last().unwrap();
+        assert_eq!(grant.assigned_runner, Some(node.id));
+        assert_eq!(grant.running_observation_seq, None);
         node.authority
             .observe_authority(
                 job,
@@ -1915,6 +1925,10 @@ mod tests {
             )
             .await
             .unwrap();
+        let inspection = node.inspect(job).await.unwrap();
+        let running = inspection.job.attempts.last().unwrap();
+        assert_eq!(running.assigned_runner, Some(node.id));
+        assert!(running.running_observation_seq.is_some());
         attempt
     }
 
