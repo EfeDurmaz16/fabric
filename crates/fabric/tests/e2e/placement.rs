@@ -512,21 +512,33 @@ fn e2e_a_create_accepted_before_a_crash_is_placed_once_after_the_restart() -> Fa
     Ok(())
 }
 
-fn capped_runner(env: &std::sync::Arc<Env>) -> Fallible<(Node, Node)> {
+fn capped_runners(
+    env: &std::sync::Arc<Env>,
+    names: &[&'static str],
+) -> Fallible<(Node, Vec<Node>)> {
     env.install_fake_codex()?;
     let mut authority = Node::new(env, "authority", Wire::TcpTls)?;
-    let mut runner = Node::new(env, "runner", Wire::TcpTls)?;
-    runner.daemon_env("FAKE_CODEX_TEST_EXIT_FILE", OsString::from("1"));
-    runner.start(None)?;
-    authority.daemon_env(
-        "FABRIC_TEST_RUNNER_CAPACITY",
-        OsString::from(format!("{}=1", runner.id)),
-    );
+    let mut runners = Vec::new();
+    for name in names {
+        let mut runner = Node::new(env, name, Wire::TcpTls)?;
+        runner.daemon_env("FAKE_CODEX_TEST_EXIT_FILE", OsString::from("1"));
+        runner.daemon_env("FABRIC_SECRET_CAPACITY_POOL", OsString::from("fixture"));
+        runner.start(None)?;
+        runners.push(runner);
+    }
+    let limits = runners
+        .iter()
+        .map(|runner| format!("{}=1", runner.id))
+        .collect::<Vec<_>>()
+        .join(",");
+    authority.daemon_env("FABRIC_TEST_RUNNER_CAPACITY", OsString::from(limits));
     authority.start(None)?;
-    pair(&runner, &authority)?;
-    authority.ok(&["node", "add", &runner.id, &runner.addr()])?;
-    runner.ok(&["node", "ping", &authority.id])?;
-    Ok((authority, runner))
+    for runner in &runners {
+        pair(runner, &authority)?;
+        authority.ok(&["node", "add", &runner.id, &runner.addr()])?;
+        runner.ok(&["node", "ping", &authority.id])?;
+    }
+    Ok((authority, runners))
 }
 
 fn set_fake_codex_exit(env: &Env, job: fabric_core::id::JobId, code: &str) -> Fallible {
@@ -546,7 +558,8 @@ async fn e2e_runner_capacity_waits_across_restart_and_releases_after_failure() -
     use fabric_core::managed::OperationKey;
 
     let env = Env::new()?;
-    let (mut authority, runner) = capped_runner(&env)?;
+    let (mut authority, mut runners) = capped_runners(&env, &["runner"])?;
+    let runner = runners.pop().ok_or("fixture runner is missing")?;
     let client = Client::new(authority.state().join("fabric.sock"));
     let request = Submit {
         goal: "finish after the test releases this workspace".into(),
@@ -639,4 +652,121 @@ async fn e2e_runner_capacity_waits_across_restart_and_releases_after_failure() -
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_capacity_routes_concurrent_unpinned_jobs_to_two_runners() -> Fallible {
+    use fabric_client::Client;
+    use fabric_client::api::{ManagedPolicy, ManagedSource, SecretRefWire};
+    use fabric_client::facade::Submit;
+    use fabric_core::harness::HarnessKind;
+    use fabric_core::managed::OperationKey;
+
+    let env = Env::new()?;
+    let (authority, runners) = capped_runners(&env, &["runner-a", "runner-b"])?;
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let request = Submit {
+        goal: "hold one managed slot until the fixture releases it".into(),
+        harness: HarnessKind::Codex,
+        acceptance: Vec::new(),
+        source: ManagedSource::Empty,
+        policy: Some(ManagedPolicy {
+            secrets: Some(vec![SecretRefWire {
+                name: "CAPACITY_POOL".into(),
+                attempt: "any".into(),
+                resource_kinds: vec!["node".into()],
+            }]),
+            ..ManagedPolicy::default()
+        }),
+    };
+    let a = OperationKey::parse("pool-a")?;
+    let b = OperationKey::parse("pool-b")?;
+    let c = OperationKey::parse("pool-c")?;
+    let (a, b, c) = tokio::join!(
+        client.managed_submit(a, request.clone(), |_| {}),
+        client.managed_submit(b, request.clone(), |_| {}),
+        client.managed_submit(c, request, |_| {}),
+    );
+    let jobs = [a?.job.job, b?.job.job, c?.job.job];
+    let started = Instant::now();
+    let waiting = loop {
+        let mut active = Vec::new();
+        let mut pending = Vec::new();
+        for job in jobs {
+            let state = client.managed_inspect(job, |_| {}).await?;
+            assert!(state.job.attempts.len() <= 1, "{state:?}");
+            if let Some(attempt) = state.job.attempts.first() {
+                if attempt.status == "running" {
+                    let chosen = state.placements[0]
+                        .chosen
+                        .ok_or("placement did not name runner")?;
+                    let name = format!("{}.json", attempt.attempt);
+                    let placed_on = runners
+                        .iter()
+                        .find(|r| r.id == chosen.to_string())
+                        .ok_or("grant went outside the runner pool")?;
+                    assert!(placed_on.state().join("runs/taken").join(name).is_file());
+                    active.push((job, chosen));
+                }
+            } else {
+                assert!(state.placements.is_empty(), "pending job wrote a placement");
+                pending.push(job);
+            }
+        }
+        if active.len() == 2
+            && let [waiting] = pending.as_slice()
+            && authority
+                .log()
+                .contains("managed placement deferred at runner capacity")
+        {
+            assert_ne!(
+                active[0].1, active[1].1,
+                "one runner received two live grants"
+            );
+            for (job, _) in active {
+                set_fake_codex_exit(&env, job, "0")?;
+            }
+            break *waiting;
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err(format!(
+                "two runners did not hold one slot each:\n{}",
+                authority.log()
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    finish_capacity_pool(&env, &client, jobs, waiting).await
+}
+
+async fn finish_capacity_pool(
+    env: &Env,
+    client: &fabric_client::Client,
+    jobs: [fabric_core::id::JobId; 3],
+    waiting: fabric_core::id::JobId,
+) -> Fallible {
+    let mut signalled = false;
+    let started = Instant::now();
+    loop {
+        let mut succeeded = 0;
+        for job in jobs {
+            let state = client.managed_inspect(job, |_| {}).await?;
+            if let Some(attempt) = state.job.attempts.first() {
+                assert_eq!(state.job.attempts.len(), 1, "{state:?}");
+                if attempt.status == "running" && job == waiting && !signalled {
+                    set_fake_codex_exit(env, waiting, "0")?;
+                    signalled = true;
+                }
+                succeeded += usize::from(attempt.status == "succeeded");
+            }
+        }
+        if succeeded == jobs.len() {
+            return Ok(());
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err(format!("pool did not admit and finish waiting job {waiting}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }

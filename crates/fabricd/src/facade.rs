@@ -1060,6 +1060,9 @@ fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
         }
         Exclusion::Pin { pinned } => detailed(json!({ "pin": { "pinned": pinned.to_string() } })),
         Exclusion::Unavailable => ExclusionWire::Named("unavailable".into()),
+        Exclusion::RunnerCapacity { limit, occupied } => detailed(
+            json!({ "runner_capacity": { "limit": limit, "occupied": occupied.to_string() } }),
+        ),
     }
 }
 
@@ -1517,6 +1520,19 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn a_full_runner_is_an_open_wire_exclusion_detail() {
+        let exclusion = exclusion_wire(&Exclusion::RunnerCapacity {
+            limit: 1,
+            occupied: 2,
+        });
+        assert_eq!(
+            serde_json::to_value(exclusion).unwrap(),
+            json!({ "runner_capacity": { "limit": 1, "occupied": "2" } }),
+        );
+    }
+
     use crate::ops::tests::node;
 
     const NOW: u64 = 1_762_128_000_000;

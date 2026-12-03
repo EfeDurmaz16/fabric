@@ -1326,11 +1326,20 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
 }
 
 #[test]
+fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
+    check_pinned_continue(false);
+}
+
+#[test]
+fn runner_capacity_respects_harness_switch_destination() {
+    check_pinned_continue(true);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "the test follows a single handoff through two grants and reopen"
 )]
-fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
+fn check_pinned_continue(switch_harness: bool) {
     use fabric_core::managed::placement::{Candidate, PlacementKind, Verdict};
     use fabric_core::managed::{
         AllowedFidelity, CheckpointCut, ExitOutcome, ReceiptStatus, TaskClass,
@@ -1357,19 +1366,22 @@ fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
         },
     );
     let source = f.journal.job(job).unwrap().unwrap().attempts.remove(0);
-    let operation = accepted(&f.submit(
-        "move",
-        Some(job),
-        Command::Continue {
-            task,
-            fidelity: AllowedFidelity::DEFAULT,
-            pin: Some(NODE),
-        },
-    ))
-    .operation;
-    f.journal
-        .mark_authority(job, operation, OperationMark::Dispatched, 1_500)
-        .unwrap();
+    let submit_continue =
+        |f: &mut Fixture, command| accepted(&f.submit("move", Some(job), command)).operation;
+    let dispatched = (!switch_harness).then(|| {
+        let operation = submit_continue(
+            &mut f,
+            Command::Continue {
+                task,
+                fidelity: AllowedFidelity::DEFAULT,
+                pin: Some(NODE),
+            },
+        );
+        f.journal
+            .mark_authority(job, operation, OperationMark::Dispatched, 1_500)
+            .unwrap();
+        operation
+    });
     let snapshot = SnapshotId::of(b"capacity cut");
     f.journal
         .observe_authority(
@@ -1396,6 +1408,17 @@ fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
         )
         .unwrap();
 
+    let operation = dispatched.unwrap_or_else(|| {
+        submit_continue(
+            &mut f,
+            Command::ContinueWithHarness {
+                task,
+                target_harness: HarnessKind::ClaudeCode,
+                fidelity: AllowedFidelity::PACKAGE_ONLY,
+                pin: Some(NODE),
+            },
+        )
+    });
     let placement = Observation::Placed {
         operation,
         task,
@@ -1403,10 +1426,12 @@ fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
             kind: PlacementKind::PlannedHandoff,
             decided_at_ms: 1_700,
             chosen: Some(NODE),
-            candidates: vec![Candidate {
-                node: NODE,
-                verdict: Verdict::Eligible { rank: vec![] },
-            }],
+            candidates: [NODE, NodeId::from_bytes([5; 32])]
+                .map(|node| Candidate {
+                    node,
+                    verdict: Verdict::Eligible { rank: vec![] },
+                })
+                .to_vec(),
         },
     };
     assert!(matches!(
@@ -1437,4 +1462,165 @@ fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
     assert_eq!(attempts[1].granted_by, operation);
     assert_eq!(attempts[1].initial_checkpoint, Some(snapshot));
     f.journal.verify().unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test keeps rank, grant, all-full and replay on the same journal"
+)]
+fn capacity_fallback_keeps_rank_and_records_the_runner_that_received_the_grant() {
+    use fabric_core::managed::placement::{
+        Candidate, Exclusion, PlacementKind, RankReason, Verdict,
+    };
+
+    let mut f = Fixture::new();
+    let first = accepted(&f.submit("occupant", None, create())).job;
+    let task = f.journal.job(first).unwrap().unwrap().job.primary;
+    f.submit("occupy", Some(first), start(task));
+    let next = NodeId::from_bytes([5; 32]);
+    let later = NodeId::from_bytes([6; 32]);
+    let unreachable = NodeId::from_bytes([7; 32]);
+    f.journal.set_runner_limits(Some(Arc::new(HashMap::from([
+        (NODE, NonZeroU16::MIN),
+        (next, NonZeroU16::MIN),
+    ]))));
+
+    let (job, task) = second_capacity_job(&mut f, "fallback");
+    let waiting = f.journal.job(job).unwrap().unwrap().operations[0].id;
+    let ranked = |node, milli| Candidate {
+        node,
+        verdict: Verdict::Eligible {
+            rank: vec![RankReason::Load { milli }],
+        },
+    };
+    let no_answer = Candidate {
+        node: unreachable,
+        verdict: Verdict::Excluded {
+            reasons: vec![Exclusion::NoAnswer { within_ms: 5_000 }],
+        },
+    };
+    let place = |operation, task, candidates| Observation::Placed {
+        operation,
+        task,
+        decision: PlacementDecision {
+            kind: PlacementKind::Initial,
+            decided_at_ms: 1_700,
+            chosen: Some(NODE),
+            candidates,
+        },
+    };
+    let result = f
+        .journal
+        .observe_authority(
+            job,
+            &place(
+                waiting,
+                task,
+                vec![
+                    ranked(NODE, 1),
+                    ranked(next, 2),
+                    ranked(later, 3),
+                    no_answer.clone(),
+                ],
+            ),
+            1_700,
+        )
+        .unwrap();
+    assert!(result.events.iter().any(|event| matches!(
+        event,
+        ManagedEvent::AttemptGranted { resource: ResourceRef::Node { node }, .. }
+            if *node == next
+    )));
+    let recorded = f.journal.placements(job).unwrap().remove(0).1;
+    assert_eq!(recorded.chosen, Some(next));
+    assert_eq!(
+        recorded.candidates,
+        vec![
+            ranked(next, 2),
+            ranked(later, 3),
+            Candidate {
+                node: NODE,
+                verdict: Verdict::Excluded {
+                    reasons: vec![Exclusion::RunnerCapacity {
+                        limit: 1,
+                        occupied: 1
+                    }],
+                }
+            },
+            no_answer,
+        ]
+    );
+
+    let mut third_ids = f.ids();
+    third_ids.job = JobId::from_bytes([0x03; 16]);
+    let all_full = accepted(
+        &f.journal
+            .submit(&envelope("all-full", None, create()), third_ids)
+            .unwrap(),
+    )
+    .job;
+    let before = f.journal.job(all_full).unwrap().unwrap();
+    assert!(matches!(
+        f.journal.observe_authority(
+            all_full,
+            &place(
+                before.operations[0].id,
+                third_ids.task,
+                vec![ranked(NODE, 1), ranked(next, 2)]
+            ),
+            1_800
+        ),
+        Err(CommitError::RunnerCapacity { node: NODE, .. })
+    ));
+    assert_eq!(f.journal.job(all_full).unwrap(), Some(before));
+
+    f.reopen();
+    f.journal.verify().unwrap();
+    assert_eq!(f.journal.placements(job).unwrap()[0].1, recorded);
+}
+
+#[test]
+fn capacity_fallback_never_moves_a_pinned_job_to_a_different_runner() {
+    use fabric_core::managed::placement::{Candidate, PlacementKind, Verdict};
+
+    let mut f = Fixture::new();
+    let first = accepted(&f.submit("occupant", None, create())).job;
+    let task = f.journal.job(first).unwrap().unwrap().job.primary;
+    f.submit("occupy", Some(first), start(task));
+    f.journal
+        .set_runner_limits(Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)]))));
+    let mut pinned = create();
+    let Command::CreateJob { policy, .. } = &mut pinned else {
+        panic!("create fixture must return CreateJob")
+    };
+    policy.placement.pin = Some(NODE);
+    let mut ids = f.ids();
+    ids.job = JobId::from_bytes([0x02; 16]);
+    let op = f
+        .journal
+        .submit(&envelope("pinned", None, pinned), ids)
+        .unwrap();
+    let candidate = |node| Candidate {
+        node,
+        verdict: Verdict::Eligible { rank: Vec::new() },
+    };
+    let placement = Observation::Placed {
+        operation: accepted(&op).operation,
+        task: ids.task,
+        decision: PlacementDecision {
+            kind: PlacementKind::Initial,
+            decided_at_ms: 1_700,
+            chosen: Some(NODE),
+            // Even when given a list with a spare entry, the journal
+            // must enforce the effective pin before considering fallback.
+            candidates: vec![candidate(NODE), candidate(NodeId::from_bytes([5; 32]))],
+        },
+    };
+    assert!(matches!(
+        f.journal.observe_authority(ids.job, &placement, 1_700),
+        Err(CommitError::RunnerCapacity { node: NODE, .. })
+    ));
+    assert!(f.journal.job(ids.job).unwrap().unwrap().attempts.is_empty());
+    assert!(f.journal.placements(ids.job).unwrap().is_empty());
 }

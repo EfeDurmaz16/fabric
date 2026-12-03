@@ -228,7 +228,7 @@ impl Env {
                  if [ \"$2\" = resume ]; then thread=\"$3\"; resume=1; fi\n\
                  prompt=\n\
                  while [ $# -gt 0 ]; do if [ \"$1\" = -- ]; then prompt=\"$2\"; fi; shift; done\n\
-                 if [ -n \"$FAKE_CODEX_BURST_DELAY\" ]; then thread=$(basename \"$(dirname \"$(pwd -P)\")\"); fi\n\
+                 if [ -n \"$FAKE_CODEX_TEST_EXIT_FILE\" ] || [ -n \"$FAKE_CODEX_BURST_DELAY\" ]; then thread=$(basename \"$(dirname \"$(pwd -P)\")\"); fi\n\
                  dir=\"$HOME/.codex/sessions/2026/10/21\"\n\
                  mkdir -p \"$dir\"\n\
                  file=\"$dir/rollout-2026-10-21T10-00-00-$thread.jsonl\"\n\
