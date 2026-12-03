@@ -27,6 +27,7 @@ mod ab;
 mod acp_cli;
 mod bench;
 mod budget;
+mod checkpoint_consumer_git;
 mod checkpoint_consumer_owner;
 mod checkpoint_inputs;
 mod checkpoint_producers;
