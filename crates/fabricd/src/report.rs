@@ -19,7 +19,7 @@ use fabric_core::id::NodeId;
 use fabric_core::managed::launch::{
     Heartbeat, HeartbeatAnswer, MAX_HEARTBEAT_ATTEMPTS, Report, ReportAnswer, ReportRefusal,
 };
-use fabric_core::managed::{DomainError, Observation};
+use fabric_core::managed::{DomainError, Observation, OperationId};
 use fabric_journal::CommitError;
 
 use crate::authority::{Authority, AuthorityError};
@@ -104,15 +104,69 @@ impl Node {
     /// cut or capture starts its verification (ADR 0028).
     pub(crate) async fn accept_report(&self, from: Option<NodeId>, report: Report) -> ReportAnswer {
         let job = report.token.job;
-        let captures = matches!(
-            report.observation,
-            Observation::Checkpointed { .. } | Observation::Captured { .. }
-        );
+        let portable = match &report.observation {
+            Observation::PortableCutPrepared { operation, .. } => Some(*operation),
+            _ => None,
+        };
+        let captures = portable.is_some()
+            || matches!(
+                report.observation,
+                Observation::Checkpointed { .. } | Observation::Captured { .. }
+            );
         let answer = accept(&self.authority, from, report).await;
         if captures && matches!(answer, ReportAnswer::Recorded { .. }) {
             self.verifier.check(job);
+            if let Some(operation) = portable {
+                crate::faults::hit(crate::faults::Point::BeforePortableApproval).await;
+                let answer = self.approve_portable_cut(job, operation).await;
+                if matches!(answer, ReportAnswer::PortableAccepted { .. }) {
+                    crate::faults::hit(crate::faults::Point::AfterPortableApproval).await;
+                }
+                return answer;
+            }
         }
         answer
+    }
+
+    async fn approve_portable_cut(
+        &self,
+        job: fabric_core::id::JobId,
+        operation: OperationId,
+    ) -> ReportAnswer {
+        self.authority.write_journal(false, move |journal| {
+            let Some(state) = journal.job(job)? else {
+                return Ok(refused(ReportRefusal::UnknownJob));
+            };
+            let Some(prepared) = state.portable_cut(operation) else {
+                return Ok(refused(ReportRefusal::Domain { reason: "no_portable_cut".into() }));
+            };
+            if state.operation(operation).is_none_or(|op| op.status != fabric_core::managed::OperationStatus::Dispatched) {
+                return Ok(refused(ReportRefusal::Domain { reason: "portable_switch_not_dispatched".into() }));
+            }
+            let snapshot = prepared.snapshot;
+            if prepared.package.is_some() {
+                return Ok(ReportAnswer::PortableAccepted { snapshot });
+            }
+            if state.checkpoint(snapshot).is_none_or(|cut| cut.ack.is_none()) {
+                return Ok(ReportAnswer::PortablePending);
+            }
+            let package = match crate::package::build_for_continue(journal, &state, prepared.attempt, Some(snapshot)) {
+                Ok(package) => package,
+                Err(crate::package::BuildError::Journal(error)) => return Err(error.into()),
+                Err(error) => {
+                    tracing::warn!(%job, %operation, %error, "the exact portable work package was refused");
+                    return Ok(refused(ReportRefusal::Domain { reason: "portable_package_refused".into() }));
+                }
+            };
+            journal.observe_authority(job, &Observation::PortableCutApproved {
+                operation,
+                package: Box::new(package),
+            }, crate::clock::now_ms())?;
+            Ok(ReportAnswer::PortableAccepted { snapshot })
+        }).await.unwrap_or_else(|error| {
+            tracing::warn!(%job, %operation, %error, "the portable approval could not be read or written");
+            refused(ReportRefusal::Unavailable)
+        })
     }
 
     /// `heartbeat` for a heartbeat from `from` (`None` is this node). Each

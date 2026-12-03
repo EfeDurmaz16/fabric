@@ -1303,7 +1303,7 @@ impl Journal {
                 continue;
             };
             for op in &state.operations {
-                if op.status == OperationStatus::Dispatched {
+                if op.status == OperationStatus::Dispatched && state.portable_cut(op.id).is_none() {
                     // An opt-in capacity wait may follow a committed cut.
                     // When no attempt remains live and no grant was written
                     // for this continue, dispatch can place it without
