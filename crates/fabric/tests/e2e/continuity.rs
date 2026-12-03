@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fabric_client::Client;
-use fabric_client::api::Inspection;
-use fabric_core::id::JobId;
+use fabric_client::api::{EvidenceRecord, InspectReport, Inspection};
+use fabric_core::id::{JobId, NodeId};
 
 use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
@@ -197,6 +197,170 @@ async fn e2e_a_planned_handoff_records_child_outcomes_and_the_fidelity_achieved(
         "--operation-key",
         "cancel-1",
     ])?;
+    Ok(())
+}
+
+async fn until_report(
+    node: &Node,
+    client: &Client,
+    job: JobId,
+    what: &str,
+    done: impl Fn(&InspectReport) -> bool,
+) -> Fallible<InspectReport> {
+    let started = Instant::now();
+    loop {
+        let report = client.inspect(job, None).await?;
+        if done(&report) {
+            return Ok(report);
+        }
+        if started.elapsed() > WITHIN {
+            return Err(format!("not {what}: {report:?}\n{}", node.log()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_a_live_codex_source_survives_a_switch_request() -> Fallible {
+    switch_harnesses("codex", "claude", true).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_a_live_claude_source_survives_a_switch_request() -> Fallible {
+    switch_harnesses("claude", "codex", false).await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the cross-harness scenario follows one job across both machines"
+)]
+async fn switch_harnesses(
+    first_harness: &str,
+    next_harness: &str,
+    check_refusals: bool,
+) -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    env.install_fake_claude()?;
+    let mut source = Node::new(&env, "source", Wire::TcpTls)?;
+    let mut target = Node::new(&env, "target", Wire::TcpTls)?;
+    let homes = [env.root.join("home-source"), env.root.join("home-target")];
+    for (node, home) in [&mut source, &mut target].into_iter().zip(&homes) {
+        std::fs::create_dir_all(home)?;
+        node.daemon_env("HOME", home.clone().into_os_string());
+        node.daemon_env("FAKE_CODEX_HOLD", OsString::from("1"));
+    }
+    source.daemon_env("FAKE_CLAUDE_HOLD", OsString::from("1"));
+    source.start(None)?;
+    target.start(None)?;
+    pair(&source, &target)?;
+    let client = Client::new(source.state().join("fabric.sock"));
+    let goal = "carry the existing workspace";
+    let made = source.ok(&[
+        "managed",
+        "create",
+        "--empty",
+        "--goal",
+        goal,
+        "--harness",
+        first_harness,
+        "--pin",
+        &source.id,
+        "--operation-key",
+        "create-switch",
+    ])?;
+    let job: JobId = made.lines().next().ok_or("no job")?.parse()?;
+    let id = job.to_string();
+    let running = until(&source, &client, job, "running", |i| {
+        i.job
+            .attempts
+            .first()
+            .is_some_and(|a| a.status == "running")
+    })
+    .await?;
+    let first = running.job.attempts[0].attempt;
+    wait_for(
+        &homes[0].join(format!("{first_harness}-args")),
+        "the source harness turn",
+    )?;
+    let work = |home: &Path| home.join("fabric").join("jobs").join(&id);
+    std::fs::write(
+        work(&homes[0]).join("work").join("fixture.txt"),
+        "portable content",
+    )?;
+
+    let switch = |key: &str, node: &str| {
+        source.ok(&[
+            "managed",
+            "continue",
+            &id,
+            "--target-harness",
+            next_harness,
+            "--pin",
+            node,
+            "--operation-key",
+            key,
+        ])
+    };
+    let kept_running = |report: &InspectReport, key| {
+        report
+            .operations
+            .iter()
+            .any(|op| op.operation_key == key && op.status == "failed")
+            && report.attempts.len() == 1
+            && report.attempts[0].status == "running"
+    };
+    if check_refusals {
+        switch("switch-without-ack", &target.id)?;
+        until_report(
+            &source,
+            &client,
+            job,
+            "refused before the source stopped",
+            |report| kept_running(report, "switch-without-ack"),
+        )
+        .await?;
+        assert!(!homes[1].join(format!("{next_harness}-args")).exists());
+    }
+    source.ok(&[
+        "managed",
+        "checkpoint",
+        &id,
+        "--operation-key",
+        "switch-cut",
+    ])?;
+    let checkpoint_for_source =
+        |record: &EvidenceRecord| record.kind == "checkpoint_ack" && record.attempt == Some(first);
+    until_report(&source, &client, job, "acknowledged checkpoint", |report| {
+        report.evidence.iter().any(checkpoint_for_source)
+    })
+    .await?;
+    if check_refusals {
+        let absent = NodeId::from_bytes([0x42; 32]).to_string();
+        switch("switch-without-target", &absent)?;
+        until_report(
+            &source,
+            &client,
+            job,
+            "refused with no eligible target",
+            |report| kept_running(report, "switch-without-target"),
+        )
+        .await?;
+    }
+    std::fs::write(
+        work(&homes[0]).join("work").join("fixture.txt"),
+        "updated after preflight checkpoint",
+    )?;
+    switch("switch-with-ack", &target.id)?;
+    until_report(&source, &client, job, "source remains running", |report| {
+        kept_running(report, "switch-with-ack")
+    })
+    .await?;
+    assert!(!homes[1].join(format!("{next_harness}-args")).exists());
+    assert_eq!(
+        std::fs::read_to_string(work(&homes[0]).join("work").join("fixture.txt"))?,
+        "updated after preflight checkpoint"
+    );
     Ok(())
 }
 

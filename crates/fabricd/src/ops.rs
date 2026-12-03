@@ -192,6 +192,7 @@ impl Node {
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
             | Request::ManagedContinue { .. }
+            | Request::ManagedContinueWithHarness { .. }
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }

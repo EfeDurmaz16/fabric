@@ -511,3 +511,132 @@ fn e2e_a_create_accepted_before_a_crash_is_placed_once_after_the_restart() -> Fa
     );
     Ok(())
 }
+
+fn capped_runner(env: &std::sync::Arc<Env>) -> Fallible<(Node, Node)> {
+    env.install_fake_codex()?;
+    let mut authority = Node::new(env, "authority", Wire::TcpTls)?;
+    let mut runner = Node::new(env, "runner", Wire::TcpTls)?;
+    runner.daemon_env("FAKE_CODEX_TEST_EXIT_FILE", OsString::from("1"));
+    runner.start(None)?;
+    authority.daemon_env(
+        "FABRIC_TEST_RUNNER_CAPACITY",
+        OsString::from(format!("{}=1", runner.id)),
+    );
+    authority.start(None)?;
+    pair(&runner, &authority)?;
+    authority.ok(&["node", "add", &runner.id, &runner.addr()])?;
+    runner.ok(&["node", "ping", &authority.id])?;
+    Ok((authority, runner))
+}
+
+fn set_fake_codex_exit(env: &Env, job: fabric_core::id::JobId, code: &str) -> Fallible {
+    let work = env.work(&job.to_string());
+    let temporary = work.join(".fake-codex-exit.new");
+    std::fs::write(&temporary, code)?;
+    std::fs::rename(temporary, work.join(".fake-codex-exit"))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_runner_capacity_waits_across_restart_and_releases_after_failure() -> Fallible {
+    use fabric_client::Client;
+    use fabric_client::api::{ManagedPolicy, ManagedSource};
+    use fabric_client::facade::Submit;
+    use fabric_core::harness::HarnessKind;
+    use fabric_core::managed::OperationKey;
+
+    let env = Env::new()?;
+    let (mut authority, runner) = capped_runner(&env)?;
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let request = Submit {
+        goal: "finish after the test releases this workspace".into(),
+        harness: HarnessKind::Codex,
+        acceptance: Vec::new(),
+        source: ManagedSource::Empty,
+        policy: Some(ManagedPolicy {
+            pin: Some(runner.id.parse()?),
+            ..ManagedPolicy::default()
+        }),
+    };
+    let a = OperationKey::parse("capacity-a")?;
+    let b = OperationKey::parse("capacity-b")?;
+    let (a, b) = tokio::join!(
+        client.managed_submit(a, request.clone(), |_| {}),
+        client.managed_submit(b, request, |_| {}),
+    );
+    let ids = [a?.job.job, b?.job.job];
+    let started = Instant::now();
+    let (first, waiting, attempt) =
+        loop {
+            let states = [
+                client.managed_inspect(ids[0], |_| {}).await?,
+                client.managed_inspect(ids[1], |_| {}).await?,
+            ];
+            if authority
+                .log()
+                .contains("managed placement deferred at runner capacity")
+            {
+                let candidate =
+                    |a: usize, b: usize| {
+                        let attempt = states[a].job.attempts.first()?;
+                        (attempt.status == "running" && states[b].job.attempts.is_empty())
+                            .then_some((ids[a], ids[b], attempt.attempt))
+                    };
+                if let Some(chosen) = candidate(0, 1).or_else(|| candidate(1, 0)) {
+                    break chosen;
+                }
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err(format!(
+                    "runner slot did not block one submission: {states:?}\n{}",
+                    authority.log()
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+    authority.kill()?;
+    authority.start(None)?;
+    runner.ok(&["node", "ping", &authority.id])?;
+    let reopened = client.managed_inspect(first, |_| {}).await?;
+    assert_eq!(reopened.job.attempts[0].attempt, attempt);
+    assert!(
+        client
+            .managed_inspect(waiting, |_| {})
+            .await?
+            .job
+            .attempts
+            .is_empty()
+    );
+
+    set_fake_codex_exit(&env, first, "1")?;
+    let started = Instant::now();
+    let mut admitted = false;
+    loop {
+        let next = client.managed_inspect(waiting, |_| {}).await?;
+        if let Some(woken) = next.job.attempts.first() {
+            let winner = client.managed_inspect(first, |_| {}).await?;
+            assert_eq!(winner.job.attempts.len(), 1);
+            assert_eq!(winner.job.attempts[0].status, "failed");
+            assert_eq!(next.job.attempts.len(), 1);
+            if woken.status == "running" && !admitted {
+                set_fake_codex_exit(&env, waiting, "0")?;
+                admitted = true;
+            }
+            if woken.status == "succeeded" {
+                assert!(admitted);
+                break;
+            }
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err(format!(
+                "release did not admit and finish {waiting}: {next:?}\n{}",
+                authority.log()
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(())
+}
