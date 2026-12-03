@@ -2008,6 +2008,15 @@ file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
 
+A Git-source attempt with no starting checkpoint uses
+`ManagedState::accepted_git_checkpoint(token, result)` and
+`fabric_store::diff::git::git_source_checkpoint_diff`. The base commit comes
+from the journal's pinned Git source. The result's stored bundle chain must
+contain that commit. The clean Git base supplies Git modes, with no captured
+filesystem permissions or supplemental entries. This path compares the
+result using the stored bundle alone, even if the source repository has
+moved or disappeared.
+
 #### Local review of an accepted checkpoint
 
 An authority-side consumer can pass the accepted pair, a separately pinned
