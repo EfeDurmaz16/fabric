@@ -28,8 +28,9 @@
 //! ids stay published when `verify` then fails; only a journal that does
 //! not open leaves them unknown, and a lookup then fails closed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -102,7 +103,14 @@ impl AuthorityError {
             _ => None,
         }
     }
+
+    /// The journal declined to reserve capacity and committed nothing.
+    pub(crate) fn runner_capacity(&self) -> bool {
+        matches!(self, Self::Commit(CommitError::RunnerCapacity { .. }))
+    }
 }
+
+type RunnerLimits = HashMap<NodeId, NonZeroU16>;
 
 type Reply<T> = oneshot::Sender<Result<T, AuthorityError>>;
 
@@ -247,6 +255,7 @@ enum Ids {
 #[derive(Debug, Clone)]
 pub(crate) struct Authority {
     writer: Arc<Mutex<Writer>>,
+    runner_limits: Option<Arc<RunnerLimits>>,
     /// The commit counter once the thread runs, `None` before: what the
     /// node's dispatch waits on without starting the thread itself.
     started: Arc<watch::Sender<Option<watch::Receiver<u64>>>>,
@@ -322,6 +331,10 @@ impl Authority {
         let journal = !matches!(managed_dir(state).join(FILE_NAME).try_exists(), Ok(false));
         let authority = Authority {
             writer: Arc::new(Mutex::new(Writer::Idle(state.clone(), node))),
+            #[cfg(feature = "faults")]
+            runner_limits: fixture_runner_limits()?,
+            #[cfg(not(feature = "faults"))]
+            runner_limits: None,
             started: Arc::new(watch::channel(None).0),
             #[cfg(test)]
             spawned: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -348,6 +361,7 @@ impl Authority {
                 dir: managed_dir(state),
                 jobs: state.jobs(),
                 node: *node,
+                runner_limits: self.runner_limits.clone(),
                 trace: self.trace.clone(),
             },
         };
@@ -822,11 +836,33 @@ impl fabric_bridge::Hand<Journal> for Turn {
     }
 }
 
+/// Private fixture opt-in. Production does not choose runner limits yet.
+#[cfg(feature = "faults")]
+fn fixture_runner_limits() -> std::io::Result<Option<Arc<RunnerLimits>>> {
+    if let Some(value) = std::env::var_os("FABRIC_TEST_RUNNER_CAPACITY") {
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "FABRIC_TEST_RUNNER_CAPACITY expects <node-id>=<nonzero-u16>",
+            )
+        };
+        let (node, limit) = value
+            .to_str()
+            .and_then(|text| text.split_once('='))
+            .ok_or_else(invalid)?;
+        let node = node.parse().map_err(|_| invalid())?;
+        let limit = limit.parse().map_err(|_| invalid())?;
+        return Ok(Some(Arc::new(HashMap::from([(node, limit)]))));
+    }
+    Ok(None)
+}
+
 /// Where the authority keeps its journal and where standalone jobs live.
 struct Place {
     dir: PathBuf,
     jobs: PathBuf,
     node: NodeId,
+    runner_limits: Option<Arc<RunnerLimits>>,
     /// Where the spans of what the thread records on its own go.
     trace: crate::otel::Tracer,
 }
@@ -882,6 +918,7 @@ fn open_existing(place: &Place, ids: &watch::Sender<Ids>) -> Holder {
             return stopped(&e);
         }
     };
+    journal.set_runner_limits(place.runner_limits.clone());
     match journal.verify() {
         Ok(report) => tracing::info!(
             jobs = report.jobs,
@@ -1038,7 +1075,9 @@ fn serve(
                 if let Ok(t) = &answer {
                     note(place, &mut presence, job, &t.events, mono_ms());
                 }
-                bump();
+                if !answer.as_ref().is_err_and(AuthorityError::runner_capacity) {
+                    bump();
+                }
                 let _ = reply.send(answer);
             }
             Call::Mark(job, operation, mark, reply) => {
@@ -1665,7 +1704,9 @@ fn create(place: &Place) -> Result<Journal, AuthorityError> {
         }
     })?;
     tracing::info!(path = %place.journal().display(), "made the managed journal");
-    Ok(Journal::create(&place.journal(), place.node, now_ms())?)
+    let mut journal = Journal::create(&place.journal(), place.node, now_ms())?;
+    journal.set_runner_limits(place.runner_limits.clone());
+    Ok(journal)
 }
 
 /// A job id neither a standalone job nor a managed one has.
