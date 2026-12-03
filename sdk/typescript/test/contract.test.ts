@@ -243,7 +243,11 @@ function carried(message: unknown, pointer: string): boolean {
  */
 function launched(message: unknown, pointer: string): boolean {
   const steps = pointer.split("/").slice(1);
+  const op = isRecord(message) ? message["op"] : undefined;
+  const consumer = (op === "managed_consumer_plan" || op === "managed_consumer_admit")
+    && ["", "/plan", "/inputs/0", "/inputs/1"].includes(pointer);
   return (
+    consumer ||
     isHarness(at(message, pointer)) ||
     isPlan(message) ||
     steps.some((_, index) => isPlan(at(message, `/${steps.slice(0, index + 1).join("/")}`)))
