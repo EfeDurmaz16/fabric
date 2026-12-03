@@ -13,23 +13,24 @@ Usage: fabric [OPTIONS] <COMMAND>
 Move a development job between your machines and harnesses
 
 Set up a node:
-  serve          Run the node daemon in the foreground
-  node           Read this node's identity and pair it with other nodes
-  doctor         Print this node's facts, or compare them with a paired node's before a move
-  gc             Report what crashed or ended work left on this node; remove it with --yes
+  serve            Run the node daemon in the foreground
+  node             Read this node's identity and pair it with other nodes
+  doctor           Print this node's facts, or compare them with a paired node's before a move
+  gc               Report what crashed or ended work left on this node; remove it with --yes
 
 Work on jobs:
-  job            Make, run, suspend, move and resume jobs
-  psf            Read Portable Session Format containers
-  codex-handoff  Continue a local Codex thread in a Vercel Sandbox (experimental)
-  codex-runner   Submit and process detached Codex handoffs on a trusted SSH runner
+  job              Make, run, suspend, move and resume jobs
+  checkpoint-fork  Restore two independent workspace copies from one local checkpoint (offline)
+  psf              Read Portable Session Format containers
+  codex-handoff    Continue a local Codex thread in a Vercel Sandbox (experimental)
+  codex-runner     Submit and process detached Codex handoffs on a trusted SSH runner
 
 Managed jobs:
-  managed        Make, cancel and read managed jobs, and the M5 operations on them (experimental)
-  facade         Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
-  gateway        Serve the scoped job facade over HTTPS for one authority
-  inspect        Read a managed job's whole state, or one attempt's, from its authority
-  audit          Export the authority's journal for an audit, as JSON lines
+  managed          Make, cancel and read managed jobs, and the M5 operations on them (experimental)
+  facade           Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
+  gateway          Serve the scoped job facade over HTTPS for one authority
+  inspect          Read a managed job's whole state, or one attempt's, from its authority
+  audit            Export the authority's journal for an audit, as JSON lines
 
 Global Options:
   -d, --debug            Print diagnostic detail on stderr
@@ -546,6 +547,28 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-job-import
 ```
 
+### `fabric checkpoint-fork`
+
+```text
+Usage: fabric checkpoint-fork [OPTIONS] --parent <PARENT> <SNAPSHOT>
+Restore two independent workspace copies from one local checkpoint (offline)
+
+Arguments:
+  <SNAPSHOT>  The exact snapshot digest to restore twice
+
+Options:
+      --parent <PARENT>  Existing directory in which to create a private fork directory
+      --store <STORE>    Existing store, offline. Defaults to this node's store
+
+Global Options: See `fabric --help`
+
+Examples:
+  Restore two workspace copies in a new directory
+    fabric checkpoint-fork <SNAPSHOT> --parent <PATH>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-checkpoint-fork
+```
+
 ### `fabric psf`
 
 ```text
@@ -1035,6 +1058,8 @@ Options:
           The command's key; the same key and arguments again give the same answer
       --pin <PIN>
           The one node the new attempt may run on
+      --target-harness <HARNESS>
+          Switch between Claude Code and Codex using a portable work package
 
 Global Options: See `fabric --help`
 

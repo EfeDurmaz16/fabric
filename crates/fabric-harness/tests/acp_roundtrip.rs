@@ -117,6 +117,31 @@ fn adapter(home: &Path, policy: PermissionPolicy) -> AcpHarness {
 #[tokio::test]
 #[ignore = "requires OpenCode 1.18.34 and a host that permits a loopback-only child sandbox"]
 async fn installed_opencode_reopens_an_acp_session_after_disconnect() {
+    let home = tempfile::tempdir().unwrap();
+    let (adapter, work, environment) = opencode(home.path(), serde_json::json!({})).await;
+    let fresh = tokio::time::timeout(TIMEOUT, adapter.launch_acp(&work, None, None, &environment))
+        .await
+        .unwrap()
+        .expect("OpenCode initializes and creates a session");
+    let session = fresh.running.session().cloned().unwrap();
+    disconnect_opencode(fresh).await;
+
+    let reopened = tokio::time::timeout(
+        TIMEOUT,
+        adapter.launch_acp(&work, Some(session.clone()), None, &environment),
+    )
+    .await
+    .unwrap()
+    .expect("OpenCode reopens the persisted session in a fresh ACP process");
+    assert_eq!(reopened.running.session(), Some(&session));
+    disconnect_opencode(reopened).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn opencode(
+    home: &Path,
+    mut config: Value,
+) -> (AcpHarness, PathBuf, Vec<(EnvVarName, String)>) {
     const LOOPBACK_ONLY: &str = r#"(version 1)
 (allow default)
 (deny network*)
@@ -132,10 +157,11 @@ async fn installed_opencode_reopens_an_acp_session_after_disconnect() {
         LOOPBACK_ONLY,
         executable.to_str().expect("UTF-8 executable path"),
     ];
-    let home = tempfile::tempdir().unwrap();
-    let root = home.path().canonicalize().unwrap();
+    let root = home.canonicalize().unwrap();
     let work = root.join("workspace");
     std::fs::create_dir(&work).unwrap();
+    config["share"] = serde_json::json!("disabled");
+    config["autoupdate"] = serde_json::json!(false);
     let isolated_env = [
         ("HOME", root.to_str().unwrap().to_owned()),
         ("XDG_CONFIG_HOME", root.join("config").display().to_string()),
@@ -147,10 +173,7 @@ async fn installed_opencode_reopens_an_acp_session_after_disconnect() {
         ("OPENCODE_DISABLE_AUTOUPDATE", "1".to_owned()),
         ("OPENCODE_DISABLE_LSP_DOWNLOAD", "1".to_owned()),
         ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "1".to_owned()),
-        (
-            "OPENCODE_CONFIG_CONTENT",
-            r#"{"share":"disabled","autoupdate":false}"#.to_owned(),
-        ),
+        ("OPENCODE_CONFIG_CONTENT", config.to_string()),
     ];
     let version = tokio::time::timeout(
         TIMEOUT,
@@ -188,33 +211,136 @@ async fn installed_opencode_reopens_an_acp_session_after_disconnect() {
         OsString::from("/usr/bin"),
     );
 
-    let mut fresh =
-        tokio::time::timeout(TIMEOUT, adapter.launch_acp(&work, None, None, &environment))
-            .await
-            .unwrap()
-            .expect("OpenCode initializes and creates a session");
-    let session = fresh.running.session().cloned().unwrap();
-    drop(fresh.client);
-    let exit = tokio::time::timeout(TIMEOUT, fresh.running.child_mut().wait())
+    (adapter, work, environment)
+}
+
+#[cfg(target_os = "macos")]
+async fn disconnect_opencode(mut agent: fabric_harness::acp::AcpRunning) {
+    drop(agent.client);
+    let exit = tokio::time::timeout(TIMEOUT, agent.running.child_mut().wait())
         .await
         .expect("OpenCode exits when Fabric closes ACP stdin")
         .unwrap();
     assert!(exit.success());
+}
 
-    let mut reopened = tokio::time::timeout(
-        TIMEOUT,
-        adapter.launch_acp(&work, Some(session.clone()), None, &environment),
-    )
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires OpenCode 1.18.34, macOS sandbox-exec, and Python 3"]
+async fn installed_opencode_cancels_a_live_turn_and_replays_completed_history() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    const PROMPT: &str = "Remember ACP fixture one.";
+    const ANSWER: &str = "fixture-completed";
+    const BARRIER: &str = "fixture-stream-open";
+
+    tokio::time::timeout(TIMEOUT, async {
+        let home = tempfile::tempdir().unwrap();
+        let mut provider = tokio::process::Command::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-u",
+                "-c",
+                include_str!("fixtures/opencode/acp_provider.py"),
+            ])
+            .env_clear()
+            .current_dir(home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut port = String::new();
+        BufReader::new(provider.stdout.take().unwrap())
+            .read_line(&mut port)
+            .await
+            .unwrap();
+        let port: u16 = port
+            .trim()
+            .parse()
+            .expect("fixture publishes a loopback port");
+
+        let config = serde_json::json!({
+            "enabled_providers": ["fixture"],
+            "model": "fixture/local",
+            "small_model": "fixture/local",
+            "provider": {
+                "fixture": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Local fixture",
+                    "options": { "baseURL": format!("http://127.0.0.1:{port}/v1") },
+                    "models": { "local": {
+                        "name": "Local fixture",
+                        "limit": { "context": 32768, "output": 4096 }
+                    } }
+                }
+            }
+        });
+        let (adapter, work, environment) = opencode(home.path(), config).await;
+        let agent = adapter
+            .launch_acp(&work, None, None, &environment)
+            .await
+            .unwrap();
+        let session = agent.running.session().cloned().unwrap();
+
+        assert_eq!(
+            agent.client.prompt(&session, PROMPT).await.unwrap(),
+            StopReason::EndTurn
+        );
+        expect_opencode_chunk(&agent.client, &session, "agent_message_chunk", ANSWER).await;
+
+        let turn = agent
+            .client
+            .prompt(&session, "Hold this fixture turn open.");
+        let cancel = async {
+            expect_opencode_chunk(&agent.client, &session, "agent_message_chunk", BARRIER).await;
+            agent.client.cancel(&session).unwrap();
+        };
+        let (reason, ()) = tokio::join!(turn, cancel);
+        assert_eq!(reason.unwrap(), StopReason::Cancelled);
+        // The provider cannot finish the second stream while its stdin remains open.
+        drop(provider.stdin.take());
+        assert!(provider.wait().await.unwrap().success());
+        disconnect_opencode(agent).await;
+
+        let reopened = adapter
+            .launch_acp(&work, Some(session.clone()), None, &environment)
+            .await
+            .unwrap();
+        assert_eq!(reopened.running.session(), Some(&session));
+        reopened
+            .client
+            .load_session(&session, &abs(&work))
+            .await
+            .unwrap();
+        expect_opencode_chunk(&reopened.client, &session, "user_message_chunk", PROMPT).await;
+        expect_opencode_chunk(&reopened.client, &session, "agent_message_chunk", ANSWER).await;
+        disconnect_opencode(reopened).await;
+    })
     .await
-    .unwrap()
-    .expect("OpenCode reopens the persisted session in a fresh ACP process");
-    assert_eq!(reopened.running.session(), Some(&session));
-    drop(reopened.client);
-    let exit = tokio::time::timeout(TIMEOUT, reopened.running.child_mut().wait())
-        .await
-        .expect("reopened OpenCode exits when Fabric closes ACP stdin")
-        .unwrap();
-    assert!(exit.success());
+    .expect("OpenCode turn, cancellation, and history replay complete within the test timeout");
+}
+
+#[cfg(target_os = "macos")]
+async fn expect_opencode_chunk(
+    client: &fabric_harness::acp::client::AcpClient,
+    session: &SessionId,
+    kind: &str,
+    text: &str,
+) {
+    loop {
+        let update = client
+            .next_update()
+            .await
+            .expect("OpenCode disconnected before sending the expected chunk");
+        if update.session == *session
+            && update.update["sessionUpdate"] == kind
+            && update.update["content"]["text"] == text
+        {
+            return;
+        }
+    }
 }
 
 fn state(home: &Path, session: &SessionId) -> Value {

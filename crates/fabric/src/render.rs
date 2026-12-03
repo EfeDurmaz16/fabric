@@ -733,6 +733,18 @@ fn inspection_lines(inspection: &fabric_client::api::Inspection) -> Vec<String> 
             lines.push(candidate_line(candidate));
         }
     }
+    for attempt in &inspection.job.attempts {
+        if let Some(node) = attempt.assigned_runner {
+            let evidence = attempt.running_observation_seq.map_or_else(
+                || "no running observation recorded".to_owned(),
+                |seq| format!("running observed at event {seq}"),
+            );
+            lines.push(format!(
+                "attempt {} assigned to {node}: {evidence}",
+                attempt.attempt
+            ));
+        }
+    }
     for continuation in &inspection.continuations {
         lines.push(format!(
             "continuation: attempt {} continued {} at fidelity {}{}",

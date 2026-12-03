@@ -262,6 +262,7 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "host" | "HOST" => "runner.example.invalid".to_owned(),
         "RUNNER_JOB" => "job-example0000000000000".to_owned(),
         "OUTPUT" => sandbox.path("output").display().to_string(),
+        "snapshot" => sample("SNAPSHOT", sandbox),
         other => panic!("tests/cli_contract.rs has no sample for {other:?}; add one to `sample`"),
     }
 }
@@ -718,6 +719,11 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             continue;
         }
 
+        if path == ["checkpoint-fork"] {
+            let doc = error_document(&sandbox.run(&args), &name);
+            assert_eq!(doc["reason"], "failed", "{name}: {doc}");
+            continue;
+        }
         // Both listeners can start without a daemon.
         if path == ["serve"] || path == ["gateway"] {
             continue;
