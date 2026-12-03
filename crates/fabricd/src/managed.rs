@@ -90,6 +90,9 @@ impl From<AuthorityError> for NodeError {
             AuthorityError::Commit(CommitError::Domain(DomainError::UnknownJob { job })) => {
                 Reason::UnknownJob { job }
             }
+            AuthorityError::Commit(
+                CommitError::ConsumerUnreserved { .. } | CommitError::ConsumerInput { .. },
+            ) => Reason::BadRequest,
             AuthorityError::Open(_) | AuthorityError::Commit(_) => Reason::Internal,
         };
         refused(reason, message)
@@ -243,7 +246,7 @@ impl Node {
         self.managed_answer(key, Some(job), answer).await
     }
 
-    async fn managed_answer(
+    pub(crate) async fn managed_answer(
         &self,
         key: OperationKey,
         named: Option<JobId>,
@@ -291,7 +294,7 @@ impl Node {
 /// Refuses an owner's key in the facade's namespace, so an owner's key and
 /// an actor's never share a journal row (ADR 0027: two principals never
 /// share one key).
-fn refuse_facade_key(key: &OperationKey) -> Result<(), NodeError> {
+pub(crate) fn refuse_facade_key(key: &OperationKey) -> Result<(), NodeError> {
     if key.as_str().starts_with(crate::facade::FACADE_KEY_PREFIX) {
         return Err(refused(
             Reason::BadRequest,

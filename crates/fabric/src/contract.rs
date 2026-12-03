@@ -387,6 +387,20 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "managed consumer-plan",
+        &[(
+            "Reserve one downstream job for two checkpoint producers",
+            "fabric managed consumer-plan --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT>",
+        )],
+    ),
+    (
+        "managed consumer-admit",
+        &[(
+            "Run the reserved job with both acknowledged checkpoints",
+            "fabric managed consumer-admit --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT> --input-a <INPUT_A> --input-b <INPUT_B>",
+        )],
+    ),
+    (
         "managed inspect",
         &[(
             "Read the job's placements and continuations",
