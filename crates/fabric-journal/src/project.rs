@@ -11,9 +11,9 @@ use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
     Attempt, AttemptId, AttemptStatus, Checkpoint, CommandKind, CutDigest, EffectRequest,
     EventDigest, EventFrame, Generation, JobState, ManagedEvent, ManagedJob, ManagedState,
-    OperationId, OperationKey, OperationProgress, OperationStatus, Program, RequestDigest,
-    RestartPolicy, StoredPart, Task, TaskClass, TaskId, TaskKind, TaskState, Transition,
-    WorkRevision, apply_batch,
+    OperationId, OperationKey, OperationProgress, OperationStatus, PortableCut, Program,
+    RequestDigest, RestartPolicy, StoredPart, Task, TaskClass, TaskId, TaskKind, TaskState,
+    Transition, WorkRevision, apply_batch,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -166,15 +166,50 @@ pub(crate) fn load_state(
         primary: TaskId::from_bytes(primary),
     };
 
+    let requests = load_requests(conn, job)?;
+    let portable_cuts = if requests
+        .iter()
+        .any(|(_, request)| matches!(request, EffectRequest::ContinueWithHarness { .. }))
+    {
+        load_portable_cuts(conn, job)?
+    } else {
+        Vec::new()
+    };
+
     Ok(Some(ManagedState {
         job: managed,
         tasks: load_tasks(conn, job)?,
         attempts: load_attempts(conn, job)?,
         operations: load_operations(conn, job)?,
         checkpoints: load_checkpoints(conn, job)?,
-        requests: load_requests(conn, job)?,
+        requests,
         cuts: load_cuts(conn, job)?,
+        portable_cuts,
     }))
+}
+
+fn load_portable_cuts(conn: &Connection, job: JobId) -> Result<Vec<PortableCut>, CommitError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT body FROM events WHERE job_id = ?1
+         AND kind IN ('portable_cut_prepared', 'portable_cut_approved') ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([job.to_bytes()], |row| row.get::<_, Vec<u8>>(0))?;
+    let mut cuts = Vec::<PortableCut>::new();
+    for body in rows {
+        let frame = EventFrame::decode(&body?).map_err(|error| corrupt(job, error))?;
+        match frame.event {
+            ManagedEvent::PortableCutPrepared { prepared } => cuts.push(prepared),
+            ManagedEvent::PortableCutApproved { operation, package } => {
+                let cut = cuts
+                    .iter_mut()
+                    .find(|cut| cut.operation == operation)
+                    .ok_or_else(|| corrupt(job, "portable approval without preparation"))?;
+                cut.package = Some(package);
+            }
+            event => return Err(corrupt(job, event.name())),
+        }
+    }
+    Ok(cuts)
 }
 
 /// The job's checkpoints, captured and acknowledged, folded from the two
