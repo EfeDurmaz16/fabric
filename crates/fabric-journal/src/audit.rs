@@ -10,9 +10,13 @@
 //! is the row's id (an event's `seq`). No two rows share a key, so the
 //! order is total and a page that ends at a key resumes after it.
 
+use std::collections::HashMap;
+
 use fabric_core::id::JobId;
 use fabric_core::managed::ManagedEvent as E;
-use fabric_core::managed::{AttemptId, DomainError, OperationId, StoredResult, TaskId};
+use fabric_core::managed::{
+    AttemptId, DomainError, EventSeq, Generation, OperationId, StoredResult, TaskId,
+};
 use rusqlite::{Row, params};
 
 use crate::project::{get_u64, sql_u64};
@@ -390,6 +394,38 @@ impl Journal {
             |r| r.get(0),
         )?;
         Ok((rows, total.unsigned_abs()))
+    }
+
+    /// First accepted running observation for each grant in the job's history.
+    pub fn running_observations(
+        &self,
+        job: JobId,
+    ) -> Result<HashMap<(AttemptId, Generation), EventSeq>, CommitError> {
+        use fabric_core::managed::{AttemptStatus, EventFrame};
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, body FROM events WHERE job_id = ?1 AND kind = 'attempt_observed' ORDER BY seq",
+        )?;
+        let mut rows = stmt.query([job.to_bytes()])?;
+        let mut observations = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let corrupt = |reason| CommitError::Corrupt {
+                job: Some(job),
+                reason,
+            };
+            let body: Vec<u8> = row.get(1)?;
+            let frame = EventFrame::decode(&body).map_err(|e| corrupt(e.to_string()))?;
+            if let E::AttemptObserved {
+                attempt,
+                generation,
+                status: AttemptStatus::Running,
+            } = frame.event
+            {
+                let seq =
+                    EventSeq::new(get_u64(row, 0)?).ok_or_else(|| corrupt("event seq 0".into()))?;
+                observations.entry((attempt, generation)).or_insert(seq);
+            }
+        }
+        Ok(observations)
     }
 
     /// The newest event a report recorded for `job` (for `attempt` only,

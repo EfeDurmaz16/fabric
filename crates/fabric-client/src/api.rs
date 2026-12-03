@@ -153,6 +153,10 @@ pub enum Op {
     ManagedPlacementPlan,
     /// [`Request::ManagedSubmit`].
     ManagedSubmit,
+    /// Reserve a checkpoint consumer plan.
+    ManagedConsumerPlan,
+    /// Admit a reserved checkpoint consumer.
+    ManagedConsumerAdmit,
     /// [`Request::ManagedImport`].
     ManagedImport,
     /// [`Request::FacadeMint`].
@@ -179,7 +183,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 42] = [
+    pub const ALL: [Op; 44] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -211,6 +215,8 @@ impl Op {
         Op::ManagedInspect,
         Op::ManagedPlacementPlan,
         Op::ManagedSubmit,
+        Op::ManagedConsumerPlan,
+        Op::ManagedConsumerAdmit,
         Op::ManagedImport,
         Op::FacadeMint,
         Op::FacadeRevoke,
@@ -259,6 +265,8 @@ impl Op {
             Op::ManagedInspect => "managed_inspect",
             Op::ManagedPlacementPlan => "managed_placement_plan",
             Op::ManagedSubmit => "managed_submit",
+            Op::ManagedConsumerPlan => "managed_consumer_plan",
+            Op::ManagedConsumerAdmit => "managed_consumer_admit",
             Op::ManagedImport => "managed_import",
             Op::FacadeMint => "facade_mint",
             Op::FacadeRevoke => "facade_revoke",
@@ -444,6 +452,77 @@ mod launchable {
                 .transpose()
         }
     }
+}
+
+/// The owner-selected inputs and execution intent fixed by a reservation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedConsumerPlan {
+    /// The first member of the unordered child set.
+    #[serde(with = "text")]
+    pub child_a: JobId,
+    /// The second, distinct member of the unordered child set.
+    #[serde(with = "text")]
+    pub child_b: JobId,
+    /// The starting snapshot both attempts must have used.
+    #[serde(with = "text")]
+    pub base: SnapshotId,
+    /// The consumer's goal.
+    #[serde(deserialize_with = "launchable::argument")]
+    pub goal: String,
+    /// The consumer's harness.
+    #[serde(with = "launchable")]
+    pub harness: HarnessKind,
+    /// The consumer's acceptance criteria.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub acceptance: Vec<String>,
+    /// The consumer's execution policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ManagedPolicy>,
+}
+
+/// An exact, authority-acknowledged result selected by the local owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedConsumerSelection {
+    /// The child job.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// The attempt that produced the result.
+    #[serde(with = "text")]
+    pub attempt: AttemptId,
+    /// The grant's generation.
+    #[serde(with = "text")]
+    pub generation: Generation,
+    /// The acknowledged output snapshot.
+    #[serde(with = "text")]
+    pub result: SnapshotId,
+}
+
+/// Reserve a plan before selecting the input grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedConsumerPlanRequest {
+    /// The owner's operation key reserved for the downstream job.
+    pub operation_key: OperationKey,
+    /// The immutable precommitted plan.
+    pub plan: ManagedConsumerPlan,
+}
+
+/// Admit or replay a reserved consumer. The daemon assembles the source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedConsumerAdmitRequest {
+    /// The owner's precommitted operation key.
+    pub operation_key: OperationKey,
+    /// The original plan, compared to the reservation.
+    pub plan: ManagedConsumerPlan,
+    /// The two exact results, in either order.
+    pub inputs: [ManagedConsumerSelection; 2],
 }
 
 /// What a client asks a node.
@@ -938,6 +1017,10 @@ pub enum Request {
         #[serde(with = "text")]
         job: JobId,
     },
+    /// Reserve one checkpoint consumer plan on the local owner socket.
+    ManagedConsumerPlan(Box<ManagedConsumerPlanRequest>),
+    /// Launch a checkpoint consumer using two exact selected results.
+    ManagedConsumerAdmit(Box<ManagedConsumerAdmitRequest>),
     /// Captures a directory on this node into a snapshot a managed job can
     /// start from, leaving the directory untouched (M5).
     ManagedImport {
@@ -1180,6 +1263,8 @@ impl Request {
             | Request::ManagedStatus { .. }
             | Request::ManagedList
             | Request::ManagedSubmit { .. }
+            | Request::ManagedConsumerPlan(_)
+            | Request::ManagedConsumerAdmit(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
@@ -1240,6 +1325,8 @@ impl Request {
             Request::ManagedInspect { .. } => Op::ManagedInspect,
             Request::ManagedPlacementPlan { .. } => Op::ManagedPlacementPlan,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
+            Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
+            Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Request::ManagedImport { .. } => Op::ManagedImport,
             Request::FacadeMint { .. } => Op::FacadeMint,
             Request::FacadeRevoke { .. } => Op::FacadeRevoke,
@@ -1634,6 +1721,10 @@ pub enum Reply {
     ManagedPlacementPlan(Box<PlacementPlan>),
     /// For [`Request::ManagedSubmit`].
     ManagedSubmit(Box<ManagedOperation>),
+    /// The plan was reserved.
+    ManagedConsumerPlan,
+    /// The consumer was admitted or replayed.
+    ManagedConsumerAdmit(Box<ManagedOperation>),
     /// For [`Request::ManagedImport`].
     ManagedImport(Imported),
     /// For [`Request::FacadeMint`].
@@ -1692,6 +1783,8 @@ impl Reply {
             Reply::ManagedInspect(_) => Op::ManagedInspect,
             Reply::ManagedPlacementPlan(_) => Op::ManagedPlacementPlan,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
+            Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
+            Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Reply::ManagedImport(_) => Op::ManagedImport,
             Reply::FacadeMint(_) => Op::FacadeMint,
             Reply::FacadeRevoke(_) => Op::FacadeRevoke,
@@ -2056,6 +2149,20 @@ pub struct ManagedAttempt {
     /// `granted`, `running`, `succeeded`, `failed`, `cancelled`,
     /// `checkpointed`, `lost` or `unknown`.
     pub status: String,
+    /// Fabric node named in the grant. Assignment alone does not establish launch.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub assigned_runner: Option<NodeId>,
+    /// Sequence of the first accepted running observation for this grant, when inspected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub running_observation_seq: Option<EventSeq>,
     /// The snapshot this attempt started from, when recorded.
     #[serde(
         default,
@@ -3032,6 +3139,10 @@ impl From<&ManagedState> for ManagedJob {
                         AttemptStatus::Superseded { .. } => "superseded",
                     }
                     .to_owned(),
+                    assigned_runner: Some(match attempt.resource {
+                        fabric_core::managed::ResourceRef::Node { node } => node,
+                    }),
+                    running_observation_seq: None,
                     initial_checkpoint: attempt.initial_checkpoint,
                     snapshot: match attempt.status {
                         AttemptStatus::Checkpointed { snapshot } => Some(snapshot),

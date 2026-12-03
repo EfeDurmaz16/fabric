@@ -22,6 +22,10 @@ use crate::{AGENT, setup};
 /// The leaf commands whose answer another test holds, and where.
 const ELSEWHERE: &[(&str, &str)] = &[
     (
+        "checkpoint-fork",
+        "tests/checkpoint_fork.rs: verified offline workspace copies",
+    ),
+    (
         "codex-handoff",
         "tests/cli_contract.rs: executor token refusal and JSON contract",
     ),
@@ -71,6 +75,15 @@ const ELSEWHERE: &[(&str, &str)] = &[
     (
         "managed continue",
         "launch.rs: e2e_a_job_submitted_to_a_runs_on_b_and_continues_on_a_with_its_package",
+    ),
+    // Consumer admission needs two distinct acknowledged producer results.
+    (
+        "managed consumer-plan",
+        "checkpoint_consumer_owner.rs: e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results",
+    ),
+    (
+        "managed consumer-admit",
+        "checkpoint_consumer_owner.rs: e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results",
     ),
     // A supersede and a recover need an attempt the authority lost.
     (

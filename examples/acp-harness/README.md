@@ -87,4 +87,18 @@ The same-host reopen uses OpenCode's existing SQLite database. Generic
 `acp:<program>` snapshot capture requires paths named for the individual
 session, so this check cannot establish continuity after shipping OpenCode's
 state to another workspace or host. An in-flight prompt cancellation and
-two completed turns against an independent agent remain separate checks.
+history replay can be checked with Python 3 and the same installed binary:
+
+```sh
+FABRIC_TEST_OPENCODE=/absolute/path/to/opencode \
+  cargo test --locked -p fabric-harness --test acp_roundtrip \
+  installed_opencode_cancels_a_live_turn_and_replays_completed_history -- --ignored
+```
+
+This test selects a [local OpenAI-compatible endpoint](https://github.com/anomalyco/opencode/blob/v1.18.34/packages/web/src/content/docs/providers.mdx)
+through the provider module bundled with OpenCode. A standard-library HTTP
+fixture serves a completed response, then holds the second response open
+after sending its first chunk. Fabric waits for that chunk, cancels the active
+prompt, and verifies its `cancelled` stop reason before releasing the fixture.
+After reconnecting, Fabric requests history and checks for the first prompt
+and response. The fixture uses no provider credentials or model inference.

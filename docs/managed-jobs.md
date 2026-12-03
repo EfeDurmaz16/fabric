@@ -2054,6 +2054,15 @@ file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
 
+A Git-source attempt with no starting checkpoint uses
+`ManagedState::accepted_git_checkpoint(token, result)` and
+`fabric_store::diff::git::git_source_checkpoint_diff`. The base commit comes
+from the journal's pinned Git source. The result's stored bundle chain must
+contain that commit. The clean Git base supplies Git modes, with no captured
+filesystem permissions or supplemental entries. This path compares the
+result using the stored bundle alone, even if the source repository has
+moved or disappeared.
+
 #### Local review of an accepted checkpoint
 
 An authority-side consumer can pass the accepted pair, a separately pinned
@@ -2488,3 +2497,36 @@ M6 merged `main` with the M5 launch path on 2026-11-09 (`db7f63f`). The code is 
 - **The proof.** `crates/fabric/tests/e2e/partition.rs`: the five scenarios on two daemons behind `fabric-relay`, run by default; `scripts/m6-partition.sh` records them under `docs/evidence/m6/`. The old runner's writes are sent under its node key over the relay, because the runner itself sends nothing once told its grant ended.
 
 The runner-loss regression gives the two daemons independent homes and stores. It checks that the authority acknowledges the snapshot and cut digest reported by the original runner, then names that snapshot in the replacement grant after declaring the attempt unavailable. Before the original daemon returns, the replacement checkout contains the committed revision, staged and unstaged versions of the same file, and an untracked file from the cut. A file written after the acknowledgement stays in the original checkout. This checks the recovery point on one host over QUIC. An off-host run still needs to show the same recovery with the original disk unavailable.
+
+## Owner checkpoint consumers
+
+A local owner can reserve a plan for two distinct managed jobs that started
+from the same snapshot. Use the same plan flags for admission and retry.
+
+```sh
+fabric managed consumer-plan --operation-key compare-results \
+  --child-a "$job_a" --child-b "$job_b" --base "$base" \
+  --goal "Compare the answers in a/ and b/" --harness codex
+
+fabric managed consumer-admit --operation-key compare-results \
+  --child-a "$job_a" --child-b "$job_b" --base "$base" \
+  --goal "Compare the answers in a/ and b/" --harness codex \
+  --input-a "$job_a:$attempt_a:$generation_a:$result_a" \
+  --input-b "$job_b:$attempt_b:$generation_b:$result_b"
+```
+
+Each selected result must be an authority-acknowledged checkpoint of the
+child's current successful primary attempt. Take the child's managed
+checkpoint before its successful exit. An ordinary successful exit produces
+no checkpoint on its own. The source assembler supports plain workspaces.
+It stages the results under `a/` and `b/` in child job ID order and includes
+their exact provenance in `inputs.manifest`. The consumer receives copies
+through ordinary snapshot placement.
+
+The reservation owns its operation key. Admission rechecks both results
+before committing a single job and its placement. The same plan and results
+return that job after a restart, including when the results are supplied in
+reverse order. A modified plan or different result under an admitted key
+conflicts. Admission takes result identities, and the daemon constructs the
+source. These API v2 capabilities use the same-user Unix control socket.
+Facade tokens and peer requests cannot reserve or admit consumers.

@@ -63,7 +63,13 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Set up a node", &["serve", "node", "doctor", "gc"]),
     (
         "Work on jobs",
-        &["job", "psf", "codex-handoff", "codex-runner"],
+        &[
+            "job",
+            "checkpoint-fork",
+            "psf",
+            "codex-handoff",
+            "codex-runner",
+        ],
     ),
     (
         "Managed jobs",
@@ -88,6 +94,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "fabric job move <JOB> --to <NODE>",
             ),
         ],
+    ),
+    (
+        "checkpoint-fork",
+        &[(
+            "Restore two workspace copies in a new directory",
+            "fabric checkpoint-fork <SNAPSHOT> --parent <PATH>",
+        )],
     ),
     (
         "codex-runner submit",
@@ -385,6 +398,20 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "fabric managed recover <JOB> --attempt <ATTEMPT> --from <SNAPSHOT>",
             ),
         ],
+    ),
+    (
+        "managed consumer-plan",
+        &[(
+            "Reserve one downstream job for two checkpoint producers",
+            "fabric managed consumer-plan --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT>",
+        )],
+    ),
+    (
+        "managed consumer-admit",
+        &[(
+            "Run the reserved job with both acknowledged checkpoints",
+            "fabric managed consumer-admit --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT> --input-a <INPUT_A> --input-b <INPUT_B>",
+        )],
     ),
     (
         "managed inspect",
