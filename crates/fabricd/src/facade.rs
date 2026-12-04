@@ -830,6 +830,12 @@ pub(crate) fn read_inspection(
 ) -> Result<Inspection, AuthorityError> {
     let job = state.job.id;
     let mut managed = ManagedJob::from(state);
+    let observations = journal.running_observations(job)?;
+    for attempt in &mut managed.attempts {
+        attempt.running_observation_seq = observations
+            .get(&(attempt.attempt, attempt.generation))
+            .copied();
+    }
     // The last receipt of each task: the newest attempt's receipts first.
     let mut receipts: Vec<(fabric_core::managed::TaskId, TaskReceipt)> = Vec::new();
     for attempt in state.attempts.iter().rev() {
@@ -1454,6 +1460,16 @@ pub(crate) fn event_json(frame: &EventFrame) -> Map<String, Value> {
             "by": by.map(|g| g.to_string()),
             "reason": reason,
         }),
+        ManagedEvent::PortableCutPrepared { prepared } => json!({
+            "operation": prepared.operation.to_string(),
+            "attempt": prepared.attempt.to_string(),
+            "snapshot": prepared.snapshot.to_string(),
+        }),
+        ManagedEvent::PortableCutApproved { operation, package } => json!({
+            "operation": operation.to_string(),
+            "snapshot": package.workspace.bundle_head.to_string(),
+            "package": package.digest().to_string(),
+        }),
         ManagedEvent::RecoveryBlocked {
             attempt,
             generation,
@@ -1921,6 +1937,10 @@ mod tests {
             .last()
             .unwrap()
             .clone();
+        let inspection = node.inspect(job).await.unwrap();
+        let grant = inspection.job.attempts.last().unwrap();
+        assert_eq!(grant.assigned_runner, Some(node.id));
+        assert_eq!(grant.running_observation_seq, None);
         node.authority
             .observe_authority(
                 job,
@@ -1931,6 +1951,10 @@ mod tests {
             )
             .await
             .unwrap();
+        let inspection = node.inspect(job).await.unwrap();
+        let running = inspection.job.attempts.last().unwrap();
+        assert_eq!(running.assigned_runner, Some(node.id));
+        assert!(running.running_observation_seq.is_some());
         attempt
     }
 

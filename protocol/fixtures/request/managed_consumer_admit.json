@@ -1,0 +1,27 @@
+{
+  "op": "managed_consumer_admit",
+  "operation_key": "consumer-join-once",
+  "plan": {
+    "child_a": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+    "child_b": "01JABCDEFGHJKMNPQRSTVWXYZ1",
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "goal": "Compare both inputs",
+    "harness": {
+      "kind": "codex"
+    }
+  },
+  "inputs": [
+    {
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+      "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+      "generation": "1",
+      "result": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ1",
+      "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ3",
+      "generation": "2",
+      "result": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  ]
+}

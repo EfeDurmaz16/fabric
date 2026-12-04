@@ -36,7 +36,7 @@ use fabric_core::managed::launch::{
 use fabric_core::managed::placement::PathLayout;
 use fabric_core::managed::{
     AllowedFidelity, AttemptId, DrainBudget, ExitOutcome, Fidelity, GrantToken, NodeAdvert,
-    Observation, Program, ReceiptStatus, TaskClass, TaskReceipt,
+    Observation, OperationId, Program, ReceiptStatus, TaskClass, TaskReceipt,
 };
 use fabric_core::path::AbsPath;
 use fabric_core::session::SessionId;
@@ -754,6 +754,9 @@ impl Runner {
                     next = work.recv() => {
                         let Some(next) = next else { return Ok(()); };
                         let done = match next {
+                            Work::Checkpoint(AfterCut::PreparePortable { operation }) => {
+                                self.portable_cut(&reporter, budget, operation).await?
+                            }
                             Work::Checkpoint(then) => self.checkpoint(&reporter, budget, then).await?,
                             Work::Stop(_reason) => {
                                 // Step 10.
@@ -789,6 +792,90 @@ impl Runner {
         let _ = self.executor.end(attempt).await;
         host.attempt_root(attempt, None);
         self.forget(attempt).await;
+    }
+
+    async fn portable_cut(
+        &self,
+        reporter: &Reporter<'_>,
+        budget: DrainBudget,
+        operation: OperationId,
+    ) -> Result<bool, Ended> {
+        let token = reporter.token;
+        let deadline = tokio::time::Instant::now() + budget.duration();
+        let prepared = tokio::time::timeout_at(deadline, async {
+            let (hold, cut) = self
+                .executor
+                .hold_portable(token.attempt)
+                .await
+                .map_err(Ok)?;
+            loop {
+                let answer = reporter
+                    .send(Observation::PortableCutPrepared {
+                        operation,
+                        attempt: token.attempt,
+                        generation: token.generation,
+                        cut: cut.clone(),
+                    })
+                    .await
+                    .map_err(Err)?;
+                match answer {
+                    ReportAnswer::PortableAccepted { snapshot } if snapshot == cut.snapshot => {
+                        return Ok((hold, cut));
+                    }
+                    ReportAnswer::PortablePending => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    _ => {
+                        return Err(Ok(
+                            "the authority did not approve the held portable cut".into()
+                        ));
+                    }
+                }
+            }
+        })
+        .await;
+        match prepared {
+            Ok(Err(Err(ended))) => return Err(ended),
+            Ok(Ok((mut hold, cut))) => {
+                match hold.stop(deadline).await {
+                    Ok(crate::executor::ReleaseProof::Stopped) => {
+                        reporter
+                            .send(Observation::Checkpointed {
+                                attempt: token.attempt,
+                                generation: token.generation,
+                                snapshot: cut.snapshot,
+                                cut,
+                            })
+                            .await?;
+                        return Ok(true);
+                    }
+                    Ok(crate::executor::ReleaseProof::Unknown) => {
+                        tracing::warn!(attempt = %token.attempt, "portable source termination was not verified");
+                        // Keep the executor frozen and wait for the owned child
+                        // to exit normally. No planned handoff may be placed.
+                        return Ok(false);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(attempt = %token.attempt, %reason, "the portable release was refused");
+                    }
+                }
+            }
+            Ok(Err(Ok(reason))) => {
+                tracing::warn!(attempt = %token.attempt, %reason, "the portable cut was aborted");
+            }
+            Err(_) => {
+                tracing::warn!(attempt = %token.attempt, "the portable cut approval timed out");
+            }
+        }
+        let _ = self.executor.resume(token.attempt).await;
+        reporter
+            .send(Observation::PortableCutAborted {
+                attempt: token.attempt,
+                generation: token.generation,
+                operation,
+            })
+            .await?;
+        Ok(false)
     }
 
     /// Step 9: quiesce, then a cut reported, or the blockers reported.
@@ -853,7 +940,7 @@ impl Runner {
                     .await
                     .unwrap_or_default(),
             ),
-            AfterCut::Resume => None,
+            AfterCut::Resume | AfterCut::PreparePortable { .. } => None,
         };
         let answer = reporter
             .send(Observation::Checkpointed {
@@ -1606,7 +1693,11 @@ impl Host for NodeHost {
                             Ok(ReportAnswer::Refused { reason }) => {
                                 crate::otel::hooks::answer_end(&mut span, Some(reason));
                             }
-                            Ok(ReportAnswer::Recorded { .. }) => {
+                            Ok(
+                                ReportAnswer::Recorded { .. }
+                                | ReportAnswer::PortablePending
+                                | ReportAnswer::PortableAccepted { .. },
+                            ) => {
                                 crate::otel::hooks::answer_end::<()>(&mut span, None);
                             }
                             Err(_) => span.failed(
