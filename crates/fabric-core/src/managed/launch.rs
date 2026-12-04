@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::OperationId;
 use super::fence::FenceVerdict;
 use super::ids::{AttemptId, Generation, TaskId, WorkRevision};
 use super::lifecycle::TaskClass;
@@ -352,6 +353,11 @@ pub enum AfterCut {
     /// End the attempt once the report is `Recorded`; its groups are
     /// stopped if anything still runs.
     End,
+    /// Hold the live source until the authority verifies an exact portable cut.
+    PreparePortable {
+        /// The explicit harness switch this cut is for.
+        operation: OperationId,
+    },
 }
 
 /// The node's answer to an instruction, at once: whether it took it. The
@@ -424,6 +430,13 @@ pub enum ReportAnswer {
     Refused {
         /// Why.
         reason: ReportRefusal,
+    },
+    /// The cut is recorded and awaiting authority verification.
+    PortablePending,
+    /// The authority durably accepted the exact cut; the source may end.
+    PortableAccepted {
+        /// The approved snapshot.
+        snapshot: SnapshotId,
     },
 }
 
@@ -560,6 +573,16 @@ impl Report {
                 attempt,
                 generation,
                 ..
+            }
+            | Observation::PortableCutPrepared {
+                attempt,
+                generation,
+                ..
+            }
+            | Observation::PortableCutAborted {
+                attempt,
+                generation,
+                ..
             } => Some((*attempt, *generation)),
             // The authority makes these itself; a node never reports them.
             Observation::Placed { .. }
@@ -567,7 +590,8 @@ impl Report {
             | Observation::Unknown { .. }
             | Observation::ResourceUnavailable { .. }
             | Observation::ResourceReachable { .. }
-            | Observation::HarnessSwitchBlocked { .. } => None,
+            | Observation::HarnessSwitchBlocked { .. }
+            | Observation::PortableCutApproved { .. } => None,
         }
     }
 

@@ -17,6 +17,7 @@ mod authority_config;
 mod capturer;
 mod carry;
 mod catchup;
+mod checkpoint_consumer;
 pub mod clock;
 mod control;
 mod dispatch;

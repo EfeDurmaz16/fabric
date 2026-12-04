@@ -175,11 +175,25 @@ pub(crate) fn plan(
                 .request(grant.id)
                 .and_then(EffectRequest::continuation)
                 .map_or(state.job.policy.allowed_fidelity, |(_, fidelity)| fidelity);
-            let package = build_for_continue(journal, state, from.id, found.initial_checkpoint)
-                .map_err(|e| match e {
-                    BuildError::Journal(e) => PlanError::from(e),
-                    e => PlanError::Blocked(format!("no work package: {e}")),
-                })?;
+            let package = if let Some(prepared) = state.portable_cut(grant.id) {
+                if found.initial_checkpoint != Some(prepared.snapshot)
+                    || from.id != prepared.attempt
+                {
+                    return Err(blocked("the approved portable cut differs from the grant"));
+                }
+                prepared
+                    .package
+                    .as_deref()
+                    .cloned()
+                    .ok_or_else(|| blocked("no approved portable package"))?
+            } else {
+                build_for_continue(journal, state, from.id, found.initial_checkpoint).map_err(
+                    |e| match e {
+                        BuildError::Journal(e) => PlanError::from(e),
+                        e => PlanError::Blocked(format!("no work package: {e}")),
+                    },
+                )?
+            };
             (
                 Some(ContinuationAsk {
                     from: from.id,

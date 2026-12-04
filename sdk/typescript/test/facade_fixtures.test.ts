@@ -297,3 +297,15 @@ test("inspection preserves the attempt starting checkpoint", () => {
   expect(answer.inspection.job.attempts[1]?.initial_checkpoint).toBe(source.snapshot);
   expect(writeAnswer(answer)).toEqual(fixture.message);
 });
+
+test("inspection preserves grant assignment and the running observation cursor", () => {
+  const fixture = JSON.parse(readFileSync(join(ROOT, "cases/inspection_valid.json"), "utf8"));
+  const attempt = fixture.message.job.attempts[0];
+  attempt.assigned_runner = fixture.message.placements[0].chosen;
+  attempt.running_observation_seq = "5";
+  const answer = readAnswer(fixture.message);
+  if (answer.type !== "inspection") throw new Error("expected inspection");
+  expect(answer.inspection.job.attempts[0]?.assigned_runner).toBe(attempt.assigned_runner);
+  expect(answer.inspection.job.attempts[0]?.running_observation_seq).toBe(attempt.running_observation_seq);
+  expect(writeAnswer(answer)).toEqual(fixture.message);
+});

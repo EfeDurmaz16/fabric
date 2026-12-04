@@ -1,0 +1,8 @@
+{
+  "stableJobId": true,
+  "replacementStartsFromAcknowledgedCheckpoint": true,
+  "distinctReplacementAttempt": true,
+  "staleAttemptRejected": true,
+  "acceptedCheckpointCount": 1,
+  "sameRetryConverges": true
+}

@@ -862,6 +862,19 @@ The report has the job revision, the recommended node (or `null`), and each cand
 
 Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
 
+#### Compare a preview with an operator assignment
+
+Capture a preview when the operator chooses a runner. From the checkout root, pass the job ID and the node ID from the operator's assignment record to the comparison script:
+
+```sh
+fabric --json managed placement-plan "$JOB_ID" |
+  python3 examples/shadow-placement/compare.py "$JOB_ID" "$ASSIGNED_NODE"
+```
+
+For replay, feed a saved CLI JSON response to the same script on stdin. The script checks the job ID, compares the two targets and prints the authority revision, decision time, and each target's verdict. Observation age is measured at the preview decision time. A null age means the probe supplied no usable timestamp. A null verdict means the target was absent from the preview. A null recommendation yields `no_recommendation`.
+
+The comparison runs offline and prints to stdout. The assignment is operator-supplied. A preview collected later reflects the later pool state and cannot establish what the scheduler would have selected at the original assignment time.
+
 ### Configure managed runner slots
 
 On the authority, list the paired runners with `fabric node ls`. Use
@@ -1465,14 +1478,21 @@ The same `Inspection` object is the body of the facade's `inspection`. Every cou
 
 ### Switch between Claude Code and Codex
 
-When a task is already stopped at a restartable checkpoint, request a fresh session for the same job on a node that advertises the target harness:
+Use a daemon that supports the local `managed_continue_with_harness` operation. While the source is running, take a checkpoint and wait for the authority's `checkpoint_acknowledged` watch event. Then request a fresh session for the same job:
 
 ```sh
+fabric managed checkpoint "$JOB_ID" --operation-key switch-checkpoint
 fabric managed continue "$JOB_ID" --target-harness codex --pin "$NODE_ID" --operation-key switch-to-codex
 fabric managed inspect "$JOB_ID"
 ```
 
-Use `--target-harness claude` for the reverse direction. The fidelity policy must permit `new_native_session_with_package`. A successful switch reports the achieved fidelity and portable package digest. A request to switch a running source leaves it running and records a `handoff_blocked` event. A previously acknowledged checkpoint cannot authorize releasing subsequent live work.
+Use `--target-harness claude` for the reverse direction. The job's fidelity policy must permit `new_native_session_with_package`. The authority refuses the switch before asking the source to end if the source is unconfirmed, the checkpoint cannot yield a package, or placement finds no eligible target. Those refusals are recorded as `handoff_blocked` watch events. Retry a refused switch with a new operation key after addressing the blocker.
+
+An earlier acknowledgement alone cannot release a live source. For a live switch, the runner holds one verified harness process group, captures a workspace-only final cut, and waits within the job's drain budget. The authority verifies the exact snapshot and records the canonical package before approving release. A refused or expired approval resumes the original process. Only a matching terminal checkpoint permits placement. The new attempt uses the recorded package even if someone has added notes since approval.
+
+The live path needs a single harness process with no other registered tasks or live processes in its group, and working `ps` and `lsof` on a trusted runner. The writer scan observes open descriptors visible to the daemon. Run the job in a workspace that other host processes cannot modify during the hold. Both daemon versions must support the portable cut protocol. If the source daemon or host dies during the hold, Fabric uses its worker-loss recovery rules and the authority's newest acknowledged snapshot. The existing same-harness handoff still follows its checkpoint path.
+
+A successful switch reports `new_native_session_with_package` and a package digest for the new attempt. Placement checks target eligibility again after release. A target that becomes unavailable after approval can leave the job parked with the verified checkpoint. Later continuations without a target use the last granted harness. The watch event `effect_requested` carries the requested target under `continue.target_harness`. In `managed inspect`, the job's harness still describes its original intent.
 
 ### M5 acceptance mapped to tests
 
@@ -2054,6 +2074,15 @@ file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
 
+A Git-source attempt with no starting checkpoint uses
+`ManagedState::accepted_git_checkpoint(token, result)` and
+`fabric_store::diff::git::git_source_checkpoint_diff`. The base commit comes
+from the journal's pinned Git source. The result's stored bundle chain must
+contain that commit. The clean Git base supplies Git modes, with no captured
+filesystem permissions or supplemental entries. This path compares the
+result using the stored bundle alone, even if the source repository has
+moved or disappeared.
+
 #### Local review of an accepted checkpoint
 
 An authority-side consumer can pass the accepted pair, a separately pinned
@@ -2504,3 +2533,36 @@ A fresh eligible runner still needs an available authority slot. Existing
 capacity-only waiting remains in effect, so a healthy runner at capacity
 is not parked by this probe timeout. Unpinned creates, continuations and
 failover keep their existing placement behavior.
+
+## Owner checkpoint consumers
+
+A local owner can reserve a plan for two distinct managed jobs that started
+from the same snapshot. Use the same plan flags for admission and retry.
+
+```sh
+fabric managed consumer-plan --operation-key compare-results \
+  --child-a "$job_a" --child-b "$job_b" --base "$base" \
+  --goal "Compare the answers in a/ and b/" --harness codex
+
+fabric managed consumer-admit --operation-key compare-results \
+  --child-a "$job_a" --child-b "$job_b" --base "$base" \
+  --goal "Compare the answers in a/ and b/" --harness codex \
+  --input-a "$job_a:$attempt_a:$generation_a:$result_a" \
+  --input-b "$job_b:$attempt_b:$generation_b:$result_b"
+```
+
+Each selected result must be an authority-acknowledged checkpoint of the
+child's current successful primary attempt. Take the child's managed
+checkpoint before its successful exit. An ordinary successful exit produces
+no checkpoint on its own. The source assembler supports plain workspaces.
+It stages the results under `a/` and `b/` in child job ID order and includes
+their exact provenance in `inputs.manifest`. The consumer receives copies
+through ordinary snapshot placement.
+
+The reservation owns its operation key. Admission rechecks both results
+before committing a single job and its placement. The same plan and results
+return that job after a restart, including when the results are supplied in
+reverse order. A modified plan or different result under an admitted key
+conflicts. Admission takes result identities, and the daemon constructs the
+source. These API v2 capabilities use the same-user Unix control socket.
+Facade tokens and peer requests cannot reserve or admit consumers.
