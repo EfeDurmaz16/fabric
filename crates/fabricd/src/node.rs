@@ -138,6 +138,8 @@ impl Node {
         prepare_state_dir(root)?;
         let lock_file = take_lock(root, &cfg.state.lock(), STOPPING_DAEMON_WAIT)?;
 
+        let runner_limits =
+            crate::authority_config::load_runner_limits(&cfg.state.authority_config())?;
         crate::faults::arm()?;
         let identity = NodeIdentity::load_or_generate(&cfg.state.node_key())?;
         let peers = Peers::open(cfg.state.peers())?;
@@ -178,6 +180,7 @@ impl Node {
             &cfg.state,
             identity.node_id(),
             trace.clone(),
+            runner_limits,
         )
         .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?;
         // The launch path's runner: its executor's launch records, and the
@@ -657,7 +660,8 @@ fn open_store(dir: &std::path::Path) -> Result<Store, NodeError> {
 /// where the adapters keep departure records and the Claude config lock
 /// under `~/.fabric`, which is the state directory unless `FABRIC_HOME`
 /// names another.
-const STATE_ENTRIES: [&str; 12] = [
+const STATE_ENTRIES: [&str; 13] = [
+    "authority.toml",
     "client-env",
     "daemon.lock",
     "fabric.sock",

@@ -875,34 +875,51 @@ For replay, feed a saved CLI JSON response to the same script on stdin. The scri
 
 The comparison runs offline and prints to stdout. The assignment is operator-supplied. A preview collected later reflects the later pool state and cannot establish what the scheduler would have selected at the original assignment time.
 
-### Managed runner admission fixture
+### Configure managed runner slots
 
-An internal authority fixture can opt a named runner into a limit on
-simultaneous managed attempt grants. The journal checks and reserves within
-the grant transaction, including for explicit `StartAttempt`. A full target
-leaves automatic placement pending for a later authority commit. An
-explicit journal start returns a transient error and can retry with the same
-key. An opted-in continuation that has finished its cut and committed no
-replacement grant can resume placement after reopening the journal.
+On the authority, list the paired runners with `fabric node ls`. Use
+`fabric node id` for the authority itself if it runs work. Copy the IDs into
+`authority.toml` in that authority's state directory
+(`$FABRIC_HOME`, or `~/.fabric` when unset):
 
-Granted, running, unknown and superseded attempts occupy slots. A recorded
-exit, ended cut or verified loss frees a slot. Supersession fences writes,
-and keeps the original slot charged because the runner may still be
-executing. The working fixture uses
-one authority and named local runners. After the probes rank the candidates,
-the writer checks slot usage inside the grant transaction. An unpinned
+```toml
+[runner_slots]
+"fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq" = 1
+"fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba" = 4
+```
+
+Start or restart `fabric serve` to apply the file. Each key is a canonical
+node ID and each limit is an integer from 1 to 65535. Duplicate IDs,
+unknown fields and invalid limits stop startup. The file must be a regular
+file you own with group and other write bits off. A missing file or an
+unlisted runner gets the existing unbounded behavior.
+
+Limits count managed attempt grants recorded by this authority, including
+grants whose launch has not started. Active, unknown and superseded attempts
+occupy slots. A recorded exit, ended cut or verified loss frees a slot.
+Supersession fences writes and keeps the original slot charged because the
+runner may still be executing. This version has no reclaim operation for
+a superseded slot. Late reports remain fenced and restarting preserves the
+charge when it recomputes journal usage.
+Lowering a limit leaves existing grants in place and blocks new grants until
+usage falls below it. The limit covers this authority's managed grants, so
+standalone jobs and grants from other authorities have separate accounting.
+
+The writer checks slot usage inside the grant transaction. An unpinned
 placement uses the first otherwise eligible candidate with a free slot. A
-pinned placement waits for its target. If all eligible runners are full, the
-operation waits without writing a placement or grant. An attempt to place it
-again uses fresh probes. If those probes find no eligible runner, normal
-parking applies and the operation stops waiting.
+pinned placement waits for its target. If all eligible runners are full,
+the operation waits for a later authority commit without writing a
+placement or grant. An explicit journal `StartAttempt` can retry with the
+same key. With at least one runner limit configured, a continuation with a
+completed cut and no replacement grant can resume placement when the journal
+reopens. A retried placement probes again and follows ordinary parking when
+it finds no eligible runner.
 
-A recorded fallback keeps surviving candidates in rank order and moves
-full candidates to the excluded partition. The `runner_capacity` detail
-reports the limit and the occupied slot count as a decimal string. The exclusion is additive for client readers
-and existing history replays with this build. Older Rust journal readers
-cannot replay new opt-in history containing this exclusion. The cap has no
-shipped configuration, so normal history keeps its existing format.
+The recorded placement reports excluded full runners with a
+`runner_capacity` detail containing the limit and the exact occupied slot
+count. Current clients accept the new reason and older journal history
+still replays. Older Rust journal readers cannot replay new history
+containing `runner_capacity`, so retain it on a compatible Fabric version.
 
 ### What M2 to M4 already provide
 
