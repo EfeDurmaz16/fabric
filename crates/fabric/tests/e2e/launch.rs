@@ -256,6 +256,186 @@ async fn e2e_a_paired_runner_finishes_its_turn_after_the_submitter_goes_offline(
 #[tokio::test(flavor = "multi_thread")]
 #[expect(
     clippy::too_many_lines,
+    reason = "the submitter disconnect, owner continuation and independent observation are one scenario"
+)]
+async fn e2e_the_authority_starts_a_second_codex_turn_after_the_submitter_exits() -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    let runner_home = env.root.join("runner-home");
+    let gate = env.root.join("finish-resumed-turn");
+    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+    let mut runner = Node::new(&env, "runner", Wire::TcpTls)?;
+    let mut submitter = Node::new(&env, "submitter", Wire::TcpTls)?;
+    let mut observer = Node::new(&env, "observer", Wire::TcpTls)?;
+    std::fs::create_dir_all(&runner_home)?;
+    runner.daemon_env("HOME", runner_home.clone().into_os_string());
+    runner.daemon_env("FAKE_CODEX_HOLD_INITIAL", OsString::from("1"));
+    runner.daemon_env("FAKE_CODEX_FINISH_GATE", gate.clone().into_os_string());
+    runner.daemon_env("FAKE_CODEX_RESUME_PROBE", OsString::from("uncommitted.txt"));
+    authority.start(None)?;
+    runner.start(None)?;
+    submitter.start(None)?;
+    observer.start(None)?;
+    pair(&authority, &runner)?;
+    pair(&submitter, &authority)?;
+    pair(&observer, &authority)?;
+    let local = Client::new(authority.state().join("fabric.sock"));
+
+    let (token, bearer) = crate::facade::minted(&authority.ok(&[
+        "facade",
+        "mint",
+        "--actor",
+        "submitter",
+        "--allow",
+        "submit",
+        "--node",
+        &runner.id,
+        "--ttl-ms",
+        "600000",
+    ])?)?;
+    let goal = "remember the word heliotrope";
+    let accepted = answer(&submitter.ok(&[
+        "facade",
+        "submit",
+        "--authority",
+        &authority.id,
+        "--token",
+        &bearer,
+        "--empty",
+        "--goal",
+        goal,
+        "--harness",
+        "codex",
+        "--pin",
+        &runner.id,
+        "--drain-budget",
+        "1000",
+        "--operation-key",
+        "resident-submit",
+    ])?)?;
+    assert_eq!(accepted["type"], "accepted", "{accepted}");
+    let job_text = accepted["job"].as_str().ok_or("no job")?;
+    let job: JobId = job_text.parse()?;
+    let first = until([&authority, &runner], &local, job, "running", |i| {
+        i.job.attempts.last().is_some_and(|a| a.status == "running")
+    })
+    .await?;
+    assert_eq!(first.job.attempts.len(), 1);
+    wait_for(
+        &runner_home.join("codex-initial-held"),
+        "the first Codex turn",
+    )?;
+    let original = first.job.attempts[0].attempt;
+    let work = runner_home.join("fabric/jobs").join(job_text).join("work");
+    let original_change = work.join("uncommitted.txt");
+    std::fs::write(&original_change, "a change from the first worktree")?;
+
+    // Only the authority and its paired runner participate in the next launch.
+    submitter.kill()?;
+    authority.ok(&["facade", "revoke", &token])?;
+    authority.ok(&[
+        "managed",
+        "continue",
+        job_text,
+        "--pin",
+        &runner.id,
+        "--allow-fidelity",
+        "native_session",
+        "--operation-key",
+        "resident-second-turn",
+    ])?;
+    let resumed = until(
+        [&authority, &runner],
+        &local,
+        job,
+        "native continuation",
+        |i| {
+            i.continuations
+                .iter()
+                .any(|c| c.achieved == "native_session")
+        },
+    )
+    .await?;
+    let next = resumed.continuations[0].attempt;
+    assert_ne!(next, original);
+    assert_eq!(resumed.job.attempts.len(), 2);
+    assert_eq!(
+        resumed
+            .placements
+            .last()
+            .and_then(|p| p.chosen)
+            .map(|id| id.to_string()),
+        Some(runner.id.clone())
+    );
+    assert!(!work.join("resident-result.txt").exists());
+    let challenge = release_resident_challenge(&gate, job_text)?;
+    let finished = until(
+        [&authority, &runner],
+        &local,
+        job,
+        "resumed attempt succeeded",
+        |i| {
+            i.job
+                .attempts
+                .iter()
+                .any(|a| a.attempt == next && a.status == "succeeded")
+        },
+    )
+    .await?;
+    let argv = std::fs::read_to_string(runner_home.join("codex-args"))?;
+    assert_eq!(
+        argv.lines().take(3).collect::<Vec<_>>(),
+        ["exec", "resume", Env::CODEX_THREAD],
+        "{argv}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(runner_home.join("codex-recalled"))?.trim(),
+        goal
+    );
+    assert_eq!(
+        std::fs::read_to_string(&original_change)?,
+        "a change from the first worktree"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(work.join("resident-result.txt"))?,
+        format!("challenge={challenge}\njob={job_text}\n")
+    );
+    assert_eq!(finished.job.attempts.len(), 2);
+    let resumed_attempt = &finished.job.attempts[1];
+    assert_eq!(resumed_attempt.attempt, next);
+    assert_eq!(
+        resumed_attempt.assigned_runner.map(|id| id.to_string()),
+        Some(runner.id.clone())
+    );
+    assert!(resumed_attempt.running_observation_seq.is_some());
+    assert_eq!(
+        std::fs::read_to_string(work.join("resident-recalled-workspace.txt"))?,
+        "a change from the first worktree"
+    );
+    let (_, observer_token) = crate::facade::minted(&authority.ok(&[
+        "facade", "mint", "--actor", "observer", "--allow", "inspect", "--job", job_text,
+        "--ttl-ms", "600000",
+    ])?)?;
+    let remote_inspection = answer(&observer.ok(&[
+        "facade",
+        "inspect",
+        "--authority",
+        &authority.id,
+        "--token",
+        &observer_token,
+        job_text,
+    ])?)?;
+    assert_eq!(
+        remote_inspection["job"],
+        serde_json::to_value(&finished.job)?
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
     reason = "the launch, the cut and the carry read best as one script"
 )]
 async fn e2e_a_job_submitted_to_a_runs_on_b_and_continues_on_a_with_its_package() -> Fallible {
