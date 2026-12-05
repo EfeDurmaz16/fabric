@@ -121,6 +121,11 @@ impl StateDir {
         self.root.join("client-env")
     }
 
+    /// The optional authority configuration file.
+    pub(crate) fn authority_config(&self) -> PathBuf {
+        self.root.join("authority.toml")
+    }
+
     /// The optional harness configuration file.
     #[must_use]
     pub fn harness_config(&self) -> PathBuf {

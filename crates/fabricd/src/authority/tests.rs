@@ -756,6 +756,44 @@ async fn restart_from_acknowledged_recovers_onto_this_node_and_fences_the_old_ru
     let s = authority.job(job).await.unwrap().unwrap();
     assert_eq!(s.attempts.len(), 2);
     assert_eq!(s.job.generation.get(), 2);
+
+    // This receipt is shared with the Workflow coordinator prototype.
+    let acknowledgements = s.acknowledged();
+    assert_eq!(acknowledgements.len(), 1);
+    let retry = authority
+        .acknowledge(job, acknowledgements[0].clone())
+        .await
+        .unwrap();
+    let replayed = authority.job(job).await.unwrap().unwrap();
+    let stale_report = authority
+        .report(
+            token,
+            Some(RUNNER),
+            Observation::Exited {
+                attempt: token.attempt,
+                generation: token.generation,
+                outcome: fabric_core::managed::ExitOutcome::Succeeded,
+            },
+        )
+        .await
+        .unwrap();
+    let expected: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../examples/workflow-recovery/recovery-contract.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        serde_json::json!({
+            "stableJobId": replayed.job.id == job && replayed.attempts[1].job == job,
+            "replacementStartsFromAcknowledgedCheckpoint":
+                replayed.attempts[1].initial_checkpoint == Some(snapshot),
+            "distinctReplacementAttempt": replayed.attempts[1].id != token.attempt,
+            "staleAttemptRejected": matches!(stale_report, Err(FenceVerdict::Superseded { .. })),
+            "acceptedCheckpointCount": replayed.acknowledged().len(),
+            "sameRetryConverges": retry.events.is_empty() && replayed.job.revision == s.job.revision
+                && replayed.attempts == s.attempts,
+        }),
+        expected
+    );
 }
 
 /// A failover placement that chooses the runner's own node is refused by

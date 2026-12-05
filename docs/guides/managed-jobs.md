@@ -64,3 +64,30 @@ fabric facade inspect --authority "$AUTHORITY_ID" --token "$JOB_BEARER" "$JOB_ID
 Check `job.attempts` and `placements` for the turn's outcome, attempt identity and chosen runner. A successful turn can leave the managed job open for more work. Revoke the submission bearer on the authority with `fabric facade revoke "$SUBMIT_TOKEN_ID"` when it is no longer needed. The Fabric bearer authorizes facade operations within its scope. The runner uses its own harness login.
 
 The `e2e_a_paired_runner_finishes_its_turn_after_the_submitter_goes_offline` test covers this lifecycle over TCP/TLS with three daemons on one host and a fixture harness. A separate physical host and an independently authenticated model turn remain to be verified for this path.
+
+### Bound the number of experimental job submissions
+
+For a local experiment, point every submitting worker at one SQLite ledger on
+the same machine, one pool name and the same Fabric authority. Give each
+logical job a stable operation name. Run these commands from the source tree.
+
+```sh
+budget() { python3 scripts/experiment-budget.py --ledger ./experiment.db --pool trial "$@"; }
+budget init --limit 2
+budget reserve --operation baseline --repo . --harness codex --goal "Run the baseline"
+budget submit --operation baseline
+```
+
+The ceiling counts distinct managed creates over the lifetime of the pool.
+Reservation takes a slot before submission. Release an unused reservation with
+`budget release --operation baseline`. Release is repeatable and retires the
+operation name. A submitted job permanently consumes its slot, even if the CLI
+fails. Retry submit with the same name after a lost reply. Fabric receives the
+same operation key and arguments. Use unique pool names per experiment on each
+authority because the managed key derives from pool and operation names.
+
+The optional reserve argument `--estimated-cost-microusd` records a caller
+estimate. It has no effect on the submission ceiling or provider billing.
+Direct Fabric calls bypass this helper. Keep the ledger on local disk and
+restrict write access to trusted submitters. This local experiment does not
+limit runner attempts or spending after a managed job has been created.

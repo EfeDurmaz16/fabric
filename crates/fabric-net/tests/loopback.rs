@@ -23,7 +23,7 @@ use fabric_core::managed::{
 };
 use fabric_core::moves::MoveOffer;
 use fabric_net::endpoint::{DialOrder, Endpoint};
-use fabric_net::frame::{FRAME_VERSION, MAX_CONTROL_FRAME};
+use fabric_net::frame::MAX_CONTROL_FRAME;
 use fabric_net::identity::NodeIdentity;
 use fabric_net::peers::Peers;
 use fabric_net::quic::QuicTransport;
@@ -446,12 +446,11 @@ async fn an_oversized_frame_gets_no_answer_and_the_connection_survives() -> Test
         let mut stream = connection.open().await?;
         let declared = u32::try_from(MAX_CONTROL_FRAME + 1)?;
         stream.write_all(&declared.to_le_bytes()).await?;
-        stream.write_all(&[FRAME_VERSION; 64]).await?;
-        let _ = stream.shutdown().await;
+        // The length alone must close this stream, even while the writer is open.
         let mut answer = Vec::new();
-        let read = tokio::time::timeout(DEADLINE, stream.read_to_end(&mut answer)).await?;
+        let _ = tokio::time::timeout(DEADLINE, stream.read_to_end(&mut answer)).await?;
         assert!(
-            read.is_err() || answer.is_empty(),
+            answer.is_empty(),
             "{kind}: no response may follow an oversized frame"
         );
 

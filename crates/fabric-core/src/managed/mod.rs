@@ -100,7 +100,9 @@ pub mod secret_ref;
 pub mod source;
 mod transition;
 
-pub use checkpoint_pair::{AcceptedCheckpointPair, CheckpointPairError};
+pub use checkpoint_pair::{
+    AcceptedCheckpointPair, AcceptedGitCheckpoint, CheckpointPairError, GitCheckpointProofError,
+};
 pub use fence::{CoveredPath, FenceVerdict, fence};
 pub use frame::{
     EventFrame, FrameError, MANAGED_FORMAT, MANAGED_FORMAT_V1, StoredPart, request_digest, v1,
@@ -119,8 +121,8 @@ pub use model::{
     Dedupe, DomainError, EffectRequest, Envelope, ExitOutcome, HEARTBEAT_INTERVAL_MS, Intent,
     JobMode, JobPolicy, JobState, MAX_EXPORT_ALLOWLIST, MAX_SECRETS, ManagedEvent, ManagedJob,
     ManagedState, NewIds, Note, Observation, Operation, OperationMark, OperationProgress,
-    OperationStatus, PlacementPolicy, RecoveryBlock, RecoveryPolicy, ResourceRef, RestartPolicy,
-    SourceBinding, StoredResult, Task, TaskKind, TaskOutcome, TaskState, Transition,
+    OperationStatus, PlacementPolicy, PortableCut, RecoveryBlock, RecoveryPolicy, ResourceRef,
+    RestartPolicy, SourceBinding, StoredResult, Task, TaskKind, TaskOutcome, TaskState, Transition,
     UNAVAILABLE_AFTER_MS,
 };
 pub use package::{

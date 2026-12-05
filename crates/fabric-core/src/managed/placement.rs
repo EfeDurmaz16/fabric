@@ -206,6 +206,13 @@ pub enum Exclusion {
     /// replaces, whose resource went unavailable and which may still run
     /// there (ADR 0028). Never chosen, however well it answers.
     Unavailable,
+    /// It passed the placement probes, but the authority has no free grant slot.
+    RunnerCapacity {
+        /// The configured maximum number of managed attempt grants.
+        limit: u16,
+        /// The grants that still occupy slots.
+        occupied: u64,
+    },
 }
 
 /// Why an eligible node ranks where it does.
