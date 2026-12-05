@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 
@@ -126,4 +127,5 @@ if __name__ == "__main__":
     parser.add_argument("snapshot", type=Path)
     args = parser.parse_args()
     with sqlite3.connect(args.database) as connection:
-        print(json.dumps(reconcile(connection, json.loads(args.snapshot.read_text())), indent=2))
+        snapshot = json.load(sys.stdin) if args.snapshot == Path("-") else json.loads(args.snapshot.read_text())
+        print(json.dumps(reconcile(connection, snapshot), indent=2))
