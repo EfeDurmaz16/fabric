@@ -252,6 +252,13 @@ jobs:
           bun run typecheck
           bun run test
 
+      - name: Test the durable Docker pool dispatch loop
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: |
+          python3 -m unittest discover -s scripts -p test_reconcile_pool.py
+          node --test scripts/test_pool_dispatcher.mjs
+
       - name: Test
         env:
           FABRIC_BIN: ${{ github.workspace }}/target/debug/fabric
