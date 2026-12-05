@@ -205,7 +205,7 @@ impl Env {
     /// managed job its own thread and waits that many seconds before
     /// completing its turn. `FAKE_CODEX_TEST_EXIT_FILE` waits
     /// for `.fake-codex-exit` in a managed workspace before completing.
-    /// `FAKE_CODEX_HOLD=initial` holds only the initial turn, allowing a
+    /// `FAKE_CODEX_HOLD_INITIAL` holds only the initial turn, allowing a
     /// resumed turn to complete independently.
     /// The resumed fixture records `FAKE_CODEX_RESUME_PROBE` from its workspace when set.
     /// Managed attempts use their own runner records, so skip the
@@ -246,11 +246,12 @@ impl Env {
                  printf '{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-6-sol\",\"effort\":\"xhigh\",\"approval_policy\":\"on-request\",\"sandbox_policy\":{{\"type\":\"workspace-write\"}}}}}}\\n' >> \"$file\"\n\
                  printf '{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"%s\"}}]}}}}\\n' \"$prompt\" >> \"$file\"\n\
                  printf '{{\"type\":\"thread.started\",\"thread_id\":\"%s\"}}\\n' \"$thread\"\n\
-                 if [ -n \"$FAKE_CODEX_HOLD\" ] && {{ [ \"$FAKE_CODEX_HOLD\" != initial ] || [ -z \"$resume\" ]; }}; then\n\
+                 if [ -n \"$FAKE_CODEX_HOLD_INITIAL\" ] && [ -z \"$resume\" ]; then\n\
                    exec 3>>\"$file\"\n\
-                   [ \"$FAKE_CODEX_HOLD\" != initial ] || touch \"$HOME/codex-initial-held\"\n\
+                   touch \"$HOME/codex-initial-held\" || exit 1\n\
                    exec sleep 3600\n\
                  fi\n\
+                 [ -z \"$FAKE_CODEX_HOLD\" ] || {{ exec 3>>\"$file\"; exec sleep 3600; }}\n\
                  if [ -z \"$FAKE_CODEX_TEST_EXIT_FILE\" ]; then\n\
                    record=\"$FABRIC_HOME/jobs/$(basename \"$(dirname \"$(pwd -P)\")\")/session\"\n\
                    tries=0\n\

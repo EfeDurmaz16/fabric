@@ -269,7 +269,7 @@ async fn e2e_the_authority_starts_a_second_codex_turn_after_the_submitter_exits(
     let mut observer = Node::new(&env, "observer", Wire::TcpTls)?;
     std::fs::create_dir_all(&runner_home)?;
     runner.daemon_env("HOME", runner_home.clone().into_os_string());
-    runner.daemon_env("FAKE_CODEX_HOLD", OsString::from("initial"));
+    runner.daemon_env("FAKE_CODEX_HOLD_INITIAL", OsString::from("1"));
     runner.daemon_env("FAKE_CODEX_FINISH_GATE", gate.clone().into_os_string());
     runner.daemon_env("FAKE_CODEX_RESUME_PROBE", OsString::from("uncommitted.txt"));
     authority.start(None)?;
