@@ -14,8 +14,8 @@
 //! on the authority's commit counter and never the other way round, and
 //! a revoke wakes every open watch, which ends with `closed: revoked`
 //! within one delivery. The rendering of a job's events and its
-//! inspection lives here too, so `managed_inspect` and the facade show
-//! one object.
+//! inspection lives here too. The owner socket may add consumer provenance
+//! to the common inspection.
 
 use std::fs;
 use std::io::Read;
@@ -23,9 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fabric_client::api::{
-    BlockerWire, CandidateWire, ContinuationWire, ExclusionWire, FidelityName, Inspection,
-    ManagedJob, ManagedPolicy, ManagedSource, Minted, NoteAt, NoteWire, PlacementWire,
-    ProviderOperationWire, RankWire, Reason, ReceiptWire, ResidualWire, Revoked, VerdictWire,
+    BlockerWire, CandidateWire, CheckpointConsumerInputWire, CheckpointConsumerWire,
+    ContinuationWire, ExclusionWire, FidelityName, Inspection, ManagedJob, ManagedPolicy,
+    ManagedSource, Minted, NoteAt, NoteWire, PlacementWire, ProviderOperationWire, RankWire,
+    Reason, ReceiptWire, ResidualWire, Revoked, VerdictWire,
 };
 use fabric_client::facade::{
     ClientMessage, DEFAULT_WAIT_MS, EventWire, FacadeAnswer, Refusal, RefusalCode, Submit,
@@ -784,13 +785,37 @@ impl Node {
 
     /// Everything the journal holds about `job`, in one read.
     pub(crate) async fn inspect(&self, job: JobId) -> Result<Inspection, NodeError> {
+        self.inspect_view(job, false).await
+    }
+
+    /// The owner socket may inspect the historical input binding of this consumer.
+    pub(crate) async fn inspect_owner(&self, job: JobId) -> Result<Inspection, NodeError> {
+        self.inspect_view(job, true).await
+    }
+
+    async fn inspect_view(&self, job: JobId, owner: bool) -> Result<Inspection, NodeError> {
         let read = self
             .authority
             .with_journal(false, move |journal| {
                 let Some(state) = journal.job(job)? else {
                     return Ok(None);
                 };
-                Ok(Some(read_inspection(journal, &state)?))
+                let mut inspection = read_inspection(journal, &state)?;
+                if owner {
+                    inspection.checkpoint_consumer = journal
+                        .checkpoint_consumer_provenance(job)?
+                        .map(|record| CheckpointConsumerWire {
+                            base: record.base,
+                            source: record.source,
+                            inputs: record.inputs.map(|selection| CheckpointConsumerInputWire {
+                                job: selection.token.job,
+                                attempt: selection.token.attempt,
+                                generation: selection.token.generation,
+                                result: selection.result,
+                            }),
+                        });
+                }
+                Ok(Some(inspection))
             })
             .await;
         match read {
@@ -895,6 +920,7 @@ pub(crate) fn read_inspection(
         provider_operations,
         blockers,
         residuals,
+        checkpoint_consumer: None,
     })
 }
 

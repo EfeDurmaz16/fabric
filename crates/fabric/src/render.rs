@@ -724,6 +724,16 @@ fn placement_plan_lines(plan: &fabric_client::api::PlacementPlan) -> Vec<String>
 /// notes, and what provider operations block or may remain.
 fn inspection_lines(inspection: &fabric_client::api::Inspection) -> Vec<String> {
     let mut lines = fabric_client::sentences::managed_job(&inspection.job);
+    if let Some(consumer) = &inspection.checkpoint_consumer {
+        lines.push(format!("consumer base {}", consumer.base));
+        lines.push(format!("consumer source {}", consumer.source));
+        for input in &consumer.inputs {
+            lines.push(format!(
+                "consumer input {} attempt {} generation {} result {}",
+                input.job, input.attempt, input.generation, input.result
+            ));
+        }
+    }
     if inspection.parked {
         lines.push("parked: no node was eligible at the last placement; nothing runs".to_owned());
     }

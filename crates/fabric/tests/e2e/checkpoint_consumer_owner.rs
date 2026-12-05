@@ -5,12 +5,13 @@ use std::time::{Duration, Instant};
 
 use fabric_client::Client;
 use fabric_client::api::{
-    API_VERSION, Answer, Hello, HelloAnswer, ManagedConsumerAdmitRequest, ManagedConsumerPlan,
-    ManagedConsumerSelection, ManagedSource, Reason, Reply, Request, SystemPath,
+    API_VERSION, Answer, CheckpointConsumerWire, Hello, HelloAnswer, ManagedConsumerAdmitRequest,
+    ManagedConsumerPlan, ManagedConsumerSelection, ManagedSource, Reason, Reply, Request,
+    SystemPath,
 };
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::JobId;
-use fabric_core::managed::{AcceptedCheckpointPair, OperationKey};
+use fabric_core::managed::{AcceptedCheckpointPair, OperationKey, SourceBinding};
 
 use crate::checkpoint_producers::{install_checkpoint_harness, produce};
 use crate::world::{Env, Fallible, Node, Wire, text, wait_for};
@@ -61,6 +62,92 @@ fn cli_json(node: &Node, args: &[&str]) -> Fallible<serde_json::Value> {
     let stdout = String::from_utf8(output.stdout)?;
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     Ok(serde_json::from_str(&stdout)?)
+}
+
+async fn inspect_provenance(
+    node: &Node,
+    client: &Client,
+    job: JobId,
+    plan: &ManagedConsumerPlan,
+    mut inputs: [ManagedConsumerSelection; 2],
+) -> Fallible<CheckpointConsumerWire> {
+    inputs.sort_unstable_by_key(|input| input.job);
+    let inspection = client.managed_inspect(job, |_| {}).await?;
+    let provenance = inspection
+        .checkpoint_consumer
+        .ok_or("consumer provenance missing")?;
+    assert_eq!(provenance.base, plan.base);
+    assert_eq!(
+        serde_json::to_value(provenance.inputs)?,
+        serde_json::to_value(inputs)?
+    );
+    let journal = fabric_journal::Journal::open(
+        &node.state().join("managed").join(fabric_journal::FILE_NAME),
+    )?;
+    let state = journal.job(job)?.ok_or("consumer job missing")?;
+    assert_eq!(
+        state.job.source,
+        SourceBinding::Snapshot {
+            snapshot: provenance.source
+        }
+    );
+    let inspect = ["managed", "inspect", &job.to_string()];
+    let doc = cli_json(node, &inspect)?;
+    assert_eq!(
+        doc["job"]["checkpoint_consumer"],
+        serde_json::to_value(&provenance)?
+    );
+    let output = node.ok(&inspect)?;
+    assert!(output.contains(&format!("consumer source {}", provenance.source)));
+    assert!(output.contains(&format!("consumer base {}", provenance.base)));
+    for input in provenance.inputs {
+        assert!(output.contains(&format!("consumer input {}", input.job)));
+    }
+    for input in inputs {
+        assert!(
+            client
+                .managed_inspect(input.job, |_| {})
+                .await?
+                .checkpoint_consumer
+                .is_none()
+        );
+    }
+    Ok(provenance)
+}
+
+fn facade_omits_provenance(node: &Node, job: JobId) -> Fallible {
+    let minted = node.ok(&[
+        "facade",
+        "mint",
+        "--actor",
+        "consumer-inspect",
+        "--ttl-ms",
+        "600000",
+    ])?;
+    let bearer = minted
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("bearer ")
+                .and_then(|line| line.split_whitespace().next())
+        })
+        .ok_or("missing facade bearer")?;
+    let output = node.run(&[
+        "facade",
+        "inspect",
+        "--authority",
+        &node.id,
+        "--token",
+        bearer,
+        &job.to_string(),
+    ])?;
+    if !output.status.success() {
+        return Err("facade inspection failed".into());
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(doc["type"], "inspection");
+    assert_eq!(doc["job"]["job"], job.to_string());
+    assert!(doc.get("checkpoint_consumer").is_none());
+    Ok(())
 }
 
 async fn refuse_supplied_source(client: &Client, request: &Request) -> Fallible {
@@ -257,6 +344,7 @@ async fn e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results(
     else {
         return Err("admission returned the wrong reply".into());
     };
+    let provenance = inspect_provenance(&node, &client, job, &request.plan, request.inputs).await?;
     node.kill()?;
     node.start(None)?;
     request.inputs.reverse();
@@ -267,6 +355,11 @@ async fn e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results(
     assert!(first.replayed && replay.replayed);
     assert_eq!((replay.job.job, replay.operation), (job, first.operation));
     assert_eq!(replay.job.attempts.len(), 1);
+    assert_eq!(
+        inspect_provenance(&node, &client, job, &request.plan, request.inputs).await?,
+        provenance
+    );
+    facade_omits_provenance(&node, job)?;
     assert_eq!(client.managed_list(|_| {}).await?.jobs.len(), 3);
     Ok(())
 }

@@ -1,0 +1,47 @@
+{
+  "kind": "managed_inspect",
+  "job": {
+    "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+    "revision": "1",
+    "generation": "1",
+    "state": "active",
+    "goal": "fix the flaky test",
+    "harness": {
+      "kind": "codex"
+    },
+    "primary_task": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+    "tasks": [
+      {
+        "task": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+        "state": "open",
+        "class": "harness"
+      }
+    ],
+    "attempts": []
+  },
+  "parked": false,
+  "placements": [],
+  "continuations": [],
+  "notes": [],
+  "provider_operations": [],
+  "blockers": [],
+  "residuals": [],
+  "checkpoint_consumer": {
+    "base": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "source": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+    "inputs": [
+      {
+        "job": "01JABCDEFGHJKMNPQRSTVWXYZ4",
+        "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ6",
+        "generation": "1",
+        "result": "abababababababababababababababababababababababababababababababab"
+      },
+      {
+        "job": "01JABCDEFGHJKMNPQRSTVWXYZ5",
+        "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ7",
+        "generation": "2",
+        "result": "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc"
+      }
+    ]
+  }
+}

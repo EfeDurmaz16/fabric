@@ -53,7 +53,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use audit::{AttemptRow, AuditKey, AuditRow, EventRow, EvidenceRow, OperationRow, ProviderRow};
 pub use checkpoint_consumer::{
-    CheckpointConsumerPlan, CheckpointConsumerState, CheckpointSelection,
+    CheckpointConsumerPlan, CheckpointConsumerProvenance, CheckpointConsumerState,
+    CheckpointSelection,
 };
 pub use facade::KeyedRequest;
 pub use provider::{
