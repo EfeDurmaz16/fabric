@@ -1624,3 +1624,119 @@ fn capacity_fallback_never_moves_a_pinned_job_to_a_different_runner() {
     assert!(f.journal.job(ids.job).unwrap().unwrap().attempts.is_empty());
     assert!(f.journal.placements(ids.job).unwrap().is_empty());
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the cases share one assertion path and separate journals"
+)]
+fn a_configured_pin_only_waits_on_temporary_probes_before_its_durable_deadline() {
+    use fabric_core::managed::placement::{Candidate, Exclusion, PlacementKind, Verdict};
+
+    let no_answer = Exclusion::NoAnswer { within_ms: 5_000 };
+    let old_facts = Exclusion::Stale { age_ms: 8_000 };
+    let hard = Exclusion::HarnessMissing {
+        kind: HarnessKind::Codex,
+    };
+    let elsewhere = NodeId::from_bytes([6; 32]);
+    let limits = Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)])));
+    for (label, configured, pin, candidate, reasons, waits) in [
+        (
+            "offline",
+            true,
+            Some(NODE),
+            NODE,
+            vec![no_answer.clone()],
+            true,
+        ),
+        (
+            "stale",
+            true,
+            Some(NODE),
+            NODE,
+            vec![old_facts.clone()],
+            true,
+        ),
+        (
+            "unconfigured",
+            false,
+            Some(NODE),
+            NODE,
+            vec![no_answer.clone()],
+            false,
+        ),
+        (
+            "unpaired",
+            true,
+            Some(NODE),
+            elsewhere,
+            vec![no_answer],
+            false,
+        ),
+        (
+            "incompatible",
+            true,
+            Some(NODE),
+            NODE,
+            vec![old_facts, hard],
+            false,
+        ),
+        (
+            "unpinned",
+            true,
+            None,
+            NODE,
+            vec![Exclusion::NoAnswer { within_ms: 5_000 }],
+            false,
+        ),
+    ] {
+        let mut f = Fixture::new();
+        let mut command = create();
+        let Command::CreateJob { policy, source, .. } = &mut command else {
+            panic!("fixture must make a create");
+        };
+        policy.placement.pin = pin;
+        *source = SourceBinding::Empty;
+        let ids = f.ids();
+        let answer = f
+            .journal
+            .submit(&envelope(label, None, command), ids)
+            .unwrap();
+        let observation = Observation::Placed {
+            operation: accepted(&answer).operation,
+            task: ids.task,
+            decision: PlacementDecision {
+                kind: PlacementKind::Initial,
+                decided_at_ms: ids.at_ms + 10,
+                chosen: None,
+                candidates: vec![Candidate {
+                    node: candidate,
+                    verdict: Verdict::Excluded { reasons },
+                }],
+            },
+        };
+        f.journal
+            .set_runner_limits(if configured { limits.clone() } else { None });
+        let before = f.journal.job(ids.job).unwrap();
+        let at = ids.at_ms + PINNED_PROBE_WAIT_MS - 1;
+        let result = f.journal.observe_authority(ids.job, &observation, at);
+        if waits {
+            assert!(
+                matches!(result, Err(CommitError::RunnerProbeDeferred { node: NODE })),
+                "{label}: {result:?}"
+            );
+            assert_eq!(f.journal.job(ids.job).unwrap(), before);
+            f.reopen();
+            f.journal.set_runner_limits(limits.clone());
+            f.journal
+                .observe_authority(ids.job, &observation, at + 1)
+                .unwrap();
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(f.journal.placements(ids.job).unwrap().len(), 1);
+        let state = f.journal.job(ids.job).unwrap().unwrap();
+        assert!(state.attempts.is_empty());
+        assert_eq!(state.operations[0].status, OperationStatus::Succeeded);
+    }
+}

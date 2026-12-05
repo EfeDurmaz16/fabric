@@ -2544,6 +2544,22 @@ M6 merged `main` with the M5 launch path on 2026-11-09 (`db7f63f`). The code is 
 
 The runner-loss regression gives the two daemons independent homes and stores. It checks that the authority acknowledges the snapshot and cut digest reported by the original runner, then names that snapshot in the replacement grant after declaring the attempt unavailable. Before the original daemon returns, the replacement checkout contains the committed revision, staged and unstaged versions of the same file, and an untracked file from the cut. A file written after the acknowledgement stays in the original checkout. This checks the recovery point on one host over QUIC. An off-host run still needs to show the same recovery with the original disk unavailable.
 
+### A configured pinned runner that misses its probe
+
+For an initial managed create pinned to a runner listed in `runner_slots`
+and included in the probe set, a probe with only no-answer or stale-facts
+exclusions can leave placement accepted. Dispatch schedules a fresh probe
+after two seconds without waiting for an unrelated journal write. The waiting window starts at the
+operation's durable acceptance time and ends after 60 seconds, including
+time spent waiting for capacity and time with the authority stopped. A
+probe that ends after the window, a hard exclusion, or a missing pin in
+the probe set settles the placement as before.
+
+A fresh eligible runner still needs an available authority slot. Existing
+capacity-only waiting remains in effect, so a healthy runner at capacity
+is not parked by this probe timeout. Unpinned creates, continuations and
+failover keep their existing placement behavior.
+
 ## Owner checkpoint consumers
 
 A local owner can reserve a plan for two distinct managed jobs that started
