@@ -296,7 +296,15 @@ pub(super) async fn branch_producers(
     duplicate_runner[pin_b] = &runner_a.id;
     node.fails(&duplicate_runner)?;
     assert!(client.managed_list(|_| {}).await?.jobs.is_empty());
-    let first: serde_json::Value = serde_json::from_str(&node.ok(&submit)?)?;
+    let json = node.run(&submit)?;
+    assert!(json.status.success(), "{}", crate::world::text(&json));
+    assert!(json.stderr.is_empty(), "{}", crate::world::text(&json));
+    let first: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+    let words = node.run(&submit[1..])?;
+    assert!(words.status.success(), "{}", crate::world::text(&words));
+    let a = first["a"].as_str().ok_or("missing job A")?;
+    let b = first["b"].as_str().ok_or("missing job B")?;
+    assert_eq!(String::from_utf8(words.stdout)?, format!("{a}\n{b}\n"));
     let replay: serde_json::Value = serde_json::from_str(&node.ok(&submit)?)?;
     assert_eq!(first, replay);
     assert_eq!(first["base"], base_text);
