@@ -862,6 +862,65 @@ The report has the job revision, the recommended node (or `null`), and each cand
 
 Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
 
+#### Compare a preview with an operator assignment
+
+Capture a preview when the operator chooses a runner. From the checkout root, pass the job ID and the node ID from the operator's assignment record to the comparison script:
+
+```sh
+fabric --json managed placement-plan "$JOB_ID" |
+  python3 examples/shadow-placement/compare.py "$JOB_ID" "$ASSIGNED_NODE"
+```
+
+For replay, feed a saved CLI JSON response to the same script on stdin. The script checks the job ID, compares the two targets and prints the authority revision, decision time, and each target's verdict. Observation age is measured at the preview decision time. A null age means the probe supplied no usable timestamp. A null verdict means the target was absent from the preview. A null recommendation yields `no_recommendation`.
+
+The comparison runs offline and prints to stdout. The assignment is operator-supplied. A preview collected later reflects the later pool state and cannot establish what the scheduler would have selected at the original assignment time.
+
+### Configure managed runner slots
+
+On the authority, list the paired runners with `fabric node ls`. Use
+`fabric node id` for the authority itself if it runs work. Copy the IDs into
+`authority.toml` in that authority's state directory
+(`$FABRIC_HOME`, or `~/.fabric` when unset):
+
+```toml
+[runner_slots]
+"fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq" = 1
+"fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba" = 4
+```
+
+Start or restart `fabric serve` to apply the file. Each key is a canonical
+node ID and each limit is an integer from 1 to 65535. Duplicate IDs,
+unknown fields and invalid limits stop startup. The file must be a regular
+file you own with group and other write bits off. A missing file or an
+unlisted runner gets the existing unbounded behavior.
+
+Limits count managed attempt grants recorded by this authority, including
+grants whose launch has not started. Active, unknown and superseded attempts
+occupy slots. A recorded exit, ended cut or verified loss frees a slot.
+Supersession fences writes and keeps the original slot charged because the
+runner may still be executing. This version has no reclaim operation for
+a superseded slot. Late reports remain fenced and restarting preserves the
+charge when it recomputes journal usage.
+Lowering a limit leaves existing grants in place and blocks new grants until
+usage falls below it. The limit covers this authority's managed grants, so
+standalone jobs and grants from other authorities have separate accounting.
+
+The writer checks slot usage inside the grant transaction. An unpinned
+placement uses the first otherwise eligible candidate with a free slot. A
+pinned placement waits for its target. If all eligible runners are full,
+the operation waits for a later authority commit without writing a
+placement or grant. An explicit journal `StartAttempt` can retry with the
+same key. With at least one runner limit configured, a continuation with a
+completed cut and no replacement grant can resume placement when the journal
+reopens. A retried placement probes again and follows ordinary parking when
+it finds no eligible runner.
+
+The recorded placement reports excluded full runners with a
+`runner_capacity` detail containing the limit and the exact occupied slot
+count. Current clients accept the new reason and older journal history
+still replays. Older Rust journal readers cannot replay new history
+containing `runner_capacity`, so retain it on a compatible Fabric version.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:
@@ -1408,6 +1467,7 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `managed_note` | `operation_key`, `job`, optional `expected_revision`, `note` | `ManagedOperation` |
 | `managed_checkpoint` | `operation_key`, `job`, optional `expected_revision` | `ManagedOperation` |
 | `managed_continue` | `operation_key`, `job`, optional `expected_revision`, optional `fidelity`, optional `pin` | `ManagedOperation` |
+| `managed_continue_with_harness` | The same fields as `managed_continue` and required `target_harness` (`{"kind":"claude_code"}` or `{"kind":"codex"}`) | `ManagedOperation` |
 | `managed_inspect` | `job` | `Inspection`: the `ManagedJob` of M2 with each task's `class` and last receipt, `placements`, `continuations`, `provider_operations`, `blockers`, `residuals`, `notes`, `parked: bool`; the read writes nothing and sends nothing to a worker (ADR 0022, selection 6) |
 | `managed_import` | `path`, optional `export_allowlist` | `{ snapshot }` |
 | `facade_mint` | `actor`, `jobs`, `resources`, `expires_ms` | `{ token_id, bearer }`; the bearer is shown once and never stored |
@@ -1415,6 +1475,24 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `facade_call` | `authority` (a node id; this node's own is allowed), `message` (one facade request as docs/facade-protocol.md defines it) | `{ message }`: the authority's answer, unchanged |
 
 The same `Inspection` object is the body of the facade's `inspection`. Every counter travels as a canonical decimal string. CLI: `fabric managed create` gains `--git <uri> --commit <id>`, `--snapshot <id>`, `--empty`, `--import <dir>`, `--acceptance <text>` (repeatable), `--drain-budget <ms>`, `--allow-fidelity <name>` (repeatable), `--secret <NAME>` (repeatable), `--export <path>` (repeatable), `--pin <node>`; `fabric managed cancel [--task <id>]`, `note`, `checkpoint`, `continue`, `inspect`; `fabric facade mint|revoke|submit|inspect|watch|cancel|checkpoint|continue --authority <node>`.
+
+### Switch between Claude Code and Codex
+
+Use a daemon that supports the local `managed_continue_with_harness` operation. While the source is running, take a checkpoint and wait for the authority's `checkpoint_acknowledged` watch event. Then request a fresh session for the same job:
+
+```sh
+fabric managed checkpoint "$JOB_ID" --operation-key switch-checkpoint
+fabric managed continue "$JOB_ID" --target-harness codex --pin "$NODE_ID" --operation-key switch-to-codex
+fabric managed inspect "$JOB_ID"
+```
+
+Use `--target-harness claude` for the reverse direction. The job's fidelity policy must permit `new_native_session_with_package`. The authority refuses the switch before asking the source to end if the source is unconfirmed, the checkpoint cannot yield a package, or placement finds no eligible target. Those refusals are recorded as `handoff_blocked` watch events. Retry a refused switch with a new operation key after addressing the blocker.
+
+An earlier acknowledgement alone cannot release a live source. For a live switch, the runner holds one verified harness process group, captures a workspace-only final cut, and waits within the job's drain budget. The authority verifies the exact snapshot and records the canonical package before approving release. A refused or expired approval resumes the original process. Only a matching terminal checkpoint permits placement. The new attempt uses the recorded package even if someone has added notes since approval.
+
+The live path needs a single harness process with no other registered tasks or live processes in its group, and working `ps` and `lsof` on a trusted runner. The writer scan observes open descriptors visible to the daemon. Run the job in a workspace that other host processes cannot modify during the hold. Both daemon versions must support the portable cut protocol. If the source daemon or host dies during the hold, Fabric uses its worker-loss recovery rules and the authority's newest acknowledged snapshot. The existing same-harness handoff still follows its checkpoint path.
+
+A successful switch reports `new_native_session_with_package` and a package digest for the new attempt. Placement checks target eligibility again after release. A target that becomes unavailable after approval can leave the job parked with the verified checkpoint. Later continuations without a target use the last granted harness. The watch event `effect_requested` carries the requested target under `continue.target_harness`. In `managed inspect`, the job's harness still describes its original intent.
 
 ### M5 acceptance mapped to tests
 
@@ -1995,6 +2073,15 @@ outside that tree. Versions identify Git objects and modes without decoding
 file content. Comparison opens the stored bundle chains in temporary Git
 object databases and requires no checkout or remote Git access. Mixed Git
 and plain pairs are refused.
+
+A Git-source attempt with no starting checkpoint uses
+`ManagedState::accepted_git_checkpoint(token, result)` and
+`fabric_store::diff::git::git_source_checkpoint_diff`. The base commit comes
+from the journal's pinned Git source. The result's stored bundle chain must
+contain that commit. The clean Git base supplies Git modes, with no captured
+filesystem permissions or supplemental entries. This path compares the
+result using the stored bundle alone, even if the source repository has
+moved or disappeared.
 
 #### Local review of an accepted checkpoint
 

@@ -1187,3 +1187,440 @@ fn the_receipts_read_searches_one_jobs_events() {
         "{plan:?}"
     );
 }
+
+fn second_capacity_job(fixture: &mut Fixture, key: &str) -> (JobId, fabric_core::managed::TaskId) {
+    let mut ids = fixture.ids();
+    ids.job = JobId::from_bytes([0x02; 16]);
+    let answer = fixture
+        .journal
+        .submit(&envelope(key, None, create()), ids)
+        .unwrap();
+    let job = accepted(&answer).job;
+    (job, ids.task)
+}
+
+#[test]
+fn runner_capacity_survives_reopen_and_start_keys_remain_retryable() {
+    let mut f = Fixture::new();
+    let limits = Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)])));
+    f.journal.set_runner_limits(limits.clone());
+    let first = accepted(&f.submit("capacity-first", None, create())).job;
+    let first_task = f.journal.job(first).unwrap().unwrap().job.primary;
+    let first_start = f.submit("capacity-first-start", Some(first), start(first_task));
+    let attempt = f.journal.job(first).unwrap().unwrap().attempts.remove(0);
+
+    let (second, second_task) = second_capacity_job(&mut f, "capacity-second");
+    let waiting = envelope("capacity-second-start", Some(second), start(second_task));
+    // Migrating older schemas keeps the existing format-1 resource bytes.
+    // Capacity must count this grant by logical runner identity.
+    let conn = Connection::open(f.path()).unwrap();
+    let mut resource: Vec<u8> = conn
+        .query_row(
+            "SELECT resource FROM attempts WHERE attempt_id = ?1",
+            [attempt.id.to_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    resource[0] = 1;
+    conn.execute(
+        "UPDATE attempts SET resource = ?1 WHERE attempt_id = ?2",
+        params![resource, attempt.id.to_bytes()],
+    )
+    .unwrap();
+    drop(conn);
+    let event_count = count(&f.path(), "events");
+    let operation_count = count(&f.path(), "operations");
+    f.reopen();
+    f.journal.set_runner_limits(limits);
+    assert!(matches!(
+        f.journal.submit(&waiting, ids(12)),
+        Err(CommitError::RunnerCapacity {
+            node: NODE,
+            limit: NonZeroU16::MIN
+        })
+    ));
+    assert_eq!(count(&f.path(), "events"), event_count);
+    assert_eq!(count(&f.path(), "operations"), operation_count);
+    let dup = f
+        .journal
+        .submit(
+            &envelope("capacity-first-start", Some(first), start(first_task)),
+            ids(13),
+        )
+        .unwrap();
+    assert!(dup.replayed);
+    assert_eq!(dup.bytes, first_start.bytes);
+
+    f.journal
+        .observe_authority(
+            first,
+            &Observation::Exited {
+                attempt: attempt.id,
+                generation: attempt.generation,
+                outcome: fabric_core::managed::ExitOutcome::Failed { code: None },
+            },
+            2_000,
+        )
+        .unwrap();
+    let admitted = f.journal.submit(&waiting, ids(14)).unwrap();
+    assert!(!admitted.replayed);
+    assert_eq!(accepted(&admitted).job, second);
+    f.journal.verify().unwrap();
+}
+
+#[test]
+fn runner_capacity_survives_unavailable_and_superseded_attempts() {
+    let mut f = Fixture::new();
+    f.journal
+        .set_runner_limits(Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)]))));
+    let job = accepted(&f.submit("capacity-create", None, create())).job;
+    let task = f.journal.job(job).unwrap().unwrap().job.primary;
+    f.submit("capacity-start", Some(job), start(task));
+    let attempt = f.journal.job(job).unwrap().unwrap().attempts.remove(0);
+    let token = GrantToken {
+        job,
+        attempt: attempt.id,
+        generation: attempt.generation,
+    };
+    silent(&mut f, &token, 13_000);
+    let (other, other_task) = second_capacity_job(&mut f, "capacity-other");
+    let waiting = envelope("capacity-retry", Some(other), start(other_task));
+    assert!(matches!(
+        f.journal.submit(&waiting, ids(14)),
+        Err(CommitError::RunnerCapacity { node: NODE, .. })
+    ));
+    f.submit(
+        "capacity-supersede",
+        Some(job),
+        Command::Supersede {
+            attempt: token.attempt,
+            reason: "lost link".into(),
+        },
+    );
+    let before = f.journal.job(job).unwrap().unwrap().job.revision;
+    assert!(matches!(
+        f.journal.submit(&waiting, ids(15)),
+        Err(CommitError::RunnerCapacity { node: NODE, .. })
+    ));
+    assert_eq!(f.journal.job(job).unwrap().unwrap().job.revision, before);
+    assert_eq!(
+        f.journal
+            .observe(
+                &token,
+                Some(NODE),
+                &Observation::Exited {
+                    attempt: token.attempt,
+                    generation: token.generation,
+                    outcome: fabric_core::managed::ExitOutcome::Succeeded,
+                },
+                14_000,
+            )
+            .unwrap()
+            .unwrap_err(),
+        FenceVerdict::Superseded { by: None }
+    );
+    assert!(matches!(
+        f.journal.submit(&waiting, ids(16)),
+        Err(CommitError::RunnerCapacity { node: NODE, .. })
+    ));
+}
+
+#[test]
+fn runner_capacity_preserves_cut_ready_continue_on_recovery() {
+    check_pinned_continue(false);
+}
+
+#[test]
+fn runner_capacity_respects_harness_switch_destination() {
+    check_pinned_continue(true);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test follows a single handoff through two grants and reopen"
+)]
+fn check_pinned_continue(switch_harness: bool) {
+    use fabric_core::managed::placement::{Candidate, PlacementKind, Verdict};
+    use fabric_core::managed::{
+        AllowedFidelity, CheckpointCut, ExitOutcome, ReceiptStatus, TaskClass,
+    };
+
+    let mut f = Fixture::new();
+    let limits = Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)])));
+    f.journal.set_runner_limits(limits.clone());
+    let first = accepted(&f.submit("occupant", None, create())).job;
+    let first_task = f.journal.job(first).unwrap().unwrap().job.primary;
+    f.submit("occupy", Some(first), start(first_task));
+    let occupant = f.journal.job(first).unwrap().unwrap().attempts.remove(0);
+
+    let (job, task) = second_capacity_job(&mut f, "to-move");
+    f.submit(
+        "start-on-source",
+        Some(job),
+        Command::StartAttempt {
+            task,
+            resource: ResourceRef::Node {
+                node: NodeId::from_bytes([0x77; 32]),
+            },
+            initial_checkpoint: None,
+        },
+    );
+    let source = f.journal.job(job).unwrap().unwrap().attempts.remove(0);
+    let submit_continue =
+        |f: &mut Fixture, command| accepted(&f.submit("move", Some(job), command)).operation;
+    let dispatched = (!switch_harness).then(|| {
+        let operation = submit_continue(
+            &mut f,
+            Command::Continue {
+                task,
+                fidelity: AllowedFidelity::DEFAULT,
+                pin: Some(NODE),
+            },
+        );
+        f.journal
+            .mark_authority(job, operation, OperationMark::Dispatched, 1_500)
+            .unwrap();
+        operation
+    });
+    let snapshot = SnapshotId::of(b"capacity cut");
+    f.journal
+        .observe_authority(
+            job,
+            &Observation::Checkpointed {
+                attempt: source.id,
+                generation: source.generation,
+                snapshot,
+                cut: CheckpointCut {
+                    snapshot,
+                    receipts: vec![TaskReceipt {
+                        task,
+                        class: TaskClass::Harness,
+                        status: ReceiptStatus::Checkpointed { snapshot },
+                        exit: None,
+                        interrupted: true,
+                        workspace: None,
+                    }],
+                    facts: Vec::new(),
+                    evidence: Vec::new(),
+                },
+            },
+            1_600,
+        )
+        .unwrap();
+
+    let operation = dispatched.unwrap_or_else(|| {
+        submit_continue(
+            &mut f,
+            Command::ContinueWithHarness {
+                task,
+                target_harness: HarnessKind::ClaudeCode,
+                fidelity: AllowedFidelity::PACKAGE_ONLY,
+                pin: Some(NODE),
+            },
+        )
+    });
+    let placement = Observation::Placed {
+        operation,
+        task,
+        decision: PlacementDecision {
+            kind: PlacementKind::PlannedHandoff,
+            decided_at_ms: 1_700,
+            chosen: Some(NODE),
+            candidates: [NODE, NodeId::from_bytes([5; 32])]
+                .map(|node| Candidate {
+                    node,
+                    verdict: Verdict::Eligible { rank: vec![] },
+                })
+                .to_vec(),
+        },
+    };
+    assert!(matches!(
+        f.journal.observe_authority(job, &placement, 1_700),
+        Err(CommitError::RunnerCapacity { node: NODE, .. })
+    ));
+    let before = f.journal.job(job).unwrap().unwrap();
+    f.reopen();
+    f.journal.set_runner_limits(limits);
+    let recovery = f.journal.recover(1_800, |_| Liveness::CannotTell).unwrap();
+    assert!(!recovery.unknown.contains(&(job, operation)));
+    assert_eq!(f.journal.job(job).unwrap(), Some(before));
+
+    f.journal
+        .observe_authority(
+            first,
+            &Observation::Exited {
+                attempt: occupant.id,
+                generation: occupant.generation,
+                outcome: ExitOutcome::Failed { code: None },
+            },
+            1_900,
+        )
+        .unwrap();
+    f.journal.observe_authority(job, &placement, 2_000).unwrap();
+    let attempts = f.journal.job(job).unwrap().unwrap().attempts;
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[1].granted_by, operation);
+    assert_eq!(attempts[1].initial_checkpoint, Some(snapshot));
+    f.journal.verify().unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the test keeps rank, grant, all-full and replay on the same journal"
+)]
+fn capacity_fallback_keeps_rank_and_records_the_runner_that_received_the_grant() {
+    use fabric_core::managed::placement::{
+        Candidate, Exclusion, PlacementKind, RankReason, Verdict,
+    };
+
+    let mut f = Fixture::new();
+    let first = accepted(&f.submit("occupant", None, create())).job;
+    let task = f.journal.job(first).unwrap().unwrap().job.primary;
+    f.submit("occupy", Some(first), start(task));
+    let next = NodeId::from_bytes([5; 32]);
+    let later = NodeId::from_bytes([6; 32]);
+    let unreachable = NodeId::from_bytes([7; 32]);
+    f.journal.set_runner_limits(Some(Arc::new(HashMap::from([
+        (NODE, NonZeroU16::MIN),
+        (next, NonZeroU16::MIN),
+    ]))));
+
+    let (job, task) = second_capacity_job(&mut f, "fallback");
+    let waiting = f.journal.job(job).unwrap().unwrap().operations[0].id;
+    let ranked = |node, milli| Candidate {
+        node,
+        verdict: Verdict::Eligible {
+            rank: vec![RankReason::Load { milli }],
+        },
+    };
+    let no_answer = Candidate {
+        node: unreachable,
+        verdict: Verdict::Excluded {
+            reasons: vec![Exclusion::NoAnswer { within_ms: 5_000 }],
+        },
+    };
+    let place = |operation, task, candidates| Observation::Placed {
+        operation,
+        task,
+        decision: PlacementDecision {
+            kind: PlacementKind::Initial,
+            decided_at_ms: 1_700,
+            chosen: Some(NODE),
+            candidates,
+        },
+    };
+    let result = f
+        .journal
+        .observe_authority(
+            job,
+            &place(
+                waiting,
+                task,
+                vec![
+                    ranked(NODE, 1),
+                    ranked(next, 2),
+                    ranked(later, 3),
+                    no_answer.clone(),
+                ],
+            ),
+            1_700,
+        )
+        .unwrap();
+    assert!(result.events.iter().any(|event| matches!(
+        event,
+        ManagedEvent::AttemptGranted { resource: ResourceRef::Node { node }, .. }
+            if *node == next
+    )));
+    let recorded = f.journal.placements(job).unwrap().remove(0).1;
+    assert_eq!(recorded.chosen, Some(next));
+    assert_eq!(
+        recorded.candidates,
+        vec![
+            ranked(next, 2),
+            ranked(later, 3),
+            Candidate {
+                node: NODE,
+                verdict: Verdict::Excluded {
+                    reasons: vec![Exclusion::RunnerCapacity {
+                        limit: 1,
+                        occupied: 1
+                    }],
+                }
+            },
+            no_answer,
+        ]
+    );
+
+    let mut third_ids = f.ids();
+    third_ids.job = JobId::from_bytes([0x03; 16]);
+    let all_full = accepted(
+        &f.journal
+            .submit(&envelope("all-full", None, create()), third_ids)
+            .unwrap(),
+    )
+    .job;
+    let before = f.journal.job(all_full).unwrap().unwrap();
+    assert!(matches!(
+        f.journal.observe_authority(
+            all_full,
+            &place(
+                before.operations[0].id,
+                third_ids.task,
+                vec![ranked(NODE, 1), ranked(next, 2)]
+            ),
+            1_800
+        ),
+        Err(CommitError::RunnerCapacity { node: NODE, .. })
+    ));
+    assert_eq!(f.journal.job(all_full).unwrap(), Some(before));
+
+    f.reopen();
+    f.journal.verify().unwrap();
+    assert_eq!(f.journal.placements(job).unwrap()[0].1, recorded);
+}
+
+#[test]
+fn capacity_fallback_never_moves_a_pinned_job_to_a_different_runner() {
+    use fabric_core::managed::placement::{Candidate, PlacementKind, Verdict};
+
+    let mut f = Fixture::new();
+    let first = accepted(&f.submit("occupant", None, create())).job;
+    let task = f.journal.job(first).unwrap().unwrap().job.primary;
+    f.submit("occupy", Some(first), start(task));
+    f.journal
+        .set_runner_limits(Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)]))));
+    let mut pinned = create();
+    let Command::CreateJob { policy, .. } = &mut pinned else {
+        panic!("create fixture must return CreateJob")
+    };
+    policy.placement.pin = Some(NODE);
+    let mut ids = f.ids();
+    ids.job = JobId::from_bytes([0x02; 16]);
+    let op = f
+        .journal
+        .submit(&envelope("pinned", None, pinned), ids)
+        .unwrap();
+    let candidate = |node| Candidate {
+        node,
+        verdict: Verdict::Eligible { rank: Vec::new() },
+    };
+    let placement = Observation::Placed {
+        operation: accepted(&op).operation,
+        task: ids.task,
+        decision: PlacementDecision {
+            kind: PlacementKind::Initial,
+            decided_at_ms: 1_700,
+            chosen: Some(NODE),
+            // Even when given a list with a spare entry, the journal
+            // must enforce the effective pin before considering fallback.
+            candidates: vec![candidate(NODE), candidate(NodeId::from_bytes([5; 32]))],
+        },
+    };
+    assert!(matches!(
+        f.journal.observe_authority(ids.job, &placement, 1_700),
+        Err(CommitError::RunnerCapacity { node: NODE, .. })
+    ));
+    assert!(f.journal.job(ids.job).unwrap().unwrap().attempts.is_empty());
+    assert!(f.journal.placements(ids.job).unwrap().is_empty());
+}

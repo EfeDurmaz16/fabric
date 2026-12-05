@@ -189,7 +189,7 @@ async fn no_secret_raw_key_argv_path_or_message_reaches_a_span() {
     let tracer = Tracer::start(endpoint, NODE);
     let dir = tempfile::tempdir().unwrap();
     let state = StateDir::resolve(Some(dir.path().as_os_str()), Path::new("/")).unwrap();
-    let authority = Authority::start_traced(&state, NODE, tracer.clone()).unwrap();
+    let authority = Authority::start_traced(&state, NODE, tracer.clone(), None).unwrap();
 
     let created = authority
         .submit(Envelope {
@@ -458,7 +458,7 @@ async fn loss_recovery_gets_spans_under_the_same_rules() {
     let tracer = Tracer::start(endpoint, NODE);
     let dir = tempfile::tempdir().unwrap();
     let state = StateDir::resolve(Some(dir.path().as_os_str()), Path::new("/")).unwrap();
-    let authority = Authority::start_traced(&state, NODE, tracer.clone()).unwrap();
+    let authority = Authority::start_traced(&state, NODE, tracer.clone(), None).unwrap();
     let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
     policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
     let made = authority
