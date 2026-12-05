@@ -966,13 +966,19 @@ pub(crate) enum Parsed {
 /// Parses `argv` under the contract: help and version print and exit 0, a
 /// usage error prints in the run's format and exits 2.
 ///
-/// A run that parses, or that asks for the version alone, builds the tree
+/// A standalone version flag needs no command tree. Other runs build it
 /// without its help layout ([`parsing_command`]) and parses once, as a
 /// plain `Cli::parse` does. Help, a usage error or a command that needs
 /// [`command`] starts again on the whole tree ([`parse_and_render`]), which
 /// accepts and refuses the same arguments, so those answer as before.
 pub(crate) fn parse(argv: Vec<OsString>) -> Parsed {
     use clap::FromArgMatches;
+    // Leave all combinations to clap, including duplicate flags and help.
+    if let [_, flag] = argv.as_slice()
+        && matches!(flag.to_str(), Some("--version" | "-v"))
+    {
+        return Parsed::Exit(version(Modes::resolve(Globals::default(), &process_env)));
+    }
     let mut cmd = parsing_command(&argv);
     let mut matches = match cmd.try_get_matches_from_mut(&argv) {
         Ok(matches) => matches,
