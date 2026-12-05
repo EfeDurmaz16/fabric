@@ -387,6 +387,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "managed review-preview",
+        &[(
+            "Review one acknowledged result against an exact target snapshot",
+            "fabric managed review-preview --base <SNAPSHOT> --target <SNAPSHOT> --input <CHECKPOINT_INPUT>",
+        )],
+    ),
+    (
         "managed recover",
         &[
             (

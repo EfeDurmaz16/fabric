@@ -18,6 +18,7 @@ mod capturer;
 mod carry;
 mod catchup;
 mod checkpoint_consumer;
+mod checkpoint_review;
 pub mod clock;
 mod control;
 mod dispatch;

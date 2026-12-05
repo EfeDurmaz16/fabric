@@ -31,6 +31,7 @@ mod checkpoint_consumer_git;
 mod checkpoint_consumer_owner;
 mod checkpoint_inputs;
 mod checkpoint_producers;
+mod checkpoint_review;
 mod client;
 mod continuity;
 mod cursor;

@@ -18,7 +18,7 @@ use fabric_core::managed::{
     Intent, JobPolicy, ManagedState, NewIds, Observation, OperationId, OperationKey, ResourceRef,
     RestartPolicy, SourceBinding, StoredResult, TaskId,
 };
-use fabric_journal::Journal;
+use fabric_journal::{CheckpointSelection, CommitError, Journal};
 use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
 use fabric_store::diff::git::{
     GitCheckpointDiffError, GitPathChange, git_checkpoint_diff, git_source_checkpoint_diff,
@@ -309,7 +309,7 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
         .unwrap();
     drop(journal);
 
-    let journal = Journal::open(&journal_path).unwrap();
+    let mut journal = Journal::open(&journal_path).unwrap();
     let head = journal.head(JOB).unwrap();
     let state = journal.job(JOB).unwrap().unwrap();
     assert_pair_refusals(&state, token, base, result);
@@ -334,6 +334,28 @@ fn a_reopened_journal_binds_the_plain_workspace_diff_to_its_grant() {
         Err(GitCheckpointDiffError::MissingGitState)
     ));
     assert_eq!(journal.head(JOB).unwrap(), head);
+    let selection = CheckpointSelection { token, result };
+    assert_eq!(
+        journal.current_checkpoint_pair(selection, base).unwrap(),
+        pair
+    );
+    submit(
+        &mut journal,
+        "regrant",
+        Some(JOB),
+        Command::StartAttempt {
+            task: state.job.primary,
+            resource: ResourceRef::Node { node: NODE },
+            initial_checkpoint: Some(result),
+        },
+        8,
+    );
+    let replacement_head = journal.head(JOB).unwrap();
+    assert!(matches!(
+        journal.current_checkpoint_pair(selection, base),
+        Err(CommitError::ConsumerInput { .. })
+    ));
+    assert_eq!(journal.head(JOB).unwrap(), replacement_head);
     journal.verify().unwrap();
 }
 

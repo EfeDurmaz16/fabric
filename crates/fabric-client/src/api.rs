@@ -157,6 +157,8 @@ pub enum Op {
     ManagedConsumerPlan,
     /// Admit a reserved checkpoint consumer.
     ManagedConsumerAdmit,
+    /// Preview an accepted result on the local owner node.
+    ManagedReviewPreview,
     /// [`Request::ManagedImport`].
     ManagedImport,
     /// [`Request::FacadeMint`].
@@ -183,7 +185,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 44] = [
+    pub const ALL: [Op; 45] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -217,6 +219,7 @@ impl Op {
         Op::ManagedSubmit,
         Op::ManagedConsumerPlan,
         Op::ManagedConsumerAdmit,
+        Op::ManagedReviewPreview,
         Op::ManagedImport,
         Op::FacadeMint,
         Op::FacadeRevoke,
@@ -267,6 +270,7 @@ impl Op {
             Op::ManagedSubmit => "managed_submit",
             Op::ManagedConsumerPlan => "managed_consumer_plan",
             Op::ManagedConsumerAdmit => "managed_consumer_admit",
+            Op::ManagedReviewPreview => "managed_review_preview",
             Op::ManagedImport => "managed_import",
             Op::FacadeMint => "facade_mint",
             Op::FacadeRevoke => "facade_revoke",
@@ -523,6 +527,92 @@ pub struct ManagedConsumerAdmitRequest {
     pub plan: ManagedConsumerPlan,
     /// The two exact results, in either order.
     pub inputs: [ManagedConsumerSelection; 2],
+}
+
+/// Preview one current accepted result against an existing local target snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedReviewPreviewRequest {
+    /// The pinned snapshot from which the child started.
+    #[serde(with = "text")]
+    pub base: SnapshotId,
+    /// The exact target to compare with the child result.
+    #[serde(with = "text")]
+    pub target: SnapshotId,
+    /// The selected child's exact grant and acknowledged result.
+    pub input: ManagedConsumerSelection,
+}
+
+/// How the local preview workspace is laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedReviewFormat {
+    /// Separate `base`, `target` and `child` workspaces.
+    Plain,
+    /// A detached `checkout` and a separate `child` workspace.
+    Git,
+}
+
+/// Whether the local review found a conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedReviewStatus {
+    /// No conflicts were found in the preview.
+    Ready,
+    /// Conflicts remain available to inspect in the review workspace.
+    Conflicted,
+}
+
+/// The confirmed provenance in a review report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedReviewSelection {
+    /// The child job.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// The attempt that produced the result.
+    #[serde(with = "text")]
+    pub attempt: AttemptId,
+    /// The grant's generation.
+    #[serde(with = "text")]
+    pub generation: Generation,
+    /// The acknowledged output snapshot.
+    #[serde(with = "text")]
+    pub result: SnapshotId,
+}
+
+impl From<ManagedConsumerSelection> for ManagedReviewSelection {
+    fn from(selection: ManagedConsumerSelection) -> Self {
+        Self {
+            job: selection.job,
+            attempt: selection.attempt,
+            generation: selection.generation,
+            result: selection.result,
+        }
+    }
+}
+
+/// A local preview report. The provenance is stable across preview directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedReviewPreviewResult {
+    /// The exact initial snapshot of the chosen attempt.
+    #[serde(with = "text")]
+    pub base: SnapshotId,
+    /// The exact comparison target.
+    #[serde(with = "text")]
+    pub target: SnapshotId,
+    /// Job, attempt and result acknowledged on this authority.
+    pub input: ManagedReviewSelection,
+    /// Which scratch checkout layout this preview uses.
+    pub format: ManagedReviewFormat,
+    /// Whether there are conflicts to inspect.
+    pub status: ManagedReviewStatus,
+    /// Number of distinct conflicting paths.
+    #[serde(with = "text")]
+    pub conflict_count: u64,
+    /// The first conflicting paths in order, capped at 32 entries.
+    pub conflict_paths: Vec<fabric_core::path::RelPath>,
+    /// The private directory created on this node.
+    pub directory: SystemPath,
 }
 
 /// What a client asks a node.
@@ -1021,6 +1111,8 @@ pub enum Request {
     ManagedConsumerPlan(Box<ManagedConsumerPlanRequest>),
     /// Launch a checkpoint consumer using two exact selected results.
     ManagedConsumerAdmit(Box<ManagedConsumerAdmitRequest>),
+    /// Materialize a local preview of one acknowledged child result.
+    ManagedReviewPreview(Box<ManagedReviewPreviewRequest>),
     /// Captures a directory on this node into a snapshot a managed job can
     /// start from, leaving the directory untouched (M5).
     ManagedImport {
@@ -1265,6 +1357,7 @@ impl Request {
             | Request::ManagedSubmit { .. }
             | Request::ManagedConsumerPlan(_)
             | Request::ManagedConsumerAdmit(_)
+            | Request::ManagedReviewPreview(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
@@ -1327,6 +1420,7 @@ impl Request {
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
             Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
+            Request::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
             Request::ManagedImport { .. } => Op::ManagedImport,
             Request::FacadeMint { .. } => Op::FacadeMint,
             Request::FacadeRevoke { .. } => Op::FacadeRevoke,
@@ -1725,6 +1819,8 @@ pub enum Reply {
     ManagedConsumerPlan,
     /// The consumer was admitted or replayed.
     ManagedConsumerAdmit(Box<ManagedOperation>),
+    /// The local review's provenance, status and path.
+    ManagedReviewPreview(Box<ManagedReviewPreviewResult>),
     /// For [`Request::ManagedImport`].
     ManagedImport(Imported),
     /// For [`Request::FacadeMint`].
@@ -1785,6 +1881,7 @@ impl Reply {
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
             Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
+            Reply::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
             Reply::ManagedImport(_) => Op::ManagedImport,
             Reply::FacadeMint(_) => Op::FacadeMint,
             Reply::FacadeRevoke(_) => Op::FacadeRevoke,

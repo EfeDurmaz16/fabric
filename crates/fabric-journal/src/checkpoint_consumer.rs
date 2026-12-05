@@ -157,26 +157,45 @@ fn validate(
     if [a.token.job, b.token.job] != plan.children() {
         return Err(conflict(key));
     }
-    let check = |CheckpointSelection { token, result }| {
-        let refuse = |reason| CommitError::ConsumerInput {
-            job: token.job,
-            reason,
-        };
-        let state = load_state(conn, token.job)?.ok_or_else(|| refuse("unknown child"))?;
-        if state.job.generation != token.generation
-            || !state.attempt(token.attempt).is_some_and(|attempt| {
-                attempt.task == state.job.primary && attempt.status == AttemptStatus::Succeeded
-            })
-        {
-            return Err(refuse(
-                "the selection is not the current successful primary attempt",
-            ));
-        }
-        state
-            .accepted_checkpoint_pair(token, plan.base, result)
-            .map_err(|_| refuse("the promised base and acknowledged result do not match the grant"))
+    Ok([
+        current_checkpoint_pair(conn, a, plan.base)?,
+        current_checkpoint_pair(conn, b, plan.base)?,
+    ])
+}
+
+pub(crate) fn current_checkpoint_pair(
+    conn: &Connection,
+    CheckpointSelection { token, result }: CheckpointSelection,
+    base: SnapshotId,
+) -> Result<AcceptedCheckpointPair, CommitError> {
+    let refuse = |reason| CommitError::ConsumerInput {
+        job: token.job,
+        reason,
     };
-    Ok([check(a)?, check(b)?])
+    let state = load_state(conn, token.job)?.ok_or_else(|| refuse("unknown child"))?;
+    if state.job.generation != token.generation
+        || !state.attempt(token.attempt).is_some_and(|attempt| {
+            attempt.task == state.job.primary && attempt.status == AttemptStatus::Succeeded
+        })
+    {
+        return Err(refuse(
+            "the selection is not the current successful primary attempt",
+        ));
+    }
+    state
+        .accepted_checkpoint_pair(token, base, result)
+        .map_err(|_| refuse("the promised base and acknowledged result do not match the grant"))
+}
+
+impl Journal {
+    /// Read the exact acknowledged result of the current successful primary attempt.
+    pub fn current_checkpoint_pair(
+        &self,
+        input: CheckpointSelection,
+        base: SnapshotId,
+    ) -> Result<AcceptedCheckpointPair, CommitError> {
+        current_checkpoint_pair(&self.conn, input, base)
+    }
 }
 
 type Binding = (OperationId, Vec<u8>, SnapshotId);

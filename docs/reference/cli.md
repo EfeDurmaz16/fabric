@@ -752,6 +752,7 @@ Commands:
   create          Make a managed job from a repository, a git revision, a snapshot, an imported directory or nothing
   consumer-plan   Reserve a consumer plan for two distinct child jobs
   consumer-admit  Admit one downstream job from two exact acknowledged child results
+  review-preview  Preview one exact acknowledged child result in private local scratch
   cancel          Cancel a managed job, or one task of it; a live attempt is stopped first
   note            Record a decision with its reason, a question, or an answer on a job's history
   register        Register a build or test task with the program it runs under a task of a job
@@ -913,6 +914,26 @@ Examples:
     fabric managed consumer-admit --operation-key <KEY> --child-a <JOB_A> --child-b <JOB_B> --base <SNAPSHOT> --goal <TEXT> --input-a <INPUT_A> --input-b <INPUT_B>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-consumer-admit
+```
+
+#### `fabric managed review-preview`
+
+```text
+Usage: fabric managed review-preview --base <SNAPSHOT> --target <SNAPSHOT> --input <CHECKPOINT_INPUT>
+Preview one exact acknowledged child result in private local scratch
+
+Options:
+      --base <SNAPSHOT>           The exact starting snapshot of the child
+      --input <CHECKPOINT_INPUT>  The exact JOB:ATTEMPT:GENERATION:RESULT to review
+      --target <SNAPSHOT>         An existing target snapshot on the authority
+
+Global Options: See `fabric --help`
+
+Examples:
+  Review one acknowledged result against an exact target snapshot
+    fabric managed review-preview --base <SNAPSHOT> --target <SNAPSHOT> --input <CHECKPOINT_INPUT>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-review-preview
 ```
 
 #### `fabric managed cancel`

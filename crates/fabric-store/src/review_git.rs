@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use fabric_core::git::GitOid;
 use fabric_core::id::SnapshotId;
 use fabric_core::managed::AcceptedCheckpointPair;
+use fabric_core::path::RelPath;
 use fabric_core::snapshot::{GitState, SnapshotManifest};
 
 use crate::diff::git::{
@@ -40,6 +41,30 @@ pub struct GitCheckpointReview {
     pub child: PathBuf,
     /// Whether Git could stage the change without a conflict.
     pub status: GitReviewStatus,
+}
+
+impl GitCheckpointReview {
+    /// Read the distinct paths Git left unmerged in the scratch checkout.
+    pub fn conflict_paths(&self) -> Result<Vec<RelPath>, GitError> {
+        let output = Git::new(&self.checkout).run(&[
+            "--no-replace-objects",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--diff-filter=U",
+            "-z",
+        ])?;
+        Git::records(&output)
+            .map(|record| {
+                let path = Git::text("conflict path", record)?;
+                RelPath::parse(path).map_err(|_| GitError::Parse {
+                    what: "conflict path",
+                    text: path.to_owned(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// The state of a detached review checkout.

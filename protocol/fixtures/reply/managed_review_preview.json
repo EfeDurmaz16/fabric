@@ -1,0 +1,18 @@
+{
+  "kind": "managed_review_preview",
+  "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "input": {
+    "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+    "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+    "generation": "1",
+    "result": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "format": "git",
+  "status": "conflicted",
+  "conflict_count": "1",
+  "conflict_paths": [
+    "shared.txt"
+  ],
+  "directory": "/var/local/fabric/345-0-111.git-review"
+}

@@ -191,6 +191,15 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             .map(|record| serde_json::to_string(record).unwrap_or_default())
             .collect(),
         Reply::ManagedConsumerPlan => vec!["reserved checkpoint consumer plan".to_owned()],
+        Reply::ManagedReviewPreview(review) => {
+            let mut lines = vec![format!(
+                "{:?} review of job {} attempt {} generation {}: {:?}, {} conflicting paths",
+                review.format, review.input.job, review.input.attempt, review.input.generation,
+                review.status, review.conflict_count,
+            ), format!("base {} result {} target {}", review.base, review.input.result, review.target)];
+            lines.extend(review.conflict_paths.iter().map(|path| format!("conflict: {:?}", path.as_str())));
+            lines
+        }
         Reply::ManagedImport(imported) => vec![format!("imported snapshot {}", imported.snapshot)],
         Reply::FacadeMint(minted) => vec![
             format!("token {}", minted.token_id),
@@ -970,9 +979,9 @@ pub(crate) struct Answer {
 /// is the job the request named, for a change whose reply does not.
 pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
     let mut lines = self::reply(reply);
-    let id = |text: String| Answer {
+    let id = |text: String, notes| Answer {
         result: vec![text],
-        notes: Vec::new(),
+        notes,
     };
     // The first line, when the reply printed a cut or an empty-list hint first.
     let first_is_note = match reply {
@@ -988,18 +997,9 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
             let (result, notes) = gc_lines(report);
             Answer { result, notes }
         }
-        Reply::NodeId(identity) => Answer {
-            result: vec![identity.node.to_string()],
-            notes: lines.split_off(1),
-        },
-        Reply::NodeAdd(paired) => Answer {
-            notes: lines,
-            ..id(paired.node.to_string())
-        },
-        Reply::JobNew(created) => Answer {
-            notes: lines.split_off(1),
-            ..id(created.job.to_string())
-        },
+        Reply::NodeId(identity) => id(identity.node.to_string(), lines.split_off(1)),
+        Reply::NodeAdd(paired) => id(paired.node.to_string(), lines),
+        Reply::JobNew(created) => id(created.job.to_string(), lines.split_off(1)),
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
         | Reply::ManagedSubmit(operation)
@@ -1009,26 +1009,17 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         | Reply::ManagedCheckpoint(operation)
         | Reply::ManagedContinue(operation)
         | Reply::ManagedSupersede(operation)
-        | Reply::ManagedRecover(operation) => Answer {
-            notes: lines.split_off(1),
-            ..id(operation.job.job.to_string())
-        },
-        Reply::ManagedImport(imported) => Answer {
-            notes: lines,
-            ..id(imported.snapshot.to_string())
-        },
+        | Reply::ManagedRecover(operation) => {
+            id(operation.job.job.to_string(), lines.split_off(1))
+        }
+        Reply::ManagedImport(imported) => id(imported.snapshot.to_string(), lines),
         Reply::ManagedConsumerPlan | Reply::FacadeRevoke(_) => Answer {
             result: Vec::new(),
             notes: lines,
         },
-        Reply::JobExport(exported) => Answer {
-            notes: lines,
-            ..id(exported.snapshot.to_string())
-        },
-        Reply::JobExportPsf(exported) => Answer {
-            notes: lines,
-            ..id(exported.digest.clone())
-        },
+        Reply::ManagedReviewPreview(review) => id(review.directory.to_string(), lines),
+        Reply::JobExport(exported) => id(exported.snapshot.to_string(), lines),
+        Reply::JobExportPsf(exported) => id(exported.digest.clone(), lines),
         Reply::JobSuspend(_)
         | Reply::JobMove(_)
         | Reply::JobSteal(_)
@@ -1139,6 +1130,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
             json!({ "operation": fields, "outcome": outcome })
         }
         Reply::ManagedConsumerPlan => json!({ "outcome": "reserved" }),
+        Reply::ManagedReviewPreview(_) => json!({ "preview": fields }),
         Reply::ManagedImport(_) => json!({ "snapshot": fields, "outcome": "imported" }),
         Reply::FacadeMint(_) => json!({ "token": fields, "outcome": "minted" }),
         Reply::FacadeRevoke(revoked) => json!({

@@ -139,6 +139,10 @@ impl Node {
                 let operation = self.admit_checkpoint_consumer(*request).await?;
                 Ok(Reply::ManagedConsumerAdmit(Box::new(operation)))
             }
+            Request::ManagedReviewPreview(request) => {
+                let review = self.review_checkpoint(*request).await?;
+                Ok(Reply::ManagedReviewPreview(Box::new(review)))
+            }
             Request::ManagedCancel {
                 operation_key,
                 job,
