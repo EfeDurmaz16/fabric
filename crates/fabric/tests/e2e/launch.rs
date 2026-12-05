@@ -417,7 +417,7 @@ async fn e2e_the_authority_starts_a_second_codex_turn_after_the_submitter_exits(
         "facade", "mint", "--actor", "observer", "--allow", "inspect", "--job", job_text,
         "--ttl-ms", "600000",
     ])?)?;
-    let observed = answer(&observer.ok(&[
+    let remote_inspection = answer(&observer.ok(&[
         "facade",
         "inspect",
         "--authority",
@@ -426,7 +426,10 @@ async fn e2e_the_authority_starts_a_second_codex_turn_after_the_submitter_exits(
         &observer_token,
         job_text,
     ])?)?;
-    assert_eq!(observed["job"], serde_json::to_value(&finished.job)?);
+    assert_eq!(
+        remote_inspection["job"],
+        serde_json::to_value(&finished.job)?
+    );
     Ok(())
 }
 
