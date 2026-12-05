@@ -171,15 +171,29 @@ pub(crate) fn plan(
         .flatten();
     let (continuation, package) = match (grant.kind, from) {
         (CommandKind::Continue, Some(from)) => {
-            let asked = match state.request(grant.id) {
-                Some(EffectRequest::Continue { fidelity, .. }) => *fidelity,
-                _ => state.job.policy.allowed_fidelity,
+            let asked = state
+                .request(grant.id)
+                .and_then(EffectRequest::continuation)
+                .map_or(state.job.policy.allowed_fidelity, |(_, fidelity)| fidelity);
+            let package = if let Some(prepared) = state.portable_cut(grant.id) {
+                if found.initial_checkpoint != Some(prepared.snapshot)
+                    || from.id != prepared.attempt
+                {
+                    return Err(blocked("the approved portable cut differs from the grant"));
+                }
+                prepared
+                    .package
+                    .as_deref()
+                    .cloned()
+                    .ok_or_else(|| blocked("no approved portable package"))?
+            } else {
+                build_for_continue(journal, state, from.id, found.initial_checkpoint).map_err(
+                    |e| match e {
+                        BuildError::Journal(e) => PlanError::from(e),
+                        e => PlanError::Blocked(format!("no work package: {e}")),
+                    },
+                )?
             };
-            let package = build_for_continue(journal, state, from.id, found.initial_checkpoint)
-                .map_err(|e| match e {
-                    BuildError::Journal(e) => PlanError::from(e),
-                    e => PlanError::Blocked(format!("no work package: {e}")),
-                })?;
             (
                 Some(ContinuationAsk {
                     from: from.id,
@@ -206,6 +220,8 @@ pub(crate) fn plan(
         }
         (Some(_), None) => Some(journal.authority()?),
     };
+    let mut intent = state.job.intent.clone();
+    intent.harness = state.attempt_harness(found).clone();
     let request = LaunchRequest {
         token: GrantToken {
             job: state.job.id,
@@ -213,7 +229,7 @@ pub(crate) fn plan(
             generation: found.generation,
         },
         task: found.task,
-        intent: state.job.intent.clone(),
+        intent,
         source: state.job.source.clone(),
         policy: state.job.policy.clone(),
         initial_checkpoint: found.initial_checkpoint,

@@ -286,12 +286,35 @@ sequence for peaks and wall-clock stamps for durations.
 The run requires a single successful attempt per job, all on the two runners.
 
 The accepted-to-granted interval includes the current dispatcher and probe
-work. The scheduler has no runner slot limit, so the fixture measures a
-fixed runner count and observes any overlap or imbalance. Timings are
-observations on one host. This workload injects no loss or stale write, so
-the stale-refusal count only covers the watch pages through attempt completion.
-It is a baseline for replaying the same workload against future capacity
-admission and provisioning.
+work. The baseline omits the runner slot configuration and observes the
+overlap and distribution in a fixed pool. Timings are observations on one
+host. This workload injects no loss or stale write, so the stale-refusal
+count only covers the watch pages through attempt completion.
+
+### Compare uncapped and one-slot runner pools
+
+```sh
+cargo test --locked -p fabric --test e2e -- --ignored --exact fixed_burst::fixed_runner_capacity_comparison --nocapture
+```
+
+Each repetition submits the same 12-job burst in two modes. The authority
+restarts before each burst with the same identity and journal. The two
+runner daemons stay up and keep their identities. In `uncapped` mode the
+authority starts without the config file. In `one_slot_each` mode it
+reads a cap of one for each runner from `authority.toml`. The second
+repetition reverses the mode order. The fixture waits for every attempt
+to succeed before restarting the authority.
+
+Use `mode`, `repetition`, and `runner_ids` to compare report lines.
+`completed_by_runner` and both per-runner peaks follow `runner_ids` order.
+`drain_ms` measures from the first accepted job to the last successful attempt.
+A reservation spans the grant through the terminal observation, including
+time before the first running observation. The capped arm checks both runners
+were used and peaked at one reservation each. With 12 jobs, nearest-rank p95
+is the longest observed interval in that burst. Compare the full set of runs
+on the same host. The journal accumulates jobs, the runners stay warm, and
+mode order can affect timings. The measurements describe this replay with a
+fixed pool size.
 
 ## Writing a harness adapter
 

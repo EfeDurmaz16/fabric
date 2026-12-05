@@ -47,6 +47,12 @@ pub enum Point {
     /// The authority's verifier is about to fetch a capture it has not
     /// acknowledged (ADR 0028).
     BeforeAcknowledge,
+    /// The source reported the held portable cut. The authority has yet
+    /// to decide whether to approve its package.
+    BeforePortableApproval,
+    /// The authority committed the portable package approval and has
+    /// yet to answer the runner.
+    AfterPortableApproval,
     /// A suspend captured the harness state into `harness-state.next` and
     /// has not put it in place yet.
     MidHarnessCapture,
@@ -55,7 +61,7 @@ pub enum Point {
 impl Point {
     /// Every point, for parsing.
     #[cfg(feature = "faults")]
-    const ALL: [Point; 13] = [
+    const ALL: [Point; 15] = [
         Point::AfterQuiesce,
         Point::AfterSnapshotPublish,
         Point::AfterDepartingWrite,
@@ -68,6 +74,8 @@ impl Point {
         Point::AfterLaunchAccepted,
         Point::WhileStopping,
         Point::BeforeAcknowledge,
+        Point::BeforePortableApproval,
+        Point::AfterPortableApproval,
         Point::MidHarnessCapture,
     ];
 
@@ -85,6 +93,8 @@ impl Point {
             Point::AfterLaunchAccepted => "after_launch_accepted",
             Point::WhileStopping => "while_stopping",
             Point::BeforeAcknowledge => "before_acknowledge",
+            Point::BeforePortableApproval => "before_portable_approval",
+            Point::AfterPortableApproval => "after_portable_approval",
             Point::MidHarnessCapture => "mid_harness_capture",
         }
     }

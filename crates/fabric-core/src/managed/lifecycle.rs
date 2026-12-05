@@ -388,6 +388,11 @@ pub enum HandoffBlocker {
         /// The operation.
         operation: OperationId,
     },
+    /// The authority could not safely begin an explicit harness switch.
+    HarnessSwitchPreflight {
+        /// The prerequisite that was missing.
+        reason: String,
+    },
 }
 
 #[cfg(test)]

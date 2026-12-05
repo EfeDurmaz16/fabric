@@ -244,6 +244,14 @@ jobs:
         working-directory: .
         run: cargo build -p fabric --locked --features fixtures --bin fabric --bin fabric-fake-agent
 
+      - name: Test recovery after a Workflow host restart
+        if: runner.os == 'Linux'
+        working-directory: examples/workflow-recovery
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run typecheck
+          bun run test
+
       - name: Test
         env:
           FABRIC_BIN: ${{ github.workspace }}/target/debug/fabric
