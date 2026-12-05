@@ -244,6 +244,12 @@ jobs:
         working-directory: .
         run: cargo build -p fabric --locked --features fixtures --bin fabric --bin fabric-fake-agent
 
+      - name: Test capability receipt routing
+        working-directory: .
+        run: |
+          node --test examples/capability-step/*.test.mjs
+          bash examples/capability-step/live.sh
+
       - name: Test recovery after a Workflow host restart
         if: runner.os == 'Linux'
         working-directory: examples/workflow-recovery
