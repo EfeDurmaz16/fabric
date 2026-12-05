@@ -205,6 +205,9 @@ impl Env {
     /// managed job its own thread and waits that many seconds before
     /// completing its turn. `FAKE_CODEX_TEST_EXIT_FILE` waits
     /// for `.fake-codex-exit` in a managed workspace before completing.
+    /// `FAKE_CODEX_HOLD=initial` holds only the initial turn, allowing a
+    /// resumed turn to complete independently.
+    /// The resumed fixture records `FAKE_CODEX_RESUME_PROBE` from its workspace when set.
     /// Managed attempts use their own runner records, so skip the
     /// standalone session registration poll in that mode.
     pub fn install_fake_codex(&self) -> Fallible {
@@ -243,7 +246,11 @@ impl Env {
                  printf '{{\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-6-sol\",\"effort\":\"xhigh\",\"approval_policy\":\"on-request\",\"sandbox_policy\":{{\"type\":\"workspace-write\"}}}}}}\\n' >> \"$file\"\n\
                  printf '{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"%s\"}}]}}}}\\n' \"$prompt\" >> \"$file\"\n\
                  printf '{{\"type\":\"thread.started\",\"thread_id\":\"%s\"}}\\n' \"$thread\"\n\
-                 [ -z \"$FAKE_CODEX_HOLD\" ] || {{ exec 3>>\"$file\"; exec sleep 3600; }}\n\
+                 if [ -n \"$FAKE_CODEX_HOLD\" ] && {{ [ \"$FAKE_CODEX_HOLD\" != initial ] || [ -z \"$resume\" ]; }}; then\n\
+                   exec 3>>\"$file\"\n\
+                   [ \"$FAKE_CODEX_HOLD\" != initial ] || touch \"$HOME/codex-initial-held\"\n\
+                   exec sleep 3600\n\
+                 fi\n\
                  if [ -z \"$FAKE_CODEX_TEST_EXIT_FILE\" ]; then\n\
                    record=\"$FABRIC_HOME/jobs/$(basename \"$(dirname \"$(pwd -P)\")\")/session\"\n\
                    tries=0\n\
@@ -257,6 +264,7 @@ impl Env {
                    touch \"$HOME/codex-waiting\"\n\
                    wait \"$child\"\n\
                  fi\n\
+                 if [ -n \"$resume\" ] && [ -n \"$FAKE_CODEX_RESUME_PROBE\" ]; then cat \"$FAKE_CODEX_RESUME_PROBE\" > resident-recalled-workspace.txt || exit 1; fi\n\
                  if [ -n \"$FAKE_CODEX_FINISH_GATE\" ]; then\n\
                    tries=0\n\
                    while [ ! -f \"$FAKE_CODEX_FINISH_GATE\" ] && [ $tries -lt 400 ]; do sleep 0.1; tries=$((tries + 1)); done\n\
