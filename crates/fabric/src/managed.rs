@@ -15,9 +15,9 @@
 //! way, and its answer is the JSON the authority wrote, since that JSON
 //! is the contract (docs/facade-protocol.md).
 
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use clap::{Args, Subcommand};
 use fabric_client::Client;
 use fabric_client::api::{
@@ -29,7 +29,7 @@ use fabric_client::api::{
 use fabric_client::facade::{Bearer, ClientMessage, Submit};
 use fabric_core::env::EnvVarName;
 use fabric_core::harness::HarnessKind;
-use fabric_core::id::{JobId, NodeId, ReviewCandidateId, SnapshotId};
+use fabric_core::id::{ChunkId, JobId, NodeId, ReviewCandidateId, SnapshotId};
 use fabric_core::managed::{AttemptId, EventSeq, Generation, OperationKey, TaskId, WorkRevision};
 use fabric_core::path::RelPath;
 
@@ -224,6 +224,116 @@ fn consumer_selection(text: &str) -> Result<ManagedConsumerSelection, String> {
     })
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct BranchArgs {
+    /// Published snapshot shared by both jobs.
+    #[arg(long)]
+    base: SnapshotId,
+    /// Scope the pair's operation keys. Repeat with the same arguments after interruption.
+    #[arg(long, value_parser = operation_key_arg)]
+    operation_key: OperationKey,
+    /// What branch A should do.
+    #[arg(long)]
+    goal_a: String,
+    /// What branch B should do.
+    #[arg(long)]
+    goal_b: String,
+    /// Runner for branch A.
+    #[arg(long)]
+    pin_a: NodeId,
+    /// Distinct runner for branch B.
+    #[arg(long)]
+    pin_b: NodeId,
+    /// Harness to run on both nodes.
+    #[arg(long, default_value = "claude", value_parser = harness_arg)]
+    harness: HarnessKind,
+    /// Required free disk on each runner, in bytes.
+    #[arg(long)]
+    disk_bytes: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BranchFailure {
+    pub(crate) key: String,
+    pub(crate) submitted_a: Option<JobId>,
+    pub(crate) error: anyhow::Error,
+}
+
+impl std::fmt::Display for BranchFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+impl std::error::Error for BranchFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
+
+pub(crate) async fn branch(
+    client: &Client,
+    args: BranchArgs,
+    run: &contract::Run,
+) -> Result<ExitCode> {
+    ensure!(args.pin_a != args.pin_b, "branch runners must be distinct");
+    ensure!(
+        !args.goal_a.trim().is_empty() && !args.goal_b.trim().is_empty(),
+        "each branch needs a nonempty goal"
+    );
+    let pair = args.operation_key.as_str();
+    let namespace = ChunkId::of(pair.as_bytes());
+    let key_a = OperationKey::parse(&format!("managed-branch-v1:{namespace}:a"))?;
+    let key_b = OperationKey::parse(&format!("managed-branch-v1:{namespace}:b"))?;
+    let submit = |operation_key, goal, pin| Request::ManagedSubmit {
+        operation_key,
+        goal,
+        harness: args.harness.clone(),
+        acceptance: Vec::new(),
+        source: ManagedSource::Snapshot {
+            snapshot: args.base,
+        },
+        policy: PolicyArgs {
+            pin: Some(pin),
+            disk_bytes: args.disk_bytes,
+            ..Default::default()
+        }
+        .policy(),
+    };
+    let a = submit_branch(client, &submit(key_a, args.goal_a, args.pin_a), run)
+        .await
+        .map_err(|error| BranchFailure {
+            key: pair.to_owned(),
+            submitted_a: None,
+            error,
+        })?;
+    let b = submit_branch(client, &submit(key_b, args.goal_b, args.pin_b), run)
+        .await
+        .map_err(|error| BranchFailure {
+            key: pair.to_owned(),
+            submitted_a: Some(a),
+            error,
+        })?;
+    if run.modes.json {
+        contract::print_document(
+            run.modes,
+            &serde_json::json!({
+                "base": args.base.to_string(), "a": a.to_string(), "b": b.to_string(),
+            }),
+        )?;
+    } else {
+        Notes::Stdout.print(&[a.to_string(), b.to_string()])?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn submit_branch(client: &Client, request: &Request, run: &contract::Run) -> Result<JobId> {
+    match ask(client, request, run.notes()).await? {
+        Reply::ManagedSubmit(operation) => Ok(operation.job.job),
+        _ => Err(anyhow!("authority did not return a branch submission")),
+    }
+}
+
 /// Make, cancel and read managed jobs.
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
@@ -244,6 +354,8 @@ pub(crate) enum ManagedCommand {
         #[arg(long, value_parser = operation_key_arg, value_name = "KEY")]
         operation_key: Option<OperationKey>,
     },
+    /// Start two jobs on distinct runners from one published snapshot.
+    Branch(BranchArgs),
     /// Reserve a consumer plan for two distinct child jobs.
     ConsumerPlan(ConsumerPlanArgs),
     /// Admit one downstream job from two exact acknowledged child results.
@@ -761,6 +873,7 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
                 },
             }
         }
+        ManagedCommand::Branch(_) => unreachable!("branch handles both requests together"),
         ManagedCommand::ConsumerPlan(plan) => {
             let (operation_key, plan) = plan.into_plan();
             Request::ManagedConsumerPlan(Box::new(ManagedConsumerPlanRequest {

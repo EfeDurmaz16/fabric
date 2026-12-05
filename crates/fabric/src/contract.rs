@@ -414,6 +414,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "managed branch",
+        &[(
+            "Start alternative jobs from one snapshot on two runners",
+            "fabric managed branch --base <SNAPSHOT> --operation-key <KEY> --pin-a <NODE_A> --goal-a <TEXT_A> --pin-b <NODE_B> --goal-b <TEXT_B>",
+        )],
+    ),
+    (
         "managed consumer-plan",
         &[(
             "Reserve one downstream job for two checkpoint producers",
@@ -1447,6 +1454,32 @@ impl Run {
 
     /// The failure an error that ended the command is.
     pub(crate) fn failure(&self, error: &anyhow::Error) -> Failure {
+        if let Some(branch) = error.downcast_ref::<crate::managed::BranchFailure>() {
+            let mut failure = self.failure(&branch.error);
+            if branch.submitted_a.is_none() && failure.reason != "unknown_outcome" {
+                return failure;
+            }
+            let mut data = match failure.data.take() {
+                Some(Value::Object(data)) => data,
+                Some(other) => Map::from_iter([("detail".to_owned(), other)]),
+                None => Map::new(),
+            };
+            data.insert("operation_key".to_owned(), json!(branch.key));
+            failure
+                .rows
+                .push(("Operation key".to_owned(), branch.key.clone()));
+            if let Some(job) = branch.submitted_a {
+                data.insert("submitted_a".to_owned(), json!(job.to_string()));
+                failure.rows.push(("Branch A".to_owned(), job.to_string()));
+            }
+            failure.data = Some(Value::Object(data));
+            if failure.reason == "unknown_outcome" {
+                failure
+                    .headline
+                    .push_str(". Repeat the pair with the same key and arguments");
+            }
+            return failure;
+        }
         if let Some(keyed) = error.downcast_ref::<Keyed>() {
             return self.keyed(keyed);
         }

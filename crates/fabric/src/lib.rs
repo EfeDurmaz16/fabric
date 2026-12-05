@@ -677,6 +677,9 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Job(command) => job(&state, &home, command, run).await,
+        Command::Managed(managed::ManagedCommand::Branch(args)) => {
+            managed::branch(&client, args, run).await
+        }
         Command::Managed(command) => {
             let reply = managed::run(&client, command, run).await?;
             answer(run, &reply, None)?;

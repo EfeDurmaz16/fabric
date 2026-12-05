@@ -750,6 +750,7 @@ Make, cancel and read managed jobs, and the M5 operations on them (experimental)
 
 Commands:
   create          Make a managed job from a repository, a git revision, a snapshot, an imported directory or nothing
+  branch          Start two jobs on distinct runners from one published snapshot
   consumer-plan   Reserve a consumer plan for two distinct child jobs
   consumer-admit  Admit one downstream job from two exact acknowledged child results
   review-preview  Preview one exact acknowledged child result in private local scratch
@@ -821,6 +822,31 @@ Examples:
     fabric managed create --repo <PATH> --goal <TEXT> --operation-key <KEY>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-create
+```
+
+#### `fabric managed branch`
+
+```text
+Usage: fabric managed branch [OPTIONS] --base <BASE> --operation-key <OPERATION_KEY> --goal-a <GOAL_A> --goal-b <GOAL_B> --pin-a <PIN_A> --pin-b <PIN_B>
+Start two jobs on distinct runners from one published snapshot
+
+Options:
+      --base <BASE>                    Published snapshot shared by both jobs
+      --disk-bytes <DISK_BYTES>        Required free disk on each runner, in bytes
+      --goal-a <GOAL_A>                What branch A should do
+      --goal-b <GOAL_B>                What branch B should do
+      --harness <HARNESS>              Harness to run on both nodes [default: claude]
+      --operation-key <OPERATION_KEY>  Scope the pair's operation keys. Repeat with the same arguments after interruption
+      --pin-a <PIN_A>                  Runner for branch A
+      --pin-b <PIN_B>                  Distinct runner for branch B
+
+Global Options: See `fabric --help`
+
+Examples:
+  Start alternative jobs from one snapshot on two runners
+    fabric managed branch --base <SNAPSHOT> --operation-key <KEY> --pin-a <NODE_A> --goal-a <TEXT_A> --pin-b <NODE_B> --goal-b <TEXT_B>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-branch
 ```
 
 #### `fabric managed consumer-plan`
