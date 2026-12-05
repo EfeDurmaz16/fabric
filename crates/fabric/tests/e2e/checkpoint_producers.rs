@@ -363,12 +363,12 @@ pub(super) async fn branch_producers(
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_branch_reports_partial_admission_without_duplicate_a() -> Fallible {
     use fabric_client::api::SystemPath;
-    use fabric_core::id::ChunkId;
+    use fabric_core::id::{ChunkId, NodeId};
 
     let env = Env::new()?;
     let mut authority = Node::new(&env, "branch-authority", Wire::TcpTls)?;
-    let runner_a = Node::new(&env, "branch-a", Wire::TcpTls)?;
-    let runner_b = Node::new(&env, "branch-b", Wire::TcpTls)?;
+    let runner_a = NodeId::from_bytes([17; 32]).to_string();
+    let runner_b = NodeId::from_bytes([18; 32]).to_string();
     authority.start(None)?;
     let client = Client::new(authority.state().join("fabric.sock"));
     let source = env.root.join("plain");
@@ -394,7 +394,7 @@ async fn e2e_branch_reports_partial_admission_without_duplicate_a() -> Fallible 
         "--goal",
         "previous B",
         "--pin",
-        &runner_b.id,
+        &runner_b,
         "--operation-key",
         &occupied_b,
     ])?;
@@ -407,11 +407,11 @@ async fn e2e_branch_reports_partial_admission_without_duplicate_a() -> Fallible 
         "--operation-key",
         "partial",
         "--pin-a",
-        &runner_a.id,
+        &runner_a,
         "--goal-a",
         "A",
         "--pin-b",
-        &runner_b.id,
+        &runner_b,
         "--goal-b",
         "B",
     ];
