@@ -213,11 +213,11 @@ fn event_kinds(from: &Node, authority: &str, token: &str, job: &str) -> Fallible
 }
 
 /// The secret the scenarios' job needs, by name.
-const SITE: &str = "M6_SITE";
+pub(super) const SITE: &str = "M6_SITE";
 
 /// Writes the job's secret into `node`'s secret directory, as a user does
 /// by hand: read live by the node's resolver, mode 0600.
-fn provision(node: &Node) -> Fallible {
+pub(super) fn provision(node: &Node) -> Fallible {
     use std::os::unix::fs::PermissionsExt;
     let dir = node.state().join("secrets");
     std::fs::create_dir_all(&dir)?;
@@ -682,11 +682,11 @@ fn marker(runner: &Node, attempt: AttemptId) -> Fallible<Value> {
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
-fn isolated_home(node: &Node) -> PathBuf {
+pub(super) fn isolated_home(node: &Node) -> PathBuf {
     node.state().with_extension("home")
 }
 
-fn workspace(node: &Node, job: JobId) -> PathBuf {
+pub(super) fn workspace(node: &Node, job: JobId) -> PathBuf {
     isolated_home(node)
         .join("fabric/jobs")
         .join(job.to_string())

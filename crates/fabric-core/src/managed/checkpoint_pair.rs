@@ -1,9 +1,12 @@
 //! Binds an acknowledged checkpoint to the starting snapshot of its attempt.
 
-use super::{Attempt, CommitId, GitUri, GrantToken, ManagedState, SourceBinding};
+use super::{
+    Attempt, AttemptStatus, CommitId, EffectRequest, GitUri, GrantToken, ManagedState, ResourceRef,
+    SourceBinding,
+};
 use crate::id::SnapshotId;
 
-/// A starting snapshot and an authority-acknowledged output of the same attempt.
+/// A verified base snapshot and an authority-acknowledged output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcceptedCheckpointPair {
     token: GrantToken,
@@ -18,7 +21,7 @@ impl AcceptedCheckpointPair {
         self.token
     }
 
-    /// The snapshot pinned when the attempt was granted.
+    /// The snapshot at the start of the verified attempt or recovery lineage.
     #[must_use]
     pub const fn base(&self) -> SnapshotId {
         self.base
@@ -63,6 +66,61 @@ impl ManagedState {
             return Err(CheckpointPairError::WrongBase);
         }
         self.checkpoint_acknowledged(token, result)?;
+
+        Ok(AcceptedCheckpointPair {
+            token,
+            base,
+            result,
+        })
+    }
+
+    /// Bind a consumer input to its base across acknowledged recovery grants.
+    /// Each hop must be the result of the superseded attempt for the same task.
+    pub fn accepted_recovered_checkpoint_pair(
+        &self,
+        token: GrantToken,
+        base: SnapshotId,
+        result: SnapshotId,
+    ) -> Result<AcceptedCheckpointPair, CheckpointPairError> {
+        if token.job != self.job.id {
+            return Err(CheckpointPairError::WrongJob);
+        }
+        let mut attempt = self
+            .attempt(token.attempt)
+            .filter(|attempt| attempt.generation == token.generation)
+            .ok_or(CheckpointPairError::WrongAttempt)?;
+        let initial = attempt
+            .initial_checkpoint
+            .ok_or(CheckpointPairError::WrongBase)?;
+        self.accepted_checkpoint_pair(token, initial, result)?;
+
+        while attempt.initial_checkpoint != Some(base) {
+            let Some(EffectRequest::Recover { task, from, lost }) =
+                self.request(attempt.granted_by)
+            else {
+                return Err(CheckpointPairError::WrongBase);
+            };
+            let checkpoint = self.checkpoint(*from).and_then(|cut| cut.ack.as_ref());
+            let Some(previous) = checkpoint.and_then(|ack| {
+                self.attempt(ack.attempt)
+                    .filter(|previous| previous.generation == ack.generation)
+            }) else {
+                return Err(CheckpointPairError::WrongBase);
+            };
+            if Some(*from) != attempt.initial_checkpoint
+                || *task != attempt.task
+                || previous.task != *task
+                || previous.resource != (ResourceRef::Node { node: *lost })
+                || previous.generation >= attempt.generation
+                || previous.status
+                    != (AttemptStatus::Superseded {
+                        by: Some(attempt.generation),
+                    })
+            {
+                return Err(CheckpointPairError::WrongBase);
+            }
+            attempt = previous;
+        }
 
         Ok(AcceptedCheckpointPair {
             token,

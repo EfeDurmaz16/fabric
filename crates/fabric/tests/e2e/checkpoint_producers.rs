@@ -91,7 +91,7 @@ pub(super) async fn produce(
     produce_on(env, node, node, client, base, name, expected).await
 }
 
-fn producer_gate(runner: &Node, goal: &str) -> Fallible<File> {
+pub(super) fn producer_gate(runner: &Node, goal: &str) -> Fallible<File> {
     let gate = runner.state().join(format!("f7-gate-{goal}"));
     if !Command::new("mkfifo").arg(&gate).status()?.success() {
         return Err(format!("could not create release gate {}", gate.display()).into());

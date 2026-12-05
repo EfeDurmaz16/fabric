@@ -173,7 +173,7 @@ pub(crate) struct ConsumerPlanArgs {
     /// A distinct child job.
     #[arg(long, value_name = "JOB")]
     child_b: JobId,
-    /// Starting snapshot shared by both attempts.
+    /// Starting snapshot shared by both child checkpoint lineages.
     #[arg(long, value_name = "SNAPSHOT")]
     base: SnapshotId,
     /// What the downstream job must do.

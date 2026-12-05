@@ -835,7 +835,7 @@ Options:
       --allow-fidelity <ALLOW_FIDELITY>
           A continuation fidelity to allow, by its name on the fidelity ladder; repeatable
       --base <SNAPSHOT>
-          Starting snapshot shared by both attempts
+          Starting snapshot shared by both child checkpoint lineages
       --child-a <JOB>
           A child job
       --child-b <JOB>
@@ -880,7 +880,7 @@ Options:
       --allow-fidelity <ALLOW_FIDELITY>
           A continuation fidelity to allow, by its name on the fidelity ladder; repeatable
       --base <SNAPSHOT>
-          Starting snapshot shared by both attempts
+          Starting snapshot shared by both child checkpoint lineages
       --child-a <JOB>
           A child job
       --child-b <JOB>

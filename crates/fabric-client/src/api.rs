@@ -475,7 +475,7 @@ pub struct ManagedConsumerPlan {
     /// The second, distinct member of the unordered child set.
     #[serde(with = "text")]
     pub child_b: JobId,
-    /// The starting snapshot both attempts must have used.
+    /// The starting snapshot shared by both child checkpoint lineages.
     #[serde(with = "text")]
     pub base: SnapshotId,
     /// The consumer's goal.

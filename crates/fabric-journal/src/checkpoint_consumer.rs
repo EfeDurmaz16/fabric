@@ -6,6 +6,7 @@ use fabric_core::managed::{
     GrantToken, Intent, JobPolicy, ManagedEvent, NewIds, OperationId, OperationKey, RequestDigest,
     SourceBinding, StoredResult, request_digest,
 };
+use fabric_core::managed::{CheckpointPairError, ManagedState};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{Answer, CommitError, Journal, load_state, provider, write_accepted};
@@ -15,7 +16,7 @@ use crate::{Answer, CommitError, Journal, load_state, provider, write_accepted};
 pub struct CheckpointConsumerPlan {
     /// Two distinct child jobs, in either order.
     pub children: [JobId; 2],
-    /// The starting snapshot both attempts must have used.
+    /// The starting snapshot shared by both child lineages.
     pub base: SnapshotId,
     /// What the downstream job will do.
     pub intent: Intent,
@@ -134,7 +135,7 @@ fn check_plan(
 /// The immutable inputs and prepared source bound to an admitted consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointConsumerProvenance {
-    /// The base snapshot shared by both input grants.
+    /// The base snapshot shared by both child lineages.
     pub base: SnapshotId,
     /// The assembled snapshot used to create the consumer.
     pub source: SnapshotId,
@@ -197,15 +198,41 @@ fn validate(
         return Err(conflict(key));
     }
     Ok([
-        current_checkpoint_pair(conn, a, plan.base)?,
-        current_checkpoint_pair(conn, b, plan.base)?,
+        eligible_checkpoint_pair(
+            conn,
+            a,
+            plan.base,
+            ManagedState::accepted_recovered_checkpoint_pair,
+        )?,
+        eligible_checkpoint_pair(
+            conn,
+            b,
+            plan.base,
+            ManagedState::accepted_recovered_checkpoint_pair,
+        )?,
     ])
 }
 
 pub(crate) fn current_checkpoint_pair(
     conn: &Connection,
+    input: CheckpointSelection,
+    base: SnapshotId,
+) -> Result<AcceptedCheckpointPair, CommitError> {
+    eligible_checkpoint_pair(conn, input, base, ManagedState::accepted_checkpoint_pair)
+}
+
+type VerifyCheckpoint = fn(
+    &ManagedState,
+    GrantToken,
+    SnapshotId,
+    SnapshotId,
+) -> Result<AcceptedCheckpointPair, CheckpointPairError>;
+
+fn eligible_checkpoint_pair(
+    conn: &Connection,
     CheckpointSelection { token, result }: CheckpointSelection,
     base: SnapshotId,
+    verify: VerifyCheckpoint,
 ) -> Result<AcceptedCheckpointPair, CommitError> {
     let refuse = |reason| CommitError::ConsumerInput {
         job: token.job,
@@ -221,8 +248,7 @@ pub(crate) fn current_checkpoint_pair(
             "the selection is not the current successful primary attempt",
         ));
     }
-    state
-        .accepted_checkpoint_pair(token, base, result)
+    verify(&state, token, base, result)
         .map_err(|_| refuse("the promised base and acknowledged result do not match the grant"))
 }
 
