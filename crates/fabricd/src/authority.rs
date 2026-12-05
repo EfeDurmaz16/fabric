@@ -50,6 +50,7 @@ use fabric_store::stage_inputs::CheckpointConsumerSource;
 use tokio::sync::{mpsc, oneshot, watch};
 use ulid::Ulid;
 
+use crate::authority_config::RunnerLimits;
 use crate::clock::{mono_ms, now_ms};
 use crate::paths::StateDir;
 
@@ -101,6 +102,16 @@ impl AuthorityError {
             AuthorityError::Commit(CommitError::Domain(e)) => Some(e),
             _ => None,
         }
+    }
+
+    /// The configured pin's transient probe left the placement pending.
+    pub(crate) fn runner_probe_deferred(&self) -> bool {
+        matches!(self, Self::Commit(CommitError::RunnerProbeDeferred { .. }))
+    }
+
+    /// The journal declined to reserve capacity and committed nothing.
+    pub(crate) fn runner_capacity(&self) -> bool {
+        matches!(self, Self::Commit(CommitError::RunnerCapacity { .. }))
     }
 }
 
@@ -247,6 +258,7 @@ enum Ids {
 #[derive(Debug, Clone)]
 pub(crate) struct Authority {
     writer: Arc<Mutex<Writer>>,
+    runner_limits: Option<Arc<RunnerLimits>>,
     /// The commit counter once the thread runs, `None` before: what the
     /// node's dispatch waits on without starting the thread itself.
     started: Arc<watch::Sender<Option<watch::Receiver<u64>>>>,
@@ -300,7 +312,7 @@ impl Authority {
     /// [`Authority::start_traced`] with no spans, for the tests.
     #[cfg(test)]
     pub(crate) fn start(state: &StateDir, node: NodeId) -> std::io::Result<Authority> {
-        Authority::start_traced(state, node, crate::otel::Tracer::off())
+        Authority::start_traced(state, node, crate::otel::Tracer::off(), None)
     }
 
     /// The authority for `state`, on node `node`, its spans going to
@@ -316,12 +328,14 @@ impl Authority {
         state: &StateDir,
         node: NodeId,
         trace: crate::otel::Tracer,
+        runner_limits: Option<Arc<RunnerLimits>>,
     ) -> std::io::Result<Authority> {
         // A journal whose presence cannot be read is left to the thread,
         // which fails closed on it.
         let journal = !matches!(managed_dir(state).join(FILE_NAME).try_exists(), Ok(false));
         let authority = Authority {
             writer: Arc::new(Mutex::new(Writer::Idle(state.clone(), node))),
+            runner_limits,
             started: Arc::new(watch::channel(None).0),
             #[cfg(test)]
             spawned: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -348,6 +362,7 @@ impl Authority {
                 dir: managed_dir(state),
                 jobs: state.jobs(),
                 node: *node,
+                runner_limits: self.runner_limits.clone(),
                 trace: self.trace.clone(),
             },
         };
@@ -827,6 +842,7 @@ struct Place {
     dir: PathBuf,
     jobs: PathBuf,
     node: NodeId,
+    runner_limits: Option<Arc<RunnerLimits>>,
     /// Where the spans of what the thread records on its own go.
     trace: crate::otel::Tracer,
 }
@@ -882,6 +898,7 @@ fn open_existing(place: &Place, ids: &watch::Sender<Ids>) -> Holder {
             return stopped(&e);
         }
     };
+    journal.set_runner_limits(place.runner_limits.clone());
     match journal.verify() {
         Ok(report) => tracing::info!(
             jobs = report.jobs,
@@ -1038,7 +1055,12 @@ fn serve(
                 if let Ok(t) = &answer {
                     note(place, &mut presence, job, &t.events, mono_ms());
                 }
-                bump();
+                if !answer
+                    .as_ref()
+                    .is_err_and(|error| error.runner_capacity() || error.runner_probe_deferred())
+                {
+                    bump();
+                }
                 let _ = reply.send(answer);
             }
             Call::Mark(job, operation, mark, reply) => {
@@ -1665,7 +1687,9 @@ fn create(place: &Place) -> Result<Journal, AuthorityError> {
         }
     })?;
     tracing::info!(path = %place.journal().display(), "made the managed journal");
-    Ok(Journal::create(&place.journal(), place.node, now_ms())?)
+    let mut journal = Journal::create(&place.journal(), place.node, now_ms())?;
+    journal.set_runner_limits(place.runner_limits.clone());
+    Ok(journal)
 }
 
 /// A job id neither a standalone job nor a managed one has.

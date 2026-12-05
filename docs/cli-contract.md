@@ -15,6 +15,7 @@ This page describes the behaviour, not the names: the command vocabulary (`job n
   | `job new`, `managed create`, `managed cancel` | the job id |
   | `job suspend`, `move`, `steal`, `approve`, `reject`, `repair` | the job id |
   | `job export` | the snapshot id |
+  | `checkpoint-fork` | the new directory containing `a/` and `b/` |
   | `job export --psf` | the document digest of the container it wrote |
   | `node add` | the node id |
   | `node id` | this node's id |
@@ -25,6 +26,8 @@ This page describes the behaviour, not the names: the command vocabulary (`job n
 - `job run` and `job resume` hand standard output to the harness [Streams & other protocols: Child process]. A headless turn prints the harness's answer and a last line naming the session there, as before; `fabric`'s own lines are on standard error.
 - `serve` runs until stopped; the node id and address it listens on are context, on standard error.
 - `psf inspect` and `psf verdicts` read only files and never ask a node, so no node is missing for them; their failure is input that does not read.
+
+`fabric checkpoint-fork <SNAPSHOT> --parent <DIR>` restores two workspace copies from an existing offline store. Stop the local node before opening its store, or pass `--store <PATH>` to use a separate store. Both copies preserve the captured Git index and working tree, or the captured files of a plain directory. The command refuses escaping symlinks. Each invocation allocates a new private directory. Under `--json`, the result contains the snapshot digest and the two absolute paths in `a` and `b`. Harness sessions, job creation, execution and publication stay separate. The workspaces share the host user and permissions.
 
 ## JSON
 

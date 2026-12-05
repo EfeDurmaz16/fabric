@@ -181,6 +181,16 @@ pub(crate) fn observation_begin(job: JobId, observation: &Observation) -> OpSpan
             generation,
             ..
         }
+        | Observation::PortableCutPrepared {
+            attempt,
+            generation,
+            ..
+        }
+        | Observation::PortableCutAborted {
+            attempt,
+            generation,
+            ..
+        }
         | Observation::ResourceUnavailable {
             attempt,
             generation,
@@ -197,7 +207,13 @@ pub(crate) fn observation_begin(job: JobId, observation: &Observation) -> OpSpan
             span.task = Some(*task);
             (None, None)
         }
-        Observation::Unknown { operation } => {
+        Observation::HarnessSwitchBlocked {
+            operation, attempt, ..
+        } => {
+            span.operation = Some(*operation);
+            (Some(*attempt), None)
+        }
+        Observation::PortableCutApproved { operation, .. } | Observation::Unknown { operation } => {
             span.operation = Some(*operation);
             (None, None)
         }
