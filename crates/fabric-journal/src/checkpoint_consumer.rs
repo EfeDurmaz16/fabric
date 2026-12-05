@@ -283,6 +283,7 @@ impl Journal {
             None => {}
         }
         provider::refuse_provider_key(&tx, key)?;
+        crate::review_approval::refuse_approval_key(&tx, key)?;
         let used = tx
             .query_row(
                 "SELECT 1 FROM operations WHERE op_key = ?1
@@ -375,7 +376,7 @@ impl Journal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use fabric_core::managed::{
         CheckpointAck, CutDigest, ExitOutcome, Observation, ResourceRef, RestartPolicy,
     };
@@ -384,7 +385,11 @@ mod tests {
 
     use super::*;
 
-    fn result(f: &mut Fixture, child: u8, plan: &CheckpointConsumerPlan) -> CheckpointSelection {
+    pub(crate) fn result(
+        f: &mut Fixture,
+        child: u8,
+        plan: &CheckpointConsumerPlan,
+    ) -> CheckpointSelection {
         let job = JobId::from_bytes([child; 16]);
         let key = OperationKey::parse(&format!("child-{child}")).unwrap();
         let mut ids = f.ids();

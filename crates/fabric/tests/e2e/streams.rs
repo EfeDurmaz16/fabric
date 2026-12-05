@@ -67,6 +67,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "managed placement-plan",
         "placement.rs: e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing",
     ),
+    (
+        "managed review-approve",
+        "review_approval.rs: e2e_owner_approves_the_clean_git_candidate_and_replays_after_restart",
+    ),
     // A checkpoint and a continue need an attempt a node runs.
     (
         "managed checkpoint",

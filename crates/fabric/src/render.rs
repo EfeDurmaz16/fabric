@@ -197,9 +197,18 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                 review.format, review.input.job, review.input.attempt, review.input.generation,
                 review.status, review.conflict_count,
             ), format!("base {} result {} target {}", review.base, review.input.result, review.target)];
+            if let Some(candidate) = &review.candidate {
+                lines.push(format!("candidate {} target commit {} staged tree {}",
+                    candidate.id, candidate.target_commit, candidate.staged_tree
+                ));
+            }
             lines.extend(review.conflict_paths.iter().map(|path| format!("conflict: {:?}", path.as_str())));
             lines
         }
+        Reply::ManagedReviewApprove(approval) => vec![format!(
+            "approval {} for candidate {}{}", approval.approval, approval.candidate.id,
+            if approval.replayed { " (replayed)" } else { "" },
+        )],
         Reply::ManagedImport(imported) => vec![format!("imported snapshot {}", imported.snapshot)],
         Reply::FacadeMint(minted) => vec![
             format!("token {}", minted.token_id),
@@ -1017,6 +1026,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
             result: Vec::new(),
             notes: lines,
         },
+        Reply::ManagedReviewApprove(approval) => id(approval.approval.to_string(), lines),
         Reply::ManagedReviewPreview(review) => id(review.directory.to_string(), lines),
         Reply::JobExport(exported) => id(exported.snapshot.to_string(), lines),
         Reply::JobExportPsf(exported) => id(exported.digest.clone(), lines),
@@ -1131,6 +1141,10 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         }
         Reply::ManagedConsumerPlan => json!({ "outcome": "reserved" }),
         Reply::ManagedReviewPreview(_) => json!({ "preview": fields }),
+        Reply::ManagedReviewApprove(approval) => json!({
+            "approval": fields,
+            "outcome": if approval.replayed { "unchanged" } else { "approved" },
+        }),
         Reply::ManagedImport(_) => json!({ "snapshot": fields, "outcome": "imported" }),
         Reply::FacadeMint(_) => json!({ "token": fields, "outcome": "minted" }),
         Reply::FacadeRevoke(revoked) => json!({

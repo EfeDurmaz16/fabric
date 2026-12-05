@@ -91,7 +91,10 @@ impl From<AuthorityError> for NodeError {
                 Reason::UnknownJob { job }
             }
             AuthorityError::Commit(
-                CommitError::ConsumerUnreserved { .. } | CommitError::ConsumerInput { .. },
+                CommitError::ConsumerUnreserved { .. }
+                | CommitError::ConsumerInput { .. }
+                | CommitError::ReviewCandidateMismatch
+                | CommitError::ReviewInput { .. },
             ) => Reason::BadRequest,
             AuthorityError::Open(_) | AuthorityError::Commit(_) => Reason::Internal,
         };

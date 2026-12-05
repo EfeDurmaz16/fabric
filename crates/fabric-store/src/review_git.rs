@@ -33,6 +33,8 @@ pub struct GitCheckpointReview {
     pub target_snapshot: SnapshotId,
     /// The pinned commit that remains as the review checkout's detached HEAD.
     pub target_commit: GitOid,
+    /// The exact clean staged tree, present only when Git staged the result.
+    pub staged_tree: Option<GitOid>,
     /// The private directory holding the two checkouts.
     pub root: PathBuf,
     /// The scratch checkout with staged changes or an unmerged index.
@@ -231,7 +233,11 @@ fn restore_checkout(
     Ok(())
 }
 
-fn trial_pick(git: &Git, target: &GitOid, child: &GitOid) -> Result<GitReviewStatus, GitError> {
+fn trial_pick(
+    git: &Git,
+    target: &GitOid,
+    child: &GitOid,
+) -> Result<(GitReviewStatus, Option<GitOid>), GitError> {
     git.run(&[
         "--no-replace-objects",
         "update-ref",
@@ -248,16 +254,16 @@ fn trial_pick(git: &Git, target: &GitOid, child: &GitOid) -> Result<GitReviewSta
         child.as_str(),
     ];
     let output = git.output(&args, &[])?;
-    if output.status.success() {
-        return Ok(GitReviewStatus::Staged);
-    }
-    if !git
-        .run(&["--no-replace-objects", "ls-files", "--unmerged", "-z"])?
-        .is_empty()
+    if !output.status.success()
+        && !git
+            .run(&["--no-replace-objects", "ls-files", "--unmerged", "-z"])?
+            .is_empty()
     {
-        return Ok(GitReviewStatus::Conflicted);
+        return Ok((GitReviewStatus::Conflicted, None));
     }
-    Git::checked(&args, output).map(|_| GitReviewStatus::Staged)
+    Git::checked(&args, output)?;
+    let tree = git.run_text(&["--no-replace-objects", "write-tree"])?;
+    Ok((GitReviewStatus::Staged, Some(GitOid::parse(tree.trim())?)))
 }
 
 /// Preview a single accepted child commit in a private detached checkout.
@@ -347,7 +353,7 @@ pub fn preview_git_checkpoint_review(
     let root = scratch_path(scratch_parent, [&base, &child, &target])?;
     let checkout = root.join("checkout");
     let child_checkout = root.join("child");
-    let preview = (|| -> Result<GitReviewStatus, GitReviewError> {
+    let preview = (|| -> Result<_, GitReviewError> {
         restore_checkout(store, pair.result(), &child_checkout)?;
         restore_checkout(store, target_snapshot, &checkout)?;
         let git = Git::new(&checkout);
@@ -355,10 +361,11 @@ pub fn preview_git_checkpoint_review(
         Ok(trial_pick(&git, &target_commit, &child_head)?)
     })();
     match preview {
-        Ok(status) => Ok(GitCheckpointReview {
+        Ok((status, staged_tree)) => Ok(GitCheckpointReview {
             diff,
             target_snapshot,
             target_commit,
+            staged_tree,
             root,
             checkout,
             child: child_checkout,

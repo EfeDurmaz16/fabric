@@ -227,6 +227,7 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "addr" | "HOST:PORT" => "127.0.0.1:7777".to_owned(),
         "operation_key" | "KEY" => "retry-1".to_owned(),
         "REVISION" => "3".to_owned(),
+        "candidate" | "CANDIDATE" => "ef".repeat(32),
         "token" | "BEARER" => "ab".repeat(32),
         "actor" | "ACTOR" => "e2e".to_owned(),
         "token_id" | "TOKEN_ID" => "01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned(),

@@ -56,6 +56,7 @@ export const OPS = [
   "managed_consumer_plan",
   "managed_consumer_admit",
   "managed_review_preview",
+  "managed_review_approve",
   "managed_import",
   "facade_mint",
   "facade_revoke",
@@ -1254,6 +1255,23 @@ const ManagedConsumerSelection = z.strictObject({
   result: SnapshotId,
 });
 
+const ReviewCandidateId = z.string().regex(HEX_32).brand<"ReviewCandidateId">();
+const ReviewGitOid = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const ManagedReviewCandidate = z.object({
+  id: ReviewCandidateId,
+  target_commit: ReviewGitOid,
+  staged_tree: ReviewGitOid,
+});
+const reviewSelection = {
+  base: SnapshotId,
+  target: SnapshotId,
+  input: ManagedConsumerSelection,
+};
+const reviewProvenance = {
+  ...reviewSelection,
+  input: z.object(ManagedConsumerSelection.shape),
+};
+
 export const Request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("node_id") }),
   z.object({ op: z.literal("node_add"), node: NodeId, addr: optional(UnicodeText) }),
@@ -1372,9 +1390,13 @@ export const Request = z.discriminatedUnion("op", [
   }),
   z.strictObject({
     op: z.literal("managed_review_preview"),
-    base: SnapshotId,
-    target: SnapshotId,
-    input: ManagedConsumerSelection,
+    ...reviewSelection,
+  }),
+  z.strictObject({
+    op: z.literal("managed_review_approve"),
+    operation_key: OperationKey,
+    preview: z.strictObject(reviewSelection),
+    candidate: ReviewCandidateId,
   }),
   z.object({
     op: z.literal("managed_import"),
@@ -1638,14 +1660,22 @@ export const Reply = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("managed_consumer_admit"), ...managedOperation }),
   z.object({
     kind: z.literal("managed_review_preview"),
-    base: SnapshotId,
-    target: SnapshotId,
-    input: z.object(ManagedConsumerSelection.shape),
+    ...reviewProvenance,
     format: z.enum(["plain", "git"]),
     status: z.enum(["ready", "conflicted"]),
     conflict_count: z.union([z.literal("0"), Counter]),
     conflict_paths: z.array(Path),
     directory: SystemPath,
+    candidate: optional(ManagedReviewCandidate),
+  }),
+  z.object({
+    kind: z.literal("managed_review_approve"),
+    approval: OperationId,
+    operation_key: OperationKey,
+    preview: z.object(reviewProvenance),
+    candidate: ManagedReviewCandidate,
+    approved_ms: count,
+    replayed: z.boolean(),
   }),
   z.object({ kind: z.literal("managed_import"), snapshot: SnapshotId }),
   z.object({ kind: z.literal("facade_mint"), token_id: UnicodeText, bearer: z.string().regex(HEX_32, "not 64 lowercase hex") }),

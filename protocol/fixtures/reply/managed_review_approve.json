@@ -1,0 +1,22 @@
+{
+  "kind": "managed_review_approve",
+  "operation_key": "approve-checkpoint",
+  "approval": "01JABCDEFGHJKMNPQRSTVWXYZ4",
+  "preview": {
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "input": {
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+      "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+      "generation": "1",
+      "result": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "candidate": {
+    "id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "target_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "staged_tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "approved_ms": 1200,
+  "replayed": false
+}

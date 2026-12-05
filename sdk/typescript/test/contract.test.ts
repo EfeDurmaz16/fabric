@@ -247,8 +247,9 @@ function launched(message: unknown, pointer: string): boolean {
   const consumer = (op === "managed_consumer_plan" || op === "managed_consumer_admit")
     && ["", "/plan", "/inputs/0", "/inputs/1"].includes(pointer);
   const review = op === "managed_review_preview" && ["", "/input"].includes(pointer);
+  const approval = op === "managed_review_approve" && ["", "/preview", "/preview/input"].includes(pointer);
   return (
-    consumer || review ||
+    consumer || review || approval ||
     isHarness(at(message, pointer)) ||
     isPlan(message) ||
     steps.some((_, index) => isPlan(at(message, `/${steps.slice(0, index + 1).join("/")}`)))

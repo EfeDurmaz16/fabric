@@ -339,6 +339,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "managed review-approve",
+        &[(
+            "Approve the exact clean Git candidate returned by a preview",
+            "fabric managed review-approve --operation-key <KEY> --base <SNAPSHOT> --target <SNAPSHOT> --input <CHECKPOINT_INPUT> --candidate <CANDIDATE>",
+        )],
+    ),
+    (
         "managed cancel",
         &[(
             "Cancel a managed job at a known revision",

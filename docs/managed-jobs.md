@@ -2576,3 +2576,27 @@ reverse order. A modified plan or different result under an admitted key
 conflicts. Admission takes result identities, and the daemon constructs the
 source. These API v2 capabilities use the same-user Unix control socket.
 Facade tokens and peer requests cannot reserve or admit consumers.
+
+### Approve an exact local Git preview
+
+A clean Git preview returns a candidate ID, the immutable target commit
+and the staged tree. Use the original preview selection and that candidate
+ID to record explicit owner approval.
+
+```sh
+fabric managed review-approve --operation-key review-one \
+  --base "$base" --target "$target" \
+  --input "$job:$attempt:$generation:$result" --candidate "$candidate"
+```
+
+The authority rebuilds the tree from the checkpoint store and commits the
+approval only while the chosen successful grant is still current. The
+digest binds the exact staged tree, source grant and immutable target
+snapshot and commit. A plain or conflicted preview has no approvable
+candidate. Editing a preview checkout cannot amend its candidate.
+
+Retry the identical arguments after a lost response. The same approval
+ID, selection and timestamp return after restart. A changed selection or
+candidate under that key conflicts. This records local approval in journal
+schema v6. Draft delivery and verification of any external target ref
+require a separate operation.

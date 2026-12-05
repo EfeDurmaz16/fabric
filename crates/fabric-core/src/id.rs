@@ -152,6 +152,10 @@ hash_id!(
     "The identity of a snapshot: blake3 of its manifest bytes."
 );
 hash_id!(
+    ReviewCandidateId,
+    "A digest binding a verified Git review result to its checkpoint source and exact target."
+);
+hash_id!(
     ChunkId,
     "The identity of a stored object: blake3 of its uncompressed bytes."
 );

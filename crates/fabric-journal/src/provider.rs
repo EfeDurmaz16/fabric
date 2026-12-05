@@ -831,7 +831,8 @@ impl Journal {
             .query_row(
                 "SELECT 1 FROM operations WHERE op_key = ?1
                  UNION SELECT 1 FROM provider_operations WHERE op_key = ?1
-                 UNION SELECT 1 FROM checkpoint_consumer_plans WHERE op_key = ?1",
+                 UNION SELECT 1 FROM checkpoint_consumer_plans WHERE op_key = ?1
+                 UNION SELECT 1 FROM checkpoint_review_approvals WHERE op_key = ?1",
                 [dispatch.key.as_str()],
                 |_| Ok(()),
             )

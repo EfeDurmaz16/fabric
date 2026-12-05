@@ -95,6 +95,7 @@ mod model;
 pub mod package;
 pub mod place;
 pub mod placement;
+mod review_candidate;
 pub mod secret_ref;
 pub mod source;
 mod transition;
@@ -136,3 +137,5 @@ pub use transition::{
     ContinueStart, accept_command, acknowledge, admit_recovery, apply_batch, apply_observation,
     continue_start, dedupe, mark_operation, record_recovery_block, recovery_decision, replay,
 };
+
+pub use review_candidate::{GitReviewCandidate, ReviewSelection};

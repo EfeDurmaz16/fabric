@@ -23,13 +23,13 @@ use fabric_client::Client;
 use fabric_client::api::{
     AnyWord, FidelityName, JobScopeWire, ManagedConsumerAdmitRequest, ManagedConsumerPlan,
     ManagedConsumerPlanRequest, ManagedConsumerSelection, ManagedPolicy,
-    ManagedReviewPreviewRequest, ManagedSource, NoteWire, ProgramWire, RecoveryName, RegisterClass,
-    Reply, Request, ResourceScopeWire, SecretRefWire,
+    ManagedReviewApproveRequest, ManagedReviewPreviewRequest, ManagedSource, NoteWire, ProgramWire,
+    RecoveryName, RegisterClass, Reply, Request, ResourceScopeWire, SecretRefWire,
 };
 use fabric_client::facade::{Bearer, ClientMessage, Submit};
 use fabric_core::env::EnvVarName;
 use fabric_core::harness::HarnessKind;
-use fabric_core::id::{JobId, NodeId, SnapshotId};
+use fabric_core::id::{JobId, NodeId, ReviewCandidateId, SnapshotId};
 use fabric_core::managed::{AttemptId, EventSeq, Generation, OperationKey, TaskId, WorkRevision};
 use fabric_core::path::RelPath;
 
@@ -266,6 +266,24 @@ pub(crate) enum ManagedCommand {
         #[arg(long, value_name = "SNAPSHOT")]
         target: SnapshotId,
         /// The exact JOB:ATTEMPT:GENERATION:RESULT to review.
+        #[arg(long, value_parser = consumer_selection, value_name = "CHECKPOINT_INPUT")]
+        input: ManagedConsumerSelection,
+    },
+    /// Approve the exact clean Git candidate from a local review.
+    ReviewApprove {
+        /// A stable key for this approval and retries.
+        #[arg(long, value_parser = operation_key_arg, value_name = "KEY")]
+        operation_key: OperationKey,
+        /// The candidate ID returned by review-preview.
+        #[arg(long, value_name = "CANDIDATE")]
+        candidate: ReviewCandidateId,
+        /// The original starting snapshot of the child.
+        #[arg(long, value_name = "SNAPSHOT")]
+        base: SnapshotId,
+        /// The exact immutable target snapshot of the preview.
+        #[arg(long, value_name = "SNAPSHOT")]
+        target: SnapshotId,
+        /// The original exact JOB:ATTEMPT:GENERATION:RESULT.
         #[arg(long, value_parser = consumer_selection, value_name = "CHECKPOINT_INPUT")]
         input: ManagedConsumerSelection,
     },
@@ -762,6 +780,21 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
                 inputs: [input_a, input_b],
             }))
         }
+        ManagedCommand::ReviewApprove {
+            operation_key,
+            candidate,
+            base,
+            target,
+            input,
+        } => Request::ManagedReviewApprove(Box::new(ManagedReviewApproveRequest {
+            operation_key,
+            preview: ManagedReviewPreviewRequest {
+                base,
+                target,
+                input,
+            },
+            candidate,
+        })),
         ManagedCommand::ReviewPreview {
             base,
             target,

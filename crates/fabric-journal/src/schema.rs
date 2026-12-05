@@ -10,7 +10,7 @@
 pub const APPLICATION_ID: i32 = 0x4642_524A;
 
 /// The schema version this crate writes and reads.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// The pragmas every connection runs before anything else.
 pub(crate) const CONNECTION_PRAGMAS: &str = "
@@ -353,6 +353,28 @@ CREATE TRIGGER checkpoint_consumer_admissions_no_delete BEFORE DELETE ON checkpo
   BEGIN SELECT RAISE(ABORT, 'checkpoint consumer admissions are immutable'); END;
 ";
 
+/// Version 6: immutable owner approvals for a verified checkpoint review.
+const V6: &str = "
+CREATE TABLE checkpoint_review_approvals (
+  op_key        TEXT PRIMARY KEY,
+  approval_id   BLOB NOT NULL UNIQUE CHECK (length(approval_id) = 16),
+  candidate_id  BLOB NOT NULL UNIQUE CHECK (length(candidate_id) = 32),
+  child_job     BLOB NOT NULL REFERENCES jobs(job_id),
+  attempt_id    BLOB NOT NULL REFERENCES attempts(attempt_id),
+  generation    INTEGER NOT NULL CHECK (generation >= 1),
+  base          BLOB NOT NULL CHECK (length(base) = 32),
+  result        BLOB NOT NULL CHECK (length(result) = 32),
+  target        BLOB NOT NULL CHECK (length(target) = 32),
+  target_commit TEXT NOT NULL CHECK (length(target_commit) IN (40, 64)),
+  staged_tree   TEXT NOT NULL CHECK (length(staged_tree) = length(target_commit)),
+  approved_ms   INTEGER NOT NULL CHECK (approved_ms >= 0)
+) STRICT;
+CREATE TRIGGER checkpoint_review_approvals_no_update BEFORE UPDATE ON checkpoint_review_approvals
+  BEGIN SELECT RAISE(ABORT, 'checkpoint review approvals are immutable'); END;
+CREATE TRIGGER checkpoint_review_approvals_no_delete BEFORE DELETE ON checkpoint_review_approvals
+  BEGIN SELECT RAISE(ABORT, 'checkpoint review approvals are immutable'); END;
+";
+
 /// A query that prepares only on the version 2 table ADR 0022 completed:
 /// a draft version 2 journal, made by an unreleased build, lacks these.
 pub(crate) const V2_COMPLETE: &str = "SELECT profile, effect_class, purpose, cleans, target_key,
@@ -366,7 +388,7 @@ pub(crate) const V3_COMPLETE: &str = "SELECT program FROM tasks LIMIT 0";
 /// `MIGRATIONS[n - 1]` takes a journal from version `n` to `n + 1`; a new
 /// journal is `V1` and then every migration. Each new version adds one
 /// here and a fixture under `tests/fixtures/v<n>.sqlite`.
-pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5];
+pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6];
 
 #[cfg(test)]
 mod tests {
