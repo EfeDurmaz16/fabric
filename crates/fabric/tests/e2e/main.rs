@@ -35,6 +35,7 @@ mod checkpoint_review;
 mod client;
 mod continuity;
 mod cursor;
+mod enrollment;
 mod facade;
 mod fixed_burst;
 mod footprint;
