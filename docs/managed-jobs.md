@@ -2143,6 +2143,31 @@ working version. The sidecars come from Fabric's verified restore, including
 its allowlisted Git configuration. Template hooks are excluded. The
 assembled snapshot is refused if capture omits an input entry.
 
+#### Start two producers from one checkpoint
+
+On the authority, import a directory once with `managed import` or use a
+published snapshot already in the store. Give the two jobs distinct paired
+runner IDs. The snapshot can contain a plain directory or a Git workspace.
+
+```sh
+fabric --json managed branch --base "$base" --operation-key trial-1 \
+  --pin-a "$runner_a" --goal-a "Try the simple implementation" \
+  --pin-b "$runner_b" --goal-b "Try the incremental implementation" --harness codex
+```
+
+The response contains `base`, `a` and `b`. The last two fields are job IDs
+in branch order. A successful response confirms admission; use
+`managed inspect` to see each attempt run and finish. After both outputs
+are acknowledged, use the existing review or two-input consumer commands
+below to decide what the downstream job consumes.
+
+The CLI submits A and then B as separate durable operations. They can run
+concurrently once admitted. Repeat the same command with the same key and
+arguments after interruption; the authority returns each existing admission.
+If B fails after A is admitted, the JSON error includes `data.submitted_a`.
+A continues independently. Each branch key binds its own submitted arguments;
+use a new pair key when deliberately changing the experiment.
+
 #### Preview one result from the owner's CLI
 
 Run this on the authority, through its owner-only local control socket.

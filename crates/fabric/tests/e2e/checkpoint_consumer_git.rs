@@ -15,7 +15,7 @@ use fabric_core::managed::{
 use fabric_journal::{FILE_NAME, Journal};
 
 use crate::checkpoint_inputs::{check_provenance, init_git_source};
-use crate::checkpoint_producers::{install_checkpoint_harness, produce_on, producer_gate};
+use crate::checkpoint_producers::{branch_producers, install_checkpoint_harness, producer_gate};
 use crate::partition::{SITE, isolated_home, provision, workspace};
 use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
@@ -178,8 +178,7 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
         )
         .await?
         .snapshot;
-    let a = produce_on(&env, &node, &runner_a, &client, base, "a", b"answer-a\n").await?;
-    let b = produce_on(&env, &node, &runner_b, &client, base, "b", b"answer-b\n").await?;
+    let [a, b] = branch_producers(&env, &node, &runner_a, &runner_b, &client, base).await?;
 
     runner_a.kill()?;
     runner_b.kill()?;

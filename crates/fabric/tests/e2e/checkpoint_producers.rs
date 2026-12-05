@@ -107,7 +107,7 @@ fn wait_for_producer_ready(runner: &Node, goal: &str, job: JobId) -> Fallible {
         .map_err(|error| format!("{error} for {job} on {}\n{}", runner.id, runner.log()).into())
 }
 
-pub(super) async fn produce_on(
+async fn produce_on(
     env: &Env,
     authority: &Node,
     runner: &Node,
@@ -116,9 +116,8 @@ pub(super) async fn produce_on(
     name: &str,
     expected: &[u8],
 ) -> Fallible<AcceptedCheckpointPair> {
-    let runner_id = runner.id.parse()?;
     let goal = format!("produce-{name}");
-    let mut release = producer_gate(runner, &goal)?;
+    let release = producer_gate(runner, &goal)?;
     let base_text = base.to_string();
     let mut create = vec![
         "managed",
@@ -140,8 +139,47 @@ pub(super) async fn produce_on(
     }
     let made = authority.ok(&create)?;
     let job: JobId = made.lines().next().ok_or("producer job missing")?.parse()?;
+    finish_producer(
+        env,
+        authority,
+        client,
+        base,
+        Producer {
+            runner,
+            job,
+            goal: &goal,
+            release,
+            expected,
+        },
+    )
+    .await
+}
+
+pub(super) struct Producer<'a> {
+    pub runner: &'a Node,
+    pub job: JobId,
+    pub goal: &'a str,
+    pub release: File,
+    pub expected: &'a [u8],
+}
+
+pub(super) async fn finish_producer(
+    env: &Env,
+    authority: &Node,
+    client: &Client,
+    base: SnapshotId,
+    producer: Producer<'_>,
+) -> Fallible<AcceptedCheckpointPair> {
+    let Producer {
+        runner,
+        job,
+        goal,
+        mut release,
+        expected,
+    } = producer;
+    let runner_id = runner.id.parse()?;
     let output = env.work(&job.to_string()).join("answer.bin");
-    wait_for_producer_ready(runner, &goal, job)?;
+    wait_for_producer_ready(runner, goal, job)?;
     assert_eq!(fs::read(&output)?, expected);
     let start = Instant::now();
     let token = loop {
@@ -215,4 +253,193 @@ pub(super) async fn produce_on(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+pub(super) async fn branch_producers(
+    env: &Env,
+    node: &Node,
+    runner_a: &Node,
+    runner_b: &Node,
+    client: &Client,
+    base: SnapshotId,
+) -> Fallible<[AcceptedCheckpointPair; 2]> {
+    let release_a = producer_gate(runner_a, "produce-a")?;
+    let release_b = producer_gate(runner_b, "produce-b")?;
+    let base_text = base.to_string();
+    let submit = [
+        "--json",
+        "managed",
+        "branch",
+        "--base",
+        &base_text,
+        "--operation-key",
+        "branch-producers",
+        "--goal-a",
+        "produce-a",
+        "--goal-b",
+        "produce-b",
+        "--pin-a",
+        runner_a.id.as_str(),
+        "--pin-b",
+        runner_b.id.as_str(),
+        "--harness",
+        "codex",
+        "--disk-bytes",
+        "1048576",
+    ];
+    let mut duplicate_runner = submit;
+    let pin_b = duplicate_runner
+        .iter()
+        .position(|argument| *argument == "--pin-b")
+        .ok_or("missing pin flag")?
+        + 1;
+    duplicate_runner[pin_b] = &runner_a.id;
+    node.fails(&duplicate_runner)?;
+    assert!(client.managed_list(|_| {}).await?.jobs.is_empty());
+    let json = node.run(&submit)?;
+    assert!(json.status.success(), "{}", crate::world::text(&json));
+    assert!(json.stderr.is_empty(), "{}", crate::world::text(&json));
+    let first: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+    let words = node.run(&submit[1..])?;
+    assert!(words.status.success(), "{}", crate::world::text(&words));
+    let a = first["a"].as_str().ok_or("missing job A")?;
+    let b = first["b"].as_str().ok_or("missing job B")?;
+    assert_eq!(String::from_utf8(words.stdout)?, format!("{a}\n{b}\n"));
+    let replay: serde_json::Value = serde_json::from_str(&node.ok(&submit)?)?;
+    assert_eq!(first, replay);
+    assert_eq!(first["base"], base_text);
+    let job_a = first["a"].as_str().ok_or("missing job A")?.parse()?;
+    let job_b = first["b"].as_str().ok_or("missing job B")?.parse()?;
+    assert_ne!(job_a, job_b);
+
+    // Each fixture stays behind its own gate. Both writes must be visible
+    // while neither job has been released, proving that they overlap.
+    wait_for(
+        &runner_a.state().join("f7-ready-produce-a"),
+        "A's ready marker",
+    )?;
+    wait_for(
+        &runner_b.state().join("f7-ready-produce-b"),
+        "B's ready marker",
+    )?;
+
+    let mut changed = submit;
+    let goal_b = changed
+        .iter()
+        .position(|argument| *argument == "--goal-b")
+        .ok_or("missing goal flag")?
+        + 1;
+    changed[goal_b] = "produce-a";
+    let refused = node.run(&changed)?;
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    let failure: serde_json::Value = serde_json::from_slice(&refused.stderr)?;
+    assert_eq!(failure["data"]["submitted_a"], first["a"]);
+    assert_eq!(failure["data"]["operation_key"], "branch-producers");
+    let a = finish_producer(
+        env,
+        node,
+        client,
+        base,
+        Producer {
+            runner: runner_a,
+            job: job_a,
+            goal: "produce-a",
+            release: release_a,
+            expected: b"answer-a\n",
+        },
+    )
+    .await?;
+    let b = finish_producer(
+        env,
+        node,
+        client,
+        base,
+        Producer {
+            runner: runner_b,
+            job: job_b,
+            goal: "produce-b",
+            release: release_b,
+            expected: b"answer-b\n",
+        },
+    )
+    .await?;
+
+    Ok([a, b])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_branch_reports_partial_admission_without_duplicate_a() -> Fallible {
+    use fabric_client::api::SystemPath;
+    use fabric_core::id::{ChunkId, NodeId};
+
+    let env = Env::new()?;
+    let mut authority = Node::new(&env, "branch-authority", Wire::TcpTls)?;
+    let runner_a = NodeId::from_bytes([17; 32]).to_string();
+    let runner_b = NodeId::from_bytes([18; 32]).to_string();
+    authority.start(None)?;
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let source = env.root.join("plain");
+    fs::create_dir(&source)?;
+    fs::write(source.join("base.txt"), "shared snapshot")?;
+    let base = client
+        .managed_import(
+            SystemPath::parse(source.to_str().ok_or("non-UTF-8 base")?)?,
+            Vec::new(),
+            |_| {},
+        )
+        .await?
+        .snapshot
+        .to_string();
+    // Force B to refuse at admission using a key already bound to another job.
+    // The offline pins keep both jobs at the admission boundary.
+    let occupied_b = format!("managed-branch-v1:{}:b", ChunkId::of(b"partial"));
+    authority.ok(&[
+        "managed",
+        "create",
+        "--snapshot",
+        &base,
+        "--goal",
+        "previous B",
+        "--pin",
+        &runner_b,
+        "--operation-key",
+        &occupied_b,
+    ])?;
+    let submit = [
+        "--json",
+        "managed",
+        "branch",
+        "--base",
+        &base,
+        "--operation-key",
+        "partial",
+        "--pin-a",
+        &runner_a,
+        "--goal-a",
+        "A",
+        "--pin-b",
+        &runner_b,
+        "--goal-b",
+        "B",
+    ];
+    let refusal = |args: &[&str]| -> Fallible<serde_json::Value> {
+        let response = authority.run(args)?;
+        assert!(!response.status.success());
+        assert!(response.stdout.is_empty());
+        Ok(serde_json::from_slice(&response.stderr)?)
+    };
+    let first = refusal(&submit)?;
+    let admitted_a = first["data"]["submitted_a"]
+        .as_str()
+        .ok_or("missing partial A")?;
+    assert_eq!(first["data"]["operation_key"], "partial");
+    assert_eq!(refusal(&submit)?["data"]["submitted_a"], admitted_a);
+    let mut changed_b = submit;
+    *changed_b.last_mut().ok_or("missing goal B")? = "modified B";
+    assert_eq!(refusal(&changed_b)?["data"]["submitted_a"], admitted_a);
+    let jobs = client.managed_list(|_| {}).await?.jobs;
+    assert_eq!(jobs.len(), 2, "one earlier B and one durable A");
+    assert!(jobs.iter().any(|job| job.job.to_string() == admitted_a));
+    Ok(())
 }

@@ -13,8 +13,8 @@ use fabric_core::harness::HarnessKind;
 use fabric_core::id::JobId;
 use fabric_core::managed::{AcceptedCheckpointPair, OperationKey, SourceBinding};
 
-use crate::checkpoint_producers::{install_checkpoint_harness, produce};
-use crate::world::{Env, Fallible, Node, Wire, text, wait_for};
+use crate::checkpoint_producers::{branch_producers, install_checkpoint_harness};
+use crate::world::{Env, Fallible, Node, Wire, pair, text, wait_for};
 
 fn selection(pair: AcceptedCheckpointPair) -> ManagedConsumerSelection {
     let token = pair.token();
@@ -191,6 +191,9 @@ async fn e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results(
     install_harness(&env)?;
     let mut node = Node::new(&env, "a", Wire::TcpTls)?;
     node.start(None)?;
+    let mut runner = Node::new(&env, "b", Wire::TcpTls)?;
+    runner.start(None)?;
+    pair(&node, &runner)?;
     let client = Client::new(node.state().join("fabric.sock"));
     let path = env.root.join("base");
     fs::create_dir(&path)?;
@@ -203,8 +206,7 @@ async fn e2e_owner_reserves_admits_and_replays_a_consumer_from_two_live_results(
         )
         .await?
         .snapshot;
-    let a = produce(&env, &node, &client, base, "a", b"answer-a\n").await?;
-    let b = produce(&env, &node, &client, base, "b", b"answer-b\n").await?;
+    let [a, b] = branch_producers(&env, &node, &node, &runner, &client, base).await?;
     // A producer's live workspace can change after acceptance. Only its
     // acknowledged snapshot is eligible and is copied into the consumer.
     let dirty_dir = env.work(&a.token().job.to_string());
