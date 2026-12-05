@@ -23,24 +23,27 @@
 //! M2 form and is settled by its explicit `StartAttempt`, as before M5;
 //! its grant is the CLI's to start.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fabric_core::id::JobId;
+use tokio::time::Instant;
+
+use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::launch::{
     AfterCut, InstructAnswer, InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal, TaskLaunch,
 };
 use fabric_core::managed::placement::{CurrentPlacement, PlacementKind};
 use fabric_core::managed::{
-    Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedState,
-    Observation, OperationId, OperationMark, OperationStatus, ReceiptStatus, ResourceRef,
-    TaskClass, TaskId, TaskReceipt, continue_start,
+    Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedEvent,
+    ManagedState, Observation, OperationId, OperationMark, OperationStatus, ReceiptStatus,
+    ResourceRef, TaskClass, TaskId, TaskReceipt, Transition, continue_start,
 };
 
 use crate::authority::{Authority, AuthorityError, PendingEffect};
 use crate::launch::{Link, NodeLink, PlanError, plan, token_of};
 use crate::node::Node;
+use crate::package::build_for_continue;
 use crate::placement::PlacementAsk;
 
 /// How long the loop waits before it tries a launch again whose node
@@ -68,6 +71,8 @@ pub(crate) struct Seen {
     respawn: HashSet<(JobId, OperationId)>,
     /// Whether a launch failed at the link and is worth another try.
     retry: bool,
+    /// Earliest fresh probe for each create waiting on a configured pin.
+    probe_again: HashMap<(JobId, OperationId), Instant>,
 }
 
 /// Dispatches every accepted effect and launches every grant, now and
@@ -83,10 +88,11 @@ pub(crate) async fn run(node: Arc<Node>) {
     loop {
         commits.borrow_and_update();
         pass(&node.authority, &link, &mut seen).await;
-        if std::mem::take(&mut seen.retry) {
+        let launch_retry = std::mem::take(&mut seen.retry).then(|| Instant::now() + RETRY);
+        if let Some(next) = seen.probe_again.values().copied().chain(launch_retry).min() {
             tokio::select! {
                 changed = commits.changed() => if changed.is_err() { return },
-                () = tokio::time::sleep(RETRY) => {}
+                () = tokio::time::sleep_until(next) => {}
             }
         } else if commits.changed().await.is_err() {
             return;
@@ -103,18 +109,45 @@ pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen
     resend(authority, link, seen).await;
     match authority.pending().await {
         Ok(effects) => {
+            if !seen.probe_again.is_empty() {
+                let pending: HashSet<_> = effects
+                    .iter()
+                    .map(|effect| (effect.job, effect.operation))
+                    .collect();
+                seen.probe_again
+                    .retain(|effect, _| pending.contains(effect));
+            }
             for effect in effects {
                 let outcome = match effect.kind {
                     CommandKind::CreateJob | CommandKind::Recover => {
-                        if seen.failed.contains(&(effect.job, effect.operation)) {
+                        let key = (effect.job, effect.operation);
+                        if seen.failed.contains(&key)
+                            || seen
+                                .probe_again
+                                .get(&key)
+                                .is_some_and(|next| Instant::now() < *next)
+                        {
                             continue;
                         }
+                        seen.probe_again.remove(&key);
                         let placed = if effect.kind == CommandKind::Recover {
                             place_failover(authority, link, &effect).await
                         } else {
                             place_create(authority, link, &effect).await
                         };
-                        if placed.is_err() {
+                        if let Err(error) = &placed {
+                            if error.runner_probe_deferred() {
+                                seen.probe_again.insert(key, Instant::now() + RETRY);
+                                tracing::info!(job = %effect.job, operation = %effect.operation,
+                                    "managed placement deferred for a fresh configured runner probe");
+                                continue;
+                            }
+                            if error.runner_capacity() {
+                                // The operation remains accepted. A later commit wakes dispatch.
+                                tracing::info!(job = %effect.job, operation = %effect.operation,
+                                    "managed placement deferred at runner capacity");
+                                continue;
+                            }
                             seen.failed.insert((effect.job, effect.operation));
                         }
                         placed
@@ -133,7 +166,14 @@ pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen
                 }
             }
         }
-        Err(e) => tracing::warn!(error = %e, "the pending effects could not be read"),
+        Err(e) => {
+            // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
+            let next = Instant::now() + RETRY;
+            for retry_at in seen.probe_again.values_mut() {
+                *retry_at = (*retry_at).max(next);
+            }
+            tracing::warn!(error = %e, "the pending effects could not be read");
+        }
     }
     place_cut_continues(authority, link, seen).await;
     launch_grants(authority, link, seen).await;
@@ -154,8 +194,7 @@ async fn place_create(
     let task = ask.task;
     crate::faults::hit(crate::faults::Point::BeforePlacement).await;
     let decision = link.place(&state.job, &ask).await;
-    tracing::info!(job = %effect.job, chosen = ?decision.chosen.map(|n| n.to_string()), "placed");
-    authority
+    let placed = authority
         .observe_authority(
             effect.job,
             Observation::Placed {
@@ -165,6 +204,7 @@ async fn place_create(
             },
         )
         .await?;
+    tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "placed");
     Ok(())
 }
 
@@ -197,9 +237,10 @@ async fn place_failover(
         }),
         snapshot: Some(from),
     };
-    let decision = link.place(&state.job, &ask).await;
-    tracing::info!(job = %effect.job, lost = %lost, chosen = ?decision.chosen.map(|n| n.to_string()), "failover placed");
-    authority
+    let mut job = state.job.clone();
+    job.intent.harness = state.task_harness(task).clone();
+    let decision = link.place(&job, &ask).await;
+    let placed = authority
         .observe_authority(
             effect.job,
             Observation::Placed {
@@ -209,7 +250,16 @@ async fn place_failover(
             },
         )
         .await?;
+    tracing::info!(job = %effect.job, lost = %lost, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "failover placed");
     Ok(())
+}
+
+/// The committed choice may differ from the first ranked probe.
+fn recorded_choice(transition: &Transition) -> Option<NodeId> {
+    transition.events.iter().find_map(|event| match event {
+        ManagedEvent::PlacementDecided { decision, .. } => decision.chosen,
+        _ => None,
+    })
 }
 
 /// The live attempt of `task`: granted, running or of unknown fate.
@@ -232,6 +282,36 @@ async fn place_handoff(
     operation: OperationId,
     task: TaskId,
 ) -> Result<(), AuthorityError> {
+    if state
+        .operation(operation)
+        .is_some_and(|op| op.status == OperationStatus::Dispatched)
+        && matches!(
+            state.request(operation),
+            Some(EffectRequest::ContinueWithHarness { .. })
+        )
+        && let Some(source) = state
+            .attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.task == task)
+        && !state.portable_cut(operation).is_some_and(|cut| {
+            cut.attempt == source.id
+                && cut.package.is_some()
+                && source.status
+                    == AttemptStatus::Checkpointed {
+                        snapshot: cut.snapshot,
+                    }
+        })
+    {
+        return block_switch(
+            authority,
+            state.job.id,
+            operation,
+            source.id,
+            "the source ended without releasing the prepared portable cut",
+        )
+        .await;
+    }
     let start = match continue_start(state, task) {
         Ok(start) => start,
         Err(e) => {
@@ -245,6 +325,26 @@ async fn place_handoff(
             return Ok(());
         }
     };
+    if matches!(
+        state.request(operation),
+        Some(EffectRequest::ContinueWithHarness { .. })
+    ) && state.portable_cut(operation).is_none()
+        && let Some(previous) = state
+            .attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.task == task)
+        && !can_build_package(authority, state.job.id, previous.id, start.from).await?
+    {
+        return block_switch(
+            authority,
+            state.job.id,
+            operation,
+            previous.id,
+            "the restart point does not have a portable work package",
+        )
+        .await;
+    }
     let ask = PlacementAsk {
         task,
         kind: if start.lost.is_some() {
@@ -259,22 +359,9 @@ async fn place_handoff(
         }),
         snapshot: start.from,
     };
-    // A continue's pin names the node the work moves to, in place of the
-    // job's own pin; without one the job's policy places it.
-    let pin = match state.request(operation) {
-        Some(EffectRequest::Continue { pin: Some(pin), .. }) => Some(*pin),
-        _ => None,
-    };
-    let decision = match pin {
-        Some(pin) => {
-            let mut job = state.job.clone();
-            job.policy.placement.pin = Some(pin);
-            link.place(&job, &ask).await
-        }
-        None => link.place(&state.job, &ask).await,
-    };
-    tracing::info!(job = %state.job.id, chosen = ?decision.chosen.map(|n| n.to_string()), "continue placed");
-    authority
+    let job = continuation_job(state, operation, task);
+    let decision = link.place(&job, &ask).await;
+    let placed = authority
         .observe_authority(
             state.job.id,
             Observation::Placed {
@@ -284,7 +371,116 @@ async fn place_handoff(
             },
         )
         .await?;
+    tracing::info!(job = %state.job.id, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "continue placed");
     Ok(())
+}
+
+fn continuation_job(
+    state: &ManagedState,
+    operation: OperationId,
+    task: TaskId,
+) -> fabric_core::managed::ManagedJob {
+    let mut job = state.job.clone();
+    let (pin, harness) = match state.request(operation) {
+        Some(EffectRequest::ContinueWithHarness {
+            pin,
+            target_harness,
+            ..
+        }) => (*pin, target_harness),
+        Some(EffectRequest::Continue { pin, .. }) => (*pin, state.task_harness(task)),
+        _ => (None, state.task_harness(task)),
+    };
+    job.intent.harness = harness.clone();
+    job.policy.placement.pin = pin.or(job.policy.placement.pin);
+    job
+}
+
+async fn can_build_package(
+    authority: &Authority,
+    job: JobId,
+    attempt: AttemptId,
+    snapshot: Option<SnapshotId>,
+) -> Result<bool, AuthorityError> {
+    authority
+        .read_journal(move |journal| {
+            let Some(journal) = journal else {
+                return Ok(false);
+            };
+            let Some(state) = journal.job(job)? else {
+                return Ok(false);
+            };
+            match build_for_continue(journal, &state, attempt, snapshot) {
+                Ok(_) => Ok(true),
+                Err(crate::package::BuildError::Journal(error)) => Err(error.into()),
+                Err(error) => {
+                    tracing::warn!(%attempt, %error, "continuation work package could not be built");
+                    Ok(false)
+                }
+            }
+        })
+        .await
+}
+
+async fn block_switch(
+    authority: &Authority,
+    job: JobId,
+    operation: OperationId,
+    attempt: AttemptId,
+    reason: &str,
+) -> Result<(), AuthorityError> {
+    authority
+        .observe_authority(
+            job,
+            Observation::HarnessSwitchBlocked {
+                operation,
+                attempt,
+                reason: reason.to_owned(),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// Preflight an explicit live switch while its existing session can still run.
+async fn switch_blocker(
+    authority: &Authority,
+    link: &dyn Link,
+    state: &ManagedState,
+    operation: OperationId,
+    attempt: &Attempt,
+) -> Result<Option<&'static str>, AuthorityError> {
+    if attempt.status != AttemptStatus::Running {
+        return Ok(Some("the source attempt is not confirmed running"));
+    }
+    let Some(snapshot) = state
+        .acknowledged()
+        .into_iter()
+        .find(|ack| ack.attempt == attempt.id && ack.generation == attempt.generation)
+        .map(|ack| ack.snapshot)
+    else {
+        return Ok(Some(
+            "take a managed checkpoint and wait for acknowledgement before switching",
+        ));
+    };
+    if !can_build_package(authority, state.job.id, attempt.id, Some(snapshot)).await? {
+        return Ok(Some(
+            "the acknowledged checkpoint does not have a portable work package",
+        ));
+    }
+    let ask = PlacementAsk {
+        task: attempt.task,
+        kind: PlacementKind::PlannedHandoff,
+        required_layout: None,
+        current: None,
+        snapshot: Some(snapshot),
+    };
+    let job = continuation_job(state, operation, attempt.task);
+    Ok(link
+        .place(&job, &ask)
+        .await
+        .chosen
+        .is_none()
+        .then_some("no eligible node advertises the target harness"))
 }
 
 /// Every continue that is dispatched, whose attempt has ended at its cut
@@ -306,16 +502,19 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
             {
                 continue;
             }
-            let Some(EffectRequest::Continue { task, .. }) = state.request(op.id) else {
+            let Some((task, _)) = state.request(op.id).and_then(EffectRequest::continuation) else {
                 continue;
             };
-            if live_of(&state, *task).is_some() {
+            if live_of(&state, task).is_some() {
                 continue;
             }
-            seen.placed.insert((state.job.id, op.id));
-            if let Err(e) = place_handoff(authority, link, &state, op.id, *task).await {
+            if let Err(e) = place_handoff(authority, link, &state, op.id, task).await {
+                if e.runner_capacity() {
+                    continue;
+                }
                 tracing::warn!(job = %state.job.id, operation = %op.id, error = %e, "a continue was not placed");
             }
+            seen.placed.insert((state.job.id, op.id));
         }
     }
 }
@@ -324,6 +523,7 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
 /// when the attempt has ended since, or for a continue with none live.
 fn instruction_for(
     state: &ManagedState,
+    operation: OperationId,
     request: &EffectRequest,
 ) -> Option<(AttemptId, Instruction)> {
     let stop = |reason: &String| Instruction::Stop {
@@ -346,6 +546,14 @@ fn instruction_for(
                 a.id,
                 Instruction::Checkpoint {
                     then: AfterCut::End,
+                },
+            )
+        }),
+        EffectRequest::ContinueWithHarness { task, .. } => live_of(state, *task).map(|a| {
+            (
+                a.id,
+                Instruction::Checkpoint {
+                    then: AfterCut::PreparePortable { operation },
                 },
             )
         }),
@@ -398,8 +606,8 @@ async fn dispatch_effect(
     let Some(request) = state.request(effect.operation).cloned() else {
         return Ok(());
     };
-    let Some((attempt, instruction)) = instruction_for(&state, &request) else {
-        if let EffectRequest::Continue { task, .. } = request {
+    let Some((attempt, instruction)) = instruction_for(&state, effect.operation, &request) else {
+        if let Some((task, _)) = request.continuation() {
             seen.placed.insert((effect.job, effect.operation));
             return place_handoff(authority, link, &state, effect.operation, task).await;
         }
@@ -414,6 +622,27 @@ async fn dispatch_effect(
     let (Some(token), Some(found)) = (token_of(&state, attempt), state.attempt(attempt)) else {
         return Ok(());
     };
+    if matches!(request, EffectRequest::ContinueWithHarness { .. }) {
+        if !matches!(
+            instruction,
+            Instruction::Checkpoint { then: AfterCut::PreparePortable { operation } }
+                if operation == effect.operation
+        ) {
+            return block_switch(
+                authority,
+                effect.job,
+                effect.operation,
+                attempt,
+                "the runner must hold the exact portable checkpoint before releasing a live source",
+            )
+            .await;
+        }
+        if let Some(reason) =
+            switch_blocker(authority, link, &state, effect.operation, found).await?
+        {
+            return block_switch(authority, effect.job, effect.operation, attempt, reason).await;
+        }
+    }
     let ResourceRef::Node { node: target } = found.resource;
     authority
         .mark_authority(effect.job, effect.operation, OperationMark::Dispatched)
@@ -580,11 +809,12 @@ async fn resend(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
             let Some(request) = state.request(op.id) else {
                 continue;
             };
-            let target = instruction_for(&state, request).and_then(|(attempt, instruction)| {
-                let token = token_of(&state, attempt)?;
-                let ResourceRef::Node { node } = state.attempt(attempt)?.resource;
-                Some((node, token, instruction))
-            });
+            let target =
+                instruction_for(&state, op.id, request).and_then(|(attempt, instruction)| {
+                    let token = token_of(&state, attempt)?;
+                    let ResourceRef::Node { node } = state.attempt(attempt)?.resource;
+                    Some((node, token, instruction))
+                });
             let outcome = match target {
                 Some((node, token, instruction)) => {
                     instruct(
@@ -808,6 +1038,34 @@ mod tests {
             fidelity: AllowedFidelity::DEFAULT,
             pin: None,
         }
+    }
+
+    #[tokio::test]
+    async fn unrelated_dispatch_wakes_cannot_advance_a_deferred_probe() {
+        let world = World::new();
+        let link = FakeLink::new();
+        let job = world.created("wait-for-probe").await;
+        let operation = world.state(job).await.operations[0].id;
+        let key = (job, operation);
+        let mut seen = Seen::default();
+        seen.probe_again
+            .insert(key, Instant::now() + Duration::from_mins(1));
+
+        pass(&world.authority, &link, &mut seen).await;
+        pass(&world.authority, &link, &mut seen).await;
+        assert!(link.asked.lock().unwrap().is_empty());
+
+        seen.probe_again.insert(key, Instant::now());
+        pass(&world.authority, &link, &mut seen).await;
+        let asked = link.asked.lock().unwrap();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|ask| matches!(ask, Asked::Place(_)))
+                .count(),
+            1
+        );
+        assert!(!seen.probe_again.contains_key(&key));
     }
 
     /// A granted attempt on a peer is launched there once per process,

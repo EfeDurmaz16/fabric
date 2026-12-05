@@ -1,9 +1,11 @@
-//! An opt-in baseline for a burst of managed jobs across a fixed local fleet.
-//! All timestamps come from the authority's journal. There is no runner
-//! capacity admission on this path, so accepted-to-granted is observational.
+//! Opt-in managed-job bursts across the same fixed local fleet.
+//! The baseline observes uncapped scheduling. The comparison alternates
+//! uncapped scheduling and one slot per runner. Both use authority journal timestamps.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +29,21 @@ const JOBS: usize = 12;
 const REPETITIONS: usize = 3;
 const TURN_SECONDS: &str = "2";
 const RUNNER_SECRET: &str = "FIXED_BURST_RUNNER";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Uncapped,
+    OneSlot,
+}
+
+impl Mode {
+    const fn name(self) -> &'static str {
+        match self {
+            Mode::Uncapped => "uncapped",
+            Mode::OneSlot => "one_slot_each",
+        }
+    }
+}
 
 struct Sample {
     job: String,
@@ -60,7 +77,7 @@ impl From<&EventWire> for Stamp {
 
 enum Change {
     Accepted,
-    Granted,
+    Granted(usize),
     Running(usize),
     Succeeded(usize),
 }
@@ -195,12 +212,22 @@ fn percentiles(mut samples: Vec<u64>) -> [u64; 2] {
     clippy::print_stdout,
     reason = "opt-in benchmark publishes JSON measurements"
 )]
-fn report(repetition: usize, samples: &[Sample]) {
+fn report(mode: Mode, repetition: usize, runners: [NodeId; 2], samples: &[Sample]) -> Fallible {
+    let first_accept = samples
+        .iter()
+        .map(|s| s.accepted.at_ms)
+        .min()
+        .ok_or("empty burst")?;
+    let last_success = samples
+        .iter()
+        .map(|s| s.succeeded.at_ms)
+        .max()
+        .ok_or("empty burst")?;
     let mut timeline = BTreeMap::new();
     for sample in samples {
         for (seq, change) in [
             (sample.accepted.seq, Change::Accepted),
-            (sample.granted.seq, Change::Granted),
+            (sample.granted.seq, Change::Granted(sample.runner)),
             (sample.running.seq, Change::Running(sample.runner)),
             (sample.succeeded.seq, Change::Succeeded(sample.runner)),
         ] {
@@ -214,13 +241,23 @@ fn report(repetition: usize, samples: &[Sample]) {
     let mut peak_active = 0;
     let mut running = [0; 2];
     let mut peak_running = [0; 2];
+    let mut reserved = [0; 2];
+    let mut peak_reserved = [0; 2];
+    let mut completed = [0; 2];
     let mut pending = 0;
     for change in timeline.into_values() {
         match change {
             Change::Accepted => pending += 1,
-            Change::Granted => pending -= 1,
+            Change::Granted(runner) => {
+                pending -= 1;
+                reserved[runner] += 1;
+            }
             Change::Running(runner) => running[runner] += 1,
-            Change::Succeeded(runner) => running[runner] -= 1,
+            Change::Succeeded(runner) => {
+                running[runner] -= 1;
+                reserved[runner] -= 1;
+                completed[runner] += 1;
+            }
         }
         assert!(pending >= 0);
         peak_pending = peak_pending.max(pending);
@@ -228,39 +265,63 @@ fn report(repetition: usize, samples: &[Sample]) {
             assert!(count >= 0);
             *peak = (*peak).max(count);
         }
+        for (peak, count) in peak_reserved.iter_mut().zip(reserved) {
+            assert!(count >= 0);
+            *peak = (*peak).max(count);
+        }
         peak_active = peak_active.max(running.iter().filter(|&&jobs| jobs > 0).count());
     }
     assert_eq!(pending, 0);
     assert_eq!(running, [0, 0]);
+    assert_eq!(reserved, [0, 0]);
+    if mode == Mode::OneSlot {
+        assert_eq!(peak_reserved, [1, 1], "each runner must hold only one slot");
+        assert_eq!(peak_running, [1, 1], "one real attempt on each runner");
+    }
 
     for sample in samples {
-        println!(
-            "BURST_SAMPLE {}",
-            json!({
-                "repetition": repetition,
-                "job": sample.job,
-                "runner": sample.runner,
-                "accepted": sample.accepted.json(),
-                "granted": sample.granted.json(),
-                "running": sample.running.json(),
-                "succeeded": sample.succeeded.json(),
-                "stale_observations_refused": sample.stale_observations_refused,
-            })
-        );
+        report_sample(mode, repetition, sample);
     }
     println!(
         "BURST_REPORT {}",
         json!({
             "repetition": repetition,
-            "runner_count": 2,
+            "mode": mode.name(),
+            "runner_count": runners.len(),
+            "runner_ids": runners.map(|runner| runner.to_string()),
             "jobs_with_successful_attempt": samples.len(),
+            "completed_by_runner": completed,
+            "drain_ms": last_success - first_accept,
             "accepted_to_granted_ms_p50_p95": percentiles(samples.iter().map(|s| s.granted.at_ms - s.accepted.at_ms).collect()),
             "granted_to_running_ms_p50_p95": percentiles(samples.iter().map(|s| s.running.at_ms - s.granted.at_ms).collect()),
             "peak_pending": peak_pending,
             "peak_running_attempts_by_runner": peak_running,
+            "peak_reserved_attempts_by_runner": peak_reserved,
             "peak_active_runners": peak_active,
             "idle_runners_after_drain": running.len(),
             "stale_observations_refused": samples.iter().map(|s| s.stale_observations_refused).sum::<usize>(),
+        })
+    );
+    Ok(())
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "opt-in benchmark publishes JSON measurements"
+)]
+fn report_sample(mode: Mode, repetition: usize, sample: &Sample) {
+    println!(
+        "BURST_SAMPLE {}",
+        json!({
+            "repetition": repetition,
+            "mode": mode.name(),
+            "job": sample.job,
+            "runner": sample.runner,
+            "accepted": sample.accepted.json(),
+            "granted": sample.granted.json(),
+            "running": sample.running.json(),
+            "succeeded": sample.succeeded.json(),
+            "stale_observations_refused": sample.stale_observations_refused,
         })
     );
 }
@@ -270,6 +331,7 @@ async fn burst(
     authority: NodeId,
     runners: [NodeId; 2],
     token: &Bearer,
+    mode: Mode,
     repetition: usize,
 ) -> BurstResult<Vec<Sample>> {
     let ready = Arc::new(Barrier::new(JOBS));
@@ -279,7 +341,7 @@ async fn burst(
         let ready = Arc::clone(&ready);
         submissions.spawn(async move {
             let name = format!("fixed-burst-{repetition}-{ordinal}");
-            let key = OperationKey::parse(&name)?;
+            let key = OperationKey::parse(&format!("{}-{name}", mode.name()))?;
             let submit = Submit {
                 goal: name,
                 harness: HarnessKind::Codex,
@@ -320,54 +382,134 @@ async fn burst(
     Ok(samples)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "opt-in managed fixed runner burst baseline"]
-async fn fixed_runner_burst() -> Fallible {
-    let env = Env::new()?;
-    env.install_fake_codex()?;
-    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
-    let mut a = Node::new(&env, "runner-a", Wire::TcpTls)?;
-    let mut b = Node::new(&env, "runner-b", Wire::TcpTls)?;
-    authority.start(None)?;
-    for runner in [&mut a, &mut b] {
-        runner.daemon_env(
-            "FABRIC_SECRET_FIXED_BURST_RUNNER",
-            OsString::from("fixture"),
-        );
-        runner.daemon_env("FAKE_CODEX_BURST_DELAY", OsString::from(TURN_SECONDS));
-        runner.start(None)?;
-        pair(runner, &authority)?;
-        runner.ok(&["node", "ping", &authority.id])?;
+struct Pool {
+    authority: Node,
+    runners: [Node; 2],
+    authority_id: NodeId,
+    runner_ids: [NodeId; 2],
+    client: Arc<Client>,
+    token: Bearer,
+}
+
+impl Pool {
+    async fn new() -> Fallible<Self> {
+        let env = Env::new()?;
+        env.install_fake_codex()?;
+        let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+        let mut runners = [
+            Node::new(&env, "runner-a", Wire::TcpTls)?,
+            Node::new(&env, "runner-b", Wire::TcpTls)?,
+        ];
+        authority.start(None)?;
+        for runner in &mut runners {
+            runner.daemon_env(
+                "FABRIC_SECRET_FIXED_BURST_RUNNER",
+                OsString::from("fixture"),
+            );
+            runner.daemon_env("FAKE_CODEX_BURST_DELAY", OsString::from(TURN_SECONDS));
+            runner.start(None)?;
+            pair(runner, &authority)?;
+            runner.ok(&["node", "ping", &authority.id])?;
+        }
+        let authority_id = authority.id.parse()?;
+        let runner_ids = [runners[0].id.parse()?, runners[1].id.parse()?];
+        let client = Arc::new(Client::new(authority.state().join("fabric.sock")));
+        let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let minted = client
+            .facade_mint(
+                "fixed-burst".into(),
+                JobScopeWire::Any(AnyWord::Any),
+                ResourceScopeWire::Any(AnyWord::Any),
+                now + 1_800_000,
+                |_| {},
+            )
+            .await?;
+        let token = Bearer::parse_hex(&minted.bearer)?;
+        Ok(Self {
+            authority,
+            runners,
+            authority_id,
+            runner_ids,
+            client,
+            token,
+        })
     }
-    let authority_id = authority.id.parse()?;
-    let runners = [a.id.parse()?, b.id.parse()?];
-    let client = Arc::new(Client::new(authority.state().join("fabric.sock")));
-    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-    let minted = client
-        .facade_mint(
-            "fixed-burst".into(),
-            JobScopeWire::Any(AnyWord::Any),
-            ResourceScopeWire::Any(AnyWord::Any),
-            now + 600_000,
-            |_| {},
-        )
-        .await?;
-    let token = Bearer::parse_hex(&minted.bearer)?;
-    for repetition in 1..=REPETITIONS {
+
+    fn reopen(&mut self, mode: Mode) -> Fallible {
+        self.authority.kill()?;
+        let config = self.authority.state().join("authority.toml");
+        match mode {
+            Mode::Uncapped => {
+                if let Err(err) = std::fs::remove_file(config)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(err.into());
+                }
+            }
+            Mode::OneSlot => {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(config)?;
+                writeln!(file, "[runner_slots]")?;
+                for runner in self.runner_ids {
+                    writeln!(file, "\"{runner}\" = 1")?;
+                }
+            }
+        }
+        self.authority.start(None)?;
+        assert_eq!(self.authority.id, self.authority_id.to_string());
+        for runner in &self.runners {
+            runner.ok(&["node", "ping", &self.authority.id])?;
+        }
+        Ok(())
+    }
+
+    async fn run(&self, mode: Mode, repetition: usize) -> Fallible {
         let samples = tokio::time::timeout(
-            Duration::from_mins(1),
+            Duration::from_mins(2),
             burst(
-                Arc::clone(&client),
-                authority_id,
-                runners,
-                &token,
+                Arc::clone(&self.client),
+                self.authority_id,
+                self.runner_ids,
+                &self.token,
+                mode,
                 repetition,
             ),
         )
         .await?
         .map_err(|err| -> Box<dyn std::error::Error> { err })?;
         assert_eq!(samples.len(), JOBS);
-        report(repetition, &samples);
+        report(mode, repetition, self.runner_ids, &samples)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in managed fixed runner burst baseline"]
+async fn fixed_runner_burst() -> Fallible {
+    let pool = Pool::new().await?;
+    for repetition in 1..=REPETITIONS {
+        pool.run(Mode::Uncapped, repetition).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in managed fixed runner burst comparison"]
+async fn fixed_runner_capacity_comparison() -> Fallible {
+    let mut pool = Pool::new().await?;
+    for repetition in 1..=REPETITIONS {
+        let modes = if repetition % 2 == 0 {
+            [Mode::OneSlot, Mode::Uncapped]
+        } else {
+            [Mode::Uncapped, Mode::OneSlot]
+        };
+        for mode in modes {
+            pool.reopen(mode)?;
+            pool.run(mode, repetition).await?;
+        }
     }
     Ok(())
 }

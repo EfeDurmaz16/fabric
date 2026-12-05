@@ -64,6 +64,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod audit;
+mod checkpoint_fork;
 mod codex_checkpoint;
 mod codex_handoff;
 mod codex_runner;
@@ -87,6 +88,8 @@ pub(crate) struct Cli {
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 enum Command {
+    /// Restore two independent workspace copies from one local checkpoint (offline).
+    CheckpointFork(checkpoint_fork::Args),
     /// Run the node daemon in the foreground.
     Serve(ServeArgs),
     /// Serve the scoped job facade over HTTPS for one authority.
@@ -615,6 +618,7 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     let state = state_dir(&home)?;
     let client = client(&state);
     match cli.command {
+        Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
         Command::Serve(args) => serve(state, home, args, run).await,
         Command::Gateway(args) => gateway::serve(client, args).await,
         Command::CodexRunner(args) => {

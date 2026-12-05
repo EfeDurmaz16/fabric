@@ -855,6 +855,12 @@ pub(crate) fn read_inspection(
 ) -> Result<Inspection, AuthorityError> {
     let job = state.job.id;
     let mut managed = ManagedJob::from(state);
+    let observations = journal.running_observations(job)?;
+    for attempt in &mut managed.attempts {
+        attempt.running_observation_seq = observations
+            .get(&(attempt.attempt, attempt.generation))
+            .copied();
+    }
     // The last receipt of each task: the newest attempt's receipts first.
     let mut receipts: Vec<(fabric_core::managed::TaskId, TaskReceipt)> = Vec::new();
     for attempt in state.attempts.iter().rev() {
@@ -1080,6 +1086,9 @@ fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
         }
         Exclusion::Pin { pinned } => detailed(json!({ "pin": { "pinned": pinned.to_string() } })),
         Exclusion::Unavailable => ExclusionWire::Named("unavailable".into()),
+        Exclusion::RunnerCapacity { limit, occupied } => detailed(
+            json!({ "runner_capacity": { "limit": limit, "occupied": occupied.to_string() } }),
+        ),
     }
 }
 
@@ -1244,6 +1253,9 @@ fn blocker_json(blocker: &HandoffBlocker) -> Value {
         HandoffBlocker::Opaque { task } => json!({ "opaque": { "task": task.to_string() } }),
         HandoffBlocker::UnknownEffect { operation } => {
             json!({ "unknown_effect": { "operation": operation.to_string() } })
+        }
+        HandoffBlocker::HarnessSwitchPreflight { reason } => {
+            json!({ "harness_switch_preflight": { "reason": reason } })
         }
     }
 }
@@ -1474,6 +1486,16 @@ pub(crate) fn event_json(frame: &EventFrame) -> Map<String, Value> {
             "by": by.map(|g| g.to_string()),
             "reason": reason,
         }),
+        ManagedEvent::PortableCutPrepared { prepared } => json!({
+            "operation": prepared.operation.to_string(),
+            "attempt": prepared.attempt.to_string(),
+            "snapshot": prepared.snapshot.to_string(),
+        }),
+        ManagedEvent::PortableCutApproved { operation, package } => json!({
+            "operation": operation.to_string(),
+            "snapshot": package.workspace.bundle_head.to_string(),
+            "package": package.digest().to_string(),
+        }),
         ManagedEvent::RecoveryBlocked {
             attempt,
             generation,
@@ -1497,6 +1519,12 @@ pub(crate) fn event_json(frame: &EventFrame) -> Map<String, Value> {
                     "task": task.to_string(),
                     "fidelity": fidelity_names(*fidelity),
                     "pin": pin.map(|n| n.to_string()),
+                } }),
+                EffectRequest::ContinueWithHarness { task, pin, target_harness } => json!({ "continue": {
+                    "task": task.to_string(),
+                    "fidelity": fidelity_names(AllowedFidelity::PACKAGE_ONLY),
+                    "pin": pin.map(|n| n.to_string()),
+                    "target_harness": target_harness.to_string(),
                 } }),
                 EffectRequest::Spawn { task } => json!({ "spawn": { "task": task.to_string() } }),
                 EffectRequest::Recover { task, from, lost } => json!({ "recover": {
@@ -1528,6 +1556,19 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn a_full_runner_is_an_open_wire_exclusion_detail() {
+        let exclusion = exclusion_wire(&Exclusion::RunnerCapacity {
+            limit: 1,
+            occupied: 2,
+        });
+        assert_eq!(
+            serde_json::to_value(exclusion).unwrap(),
+            json!({ "runner_capacity": { "limit": 1, "occupied": "2" } }),
+        );
+    }
+
     use crate::ops::tests::node;
 
     const NOW: u64 = 1_762_128_000_000;
@@ -1922,6 +1963,10 @@ mod tests {
             .last()
             .unwrap()
             .clone();
+        let inspection = node.inspect(job).await.unwrap();
+        let grant = inspection.job.attempts.last().unwrap();
+        assert_eq!(grant.assigned_runner, Some(node.id));
+        assert_eq!(grant.running_observation_seq, None);
         node.authority
             .observe_authority(
                 job,
@@ -1932,6 +1977,10 @@ mod tests {
             )
             .await
             .unwrap();
+        let inspection = node.inspect(job).await.unwrap();
+        let running = inspection.job.attempts.last().unwrap();
+        assert_eq!(running.assigned_runner, Some(node.id));
+        assert!(running.running_observation_seq.is_some());
         attempt
     }
 

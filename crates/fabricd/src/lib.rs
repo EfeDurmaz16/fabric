@@ -13,6 +13,7 @@
 
 mod audit;
 mod authority;
+mod authority_config;
 mod capturer;
 mod carry;
 mod catchup;
