@@ -873,7 +873,7 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
                 },
             }
         }
-        ManagedCommand::Branch(_) => unreachable!("branch handles both requests together"),
+        ManagedCommand::Branch(_) => return Err(anyhow!("branch requires two managed requests")),
         ManagedCommand::ConsumerPlan(plan) => {
             let (operation_key, plan) = plan.into_plan();
             Request::ManagedConsumerPlan(Box::new(ManagedConsumerPlanRequest {
