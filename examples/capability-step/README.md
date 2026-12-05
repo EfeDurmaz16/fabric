@@ -80,3 +80,70 @@ set-valued policy enforced during placement and recovery.
 See the [request-to-resource mapping](../../crates/fabric-client/src/facade.rs),
 [resource scope check](../../crates/fabric-core/src/managed/facade.rs) and
 [placement planner](../../crates/fabricd/src/placement.rs).
+
+## Deliver a receipt to an owner-approved destination
+
+Use `deliver.mjs` and `run.mjs` when a caller may request a named destination.
+The operator configures one route before serving requests. The trusted route,
+outbox, bearer and authority connection belong to the application. The caller
+controls only the request body. Do not expose the SDK connection or accept a
+route file or destination path from the caller.
+
+An example route with placeholder IDs:
+
+```json
+{
+  "authority": "<authority node ID>",
+  "parent": "<existing parent job ID>",
+  "worker": "<approved fixture runner node ID>",
+  "capability": "fixture-echo",
+  "input": "blue jay",
+  "destination": "team-receipts",
+  "outbox": "/absolute/path/to/private/receipts"
+}
+```
+
+Create the outbox on a local filesystem supporting hard links, in a private
+application directory writable only by the service account. Keep that path
+stable for the destination. The request has the usual fields plus a logical
+destination:
+
+```json
+{
+  "parent": "<existing parent job ID>",
+  "capability": "fixture-echo",
+  "input": "blue jay",
+  "output": "status-only",
+  "destination": "team-receipts"
+}
+```
+
+```sh
+node deliver.mjs "$FABRIC_HOME/fabric.sock" "$authority" owner-route.json request.json < grant.token
+```
+
+The service checks the route before making any Fabric request. The child uses
+an empty workspace and an operation key that also covers the destination. To
+deliver a receipt, the authority must record a successful attempt and an
+accepted running observation for the current generation on the approved
+worker. The caller gets a delivery acknowledgement. The destination gets only
+the input digest, job and attempt IDs, generation, running observation
+sequence, authority, worker, capability and status. No child output text,
+parent goal or workspace is included. Repeating the same request observes the
+same child and one complete outbox record. A different file at that identity
+stops delivery and stays in place.
+
+This boundary covers this application adapter. Fabric's authority and worker
+may retain their own logs, and an independently authorized caller with direct
+access to a facade, host or raw artifact API still has that access. Keep
+provider and model credentials outside this fixture; it does not apply an
+egress firewall to the runner.
+
+To exercise the route against two disposable paired Fabric daemons and the
+bundled ACP fixture, build the SDK and then run:
+
+```sh
+(cd sdk/typescript && bun install --frozen-lockfile && bun run build)
+cargo build --locked -p fabric --features fixtures --bin fabric --bin fabric-fake-agent
+bash examples/capability-step/live.sh
+```

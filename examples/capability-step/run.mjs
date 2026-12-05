@@ -1,6 +1,6 @@
 // Run with Node 22 in an application with @fabric-jobs/client installed.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -10,7 +10,7 @@ const harness = { kind: "acp", program: "fabric-fake-agent", args: [] };
 
 // The worker is chosen by the operator, outside the request. Only these two
 // public fixtures may leave the caller. No parent workspace or token is input.
-function checkRequest(request) {
+export function checkRequest(request) {
   if (!request || Object.keys(request).sort().join(",") !== "capability,input,output,parent" ||
       request.capability !== capability || request.output !== "status-only" ||
       !["amber fox", "blue jay"].includes(request.input) || typeof request.parent !== "string" ||
@@ -20,11 +20,17 @@ function checkRequest(request) {
 }
 
 export async function runStep(jobs, worker, request, { polls = 60, interval = 500 } = {}) {
+  return executeStep(jobs, worker, request, { polls, interval });
+}
+
+export async function executeStep(jobs, worker, request, { polls = 60, interval = 500, route } = {}) {
   checkRequest(request);
   await jobs.inspect(request.parent);
   const inputDigest = digest(request.input);
   const goal = JSON.stringify({ capability, input: request.input, inputDigest });
-  const key = digest(JSON.stringify([request.parent, worker, goal, request.output]));
+  const identity = [request.parent, worker, goal, request.output];
+  if (route) identity.push(route);
+  const key = digest(JSON.stringify(identity));
   const accepted = await jobs.submit({
     goal, harness, acceptance: [], source: { kind: "empty" },
     policy: { pin: worker, recovery: "block" },
@@ -43,8 +49,15 @@ export async function runStep(jobs, worker, request, { polls = 60, interval = 50
           !placements[0].candidates.some((c) => c.node === worker && c.verdict.eligible)) {
         throw new Error("Cannot attribute the result to the requested worker");
       }
-      return { parent: request.parent, child: job.job, attempt: attempt.attempt,
+      const receipt = { parent: request.parent, child: job.job, attempt: attempt.attempt,
         worker, capability, inputDigest, status: "succeeded" };
+      if (!route) return receipt;
+      if (attempt.assigned_runner !== worker || attempt.generation !== job.generation ||
+          !/^[1-9][0-9]*$/.test(attempt.generation ?? "") ||
+          !/^[1-9][0-9]*$/.test(attempt.running_observation_seq ?? "")) {
+        throw new Error("The current generation has no accepted running observation on the approved runner");
+      }
+      return { ...receipt, generation: attempt.generation, runningObservationSeq: attempt.running_observation_seq };
     }
     if (job.state !== "active" || ["lost", "unknown", "failed", "cancelled"].includes(attempt?.status)) {
       throw new Error("Child ended without an accepted result");
@@ -54,7 +67,7 @@ export async function runStep(jobs, worker, request, { polls = 60, interval = 50
   throw new Error("Polling expired. Repeat the identical request to observe the same job.");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const [socketPath, authority, target, ...args] = process.argv.slice(2);
   const pooled = target === "--pool";
   if (!socketPath || !authority || !target || args.length !== (pooled ? 3 : 1)) {
