@@ -126,7 +126,9 @@ pub(crate) struct PolicyArgs {
 fn recovery_arg(text: &str) -> Result<RecoveryName, String> {
     match text {
         "block" => Ok(RecoveryName::Block),
-        "restart_from_acknowledged" => Ok(RecoveryName::RestartFromAcknowledged),
+        "restart_from_acknowledged" | "restart-from-acknowledged" => {
+            Ok(RecoveryName::RestartFromAcknowledged)
+        }
         _ => Err("block or restart_from_acknowledged".to_owned()),
     }
 }
@@ -244,6 +246,9 @@ pub(crate) struct BranchArgs {
     /// Distinct runner for branch B.
     #[arg(long)]
     pin_b: NodeId,
+    /// What the authority does when branch B's node goes silent; block by default.
+    #[arg(long, value_parser = recovery_arg, value_name = "POLICY")]
+    recovery_b: Option<RecoveryName>,
     /// Harness to run on both nodes.
     #[arg(long, default_value = "claude", value_parser = harness_arg)]
     harness: HarnessKind,
@@ -285,7 +290,7 @@ pub(crate) async fn branch(
     let namespace = ChunkId::of(pair.as_bytes());
     let key_a = OperationKey::parse(&format!("managed-branch-v1:{namespace}:a"))?;
     let key_b = OperationKey::parse(&format!("managed-branch-v1:{namespace}:b"))?;
-    let submit = |operation_key, goal, pin| Request::ManagedSubmit {
+    let submit = |operation_key, goal, pin, recovery| Request::ManagedSubmit {
         operation_key,
         goal,
         harness: args.harness.clone(),
@@ -296,24 +301,29 @@ pub(crate) async fn branch(
         policy: PolicyArgs {
             pin: Some(pin),
             disk_bytes: args.disk_bytes,
+            recovery,
             ..Default::default()
         }
         .policy(),
     };
-    let a = submit_branch(client, &submit(key_a, args.goal_a, args.pin_a), run)
+    let a = submit_branch(client, &submit(key_a, args.goal_a, args.pin_a, None), run)
         .await
         .map_err(|error| BranchFailure {
             key: pair.to_owned(),
             submitted_a: None,
             error,
         })?;
-    let b = submit_branch(client, &submit(key_b, args.goal_b, args.pin_b), run)
-        .await
-        .map_err(|error| BranchFailure {
-            key: pair.to_owned(),
-            submitted_a: Some(a),
-            error,
-        })?;
+    let b = submit_branch(
+        client,
+        &submit(key_b, args.goal_b, args.pin_b, args.recovery_b),
+        run,
+    )
+    .await
+    .map_err(|error| BranchFailure {
+        key: pair.to_owned(),
+        submitted_a: Some(a),
+        error,
+    })?;
     if run.modes.json {
         contract::print_document(
             run.modes,

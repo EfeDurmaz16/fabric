@@ -14,6 +14,7 @@
 mod audit;
 mod authority;
 mod authority_config;
+mod capsule_pool;
 mod capturer;
 mod carry;
 mod catchup;
