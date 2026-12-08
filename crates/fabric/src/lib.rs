@@ -592,12 +592,32 @@ pub fn main() -> ExitCode {
 /// steps of a launch do, never stalls the signal handling beside it.
 const CLIENT_WORKERS: usize = 2;
 
-/// The runtime a command runs on: `serve` gets a worker per core, since the
-/// node serves its peers and every client at once; any other command gets
-/// `CLIENT_WORKERS`.
+/// A request handled entirely by the daemon needs only the calling thread
+/// to drive the socket. Launches keep background workers for signals and
+/// harness tasks even while local setup is running.
 fn runtime_for(command: &Command) -> std::io::Result<tokio::runtime::Runtime> {
     if matches!(command, Command::Serve(_)) {
         return tokio::runtime::Runtime::new();
+    }
+    if matches!(
+        command,
+        Command::Node(_)
+            | Command::Job(
+                JobCommand::New { .. }
+                    | JobCommand::Suspend { .. }
+                    | JobCommand::Move { .. }
+                    | JobCommand::Steal { .. }
+                    | JobCommand::Status { .. }
+                    | JobCommand::Ls
+                    | JobCommand::Log { .. }
+                    | JobCommand::Approve { .. }
+                    | JobCommand::Reject { .. }
+                    | JobCommand::Repair { .. }
+            )
+    ) {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
     }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(CLIENT_WORKERS)
@@ -2432,26 +2452,31 @@ mod tests {
         assert_eq!(reader.await.unwrap(), vec![session(1), session(2)]);
     }
 
-    /// A client command runs on `CLIENT_WORKERS` workers, whatever the
-    /// cores; `serve` keeps Tokio's default, a worker per core.
     #[test]
-    fn a_client_command_runs_on_two_workers_and_serve_on_every_core() {
-        let workers = |args: &[&str]| {
+    fn daemon_requests_use_the_calling_thread_and_launches_keep_workers() {
+        use tokio::runtime::RuntimeFlavor;
+
+        let runtime = |args: &[&str]| {
             let cli = Cli::try_parse_from(args).unwrap();
-            runtime_for(&cli.command)
-                .unwrap()
+            runtime_for(&cli.command).unwrap()
+        };
+        for args in [&["fabric", "job", "ls"][..], &["fabric", "node", "id"][..]] {
+            assert_eq!(
+                runtime(args).handle().runtime_flavor(),
+                RuntimeFlavor::CurrentThread
+            );
+        }
+        let launch = runtime(&["fabric", "job", "run", "01M5EBB2BWY97N3YEKD6CDN2EM"]);
+        assert_eq!(launch.handle().runtime_flavor(), RuntimeFlavor::MultiThread);
+        assert_eq!(launch.handle().metrics().num_workers(), CLIENT_WORKERS);
+        let default = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            runtime(&["fabric", "serve"])
                 .handle()
                 .metrics()
-                .num_workers()
-        };
-        assert_eq!(workers(&["fabric", "job", "ls"]), CLIENT_WORKERS);
-        assert_eq!(workers(&["fabric", "node", "id"]), CLIENT_WORKERS);
-        let default = tokio::runtime::Runtime::new()
-            .unwrap()
-            .handle()
-            .metrics()
-            .num_workers();
-        assert_eq!(workers(&["fabric", "serve"]), default);
+                .num_workers(),
+            default.handle().metrics().num_workers()
+        );
     }
 
     /// The signal tests send a signal to this whole process, which every
