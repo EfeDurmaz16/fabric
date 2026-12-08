@@ -839,6 +839,7 @@ Options:
       --operation-key <OPERATION_KEY>  Scope the pair's operation keys. Repeat with the same arguments after interruption
       --pin-a <PIN_A>                  Runner for branch A
       --pin-b <PIN_B>                  Distinct runner for branch B
+      --recovery-b <POLICY>            What the authority does when branch B's node goes silent; block by default
 
 Global Options: See `fabric --help`
 

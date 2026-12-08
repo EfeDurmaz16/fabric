@@ -23,8 +23,8 @@ use fabric_core::managed::placement::{
     PlacementInput, PlacementKind, Probe, Warmth,
 };
 use fabric_core::managed::{
-    ManagedJob, NodeAdvert, PlacementDecision, SecretName, SecretRef, SecretScope, SourceBinding,
-    TaskId, place,
+    ManagedJob, NodeAdvert, OperationId, PlacementDecision, SecretName, SecretRef, SecretScope,
+    SourceBinding, TaskId, place,
 };
 use fabric_core::path::AbsPath;
 use fabric_core::snapshot::Platform;
@@ -62,6 +62,8 @@ pub(crate) struct PlacementAsk {
     pub(crate) current: Option<CurrentPlacement>,
     /// The snapshot the attempt would start from or continue, for warmth.
     pub(crate) snapshot: Option<SnapshotId>,
+    /// A pool runner this specific job and placement operation leased.
+    pub(crate) capsule_lease: Option<(NodeId, OperationId)>,
 }
 
 impl PlacementAsk {
@@ -78,6 +80,7 @@ impl PlacementAsk {
             required_layout: None,
             current: None,
             snapshot,
+            capsule_lease: None,
         })
     }
 
@@ -235,23 +238,35 @@ impl Node {
         self: &Arc<Self>,
         ask: &Advertise,
         peer_scope: ProbePeers,
+        capsule_lease: Option<(NodeId, OperationId)>,
     ) -> (Vec<Probe>, u64) {
+        let permits = |candidate| {
+            self.capsule_pool.as_ref().is_none_or(|pool| {
+                !pool.contains(candidate)
+                    || capsule_lease.is_some_and(|(node, operation)| {
+                        candidate == node && pool.owns(node, ask.job, operation)
+                    })
+            })
+        };
         let mut peers: Vec<NodeId> = self
             .peers
             .snapshot()
             .iter()
             .map(fabric_net::peers::PeerEntry::node)
+            .filter(|peer| permits(*peer))
             .collect();
         peers.sort();
         peers.truncate(MAX_CANDIDATES.saturating_sub(1));
         let mut asks: Vec<(NodeId, BoxFuture<'static, Option<AdvertWire>>)> =
             Vec::with_capacity(peers.len() + 1);
-        let own = Arc::clone(self);
-        let own_ask = ask.clone();
-        asks.push((
-            self.id,
-            Box::pin(async move { Some(own.own_advert(&own_ask).await) }),
-        ));
+        if permits(self.id) {
+            let own = Arc::clone(self);
+            let own_ask = ask.clone();
+            asks.push((
+                self.id,
+                Box::pin(async move { Some(own.own_advert(&own_ask).await) }),
+            ));
+        }
         for peer in peers {
             let node = Arc::clone(self);
             let ask = ask.clone();
@@ -340,7 +355,8 @@ impl Node {
                 .map(|s| SecretNameText::truncated(s.name.as_str()))
                 .collect(),
         };
-        self.probe_candidates(&advertise, peer_scope).await
+        self.probe_candidates(&advertise, peer_scope, ask.capsule_lease)
+            .await
     }
 }
 
@@ -562,6 +578,7 @@ mod tests {
             required_layout: None,
             current: None,
             snapshot: None,
+            capsule_lease: None,
         }
     }
 

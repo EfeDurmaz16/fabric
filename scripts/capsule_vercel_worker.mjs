@@ -1,0 +1,387 @@
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { openBridge } from './capsule_vercel_transport.mjs';
+
+const ROOT = '/vercel/sandbox/fabric-worker';
+const BINARY = ROOT + '/fabric';
+const STATE = ROOT + '/runner-state';
+const HOME = ROOT + '/runner-home';
+const RELAY = ROOT + '/relay.mjs';
+const PORT = 7777;
+const GATEWAY = 'ai-gateway.vercel.sh';
+const NO_PRIVS = ['--no-new-privs', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all'];
+const NODE_ID = /^fab1[a-z2-7]{52}$/;
+const sha = buffer => createHash('sha256').update(buffer).digest('hex');
+const ENV = {
+  FABRIC_ACTUATOR_ROOT: ROOT, FABRIC_HOME: STATE, HOME,
+  PATH: ROOT + '/bin:/usr/local/bin:/usr/bin:/bin',
+};
+
+function requireValue(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function localPath(value) {
+  requireValue(typeof value === 'string' && path.isAbsolute(value), 'An absolute operator file path is required');
+  return value;
+}
+
+async function privateFile(filename, maxSize, modeMask = 0o022) {
+  const handle = await open(localPath(filename), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    requireValue(stat.isFile() && stat.uid === process.getuid() && !(stat.mode & modeMask)
+      && stat.size > 0 && stat.size <= maxSize, 'Invalid owned operator file or permissions');
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
+function guestRelative(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(value)
+    && !value.split('/').some(part => part === '.' || part === '..');
+}
+
+function allowedHosts(hosts) {
+  requireValue(Array.isArray(hosts) && hosts.length <= 32 && hosts.every(host =>
+    typeof host === 'string' && /^(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$/.test(host)),
+    'Invalid bootstrap host allowlist');
+  return hosts;
+}
+
+async function settings([filename, node, job, operation, at, ttl, ...extra], token) {
+  requireValue(!extra.length && NODE_ID.test(node) && /^[0-9A-Z]{26}$/.test(job)
+    && /^[A-Za-z0-9_.:-]{1,256}$/.test(operation) && /^\d{1,16}$/.test(at) && /^\d{1,8}$/.test(ttl),
+    'Usage: node scripts/capsule_vercel_worker.mjs CONFIG NODE JOB OPERATION REQUESTED_AT_MS TTL_MS');
+  const config = JSON.parse((await privateFile(filename, 128 * 1024)).toString('utf8'));
+  const worker = config.workers?.[node];
+  const requestedAtMs = Number(at);
+  const ttlMs = Number(ttl);
+  const expiresAtMs = requestedAtMs + ttlMs;
+  requireValue(Number.isSafeInteger(expiresAtMs) && requestedAtMs > 0 && requestedAtMs <= Date.now()
+    && ttlMs >= 120_000 && ttlMs <= 2_700_000, 'Invalid or unsupported worker lease period (2 to 45 minutes)');
+  requireValue(worker && Number.isInteger(worker.localPort) && worker.localPort >= 1024
+    && worker.localPort <= 65535 && NODE_ID.test(config.authority) && node !== config.authority,
+    'Worker node, authority or loopback port is not configured');
+  requireValue(typeof config.account === 'string' && /^team_[A-Za-z0-9]+$/.test(config.account)
+    && typeof config.project === 'string' && /^prj_[A-Za-z0-9]+$/.test(config.project), 'Vercel scope is not configured');
+  requireValue(typeof token === 'string' && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token),
+    'Vercel project OIDC credential is required');
+  let claims;
+  try { claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8')); }
+  catch { throw new Error('Vercel project OIDC claims are unreadable'); }
+  requireValue(claims.owner_id === config.account && claims.project_id === config.project
+    && claims.environment === (config.environment ?? 'development')
+    && typeof claims.exp === 'number' && claims.exp * 1000 > Math.max(Date.now(), expiresAtMs) + 60_000,
+    'Vercel OIDC scope or expiry does not cover this lease');
+
+  const stateDirectory = localPath(config.stateDirectory);
+  await mkdir(stateDirectory, { recursive: true, mode: 0o700 });
+  const directory = await lstat(stateDirectory);
+  requireValue(directory.isDirectory() && directory.uid === process.getuid() && !(directory.mode & 0o077),
+    'State directory must be private and operator-owned');
+
+  const binary = await privateFile(config.linuxBinary, 160 * 1024 * 1024);
+  requireValue(typeof config.sha256 === 'string' && /^[a-f0-9]{64}$/.test(config.sha256) && sha(binary) === config.sha256,
+    'Fabric Linux binary digest does not match');
+  const key = await privateFile(worker.keyFile, 4096, 0o077);
+  const codex = config.codex;
+  if (codex) {
+    requireValue(typeof codex.model === 'string' && /^[A-Za-z0-9/_.-]{1,160}$/.test(codex.model)
+      && (codex.executable ? typeof codex.executable === 'string' && codex.executable.startsWith('/')
+        && guestRelative(codex.executable.slice(1)) : typeof codex.version === 'string' && /^\d+\.\d+\.\d+$/.test(codex.version)),
+      'Invalid pinned Codex or model configuration');
+  }
+  const bootstrap = worker.bootstrap;
+  const files = [];
+  if (bootstrap) {
+    requireValue(typeof bootstrap.cmd === 'string' && bootstrap.cmd.length > 0 && bootstrap.cmd.length <= 256
+      && !bootstrap.cmd.startsWith('-') && !bootstrap.cmd.includes('\0')
+      && Array.isArray(bootstrap.args) && bootstrap.args.length <= 32
+      && bootstrap.args.every(value => typeof value === 'string' && value.length <= 8192 && !value.includes('\0')),
+      'Invalid operator bootstrap command');
+    for (const [name, source] of Object.entries(bootstrap.files ?? {})) {
+      requireValue(files.length < 16 && guestRelative(name) && name.startsWith('bootstrap/'),
+        'Bootstrap uploads must be confined to the guest bootstrap directory');
+      const bytes = await privateFile(source, 512 * 1024);
+      files.push({ path: ROOT + '/' + name, content: bytes });
+    }
+  }
+
+  const request = {
+    sandbox: { idempotencyKey: operation, ...(config.image ? { image: config.image } : {}) }, requestedAtMs, ttlMs,
+  };
+  const bootstrapHosts = allowedHosts(config.bootstrapHosts ?? []);
+  const fingerprint = sha(JSON.stringify({
+    request, node, job, authority: config.authority, sha: config.sha256, keySha: sha(key), localPort: worker.localPort,
+    account: config.account, project: config.project, codex, bootstrapHosts,
+    bootstrap: bootstrap ? {
+      cmd: bootstrap.cmd, args: bootstrap.args, files: files.map(file => [file.path, sha(file.content)]),
+    } : null,
+  }));
+  return { config, worker, node, job, operation, expiresAtMs, request, stateDirectory, binary, key, codex, files, bootstrapHosts, fingerprint };
+}
+
+async function freezeRequest(spec) {
+  const filename = path.join(spec.stateDirectory, sha(spec.operation) + '.request.json');
+  const sentinel = JSON.stringify({ request: spec.request, fingerprint: spec.fingerprint }) + '\n';
+  try {
+    await writeFile(filename, sentinel, { flag: 'wx', mode: 0o600, flush: true });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    const saved = await privateFile(filename, 16 * 1024, 0o077);
+    requireValue(saved.toString('utf8') === sentinel, 'Lease configuration changed under an existing operation');
+  }
+}
+
+function guestRunner(sandbox) {
+  async function run(cmd, args = [], { detached = false, env = ENV } = {}) {
+    const result = await sandbox.runCommand({ cmd: 'setpriv', args: [...NO_PRIVS, cmd, ...args], env, detached });
+    if (detached) return result;
+    requireValue(result.exitCode === 0, 'Worker command failed (' + path.basename(cmd) + ', exit ' + result.exitCode + ')');
+    return result.stdout();
+  }
+  return {
+    run,
+    async identity() {
+      const info = JSON.parse(await run(BINARY, ['--json', 'node', 'id']));
+      return info.node.node;
+    },
+  };
+}
+
+function gatewayPolicy(token) {
+  return { allow: { [GATEWAY]: [
+    ...[['GET', '/codex/v1/models'], ['POST', '/codex/v1/responses']].map(([method, endpoint]) => ({
+      match: { method: [method], path: { exact: endpoint } },
+      transform: [{ headers: { Authorization: 'Bearer ' + token, Host: GATEWAY } }],
+    })),
+    { response: { statusCode: 403 } },
+  ] } };
+}
+
+async function prepare(spec, sandbox, token) {
+  const runner = guestRunner(sandbox);
+  const marker = await sandbox.readFileToBuffer({ path: ROOT + '/configured.sha256' }).catch(error => {
+    if (error.response?.status === 404) return null;
+    throw error;
+  });
+  if (marker) {
+    requireValue(marker.toString('utf8') === spec.fingerprint, 'Runtime configuration changed under an existing lease');
+  } else {
+    const hosts = [...new Set([...spec.bootstrapHosts, ...(spec.codex && !spec.codex.executable ? ['registry.npmjs.org'] : [])])];
+    await sandbox.updateNetworkPolicy(hosts.length ? { allow: hosts } : 'deny-all');
+    await runner.run('mkdir', ['-p', ROOT + '/bin', STATE, HOME + '/.codex',
+      ...spec.files.map(file => path.posix.dirname(file.path))]);
+    const content = await readFile(new URL('./capsule_vercel_guest.mjs', import.meta.url));
+    await sandbox.writeFiles([
+      { path: BINARY, content: spec.binary },
+      { path: RELAY, content },
+      { path: STATE + '/node.key', content: spec.key },
+      ...spec.files,
+    ]);
+    await runner.run('chmod', ['755', BINARY]);
+    await runner.run('chmod', ['600', STATE + '/node.key']);
+    requireValue((await runner.run('sha256sum', [BINARY])).split(' ')[0] === spec.config.sha256,
+      'Worker binary digest does not match uploaded artifact');
+    if (spec.codex) {
+      const executable = spec.codex.executable ?? ROOT + '/tools/node_modules/.bin/codex';
+      if (!spec.codex.executable) {
+        await runner.run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund',
+          '--prefix', ROOT + '/tools', '@openai/codex@' + spec.codex.version]);
+      }
+      const cfg = [
+        'model_provider="vercel"', 'model=' + JSON.stringify(spec.codex.model),
+        'web_search="disabled"', 'sandbox_mode="workspace-write"', 'approval_policy="never"',
+        '[sandbox_workspace_write]', 'network_access=false',
+        '[model_providers.vercel]', 'name="Vercel AI Gateway"',
+        'base_url="https://' + GATEWAY + '/codex/v1"', 'env_key="FABRIC_FIREWALL_PLACEHOLDER"',
+        'wire_api="responses"',
+      ];
+      const shim = '#!/bin/sh\nexport FABRIC_FIREWALL_PLACEHOLDER=replaced-on-egress\nexec ' + executable + ' "$@"\n';
+      await sandbox.writeFiles([
+        { path: HOME + '/.codex/config.toml', content: Buffer.from(cfg.join('\n') + '\n') },
+        { path: ROOT + '/bin/codex', content: Buffer.from(shim) },
+      ]);
+      await runner.run('chmod', ['755', ROOT + '/bin/codex']);
+    }
+    if (spec.worker.bootstrap) {
+      const { cmd, args } = spec.worker.bootstrap;
+      await runner.run(cmd, args);
+    }
+    const status = await runner.run('sh', ['-ec',
+      'test -z "${VERCEL_OIDC_TOKEN-}${VERCEL_TOKEN-}${OPENAI_API_KEY-}"; awk "/^Cap|^NoNewPrivs/{print}" /proc/self/status']);
+    requireValue(['Inh', 'Prm', 'Eff', 'Bnd', 'Amb'].every(field =>
+      new RegExp('Cap' + field + ':\\s+0+\\n').test(status)) && /NoNewPrivs:\s+1/.test(status),
+      'Worker privilege boundary did not match');
+    await sandbox.writeFiles([{ path: ROOT + '/configured.sha256', content: Buffer.from(spec.fingerprint) }]);
+  }
+
+  await sandbox.updateNetworkPolicy(spec.codex ? gatewayPolicy(token) : 'deny-all');
+  let identity = await runner.identity().catch(() => null);
+  if (!identity) {
+    await runner.run(BINARY, ['serve', '--listen', '127.0.0.1:' + PORT, '--wire', 'tcp-tls'], { detached: true });
+    for (let attempts = 0; attempts < 15 && !identity; attempts++) {
+      identity = await runner.identity().catch(() => null);
+      if (!identity) await sleep(400);
+    }
+  }
+  requireValue(identity === spec.node, 'Vercel runner did not present its approved public identity');
+  await runner.run(BINARY, ['node', 'add', spec.config.authority]);
+}
+
+async function main(args, token) {
+  const spec = await settings(args, token);
+  const { config, operation, node, job } = spec;
+  const { vercelWorkerPool } = await import(pathToFileURL(localPath(config.capsuleBridgeEntry)));
+  const { Sandbox } = await import(pathToFileURL(localPath(config.sandboxSdkEntry)));
+  await freezeRequest(spec);
+
+  const credentials = { teamId: config.account, projectId: config.project, token };
+  const pool = vercelWorkerPool({
+    binding: { account: config.account, project: config.project }, token, owner: 'fabric:' + config.authority,
+    statePath: path.join(spec.stateDirectory, 'capsule.sqlite'),
+  });
+  const eventPath = path.join(spec.stateDirectory, sha(operation) + '.json');
+  const update = async (event, fields = {}) => {
+    const evidence = JSON.stringify({ event, node, job, operation, expiresAtMs: spec.expiresAtMs, ...fields }) + '\n';
+    const temporary = eventPath + '.' + process.pid + '.tmp';
+    await writeFile(temporary, evidence, { mode: 0o600, flag: 'wx' });
+    await rename(temporary, eventPath);
+    process.stdout.write(evidence);
+  };
+
+  let providerName = null;
+  let previousEvent;
+  try {
+    const previous = JSON.parse((await privateFile(eventPath, 16 * 1024, 0o077)).toString('utf8'));
+    requireValue(previous.operation === operation && previous.node === node && previous.job === job,
+      'Worker state does not match the requested lease');
+    providerName = previous.providerName ?? null;
+    previousEvent = previous.event;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+
+  async function release({ allowMissingLease = false } = {}) {
+    if (!providerName) {
+      let observation;
+      try { observation = await pool.observe(operation); }
+      catch (error) {
+        if (!allowMissingLease || error.message !== 'No durable Vercel worker ownership claim.') throw error;
+        await update('released', { reason: 'no_prior_lease' });
+        return;
+      }
+      providerName = observation.id ?? null;
+    }
+    let result;
+    for (let attempt = 0; attempt < 4 && result?.status !== 'absent'; attempt++) {
+      result = await pool.release(operation).catch(() => null);
+      if (result?.status !== 'absent') await sleep(1000);
+    }
+    requireValue(result?.status === 'absent', 'Vercel worker absence is uncertain; preserve the lease state');
+    requireValue(providerName, 'Provider name unknown; independent deletion verification unavailable');
+    let missing = false;
+    try { await Sandbox.get({ ...credentials, name: providerName, resume: false }); }
+    catch (error) { missing = error.response?.status === 404; }
+    requireValue(missing, 'Vercel did not independently confirm worker deletion');
+    await update('released', { providerName, providerHttpStatus: 404 });
+  }
+
+  if (process.env.FABRIC_CAPSULE_DRAIN === '1') {
+    await release({ allowMissingLease: true });
+    return;
+  }
+
+  requireValue(!['released', 'provider_lost'].includes(previousEvent),
+    'This lease already has a terminal observation');
+  const bridge = await openBridge({ localPort: spec.worker.localPort, guestPort: PORT, guestScript: RELAY });
+  let released = false;
+  const shutdown = new Promise(resolve => {
+    process.stdin.once('end', () => {
+      released = true;
+      resolve();
+    });
+    process.stdin.resume();
+  });
+  let dispatched = Boolean(providerName);
+  let drain;
+  const drainOnExit = () => drain ??= release({ allowMissingLease: true });
+
+  try {
+    let observation;
+    while (!released && Date.now() < spec.expiresAtMs && observation?.status !== 'observed') {
+      dispatched = true;
+      // Any failed create remains ambiguous. Capsule records the send before
+      // writing to Vercel and only observes it from this point on.
+      observation = await pool.reconcile(spec.request).catch(() => null);
+      providerName ??= observation?.id ?? null;
+      if (observation?.status === 'absent') throw new Error('Capsule reports worker absent');
+      if (observation?.status !== 'observed') await Promise.race([shutdown, sleep(1500)]);
+    }
+    if (released) {
+      if (dispatched) await drainOnExit();
+      return;
+    }
+    requireValue(observation?.status === 'observed' && Date.now() < spec.expiresAtMs,
+      'Capsule worker was not observed before lease expiry');
+    requireValue(providerName === observation.id && observation.expiresAtMs === spec.expiresAtMs,
+      'Capsule lease observation changed');
+    await update('provisioned', { providerName });
+    const sandbox = await Sandbox.get({ ...credentials, name: providerName, resume: false });
+    requireValue(sandbox.name === providerName && sandbox.status === 'running' && !sandbox.persistent,
+      'Vercel did not return the running nonpersistent worker');
+    await prepare(spec, sandbox, token);
+    if (released) {
+      await drainOnExit();
+      return;
+    }
+    bridge.attach(sandbox);
+    await update('ready', { providerName, localPort: spec.worker.localPort });
+    while (!released && Date.now() < spec.expiresAtMs) {
+      await Promise.race([shutdown, sleep(3000)]);
+      if (released || Date.now() >= spec.expiresAtMs) break;
+      const current = await pool.observe(operation).catch(() => null);
+      if (current?.status === 'absent') {
+        await update('provider_lost', { providerName });
+        throw new Error('Vercel worker disappeared');
+      }
+      if (current?.status === 'pending') {
+        const sandbox = await Sandbox.get({ ...credentials, name: providerName, resume: false }).catch(() => null);
+        if (sandbox && ['stopping', 'stopped', 'failed'].includes(sandbox.status)) {
+          await update('provider_lost', { providerName, providerStatus: sandbox.status });
+          throw new Error('Vercel worker is no longer running');
+        }
+      }
+    }
+    await drainOnExit();
+    if (!released) throw new Error('Vercel worker lease expired');
+  } catch (error) {
+    if (!released) throw error;
+    if (dispatched) await drainOnExit();
+  } finally {
+    process.stdin.destroy();
+    await bridge.close();
+  }
+}
+
+const token = process.env.VERCEL_OIDC_TOKEN;
+try {
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === '--help') {
+    console.log('Usage: node scripts/capsule_vercel_worker.mjs CONFIG NODE JOB OPERATION REQUESTED_AT_MS TTL_MS');
+  } else {
+    await main(args, token);
+  }
+} catch (error) {
+  const message = String(error?.message ?? error);
+  console.error((token ? message.replaceAll(token, '[redacted]') : message)
+    .replace(/\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/g, '[redacted]')
+    .slice(0, 500));
+  process.exitCode = 1;
+}

@@ -363,6 +363,18 @@ impl Node {
         if !record.permits(message.operation()) {
             return FacadeAnswer::Refused(Refusal::new(RefusalCode::Scope, "operation"));
         }
+        if matches!(record.resources, ResourceScope::Nodes(_))
+            && let Some(pin) = message.pin()
+            && self
+                .capsule_pool
+                .as_ref()
+                .is_some_and(|pool| pool.contains(pin))
+        {
+            return FacadeAnswer::Refused(
+                Refusal::new(RefusalCode::Scope, "resource")
+                    .saying("Capsule pool runners require owner-local admission"),
+            );
+        }
         match self.facade_message(&record, message, now_ms).await {
             Ok(answer) => answer,
             Err(refusal) => FacadeAnswer::Refused(refusal),

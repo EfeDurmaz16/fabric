@@ -29,18 +29,21 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use fabric_core::id::{JobId, NodeId, SnapshotId};
+use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
 use fabric_core::managed::launch::{
     AfterCut, InstructAnswer, InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal, TaskLaunch,
 };
-use fabric_core::managed::placement::{CurrentPlacement, PlacementKind};
+use fabric_core::managed::placement::{
+    CurrentPlacement, Exclusion, PlacementDecision, PlacementKind, Verdict,
+};
 use fabric_core::managed::{
     Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedEvent,
     ManagedState, Observation, OperationId, OperationMark, OperationStatus, ReceiptStatus,
-    ResourceRef, TaskClass, TaskId, TaskReceipt, Transition, continue_start,
+    RecoveryPolicy, ResourceRef, TaskClass, TaskId, TaskReceipt, Transition, continue_start,
 };
 
 use crate::authority::{Authority, AuthorityError, PendingEffect};
+use crate::capsule_pool::Pool;
 use crate::launch::{Link, NodeLink, PlanError, plan, token_of};
 use crate::node::Node;
 use crate::package::build_for_continue;
@@ -87,9 +90,14 @@ pub(crate) async fn run(node: Arc<Node>) {
     let mut seen = Seen::default();
     loop {
         commits.borrow_and_update();
-        pass(&node.authority, &link, &mut seen).await;
-        let launch_retry = std::mem::take(&mut seen.retry).then(|| Instant::now() + RETRY);
-        if let Some(next) = seen.probe_again.values().copied().chain(launch_retry).min() {
+        let pool = node.capsule_pool.as_ref();
+        if let Some(pool) = pool {
+            pool.reap(&node.authority).await;
+        }
+        pass_with_pool(&node.authority, &link, &mut seen, pool).await;
+        let retry = std::mem::take(&mut seen.retry) || pool.is_some_and(Pool::has_leases);
+        let wake = retry.then(|| Instant::now() + RETRY);
+        if let Some(next) = seen.probe_again.values().copied().chain(wake).min() {
             tokio::select! {
                 changed = commits.changed() => if changed.is_err() { return },
                 () = tokio::time::sleep_until(next) => {}
@@ -104,7 +112,17 @@ pub(crate) async fn run(node: Arc<Node>) {
 /// instruction for an attempt finds it on its node, then each accepted
 /// effect is dispatched, then each continue whose cut has come is
 /// placed, and the grants those made are launched.
-pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
+#[cfg(test)]
+async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
+    pass_with_pool(authority, link, seen, None).await;
+}
+
+async fn pass_with_pool(
+    authority: &Authority,
+    link: &dyn Link,
+    seen: &mut Seen,
+    pool: Option<&Pool>,
+) {
     launch_grants(authority, link, seen).await;
     resend(authority, link, seen).await;
     match authority.pending().await {
@@ -131,10 +149,14 @@ pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen
                         }
                         seen.probe_again.remove(&key);
                         let placed = if effect.kind == CommandKind::Recover {
-                            place_failover(authority, link, &effect).await
+                            place_failover(authority, link, &effect, pool).await
                         } else {
-                            place_create(authority, link, &effect).await
+                            place_create(authority, link, &effect, pool).await
                         };
+                        if matches!(&placed, Ok(PlacementProgress::PendingWorker)) {
+                            seen.probe_again.insert(key, Instant::now() + RETRY);
+                            continue;
+                        }
                         if let Err(error) = &placed {
                             if error.runner_probe_deferred() {
                                 seen.probe_again.insert(key, Instant::now() + RETRY);
@@ -150,7 +172,7 @@ pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen
                             }
                             seen.failed.insert((effect.job, effect.operation));
                         }
-                        placed
+                        placed.map(|_| ())
                     }
                     CommandKind::Checkpoint
                     | CommandKind::Continue
@@ -179,21 +201,76 @@ pub(crate) async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen
     launch_grants(authority, link, seen).await;
 }
 
+enum PlacementProgress {
+    Settled,
+    PendingWorker,
+}
+
+/// A worker may come online asynchronously. An answered probe that
+/// failed a requirement is not a request to create a replacement.
+fn needs_capsule_worker(decision: &PlacementDecision, node: NodeId) -> bool {
+    decision.chosen.is_none()
+        && decision
+            .candidates
+            .iter()
+            .find(|candidate| candidate.node == node)
+            .is_none_or(|candidate| {
+                matches!(&candidate.verdict, Verdict::Excluded { reasons }
+                if !reasons.is_empty() && reasons.iter().all(|reason|
+                    matches!(reason, Exclusion::NoAnswer { .. } | Exclusion::Stale { .. })))
+            })
+}
+
+/// Cloud provisioning requires the second branch of an owner-local
+/// submission with explicit checkpoint recovery. The facade namespaces
+/// its operation keys; ordinary and historical branch jobs default to Block.
+fn capsule_branch(state: &ManagedState) -> bool {
+    state.job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged
+        && state.job.policy.secrets.is_empty()
+        && state.job.policy.export_allowlist.is_empty()
+        && state.operations.iter().any(|operation| {
+            operation.kind == CommandKind::CreateJob
+                && operation
+                    .key
+                    .as_str()
+                    .strip_prefix("managed-branch-v1:")
+                    .and_then(|key| key.strip_suffix(":b"))
+                    .is_some_and(|digest| digest.parse::<ChunkId>().is_ok())
+        })
+}
+
 /// Places `effect`'s create once and records the decision.
 async fn place_create(
     authority: &Authority,
     link: &dyn Link,
     effect: &PendingEffect,
-) -> Result<(), AuthorityError> {
+    pool: Option<&Pool>,
+) -> Result<PlacementProgress, AuthorityError> {
     let Some(state) = authority.job(effect.job).await? else {
-        return Ok(());
+        return Ok(PlacementProgress::Settled);
     };
-    let Some(ask) = PlacementAsk::initial(&state.job) else {
-        return Ok(());
+    let Some(mut ask) = PlacementAsk::initial(&state.job) else {
+        return Ok(PlacementProgress::Settled);
     };
     let task = ask.task;
+    let cloud = pool
+        .zip(state.job.policy.placement.pin)
+        .filter(|(pool, pin)| pool.has_primary(*pin) && capsule_branch(&state));
+    if let Some((pool, pin)) = cloud
+        && pool.ensure(pin, effect.job, effect.operation)
+    {
+        if !pool.owns(pin, effect.job, effect.operation) {
+            return Ok(PlacementProgress::PendingWorker);
+        }
+        ask.capsule_lease = Some((pin, effect.operation));
+    }
     crate::faults::hit(crate::faults::Point::BeforePlacement).await;
     let decision = link.place(&state.job, &ask).await;
+    if let Some((pin, _)) = ask.capsule_lease
+        && needs_capsule_worker(&decision, pin)
+    {
+        return Ok(PlacementProgress::PendingWorker);
+    }
     let placed = authority
         .observe_authority(
             effect.job,
@@ -205,7 +282,7 @@ async fn place_create(
         )
         .await?;
     tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "placed");
-    Ok(())
+    Ok(PlacementProgress::Settled)
 }
 
 /// Places `effect`'s recover once as a failover (ADR 0028) and records the
@@ -218,16 +295,17 @@ async fn place_failover(
     authority: &Authority,
     link: &dyn Link,
     effect: &PendingEffect,
-) -> Result<(), AuthorityError> {
+    pool: Option<&Pool>,
+) -> Result<PlacementProgress, AuthorityError> {
     let Some(state) = authority.job(effect.job).await? else {
-        return Ok(());
+        return Ok(PlacementProgress::Settled);
     };
     let Some(EffectRequest::Recover { task, from, lost }) =
         state.request(effect.operation).cloned()
     else {
-        return Ok(());
+        return Ok(PlacementProgress::Settled);
     };
-    let ask = PlacementAsk {
+    let mut ask = PlacementAsk {
         task,
         kind: PlacementKind::Failover,
         required_layout: None,
@@ -236,10 +314,38 @@ async fn place_failover(
             healthy: false,
         }),
         snapshot: Some(from),
+        capsule_lease: None,
     };
     let mut job = state.job.clone();
     job.intent.harness = state.task_harness(task).clone();
+    // Only the authority's configured replacement for this pin can be
+    // considered, and only for a job that opted into checkpoint recovery.
+    let replacement = pool
+        .zip(job.policy.placement.pin)
+        .and_then(|(pool, primary)| {
+            if !capsule_branch(&state) {
+                return None;
+            }
+            pool.replacement(primary, lost).map(|node| (pool, node))
+        });
+    if let Some((pool, replacement)) = replacement {
+        if !pool.released(lost, effect.job) {
+            return Ok(PlacementProgress::PendingWorker);
+        }
+        job.policy.placement.pin = Some(replacement);
+        if pool.ensure(replacement, effect.job, effect.operation) {
+            if !pool.owns(replacement, effect.job, effect.operation) {
+                return Ok(PlacementProgress::PendingWorker);
+            }
+            ask.capsule_lease = Some((replacement, effect.operation));
+        }
+    }
     let decision = link.place(&job, &ask).await;
+    if let Some((node, _)) = ask.capsule_lease
+        && needs_capsule_worker(&decision, node)
+    {
+        return Ok(PlacementProgress::PendingWorker);
+    }
     let placed = authority
         .observe_authority(
             effect.job,
@@ -251,7 +357,7 @@ async fn place_failover(
         )
         .await?;
     tracing::info!(job = %effect.job, lost = %lost, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "failover placed");
-    Ok(())
+    Ok(PlacementProgress::Settled)
 }
 
 /// The committed choice may differ from the first ranked probe.
@@ -358,6 +464,7 @@ async fn place_handoff(
             healthy: false,
         }),
         snapshot: start.from,
+        capsule_lease: None,
     };
     let job = continuation_job(state, operation, task);
     let decision = link.place(&job, &ask).await;
@@ -473,6 +580,7 @@ async fn switch_blocker(
         required_layout: None,
         current: None,
         snapshot: Some(snapshot),
+        capsule_lease: None,
     };
     let job = continuation_job(state, operation, attempt.task);
     Ok(link
@@ -1009,6 +1117,35 @@ mod tests {
 
     use super::*;
     use crate::launch::fixture::{Asked, FakeLink, OTHER, OWN, REMOTE, World};
+
+    #[tokio::test]
+    async fn capsule_requires_an_opted_in_owner_branch_b() {
+        use fabric_core::managed::OperationKey;
+
+        let world = World::new();
+        let digest = ChunkId::of(b"capsule-owner-branch-test");
+        let key = format!("managed-branch-v1:{digest}:b");
+        let job = world.created(&key).await;
+        let mut state = world.state(job).await;
+        assert!(!capsule_branch(&state));
+
+        state.job.policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+        assert!(capsule_branch(&state));
+
+        state.operations[0].key = OperationKey::parse(&format!("facade:agent:{key}")).unwrap();
+        assert!(!capsule_branch(&state));
+        state.operations[0].key =
+            OperationKey::parse(&format!("managed-branch-v1:{digest}:a")).unwrap();
+        assert!(!capsule_branch(&state));
+
+        state.operations[0].key = OperationKey::parse(&key).unwrap();
+        state
+            .job
+            .policy
+            .export_allowlist
+            .push(fabric_core::path::RelPath::parse("fixture").unwrap());
+        assert!(!capsule_branch(&state));
+    }
 
     /// `observation`, reported by `from` as its node would.
     async fn report(

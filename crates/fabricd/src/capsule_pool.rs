@@ -1,0 +1,429 @@
+//! Durable leases for an operator's Capsule actuator.
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use fabric_core::id::{JobId, NodeId};
+use fabric_core::managed::{JobState, OperationId, OperationStatus, ResourceRef};
+use rustix::fs::{Mode, OFlags};
+use serde::{Deserialize, Serialize};
+use tokio::process::{Child, Command};
+use tokio::time::Instant;
+
+use crate::authority::Authority;
+use crate::error::NodeError;
+use crate::node::lock;
+
+const RETRY: Duration = Duration::from_secs(5);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    command: Vec<String>,
+    ttl_ms: u64,
+    routes: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Intent {
+    job: JobId,
+    operation: OperationId,
+    requested_at_ms: u64,
+    ttl_ms: u64,
+    closed: bool,
+}
+
+impl Intent {
+    fn expired(self) -> bool {
+        crate::clock::now_ms() >= self.requested_at_ms.saturating_add(self.ttl_ms)
+    }
+}
+
+#[derive(Debug)]
+struct Lease {
+    intent: Intent,
+    child: Option<Child>,
+    draining_since: Option<Instant>,
+    retry_at: Instant,
+}
+
+impl Lease {
+    fn new(intent: Intent) -> Self {
+        Self {
+            intent,
+            child: None,
+            draining_since: None,
+            retry_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Pool {
+    command: Vec<String>,
+    ttl_ms: u64,
+    routes: HashMap<NodeId, NodeId>,
+    directory: PathBuf,
+    leases: Mutex<HashMap<NodeId, Lease>>,
+}
+
+impl Pool {
+    pub(crate) fn load(path: &Path) -> Result<Option<Self>, NodeError> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = match rustix::fs::open(path, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(NodeError::io(path, error.into())),
+        };
+        let mut file = File::from(fd);
+        check_owner(
+            path,
+            &file
+                .metadata()
+                .map_err(|error| NodeError::io(path, error))?,
+            false,
+        )?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|error| NodeError::io(path, error))?;
+        let config: Config =
+            toml::from_str(&text).map_err(|error| invalid(path, error.to_string()))?;
+        if !config
+            .command
+            .first()
+            .is_some_and(|exe| Path::new(exe).is_absolute())
+            || !(120_000..=2_700_000).contains(&config.ttl_ms)
+            || config.routes.is_empty()
+        {
+            return Err(invalid(
+                path,
+                "Capsule pool requires an absolute command, routes, and a TTL of 2 to 45 minutes",
+            ));
+        }
+        let mut nodes = HashSet::new();
+        let mut routes = HashMap::new();
+        for (primary, replacement) in config.routes {
+            let primary = canonical_node(path, &primary)?;
+            let replacement = canonical_node(path, &replacement)?;
+            if !nodes.insert(primary) || !nodes.insert(replacement) {
+                return Err(invalid(
+                    path,
+                    "each Capsule route needs two distinct and exclusive node IDs",
+                ));
+            }
+            routes.insert(primary, replacement);
+        }
+        let directory = path.with_extension("leases");
+        match fs::create_dir(&directory) {
+            Ok(()) => crate::durable::sync_dir(path.parent().unwrap_or(Path::new(".")))
+                .map_err(|error| NodeError::io(path, error))?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(NodeError::io(&directory, error)),
+        }
+        let meta =
+            fs::symlink_metadata(&directory).map_err(|error| NodeError::io(&directory, error))?;
+        check_owner(&directory, &meta, true)?;
+        let mut leases = HashMap::new();
+        for node in nodes {
+            let path = directory.join(node.to_string());
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    let intent = serde_json::from_slice(&bytes)
+                        .map_err(|error| invalid(&path, error.to_string()))?;
+                    leases.insert(node, Lease::new(intent));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(NodeError::io(&path, error)),
+            }
+        }
+        Ok(Some(Self {
+            command: config.command,
+            ttl_ms: config.ttl_ms,
+            routes,
+            directory,
+            leases: Mutex::new(leases),
+        }))
+    }
+
+    pub(crate) fn has_primary(&self, node: NodeId) -> bool {
+        self.routes.contains_key(&node)
+    }
+
+    pub(crate) fn contains(&self, node: NodeId) -> bool {
+        self.has_primary(node) || self.routes.values().any(|id| *id == node)
+    }
+
+    pub(crate) fn replacement(&self, primary: NodeId, lost: NodeId) -> Option<NodeId> {
+        self.routes
+            .get(&primary)
+            .copied()
+            .filter(|_| primary == lost)
+    }
+
+    pub(crate) fn has_leases(&self) -> bool {
+        lock(&self.leases)
+            .values()
+            .any(|lease| !lease.intent.closed)
+    }
+
+    fn persist(&self, node: NodeId, intent: Intent) -> io::Result<()> {
+        crate::durable::write_atomic(
+            &self.directory.join(node.to_string()),
+            &serde_json::to_vec(&intent)?,
+        )
+    }
+
+    /// Persist before a provider effect. Wait for verified release before
+    /// reusing a slot for another operation.
+    pub(crate) fn ensure(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
+        if !self.contains(node) {
+            return false;
+        }
+        let mut leases = lock(&self.leases);
+        if let Some(lease) = leases.get_mut(&node) {
+            if lease.intent.operation == operation {
+                if lease.intent.closed || lease.intent.expired() {
+                    return false;
+                }
+                self.advance(node, lease, false);
+                return true;
+            }
+            if !lease.intent.closed {
+                return true;
+            }
+        }
+        let intent = Intent {
+            job,
+            operation,
+            requested_at_ms: crate::clock::now_ms(),
+            ttl_ms: self.ttl_ms,
+            closed: false,
+        };
+        if let Err(error) = self.persist(node, intent) {
+            tracing::warn!(%node, %job, %error, "Capsule lease intent could not be persisted");
+            return true;
+        }
+        let mut lease = Lease::new(intent);
+        self.advance(node, &mut lease, false);
+        leases.insert(node, lease);
+        true
+    }
+
+    pub(crate) fn owns(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
+        lock(&self.leases).get(&node).is_some_and(|lease| {
+            lease.intent.job == job
+                && lease.intent.operation == operation
+                && !lease.intent.closed
+                && !lease.intent.expired()
+                && lease.draining_since.is_none()
+        })
+    }
+
+    fn release_receipt(&self, node: NodeId, job: JobId) -> PathBuf {
+        self.directory.join(format!("{node}.{job}.released"))
+    }
+
+    /// A replacement may only start after verified release of the old VM.
+    /// Keep the receipt when the primary slot is assigned to a newer job.
+    pub(crate) fn released(&self, node: NodeId, job: JobId) -> bool {
+        self.release_receipt(node, job).is_file()
+    }
+
+    /// Reconcile children against pending effects and live grants in the
+    /// authority journal. A restart uses the original lease parameters.
+    pub(crate) async fn reap(&self, authority: &Authority) {
+        let active: Vec<_> = lock(&self.leases)
+            .iter()
+            .filter(|(_, lease)| !lease.intent.closed)
+            .map(|(node, lease)| (*node, lease.intent))
+            .collect();
+        for (node, intent) in active {
+            let state = match authority.job(intent.job).await {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::warn!(%node, %error, "Capsule lease job could not be read");
+                    continue;
+                }
+            };
+            let claimed = state.as_ref().is_some_and(|state| {
+                state.attempts.iter().any(|attempt| {
+                    attempt.resource == (ResourceRef::Node { node }) && attempt.status.may_run()
+                })
+            });
+            let pending = state.as_ref().is_some_and(|state| {
+                state.job.state == JobState::Active
+                    && state.operation(intent.operation).is_some_and(|op| {
+                        matches!(
+                            op.status,
+                            OperationStatus::Accepted | OperationStatus::Dispatched
+                        )
+                    })
+            });
+            let mut leases = lock(&self.leases);
+            if let Some(lease) = leases
+                .get_mut(&node)
+                .filter(|lease| lease.intent.operation == intent.operation)
+            {
+                self.advance(node, lease, !claimed && (intent.expired() || !pending));
+            }
+        }
+    }
+
+    fn advance(&self, node: NodeId, lease: &mut Lease, drain: bool) {
+        let now = Instant::now();
+        if let Some(child) = &mut lease.child {
+            if drain && lease.draining_since.is_none() {
+                drop(child.stdin.take());
+                lease.draining_since = Some(now);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    lease.child = None;
+                    if status.success() && lease.draining_since.is_some() {
+                        let intent = Intent {
+                            closed: true,
+                            ..lease.intent
+                        };
+                        let receipt = self.release_receipt(node, intent.job);
+                        let persisted = crate::durable::write_atomic(&receipt, b"released\n")
+                            .and_then(|()| self.persist(node, intent));
+                        match persisted {
+                            Ok(()) => {
+                                lease.intent = intent;
+                                return;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%node, %error, "Capsule lease release could not be persisted");
+                            }
+                        }
+                    }
+                    lease.retry_at = now + RETRY;
+                }
+                Ok(None) => {
+                    if lease
+                        .draining_since
+                        .is_some_and(|since| now.duration_since(since) > DRAIN_TIMEOUT)
+                    {
+                        let _ = child.start_kill();
+                    }
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%node, %error, "Capsule actuator status could not be read");
+                    return;
+                }
+            }
+        }
+        if now < lease.retry_at || (!drain && lease.intent.expired()) {
+            return;
+        }
+        let mut command = Command::new(&self.command[0]);
+        command
+            .args(&self.command[1..])
+            .args([
+                node.to_string(),
+                lease.intent.job.to_string(),
+                lease.intent.operation.to_string(),
+                lease.intent.requested_at_ms.to_string(),
+                lease.intent.ttl_ms.to_string(),
+            ])
+            .env("FABRIC_CAPSULE_DRAIN", if drain { "1" } else { "0" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match command.spawn() {
+            Ok(mut child) => {
+                if drain {
+                    drop(child.stdin.take());
+                }
+                lease.draining_since = drain.then_some(now);
+                lease.child = Some(child);
+            }
+            Err(error) => tracing::warn!(%node, %error, "Capsule actuator failed to start"),
+        }
+        lease.retry_at = now + RETRY;
+    }
+}
+
+fn canonical_node(path: &Path, raw: &str) -> Result<NodeId, NodeError> {
+    raw.parse::<NodeId>()
+        .ok()
+        .filter(|id| id.to_string() == raw)
+        .ok_or_else(|| invalid(path, "Capsule route IDs must be canonical"))
+}
+
+fn check_owner(path: &Path, meta: &fs::Metadata, directory: bool) -> Result<(), NodeError> {
+    let right_type = if directory {
+        meta.is_dir()
+    } else {
+        meta.is_file()
+    };
+    if !right_type || meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0
+    {
+        return Err(invalid(
+            path,
+            "Capsule pool paths must be owner-controlled regular files or directories",
+        ));
+    }
+    Ok(())
+}
+
+fn invalid(path: &Path, reason: impl Into<String>) -> NodeError {
+    NodeError::io(
+        path,
+        io::Error::new(io::ErrorKind::InvalidData, reason.into()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_keeps_the_original_intent_and_reserves_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("pool.toml");
+        let primary = NodeId::from_bytes([1; 32]);
+        let replacement = NodeId::from_bytes([2; 32]);
+        fs::write(&config, format!(
+            "command = [\"/bin/sh\", \"-c\", \"cat >/dev/null\", \"capsule-test\"]\nttl_ms = 120000\n[routes]\n\"{primary}\" = \"{replacement}\"\n"
+        )).unwrap();
+        let pool = Pool::load(&config).unwrap().unwrap();
+        let job = JobId::from_bytes([3; 16]);
+        let operation = OperationId::from_bytes([4; 16]);
+        let other = OperationId::from_bytes([5; 16]);
+        let record = pool.directory.join(primary.to_string());
+        assert!(pool.ensure(primary, job, operation));
+        let original = fs::read(&record).unwrap();
+        assert!(pool.ensure(primary, job, operation));
+        assert!(pool.ensure(primary, job, other));
+        assert!(!pool.owns(primary, job, other));
+        assert_eq!(fs::read(&record).unwrap(), original);
+        assert_eq!(pool.replacement(primary, primary), Some(replacement));
+        assert_eq!(pool.replacement(primary, replacement), None);
+        assert!(!pool.released(primary, job));
+        let restored = Pool::load(&config).unwrap().unwrap();
+        assert!(restored.owns(primary, job, operation));
+    }
+
+    #[test]
+    fn configured_route_cannot_repeat_an_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("pool.toml");
+        let node = NodeId::from_bytes([1; 32]);
+        fs::write(
+            &config,
+            format!(
+                "command = [\"/bin/sh\", \"-c\", \"cat >/dev/null\", \"capsule-test\"]\nttl_ms = 120000\n[routes]\n\"{node}\" = \"{node}\"\n"
+            ),
+        )
+        .unwrap();
+        assert!(Pool::load(&config).is_err());
+    }
+}
