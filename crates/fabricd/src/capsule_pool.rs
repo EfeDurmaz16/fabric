@@ -299,7 +299,7 @@ impl Pool {
                                 return;
                             }
                             Err(error) => {
-                                tracing::warn!(%node, %error, "Capsule lease release could not be persisted")
+                                tracing::warn!(%node, %error, "Capsule lease release could not be persisted");
                             }
                         }
                     }
@@ -392,7 +392,7 @@ mod tests {
         let primary = NodeId::from_bytes([1; 32]);
         let replacement = NodeId::from_bytes([2; 32]);
         fs::write(&config, format!(
-            "command = [\"/bin/cat\"]\nttl_ms = 120000\n[routes]\n\"{primary}\" = \"{replacement}\"\n"
+            "command = [\"/bin/sh\", \"-c\", \"cat >/dev/null\", \"capsule-test\"]\nttl_ms = 120000\n[routes]\n\"{primary}\" = \"{replacement}\"\n"
         )).unwrap();
         let pool = Pool::load(&config).unwrap().unwrap();
         let job = JobId::from_bytes([3; 16]);
@@ -420,7 +420,7 @@ mod tests {
         fs::write(
             &config,
             format!(
-                "command = [\"/bin/cat\"]\nttl_ms = 120000\n[routes]\n\"{node}\" = \"{node}\"\n"
+                "command = [\"/bin/sh\", \"-c\", \"cat >/dev/null\", \"capsule-test\"]\nttl_ms = 120000\n[routes]\n\"{node}\" = \"{node}\"\n"
             ),
         )
         .unwrap();
