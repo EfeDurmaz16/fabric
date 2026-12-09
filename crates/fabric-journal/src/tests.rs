@@ -1188,7 +1188,10 @@ fn the_receipts_read_searches_one_jobs_events() {
     );
 }
 
-fn second_capacity_job(fixture: &mut Fixture, key: &str) -> (JobId, fabric_core::managed::TaskId) {
+pub(crate) fn second_capacity_job(
+    fixture: &mut Fixture,
+    key: &str,
+) -> (JobId, fabric_core::managed::TaskId) {
     let mut ids = fixture.ids();
     ids.job = JobId::from_bytes([0x02; 16]);
     let answer = fixture

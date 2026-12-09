@@ -112,7 +112,10 @@ impl AuthorityError {
 
     /// The journal declined to reserve capacity and committed nothing.
     pub(crate) fn runner_capacity(&self) -> bool {
-        matches!(self, Self::Commit(CommitError::RunnerCapacity { .. }))
+        matches!(
+            self,
+            Self::Commit(CommitError::RunnerCapacity { .. } | CommitError::RunnerResources { .. })
+        )
     }
 }
 
@@ -911,7 +914,9 @@ fn open_existing(place: &Place, ids: &watch::Sender<Ids>) -> Holder {
             return stopped(&e);
         }
     };
-    journal.set_runner_limits(place.runner_limits.clone());
+    if let Some(limits) = &place.runner_limits {
+        limits.apply(&mut journal);
+    }
     match journal.verify() {
         Ok(report) => tracing::info!(
             jobs = report.jobs,
@@ -1704,7 +1709,9 @@ fn create(place: &Place) -> Result<Journal, AuthorityError> {
     })?;
     tracing::info!(path = %place.journal().display(), "made the managed journal");
     let mut journal = Journal::create(&place.journal(), place.node, now_ms())?;
-    journal.set_runner_limits(place.runner_limits.clone());
+    if let Some(limits) = &place.runner_limits {
+        limits.apply(&mut journal);
+    }
     Ok(journal)
 }
 
