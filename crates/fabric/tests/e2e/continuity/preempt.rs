@@ -96,19 +96,7 @@ enum Case {
     Writer,
 }
 
-async fn scenario(case: Case) -> Fallible {
-    let exports = case == Case::Export;
-    let env = Env::new()?;
-    fixture(&env)?;
-    let mut authority = Node::new(&env, "owner", Wire::TcpTls)?;
-    let mut runner = Node::new(&env, "worker", Wire::TcpTls)?;
-    let home = env.root.join("worker-home");
-    fs::create_dir(&home)?;
-    if case == Case::Writer {
-        fs::write(home.join("keep-writer"), "yes")?;
-    }
-    runner.daemon_env("HOME", home.clone().into_os_string());
-    runner.start(None)?;
+fn configure(authority: &Node, runner: &Node) -> Fallible {
     let mut cfg = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -124,7 +112,23 @@ async fn scenario(case: Case) -> Fallible {
         cfg,
         "[workload_resources.default]\ncpu_millis=1000\nmemory_mib=512\ngpus=1"
     )?;
-    drop(cfg);
+    Ok(())
+}
+
+async fn scenario(case: Case) -> Fallible {
+    let exports = case == Case::Export;
+    let env = Env::new()?;
+    fixture(&env)?;
+    let mut authority = Node::new(&env, "owner", Wire::TcpTls)?;
+    let mut runner = Node::new(&env, "worker", Wire::TcpTls)?;
+    let home = env.root.join("worker-home");
+    fs::create_dir(&home)?;
+    if case == Case::Writer {
+        fs::write(home.join("keep-writer"), "yes")?;
+    }
+    runner.daemon_env("HOME", home.clone().into_os_string());
+    runner.start(None)?;
+    configure(&authority, &runner)?;
     authority.start(None)?;
     pair(&authority, &runner)?;
     let client = Client::new(authority.state().join("fabric.sock"));
