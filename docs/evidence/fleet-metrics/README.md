@@ -40,3 +40,18 @@ The experiment subtracts a baseline after pairing and ping from a final reading 
 * Relays change timing and add CPU work. Keep these samples separate from direct timing runs. Direct runs leave `tcp_payload_bytes` null.
 
 [Two relay runs and one direct control](tcp.jsonl) at `e2d1ec13` on the same Mac. Each verified 100 outputs. The relays forwarded 1,355,052 and 1,684,648 payload bytes after setup. The verified input and output sizes stayed fixed. These observations show variable traffic for identical logical inputs. Identifying which protocol messages account for that variation needs separate instrumentation.
+
+## Hard pin probe comparison
+
+[Raw ABBA data](pin-traffic.jsonl). Build A is `25d534ed`. Build B is `b024bb7f`. Use separate checkouts and separate Cargo target directories per build. Prebuild both with the environment above and run `python3 scripts/bench-fleet.py --tcp` in order A, B, B, A. The recorded runs invoked the prebuilt test binaries directly with the same test filter, child resource accounting and flags as the wrapper. The additional fields are the trial number and build label.
+
+Each trial used one arm64 Mac, ten runner daemons, ten relays, one authority and 100 scripted jobs. Every trial verified all outputs, pinned assignments and stable replay IDs. The first trial overlapped unrelated local build and test work. Host load was uncontrolled.
+
+| Trial | Build | Elapsed ms | Queue p95 ms | Queue p99 ms | TCP payload bytes | Whole test CPU seconds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | A | 10287 | 8060 | 8501 | 1415510 | 41.82 |
+| 2 | B | 8640 | 6864 | 7126 | 260290 | 19.93 |
+| 3 | B | 9100 | 7287 | 7473 | 241054 | 20.57 |
+| 4 | A | 10314 | 8493 | 8762 | 1574834 | 43.73 |
+
+Across these four trials the two B runs averaged 83% fewer encrypted TCP payload bytes than the two A runs. A pin excludes unrelated identities before asking for live measurements. Background probes and timing still vary. The traffic includes all control and workspace messages observed by the relays. These trials do not isolate the size of a single advert or predict throughput for unpinned jobs. The no-dial regression test is the deterministic check.
