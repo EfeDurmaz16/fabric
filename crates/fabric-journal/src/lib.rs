@@ -352,11 +352,8 @@ fn add_runner_usage(
     // Supersession fences writes. It cannot prove the old process stopped.
     // Group stored bytes, then decode. Older journal formats can encode
     // the same runner with a different prefix.
-    let mut stmt = tx.prepare_cached(
-        "SELECT resource, count(*) FROM attempts
-         WHERE status IN ('granted', 'running', 'unknown', 'superseded')
-         GROUP BY resource",
-    )?;
+    let mut stmt =
+        tx.prepare_cached("SELECT resource, count(*) FROM runner_claims GROUP BY resource")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let bytes: Vec<u8> = row.get(0)?;
@@ -833,14 +830,43 @@ impl Journal {
             .is_some_and(|n| *n < u64::from(limit.get())))
     }
 
+    /// The trusted actuator has confirmed removal of this exact lease.
+    /// An unavailable runner, a stale operation or a different attempt cannot
+    /// clear a claim. Keep the superseded attempt in the job's immutable history.
+    #[doc(hidden)]
+    pub fn confirm_runner_release(
+        &mut self,
+        job: JobId,
+        attempt: AttemptId,
+        operation: OperationId,
+        node: NodeId,
+    ) -> Result<bool, CommitError> {
+        let resource = ResourceRef::Node { node }
+            .to_stored()
+            .map_err(|e| CommitError::Encode(e.to_string()))?;
+        let changed = self.conn.execute(
+            "INSERT INTO runner_releases (attempt_id, job_id, granted_by, resource)
+             SELECT attempt_id, job_id, granted_by, resource FROM attempts
+             WHERE attempt_id = ?1 AND job_id = ?2 AND granted_by = ?3
+               AND resource = ?4 AND status = 'superseded'
+             ON CONFLICT(attempt_id) DO NOTHING",
+            params![
+                attempt.to_bytes(),
+                job.to_bytes(),
+                operation.to_bytes(),
+                resource
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// All claims that can still occupy a runner. A fence alone never proves a stop.
     pub fn runner_blockers(
         &self,
         node: NodeId,
     ) -> Result<Vec<(JobId, AttemptId, String)>, CommitError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT resource, job_id, attempt_id, status FROM attempts
-             WHERE status IN ('granted','running','unknown','superseded') ORDER BY attempt_id",
+            "SELECT resource, job_id, attempt_id, status FROM runner_claims ORDER BY attempt_id",
         )?;
         let mut rows = stmt.query([])?;
         let mut result = Vec::new();

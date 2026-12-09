@@ -10,7 +10,7 @@
 pub const APPLICATION_ID: i32 = 0x4642_524A;
 
 /// The schema version this crate writes and reads.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// The pragmas every connection runs before anything else.
 pub(crate) const CONNECTION_PRAGMAS: &str = "
@@ -382,6 +382,25 @@ CREATE TABLE runner_drains (
 ) STRICT;
 ";
 
+/// Supersession still fences writes. Only a confirmed provider stop
+/// for the exact grant can remove its charge from the admission view.
+const V8: &str = "
+CREATE TABLE runner_releases (
+  attempt_id BLOB PRIMARY KEY REFERENCES attempts(attempt_id),
+  job_id BLOB NOT NULL REFERENCES jobs(job_id),
+  granted_by BLOB NOT NULL REFERENCES operations(operation_id),
+  resource BLOB NOT NULL
+) STRICT;
+CREATE VIEW runner_claims AS
+  SELECT a.* FROM attempts a
+  WHERE a.status IN ('granted','running','unknown')
+     OR (a.status = 'superseded' AND NOT EXISTS (
+         SELECT 1 FROM runner_releases r
+         WHERE r.attempt_id = a.attempt_id AND r.job_id = a.job_id
+           AND r.granted_by = a.granted_by AND r.resource = a.resource
+     ));
+";
+
 /// A query that prepares only on the version 2 table ADR 0022 completed:
 /// a draft version 2 journal, made by an unreleased build, lacks these.
 pub(crate) const V2_COMPLETE: &str = "SELECT profile, effect_class, purpose, cleans, target_key,
@@ -395,7 +414,7 @@ pub(crate) const V3_COMPLETE: &str = "SELECT program FROM tasks LIMIT 0";
 /// `MIGRATIONS[n - 1]` takes a journal from version `n` to `n + 1`; a new
 /// journal is `V1` and then every migration. Each new version adds one
 /// here and a fixture under `tests/fixtures/v<n>.sqlite`.
-pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6, V7];
+pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6, V7, V8];
 
 #[cfg(test)]
 mod tests {
