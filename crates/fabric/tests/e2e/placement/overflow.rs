@@ -1,11 +1,12 @@
 //! The actuator starts and stops a real paired peer. Codex is scripted,
-//! no provider is contacted, and both daemons run on the same host.
+//! no provider is contacted, and all daemons run on the same host.
 use std::fs;
 use std::time::Duration;
 
+use crate::partition::{event_kinds, harness_group, isolated_home, workspace};
 use fabric_client::Client;
 use fabric_client::api::SystemPath;
-use fabric_core::id::{JobId, NodeId};
+use fabric_core::id::JobId;
 
 use crate::world::{Env, Fallible, Node, Wire, pair};
 
@@ -13,20 +14,35 @@ fn configure_actuator(
     env: &Env,
     authority: &Node,
     runner: &Node,
+    spare: &Node,
     tools: &std::path::Path,
 ) -> Fallible {
     env.install(
         "actuator",
         r#"#!/bin/sh
 set -eu
-export FABRIC_HOME="$2" PATH="$3:$PATH"
-echo "$5 $6" >> "$2/requests"
-"$1" serve --listen "$4" --wire tcp-tls </dev/null &
+if [ "$8" = "$5" ]; then
+    state=$6
+    addr=$7
+else
+    state=$2
+    addr=$4
+    if [ -f "$state/hold" ]; then export FAKE_CODEX_HOLD=1; fi
+fi
+export FABRIC_HOME="$state" PATH="$3:$PATH" HOME="$state.home"
+echo "$8 $9" >> "$state/requests"
+"$1" serve --listen "$addr" --wire tcp-tls </dev/null &
 pid=$!
+echo "$pid" > "$state/actuator.pid"
 cat >/dev/null
-kill -TERM "$pid"
-wait "$pid"
-echo stopped > "$2/stopped"
+if [ -f "$state/killed" ]; then
+    wait "$pid" || true
+    rm "$state/killed"
+else
+    kill -TERM "$pid"
+    wait "$pid"
+fi
+echo stopped > "$state/stopped"
 "#,
     )?;
     let command = serde_json::json!([
@@ -35,9 +51,12 @@ echo stopped > "$2/stopped"
         runner.state(),
         tools,
         runner.addr(),
+        spare.id,
+        spare.state(),
+        spare.addr(),
     ]);
     let primary = &runner.id;
-    let spare = NodeId::from_bytes([79; 32]);
+    let spare = &spare.id;
     fs::write(
         authority.state().join("capsule-pool.toml"),
         format!(
@@ -57,19 +76,35 @@ disk_bytes = 1048576
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpinned_overflow_launches_one_worker_and_drains_to_zero() -> Fallible {
+    run(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpinned_overflow_reuses_released_primary_after_failover_and_restart() -> Fallible {
+    run(true).await
+}
+
+async fn run(failover: bool) -> Fallible {
     let env = Env::new()?;
     let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
     let mut runner = Node::new(&env, "burst", Wire::TcpTls)?;
+    let mut spare = Node::new(&env, "spare", Wire::TcpTls)?;
     env.install_fake_codex()?;
     let tools = env.root.join("burst.bin");
     fs::rename(env.bin().join("codex"), tools.join("codex"))?;
     authority.start(None)?;
-    runner.start(None)?;
-    pair(&authority, &runner)?;
-    runner.kill()?;
+    for node in [&mut runner, &mut spare] {
+        fs::create_dir(isolated_home(node))?;
+        node.start(None)?;
+        pair(&authority, node)?;
+        node.kill()?;
+    }
     authority.kill()?;
 
-    configure_actuator(&env, &authority, &runner, &tools)?;
+    configure_actuator(&env, &authority, &runner, &spare, &tools)?;
+    if failover {
+        fs::write(runner.state().join("hold"), "")?;
+    }
     let primary = &runner.id;
     authority.start(None)?;
     let client = Client::new(authority.state().join("fabric.sock"));
@@ -85,11 +120,55 @@ async fn unpinned_overflow_launches_one_worker_and_drains_to_zero() -> Fallible 
         .await?
         .snapshot;
     let snapshot = snapshot.to_string();
+    let job = create(&authority, &snapshot, "capsule-overflow-v1:example")?;
+    if failover {
+        cut_and_kill(&authority, &runner, &client, job).await?;
+        wait_release(&authority, &spare, &client, job).await?;
+        let status = client.managed_status(job, |_| {}).await?;
+        assert_eq!(status.attempts.len(), 2, "{status:?}");
+        assert_eq!(status.attempts[0].status, "superseded");
+        assert_eq!(status.attempts[1].status, "succeeded");
+        assert_eq!(status.attempts[1].assigned_runner, Some(spare.id.parse()?));
+        assert_eq!(
+            fs::read_to_string(workspace(&spare, job).join("cut.txt"))?,
+            "saved"
+        );
+        assert_eq!(
+            fs::read_to_string(spare.state().join("requests"))?,
+            format!("{} {job}\n", spare.id)
+        );
+        authority.kill()?;
+        authority.start(None)?;
+    }
+    let next = if failover {
+        create(&authority, &snapshot, "capsule-overflow-v1:reuse")?
+    } else {
+        job
+    };
+    wait_release(&authority, &runner, &client, next).await?;
+    let status = client.managed_status(next, |_| {}).await?;
+    assert_eq!(status.attempts.len(), 1);
+    assert_eq!(status.attempts[0].assigned_runner, Some(primary.parse()?));
+    assert_eq!(status.attempts[0].status, "succeeded", "{status:?}");
+    let expected = if failover {
+        format!("{primary} {job}\n{primary} {next}\n")
+    } else {
+        format!("{primary} {job}\n")
+    };
+    assert_eq!(
+        fs::read_to_string(runner.state().join("requests"))?,
+        expected
+    );
+    assert!(runner.state().join("stopped").exists());
+    Ok(())
+}
+
+fn create(authority: &Node, snapshot: &str, key: &str) -> Fallible<JobId> {
     let args = [
         "managed",
         "create",
         "--snapshot",
-        &snapshot,
+        snapshot,
         "--goal",
         "read the input",
         "--harness",
@@ -97,7 +176,7 @@ async fn unpinned_overflow_launches_one_worker_and_drains_to_zero() -> Fallible 
         "--disk-bytes",
         "1048576",
         "--operation-key",
-        "capsule-overflow-v1:example",
+        key,
         "--recovery",
         "restart_from_acknowledged",
     ];
@@ -105,6 +184,52 @@ async fn unpinned_overflow_launches_one_worker_and_drains_to_zero() -> Fallible 
     let job: JobId = result.lines().next().ok_or("missing job")?.parse()?;
     let replay = authority.ok(&args)?;
     assert_eq!(replay.lines().next(), result.lines().next());
+    Ok(job)
+}
+
+async fn cut_and_kill(authority: &Node, runner: &Node, client: &Client, job: JobId) -> Fallible {
+    let token =
+        super::bearer(&authority.ok(&["facade", "mint", "--actor", "e2e", "--ttl-ms", "600000"])?)?;
+    let start = std::time::Instant::now();
+    let first = loop {
+        let status = client.managed_status(job, |_| {}).await?;
+        if let Some(attempt) = status.attempts.first().filter(|a| a.status == "running") {
+            break attempt.attempt;
+        }
+        if start.elapsed() > Duration::from_mins(1) {
+            return Err(format!("no running primary: {status:?}\n{}", authority.log()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    fs::write(workspace(runner, job).join("cut.txt"), "saved")?;
+    authority.ok(&[
+        "managed",
+        "checkpoint",
+        &job.to_string(),
+        "--operation-key",
+        "overflow-cut",
+    ])?;
+    while !event_kinds(authority, &authority.id, &token, &job.to_string())?
+        .iter()
+        .any(|e| e["kind"] == "checkpoint_acknowledged")
+    {
+        if start.elapsed() > Duration::from_mins(1) {
+            return Err(format!("no acknowledged cut: {}", authority.log()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let group = rustix::process::Pid::from_raw(harness_group(runner, first)?).ok_or("no group")?;
+    let pid = fs::read_to_string(runner.state().join("actuator.pid"))?;
+    let daemon = rustix::process::Pid::from_raw(pid.trim().parse()?).ok_or("no daemon")?;
+    fs::remove_file(runner.state().join("hold"))?;
+    fs::write(runner.state().join("killed"), "")?;
+    rustix::process::kill_process(daemon, rustix::process::Signal::KILL)?;
+    rustix::process::kill_process_group(group, rustix::process::Signal::KILL)?;
+    wait_release(authority, runner, client, job).await
+}
+
+async fn wait_release(authority: &Node, runner: &Node, client: &Client, job: JobId) -> Fallible {
+    let primary = &runner.id;
     let receipt = authority
         .state()
         .join("capsule-pool.leases")
@@ -121,14 +246,5 @@ async fn unpinned_overflow_launches_one_worker_and_drains_to_zero() -> Fallible 
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let status = client.managed_status(job, |_| {}).await?;
-    assert_eq!(status.attempts.len(), 1);
-    assert_eq!(status.attempts[0].assigned_runner, Some(primary.parse()?));
-    assert_eq!(status.attempts[0].status, "succeeded", "{status:?}");
-    assert_eq!(
-        fs::read_to_string(runner.state().join("requests"))?,
-        format!("{primary} {job}\n")
-    );
-    assert!(runner.state().join("stopped").exists());
     Ok(())
 }
