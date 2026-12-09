@@ -331,7 +331,7 @@ fn check_runner_capacity(
 
 /// Add occupied slots for the requested runner identities.
 fn add_runner_usage(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     occupied: &mut HashMap<NodeId, u64>,
 ) -> Result<(), CommitError> {
     // Supersession fences writes. It cannot prove the old process stopped.
@@ -743,6 +743,16 @@ impl Journal {
     #[doc(hidden)]
     pub fn set_runner_limits(&mut self, limits: Option<Arc<HashMap<NodeId, NonZeroU16>>>) {
         self.runner_limits = limits;
+    }
+
+    /// Keep only dedicated worker identities with no outstanding grants.
+    /// Advisory before provisioning; grant admission still checks in its transaction.
+    #[doc(hidden)]
+    pub fn idle_runners(&self, mut nodes: Vec<NodeId>) -> Result<Vec<NodeId>, CommitError> {
+        let mut usage = nodes.iter().map(|node| (*node, 0)).collect();
+        add_runner_usage(&self.conn, &mut usage)?;
+        nodes.retain(|node| usage.get(node) == Some(&0));
+        Ok(nodes)
     }
 
     /// Applies a command once.

@@ -1297,6 +1297,11 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
             reason: "lost link".into(),
         },
     );
+    let spare = NodeId::from_bytes([81; 32]);
+    assert_eq!(
+        f.journal.idle_runners(vec![NODE, spare]).unwrap(),
+        vec![spare]
+    );
     let before = f.journal.job(job).unwrap().unwrap().job.revision;
     assert!(matches!(
         f.journal.submit(&waiting, ids(15)),
