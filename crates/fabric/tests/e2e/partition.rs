@@ -600,6 +600,22 @@ async fn relay_paused_runner_alive() -> Fallible {
     let after = recovered_onto_the_authority(&p, &placed).await?;
     let took = paused.elapsed();
     eprintln!("recovered {took:?} after the pause");
+    let timing: serde_json::Value = serde_json::from_str(&p.authority.ok(&[
+        "inspect",
+        &placed.job_text(),
+        "--timings",
+        "--json",
+    ])?)?;
+    let replacement = &timing["timings"]["attempts"][1];
+    assert_eq!(
+        replacement["recover_to_running_ms"],
+        replacement["first_running_ms"]
+            .as_u64()
+            .ok_or("no running observation")?
+            - replacement["requested_ms"]
+                .as_u64()
+                .ok_or("no recovery request")?
+    );
     // The silence that made it unknown, then as long again, both counted
     // from the last heartbeat before the pause, at most one interval
     // earlier: never counted from the grant.
