@@ -6,6 +6,9 @@ The link is TCP with TLS over loopback. The Codex process is a test script.
 The script starts a **new** session from a work package because the home
 paths differ. The test uses neither a model service nor a VM.
 
+For the later release builds, process guard profile and alternating
+comparison, see [process group measurements](guards/README.md).
+
 ## Repeat
 
 Use the commits in the table with Git, Cargo and a system lsof available.
