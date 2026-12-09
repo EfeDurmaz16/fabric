@@ -1,0 +1,28 @@
+{
+  "mode": "docker_scripted_pinned",
+  "hosts": 1,
+  "runner_containers": 10,
+  "verified_outputs": 100,
+  "peak_reserved_runners": 10,
+  "elapsed_ms": 4627,
+  "jobs_per_second": 21.612,
+  "queue_ms_p50_p95_p99": [
+    1712,
+    3535,
+    3698
+  ],
+  "grant_to_first_observation_ms_p50_p95_p99": [
+    93,
+    125,
+    152
+  ],
+  "completion_ms_p50_p95_p99": [
+    2122,
+    4017,
+    4094
+  ],
+  "reserved_ms": 41577,
+  "provider_cost": null,
+  "container_cpu_us": 10248669,
+  "container_tx_bytes": 3764054
+}

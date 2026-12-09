@@ -6,6 +6,7 @@ What was run to prove a claim, kept in the repository: gate logs, A/B performanc
 
 | Entry | What it holds |
 |---|---|
+| [fleet-containers](../evidence/fleet-containers/README.md) | One fleet across ten isolated Linux workers |
 | [m2-baseline](../evidence/m2-baseline/defects.md) | M2 defect register |
 | [m2-core](../evidence/m2-core/gates.md) | M2 core: gates |
 | [m2-deferred-integration](../evidence/m2-deferred-integration/README.md) | Integration of the M2 deferred work |
