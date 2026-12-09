@@ -468,6 +468,27 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "managed drain",
+        &[
+            (
+                "Stop new grants and list blocking attempts",
+                "fabric managed drain <NODE> --json",
+            ),
+            (
+                "Move one running attempt after checking the target",
+                "fabric managed drain <NODE> --attempt <ATTEMPT> --to <NODE>",
+            ),
+            (
+                "Read the remaining blockers",
+                "fabric managed drain <NODE> --status",
+            ),
+            (
+                "Allow new grants again",
+                "fabric managed drain <NODE> --resume",
+            ),
+        ],
+    ),
+    (
         "managed placement-plan",
         &[(
             "Explain initial runner eligibility as JSON",

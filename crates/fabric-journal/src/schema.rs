@@ -10,7 +10,7 @@
 pub const APPLICATION_ID: i32 = 0x4642_524A;
 
 /// The schema version this crate writes and reads.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// The pragmas every connection runs before anything else.
 pub(crate) const CONNECTION_PRAGMAS: &str = "
@@ -375,6 +375,13 @@ CREATE TRIGGER checkpoint_review_approvals_no_delete BEFORE DELETE ON checkpoint
   BEGIN SELECT RAISE(ABORT, 'checkpoint review approvals are immutable'); END;
 ";
 
+/// A runner stays out of admission until the owner explicitly resumes it.
+const V7: &str = "
+CREATE TABLE runner_drains (
+  node BLOB PRIMARY KEY CHECK (length(node) = 32)
+) STRICT;
+";
+
 /// A query that prepares only on the version 2 table ADR 0022 completed:
 /// a draft version 2 journal, made by an unreleased build, lacks these.
 pub(crate) const V2_COMPLETE: &str = "SELECT profile, effect_class, purpose, cleans, target_key,
@@ -388,7 +395,7 @@ pub(crate) const V3_COMPLETE: &str = "SELECT program FROM tasks LIMIT 0";
 /// `MIGRATIONS[n - 1]` takes a journal from version `n` to `n + 1`; a new
 /// journal is `V1` and then every migration. Each new version adds one
 /// here and a fixture under `tests/fixtures/v<n>.sqlite`.
-pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6];
+pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6, V7];
 
 #[cfg(test)]
 mod tests {

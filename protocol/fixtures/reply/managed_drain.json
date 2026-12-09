@@ -1,0 +1,14 @@
+{
+  "kind": "managed_drain",
+  "node": "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq",
+  "cordoned": true,
+  "blockers": [
+    {
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ1",
+      "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ4",
+      "reason": "running"
+    }
+  ],
+  "left_out": 0,
+  "requested": "01JABCDEFGHJKMNPQRSTVWXYZ1"
+}

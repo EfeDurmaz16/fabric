@@ -559,6 +559,23 @@ pub(crate) enum ManagedCommand {
         /// The job.
         job: JobId,
     },
+    /// Stop new managed grants to a runner and list the attempts still blocking maintenance.
+    Drain {
+        /// Runner identity at this authority.
+        node: NodeId,
+        /// Read the barrier and blockers without changing them.
+        #[arg(long, conflicts_with_all = ["resume", "to"])]
+        status: bool,
+        /// Admit new work again.
+        #[arg(long, conflicts_with = "to")]
+        resume: bool,
+        /// Ask for a checkpoint and handoff to this node while cordoned.
+        #[arg(long, requires = "attempt")]
+        to: Option<NodeId>,
+        /// The exact running attempt from the drain report.
+        #[arg(long, requires = "to")]
+        attempt: Option<AttemptId>,
+    },
     /// Preview initial placement among registered nodes without scheduling or provisioning.
     PlacementPlan {
         /// The managed job.
@@ -1044,6 +1061,25 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
             reason,
         },
         ManagedCommand::Inspect { job } => Request::ManagedInspect { job },
+        ManagedCommand::Drain {
+            node,
+            status,
+            resume,
+            to,
+            attempt,
+        } => {
+            use fabric_client::api::DrainAction;
+            let action = if status {
+                DrainAction::Status
+            } else if resume {
+                DrainAction::Resume
+            } else if let (Some(to), Some(attempt)) = (to, attempt) {
+                DrainAction::Evacuate { to, attempt }
+            } else {
+                DrainAction::Cordon
+            };
+            Request::ManagedDrain { node, action }
+        }
         ManagedCommand::PlacementPlan { job } => Request::ManagedPlacementPlan { job },
         ManagedCommand::Import { dir, export } => Request::ManagedImport {
             path: system_path(&dir)?,
