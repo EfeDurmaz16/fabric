@@ -1,0 +1,41 @@
+{
+  "mode": "docker_scripted_auto",
+  "hosts": 1,
+  "runner_containers": 10,
+  "jobs_per_runner": [
+    10,
+    10,
+    10,
+    9,
+    11,
+    11,
+    11,
+    9,
+    9,
+    10
+  ],
+  "jain_job_count": 0.994,
+  "verified_outputs": 100,
+  "peak_reserved_runners": 10,
+  "elapsed_ms": 5410,
+  "jobs_per_second": 18.484,
+  "queue_ms_p50_p95_p99": [
+    2164,
+    4382,
+    4443
+  ],
+  "grant_to_first_observation_ms_p50_p95_p99": [
+    141,
+    373,
+    383
+  ],
+  "completion_ms_p50_p95_p99": [
+    2763,
+    4817,
+    4882
+  ],
+  "reserved_ms": 48803,
+  "provider_cost": null,
+  "container_cpu_us": 15079839,
+  "container_tx_bytes": 5642207
+}
