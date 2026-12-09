@@ -81,13 +81,7 @@ struct CopyJob {
     pid: i32,
 }
 
-async fn start(
-    authority: &Node,
-    journal: &Journal,
-    worker: &Node,
-    base: SnapshotId,
-    key: &str,
-) -> Fallible<CopyJob> {
+async fn start(authority: &Node, worker: &Node, base: SnapshotId, key: &str) -> Fallible<CopyJob> {
     let gate = producer_gate(worker, "sort")?;
     let job = authority
         .ok(&[
@@ -110,9 +104,10 @@ async fn start(
         .next()
         .ok_or("missing sort job")?
         .parse()?;
-    let token = branch_attempt(journal, job, worker, base).await?;
+    let journal = Journal::open(&authority.state().join("managed").join(FILE_NAME))?;
+    let token = branch_attempt(&journal, job, worker, base).await?;
     let pid = read_pid(&worker.state().join("sort-pid"))?;
-    let checkpoint = cut_branch(authority, journal, token, base, &format!("cut-{key}")).await?;
+    let checkpoint = cut_branch(authority, &journal, token, base, &format!("cut-{key}")).await?;
     Ok(CopyJob {
         checkpoint,
         gate,
@@ -191,11 +186,11 @@ async fn run(scenario: Scenario) -> Fallible {
         )
         .await?
         .snapshot;
-    let journal = Journal::open(&authority.state().join("managed").join(FILE_NAME))?;
     if slow {
         fs::write(first.state().join("slow"), b"")?;
     }
-    let primary = start(&authority, &journal, &first, base, "primary").await?;
+    let primary = start(&authority, &first, base, "primary").await?;
+    let journal = Journal::open(&authority.state().join("managed").join(FILE_NAME))?;
     let ready = first.state().join("sort-ready");
     let delay = Duration::from_millis(250);
     let started = std::time::Instant::now();
@@ -212,7 +207,7 @@ async fn run(scenario: Scenario) -> Fallible {
     if scenario == Scenario::CorruptReplica {
         fs::write(other.state().join("corrupt"), b"")?;
     }
-    let backup = start(&authority, &journal, &other, base, "replica").await?;
+    let backup = start(&authority, &other, base, "replica").await?;
     wait_for(&other.state().join("sort-ready"), "replica ready")?;
     assert!(alive(primary.pid) && alive(backup.pid));
     assert_ne!(
