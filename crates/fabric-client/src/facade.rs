@@ -291,7 +291,7 @@ pub enum ClientMessage {
         /// The caller's key for the command.
         key: OperationKey,
         /// What to make.
-        submit: Submit,
+        submit: Box<Submit>,
     },
     /// Everything the journal holds about a job.
     Inspect {
@@ -476,7 +476,7 @@ impl ClientMessage {
             "submit" => ClientMessage::Submit {
                 token,
                 key: obj.key()?,
-                submit: parse_submit(&mut obj)?,
+                submit: Box::new(parse_submit(&mut obj)?),
             },
             "inspect" => ClientMessage::Inspect {
                 token,

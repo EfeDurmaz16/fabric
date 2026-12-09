@@ -1151,13 +1151,13 @@ fn facade_request(command: FacadeCommand, notes: Notes) -> Result<(Request, Opti
                 ClientMessage::Submit {
                     token,
                     key: key_for(operation_key, notes, &mut minted)?,
-                    submit: Submit {
+                    submit: Box::new(Submit {
                         goal,
                         harness,
                         acceptance: policy.acceptance.clone(),
                         source,
                         policy: policy.policy(),
-                    },
+                    }),
                 },
             )
         }
