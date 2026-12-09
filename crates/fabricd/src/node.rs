@@ -14,6 +14,10 @@
 //! caps bound what a paired peer can run here, and dials to one peer are
 //! made one at a time, so this node never displaces a session it is using.
 
+mod standby;
+
+pub use standby::Standby;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::net::SocketAddr;
@@ -140,13 +144,30 @@ impl Node {
         prepare_state_dir(root)?;
         let lock_file = take_lock(root, &cfg.state.lock(), STOPPING_DAEMON_WAIT)?;
 
+        Self::start_locked(cfg, lock_file, None)
+    }
+
+    fn start_locked(
+        cfg: NodeConfig,
+        lock_file: File,
+        existing: Option<NodeIdentity>,
+    ) -> Result<Arc<Self>, NodeError> {
+        let root = cfg.state.root();
         let runner_limits =
             crate::authority_config::load_runner_limits(&cfg.state.authority_config())?;
         let capsule_pool = crate::capsule_pool::Pool::load(&root.join("capsule-pool.toml"))?;
         crate::faults::arm()?;
-        let identity = NodeIdentity::load_or_generate(&cfg.state.node_key())?;
+        let standby = existing.is_some();
+        let identity = match existing {
+            Some(identity) => identity,
+            None => NodeIdentity::load_or_generate(&cfg.state.node_key())?,
+        };
         let peers = Peers::open(cfg.state.peers())?;
-        let store = open_store(&cfg.state.store())?;
+        let store = if standby {
+            Store::open(&cfg.state.store())?
+        } else {
+            open_store(&cfg.state.store())?
+        };
         let harness_config = HarnessConfig::load(&cfg.state.harness_config())?;
         let (jobs, broken) = load_jobs(&cfg.state)?;
         let trust: Arc<dyn Trust> = peers.clone();

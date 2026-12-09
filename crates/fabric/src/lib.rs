@@ -55,7 +55,7 @@ use fabric_harness::{
 };
 use fabric_net::endpoint::DialOrder;
 use fabricd::harnesses::{HarnessConfig, HarnessEnv, acp_adapter, parse_harness};
-use fabricd::node::{Node, NodeConfig};
+use fabricd::node::{Node, NodeConfig, Standby};
 use fabricd::otel::OtlpEndpoint;
 use fabricd::paths::{STATE_DIR_ENV, StateDir};
 use fabricd::tool_env::ToolEnv;
@@ -134,6 +134,9 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct ServeArgs {
+    /// Wait for this active local authority to release its state lock, then serve its journal.
+    #[arg(long, value_name = "NODE")]
+    standby_for: Option<NodeId>,
     /// Where both transports listen.
     #[arg(long, default_value = "0.0.0.0:7777", value_name = "ADDR")]
     listen: SocketAddr,
@@ -732,14 +735,23 @@ async fn serve(
         Some(endpoint) => Some(endpoint),
         None => otlp_from_env(run)?,
     };
-    let node = Node::start(NodeConfig {
+    let cfg = NodeConfig {
         state,
         home,
         listen: args.listen,
         dial,
         env: ToolEnv::current(),
         otlp,
-    })?;
+    };
+    let node = if let Some(expected) = args.standby_for {
+        let standby = Standby::arm(cfg, expected)?;
+        run.notes().print(&[format!(
+            "standby armed for {expected}; waiting for the local daemon lock"
+        )])?;
+        standby.wait().await?
+    } else {
+        Node::start(cfg)?
+    };
     // The node runs until stopped, so its identity is context, on
     // standard error; under `--json` it is the one document.
     let listen = node.local_addr()?;

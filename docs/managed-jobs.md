@@ -4,6 +4,48 @@ Status: proposed with ADR 0019 and ADR 0020, 2026-10-27; implemented on the M2 b
 
 The spans a node exports for these operations, `fabric inspect --json` over the journal's tables and `fabric audit export` of them are in [observability.md](observability.md) (ADR 0031).
 
+## Local authority standby
+
+Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:
+
+```sh
+authority=$(fabric node id | head -n 1)
+fabric serve --standby-for "$authority" --listen 127.0.0.1:7777
+```
+
+Use the incumbent's actual listen address in place of the example. Wait for
+`standby armed` on stderr. In JSON mode the process stays quiet until
+promotion or failure. A standby can arm only while the existing lock is
+busy. If the original daemon has already exited, use normal startup after
+checking the state directory. Stop the standby first for planned downtime:
+an orderly shutdown also releases the lock.
+
+The standby pins the directory, lock, key, store catalog and managed journal
+on local disk. It takes no work while waiting. It can become the writer
+only after obtaining the same exclusive kernel lock. An unresponsive
+incumbent or an inaccessible control socket never grants that right. It
+checks the pinned files, public identity and journal owner, opens the
+existing store and waits for managed journal verification and recovery
+before reporting readiness. A failed check stops promotion. Reconnect
+clients and retry interrupted commands with their original operation keys.
+A takeover preserves the journal's recorded state. It does not prove a
+dispatched external effect completed.
+
+This protects against a daemon process exit on an intact host. It assumes
+a trusted local user and an intact local filesystem. It cannot detect an
+in-place rollback of all state. Never arm against a copy or a network
+filesystem. Cross-host failover needs a replicated commit log, a quorum
+to grant a new term, fencing of old terms at workers and external
+mutation boundaries, and durable checkpoint objects accessible to the
+successor. A heartbeat timeout cannot replace those checks.
+
+Run the local process tests with
+`cargo test -p fabric --test e2e managed::standby::`. They pause the
+incumbent, unlink its control socket, kill it, and check that both
+commands committed before and after arming replay once. Separate cases
+reject an idle directory, an unexpected node, a replaced key and a journal
+from another authority.
+
 ## Identity
 
 | Name | Form | Made by | Meaning |
