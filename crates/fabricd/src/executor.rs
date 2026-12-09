@@ -1291,6 +1291,24 @@ async fn group_members(group: u32) -> Vec<u32> {
 }
 
 async fn group_members_with(group: u32, ps: &str) -> Vec<u32> {
+    // BSD ps can select a process group directly, including processes
+    // without a terminal. Keep the full scan for empty groups, failures,
+    // test doubles and the separate portable hold/release proofs.
+    #[cfg(target_os = "macos")]
+    if ps == PS
+        && let Ok(output) = tokio::process::Command::new("/bin/ps")
+            .args(["-x", "-g", &group.to_string(), "-o", "pid=,pgid=,stat="])
+            .kill_on_drop(true)
+            .output()
+            .await
+        && output.status.success()
+        && output.stderr.is_empty()
+    {
+        let members = parse_group_states(group, &output.stdout);
+        if !members.is_empty() {
+            return members.into_iter().map(|(pid, _)| pid).collect();
+        }
+    }
     group_states(group, ps)
         .await
         .unwrap_or_default()
@@ -1308,7 +1326,11 @@ async fn group_states(group: u32, ps: &str) -> std::io::Result<Vec<(u32, String)
     if !output.status.success() {
         return Err(std::io::Error::other("ps could not inspect the group"));
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
+    Ok(parse_group_states(group, &output.stdout))
+}
+
+fn parse_group_states(group: u32, bytes: &[u8]) -> Vec<(u32, String)> {
+    String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -1317,7 +1339,7 @@ async fn group_states(group: u32, ps: &str) -> std::io::Result<Vec<(u32, String)
             let stat = fields.next().unwrap_or_default();
             (group_of == group && !stat.starts_with('Z')).then(|| (pid, stat.to_owned()))
         })
-        .collect())
+        .collect()
 }
 
 /// Escaped children in `groups` that are not in `registered`, and
@@ -1845,6 +1867,40 @@ mod tests {
         b.executor.stop(b.attempt, budget(1_000)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!alive(*pid));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_group_query_finds_the_leader_and_both_children() {
+        let b = bench(Ok(SnapshotId::of(b"x"))).await;
+        let spawned = b
+            .executor
+            .spawn(
+                b.attempt,
+                task(1),
+                TaskClass::Test,
+                sh("sleep 30 & sleep 30 & wait"),
+            )
+            .await
+            .unwrap();
+        let mut full = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let members = group_states(spawned.group, PS).await.unwrap();
+                if members.len() == 3 {
+                    break members.into_iter().map(|(pid, _)| pid).collect::<Vec<_>>();
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut selected = group_members(spawned.group).await;
+        b.executor.stop(b.attempt, budget(1_000)).await.unwrap();
+        full.sort_unstable();
+        selected.sort_unstable();
+        assert!(full.contains(&spawned.pid));
+        assert_eq!(selected, full);
+        assert!(group_members(spawned.group).await.is_empty());
     }
 
     #[cfg(target_os = "macos")]
