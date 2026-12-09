@@ -76,7 +76,7 @@ pub enum ClientError {
     /// The node does not list a field the request carries, so it would
     /// ignore the field and answer as if it were absent.
     #[error(
-        "the node does not take `{capability}` in `{op}` and would measure with its own value; it runs an older fabric"
+        "the node does not support `{capability}` in `{op}`. Upgrade the daemon before retrying"
     )]
     UnsupportedField {
         /// The op.

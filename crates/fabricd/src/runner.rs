@@ -365,6 +365,15 @@ impl Runner {
         {
             return refused(LaunchRefusal::Superseded { current });
         }
+        // The machine behind a node ID can change between probe and launch.
+        // Refuse before writing the taken marker or preparing the workspace.
+        if let Some(need) = &request.policy.placement.platform
+            && (need.os != std::env::consts::OS || need.arch != std::env::consts::ARCH)
+        {
+            return refused(LaunchRefusal::Inconsistent {
+                reason: "runner platform changed since placement".into(),
+            });
+        }
         if !host.has_harness(&request.intent.harness).await {
             return refused(LaunchRefusal::HarnessMissing {
                 harness: request.intent.harness.clone(),
@@ -2204,6 +2213,25 @@ mod tests {
             Observation::Exited { outcome, .. } => Some(*outcome),
             _ => None,
         })
+    }
+
+    #[tokio::test]
+    async fn a_runner_rechecks_the_platform_before_taking_a_grant() {
+        let b = bench(Script::default());
+        let mut launch = request(1);
+        launch.policy.placement.platform = Some(fabric_core::snapshot::Platform {
+            os: std::env::consts::OS.into(),
+            arch: "other_arch".into(),
+        });
+        assert_eq!(
+            b.runner.launch(None, launch).await,
+            refused(LaunchRefusal::Inconsistent {
+                reason: "runner platform changed since placement".into(),
+            })
+        );
+        assert_eq!(b.runner.counters().launches, 0);
+        assert!(!b.runner.taken_path(token(1).attempt).exists());
+        assert!(b.host.harness_pids.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

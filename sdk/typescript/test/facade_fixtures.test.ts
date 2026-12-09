@@ -309,3 +309,13 @@ test("inspection preserves grant assignment and the running observation cursor",
   expect(answer.inspection.job.attempts[0]?.running_observation_seq).toBe(attempt.running_observation_seq);
   expect(writeAnswer(answer)).toEqual(fixture.message);
 });
+
+test("a facade submit keeps an exact runner platform and rejects incomplete names", () => {
+  const fixture = JSON.parse(readFileSync(join(ROOT, "cases/submit_snapshot_valid.json"), "utf8"));
+  fixture.message.policy.platform = "linux/x86_64";
+  expect(writeClientMessage(readClientMessage(fixture.message))).toEqual(fixture.message);
+  for (const invalid of ["linux", "/arch", "linux/", "linux/ARM", "linux/x86/64", "linux/" + "x".repeat(65)]) {
+    fixture.message.policy.platform = invalid;
+    expect(() => readClientMessage(fixture.message)).toThrow(FacadeRefusal);
+  }
+});

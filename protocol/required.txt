@@ -471,6 +471,11 @@ hello_answer/welcome_with_repair_and_export.json /capabilities
 hello_answer/welcome_with_repair_and_export.json /node
 hello_answer/welcome_with_repair_and_export.json /node_version
 hello_answer/welcome_with_repair_and_export.json /type
+hello_answer/welcome_with_runner_platform.json /api
+hello_answer/welcome_with_runner_platform.json /capabilities
+hello_answer/welcome_with_runner_platform.json /node
+hello_answer/welcome_with_runner_platform.json /node_version
+hello_answer/welcome_with_runner_platform.json /type
 hello_answer/welcome_with_the_launch_path.json /api
 hello_answer/welcome_with_the_launch_path.json /capabilities
 hello_answer/welcome_with_the_launch_path.json /node
@@ -2566,6 +2571,13 @@ request/managed_submit_empty.json /op
 request/managed_submit_empty.json /operation_key
 request/managed_submit_empty.json /source
 request/managed_submit_empty.json /source/kind
+request/managed_submit_platform.json /goal
+request/managed_submit_platform.json /harness
+request/managed_submit_platform.json /harness/kind
+request/managed_submit_platform.json /op
+request/managed_submit_platform.json /operation_key
+request/managed_submit_platform.json /source
+request/managed_submit_platform.json /source/kind
 request/managed_submit_repository.json /goal
 request/managed_submit_repository.json /harness
 request/managed_submit_repository.json /harness/kind

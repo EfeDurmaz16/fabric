@@ -24,6 +24,7 @@ import {
   JobId,
   type KnownEvent,
   NoDaemonError,
+  OperationKey,
   OPS,
   PathDir,
   RefusedError,
@@ -266,6 +267,22 @@ describe("the client", () => {
     const error = await rejection(new FabricClient({ socketPath: node.socketPath }).jobList());
     expect(error).toBeInstanceOf(IncompatibleError);
     expect(error).toMatchObject({ client: API_VERSION, node: API_VERSION + 1, nodeVersion: "0.2.0" });
+    const [received] = await Promise.all(node.connections);
+    expect(received).toHaveLength(1);
+  });
+
+  test("refuses to send platform constrained work to an older daemon", async () => {
+    const node = await fakeNode(async (connection) => {
+      await connection.read();
+      connection.send(welcome(["managed_submit"]));
+    });
+    const client = new FabricClient({ socketPath: node.socketPath });
+    const error = await rejection(client.managedSubmit(OperationKey.parse("platform-test"), {
+      goal: "test", harness: { kind: "codex" }, acceptance: [], source: { kind: "empty" },
+      policy: { pin: null, platform: "linux/x86_64" },
+    }));
+    expect(error).toBeInstanceOf(UnsupportedFieldError);
+    expect(error).toMatchObject({ capability: "managed_submit.policy.platform" });
     const [received] = await Promise.all(node.connections);
     expect(received).toHaveLength(1);
   });

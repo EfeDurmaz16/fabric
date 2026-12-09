@@ -713,6 +713,15 @@ fn parse_submit(obj: &mut Obj<'_>) -> Result<Submit, Refusal> {
     })
 }
 
+fn platform_name(value: &Value) -> Result<String, Refusal> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| Refusal::bad_request("bad_policy").saying("platform"))?;
+    crate::api::parse_platform(text)
+        .map_err(|message| Refusal::bad_request("bad_policy").saying(message))?;
+    Ok(text.to_owned())
+}
+
 fn parse_policy(value: &Value) -> Result<ManagedPolicy, Refusal> {
     let mut obj = Obj::new(value, Refusal::bad_request)?;
     let drain_budget_ms = match obj.optional("drain_budget_ms") {
@@ -791,6 +800,7 @@ fn parse_policy(value: &Value) -> Result<ManagedPolicy, Refusal> {
         None => None,
         Some(v) => Some(integer(v, "disk_bytes", Refusal::bad_request)?),
     };
+    let platform = obj.optional("platform").map(platform_name).transpose()?;
     let pin = obj.id_nullable("pin")?;
     let recovery = match obj.optional("recovery") {
         None => None,
@@ -807,6 +817,7 @@ fn parse_policy(value: &Value) -> Result<ManagedPolicy, Refusal> {
         secrets,
         export_allowlist,
         disk_bytes,
+        platform,
         pin,
         recovery,
     })
