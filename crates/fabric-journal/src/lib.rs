@@ -1154,8 +1154,11 @@ impl Journal {
             Ok((
                 JobId::from_bytes(r.get(0)?),
                 CreateSequence {
-                    accepted: r.get(1)?,
-                    grant: r.get(2)?,
+                    accepted: get_u64(r, 1)?,
+                    grant: match r.get_ref(2)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        _ => Some(get_u64(r, 2)?),
+                    },
                 },
             ))
         })?;
