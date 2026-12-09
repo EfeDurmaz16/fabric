@@ -325,7 +325,7 @@ async fn overflow_never_actuates_an_undersized_route() {
     fs::write(
         &path,
         format!(
-            r#"
+            r"
 [runner_resources.{REMOTE}]
 cpu_millis = 500
 memory_mib = 4096
@@ -333,7 +333,7 @@ disk_bytes = 4294967296
 [workload_resources.default]
 cpu_millis = 1000
 memory_mib = 512
-"#
+"
         ),
     )
     .unwrap();
