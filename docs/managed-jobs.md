@@ -864,6 +864,52 @@ The authority checks the platform before ranking, including on continuation and 
 
 On the local socket, send `policy.platform` on `managed_submit` or `plan.policy.platform` on the two consumer requests. Require the corresponding field capability in the welcome, for example `managed_submit.policy.platform`. The bundled Rust and TypeScript clients check this before sending. The [facade](facade-protocol.md) uses strict request parsing instead.
 
+Rust migration for direct facade users: construct `ClientMessage::Submit { token, key, submit: Box::new(submit) }` and use `let submit = *submit;` when taking ownership after matching the variant. Existing exhaustive `ManagedPolicy` literals need `platform: None` to keep accepting any platform. Boxing does not change the JSON shape or require changes to TypeScript callers.
+
+### Take a managed runner out of rotation
+
+Run these against the local authority that issues the grants. Use canonical
+node IDs and the exact attempt shown by the first command.
+
+```sh
+fabric managed drain "$SOURCE" --json
+fabric managed drain "$SOURCE" --attempt "$ATTEMPT" --to "$TARGET"
+fabric managed inspect "$JOB" --json
+fabric managed drain "$SOURCE" --status --json
+# After maintenance:
+fabric managed drain "$SOURCE" --resume
+```
+
+The first command cordons the runner and lists blockers. You can let every
+job finish naturally and skip the second command. The barrier survives a
+daemon restart in journal schema 7. Back up the journal before upgrading.
+Earlier binaries refuse this schema. Grant admission checks the barrier
+inside the transaction that records the grant. An unpinned job can use
+the next eligible runner. A pinned job waits for its runner to resume.
+
+The optional second command requests one ordinary planned continuation.
+It needs a running primary attempt without a job pin or a local repository
+binding. The target must answer the placement probe, pass policy, have an
+available slot and be outside maintenance. A refusal before acceptance
+leaves the source running. The check reserves no capacity. A target that
+disappears later can leave the job parked, and a failed final capture can
+fail the attempt. Check the new attempt's runner, status and checkpoint
+with `managed inspect` before taking the old machine down. A lost reply
+can be checked with the same read. Reusing an old attempt ID cannot
+move its replacement.
+
+Wait for `drain.cordoned` to be true, `drain.blockers` to be empty and
+`drain.left_out` to be zero. The report shows up to 128 attempts and
+counts any others. Granted, running, unknown and superseded attempts
+all block maintenance because a fenced process may still be running.
+There is no forced deletion or timeout. Check other authorities,
+standalone processes and provider resources separately. Resuming only
+reopens admission and does not undo a requested handoff.
+
+The owner socket advertises `managed_drain`. Rust exposes
+`Client::managed_drain` and TypeScript exposes `client.managedDrain`.
+The remote job facade cannot change maintenance state.
+
 ### Preview runner placement
 
 Run this on the managed job's authority to see which registered runners could start its primary task under the current initial-placement policy.

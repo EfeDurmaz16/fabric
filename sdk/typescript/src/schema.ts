@@ -51,6 +51,7 @@ export const OPS = [
   "managed_checkpoint",
   "managed_continue",
   "managed_inspect",
+  "managed_drain",
   "managed_placement_plan",
   "managed_submit",
   "managed_consumer_plan",
@@ -1371,6 +1372,14 @@ export const Request = z.discriminatedUnion("op", [
     pin: optional(NodeId),
   }),
   z.object({ op: z.literal("managed_inspect"), job: JobId }),
+  z.object({
+    op: z.literal("managed_drain"),
+    node: NodeId,
+    action: z.discriminatedUnion("kind", [
+      z.object({ kind: z.enum(["cordon", "status", "resume"]) }),
+      z.object({ kind: z.literal("evacuate"), attempt: AttemptId, to: NodeId }),
+    ]),
+  }),
   z.object({ op: z.literal("managed_placement_plan"), job: JobId }),
   z.object({
     op: z.literal("managed_submit"),
@@ -1652,6 +1661,14 @@ export const Reply = z.discriminatedUnion("kind", [
         ]),
       }),
     ),
+  }),
+  z.object({
+    kind: z.literal("managed_drain"),
+    node: NodeId,
+    cordoned: z.boolean(),
+    blockers: z.array(z.object({ job: JobId, attempt: AttemptId, reason: UnicodeText })),
+    left_out: z.number().int().min(0).max(U32_MAX),
+    requested: optional(JobId),
   }),
   z.object({
     kind: z.literal("managed_placement_plan"),

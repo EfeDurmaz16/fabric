@@ -1,0 +1,9 @@
+{
+  "op": "managed_drain",
+  "node": "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq",
+  "action": {
+    "kind": "evacuate",
+    "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ4",
+    "to": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba"
+  }
+}
