@@ -1,0 +1,183 @@
+//! One CLI submission, one authority and ten local runner daemons.
+//! The external processes are scripted. No model or cloud API is called.
+use super::{Sample, collect, percentiles};
+use crate::partition::{isolated_home, workspace};
+use crate::world::{Env, Fallible, Node, Wire, pair};
+use fabric_client::Client;
+use fabric_client::api::{AnyWord, JobScopeWire, ResourceScopeWire, SystemPath};
+use fabric_client::facade::Bearer;
+use fabric_core::id::{JobId, NodeId};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const NAMES: [&str; 10] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
+const JOBS: usize = 100;
+
+fn start_workers(env: &std::sync::Arc<Env>, authority: &mut Node) -> Fallible<Vec<Node>> {
+    env.install_fake_codex()?;
+    let script = fs::read_to_string(env.bin().join("codex"))?;
+    let guard = r#"[ -z "$FAKE_CODEX_HOLD" ]"#;
+    assert!(script.contains(guard));
+    let check = r#"[ "$(cat input.txt)" = fleet ] || exit 1
+printf '%s\n' "$prompt" > result.txt || exit 1
+"#;
+    env.install(
+        "codex",
+        &script.replacen(guard, &format!("{check}{guard}"), 1),
+    )?;
+    let mut config = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(authority.state().join("authority.toml"))?;
+    writeln!(config, "[runner_slots]")?;
+    let mut workers = Vec::new();
+    for name in NAMES {
+        let mut node = Node::new(env, name, Wire::TcpTls)?;
+        let home = isolated_home(&node);
+        fs::create_dir(&home)?;
+        node.daemon_env("HOME", home.into_os_string());
+        node.daemon_env("FAKE_CODEX_BURST_DELAY", "0.3".into());
+        node.start(None)?;
+        writeln!(config, "\"{}\" = 1", node.id)?;
+        workers.push(node);
+    }
+    drop(config);
+    authority.start(None)?;
+    for worker in &workers {
+        pair(authority, worker)?;
+        worker.ok(&["node", "ping", &authority.id])?;
+    }
+    Ok(workers)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in 100 job local fleet, ten runner daemons"]
+async fn one_command_ten_runners() -> Fallible {
+    let env = Env::new()?;
+    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+    let workers = start_workers(&env, &mut authority)?;
+    let ids: Vec<NodeId> = workers
+        .iter()
+        .map(|w| w.id.parse())
+        .collect::<Result<_, _>>()?;
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let source = env.root.join("input");
+    fs::create_dir(&source)?;
+    fs::write(source.join("input.txt"), "fleet\n")?;
+    let base = client
+        .managed_import(
+            SystemPath::parse(source.to_str().ok_or("input path")?)?,
+            vec![],
+            |_| {},
+        )
+        .await?
+        .snapshot;
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let token = client
+        .facade_mint(
+            "fleet".into(),
+            JobScopeWire::Any(AnyWord::Any),
+            ResourceScopeWire::Any(AnyWord::Any),
+            now + 1_800_000,
+            |_| {},
+        )
+        .await?;
+    let bearer = Bearer::parse_hex(&token.bearer)?;
+    let path = env.root.join("fleet.toml");
+    let pins: Vec<_> = workers.iter().map(|w| w.id.as_str()).collect();
+    let goals: Vec<_> = (0..JOBS).map(|i| format!("fleet-{i}")).collect();
+    fs::write(
+        &path,
+        format!(
+            "version = 1\noperation_key = \"fleet-proof\"\nbase = \"{base}\"\nharness = \"codex\"\nrunners = {}\ngoals = {}\n",
+            json!(pins),
+            json!(goals)
+        ),
+    )?;
+    let args = ["run", path.to_str().ok_or("fleet path")?, "--json"];
+    let response: Value = serde_json::from_str(&authority.ok(&args)?)?;
+    assert_eq!(response["base"], base.to_string());
+    let jobs: Vec<JobId> = serde_json::from_value(response["jobs"].clone())?;
+    assert_eq!(jobs.len(), JOBS);
+    assert_eq!(jobs.iter().collect::<BTreeSet<_>>().len(), JOBS);
+    let mut samples = Vec::new();
+    let authority_id = authority.id.parse()?;
+    tokio::time::timeout(Duration::from_mins(5), async {
+        for (i, job) in jobs.into_iter().enumerate() {
+            let sample = collect(&client, authority_id, &bearer, job, &ids)
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(sample.runner, i % workers.len());
+            let output = workspace(&workers[sample.runner], job).join("result.txt");
+            assert_eq!(fs::read_to_string(output)?.trim(), goals[i]);
+            samples.push(sample);
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await??;
+    assert_eq!(
+        response,
+        serde_json::from_str::<Value>(&authority.ok(&args)?)?
+    );
+    report_fleet(&samples)
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "opt-in fleet benchmark emits one machine-readable report"
+)]
+fn report_fleet(samples: &[Sample]) -> Fallible {
+    let first = samples
+        .iter()
+        .map(|s| s.accepted.at_ms)
+        .min()
+        .ok_or("empty fleet")?;
+    let last = samples
+        .iter()
+        .map(|s| s.succeeded.at_ms)
+        .max()
+        .ok_or("empty fleet")?;
+    let mut events = Vec::new();
+    for s in samples {
+        events.push((s.granted.seq, s.runner, true));
+        events.push((s.succeeded.seq, s.runner, false));
+    }
+    events.sort_unstable();
+    let mut active = BTreeSet::new();
+    let mut peak = 0;
+    for (_, runner, grant) in events {
+        if grant {
+            assert!(
+                active.insert(runner),
+                "overlapping grants on runner {runner}"
+            );
+        } else {
+            assert!(active.remove(&runner));
+        }
+        peak = peak.max(active.len());
+    }
+    assert!(active.is_empty());
+    assert!(peak > 1, "no concurrent reservations");
+    let elapsed = last
+        .checked_sub(first)
+        .filter(|&n| n > 0)
+        .ok_or("invalid elapsed time")?;
+    println!(
+        "FLEET_REPORT {}",
+        json!({
+            "mode":"loopback_scripted_pinned","machines":1,"runners":NAMES.len(),
+            "verified_outputs":samples.len(),"peak_reserved_runners":peak,"elapsed_ms":elapsed,
+            "jobs_per_second":1000.0*f64::from(u32::try_from(samples.len())?)/f64::from(u32::try_from(elapsed)?),
+            "queue_ms_p50_p95":percentiles(samples.iter().map(|s|s.granted.at_ms-s.accepted.at_ms).collect()),
+            "launch_ms_p50_p95":percentiles(samples.iter().map(|s|s.running.at_ms-s.granted.at_ms).collect()),
+            "completion_ms_p50_p95":percentiles(samples.iter().map(|s|s.succeeded.at_ms-s.accepted.at_ms).collect()),
+            "cpu_seconds":null,"wire_bytes":null,"provider_cost":null,"lost_work_ms":null
+        })
+    );
+    Ok(())
+}
