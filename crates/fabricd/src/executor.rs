@@ -1346,11 +1346,24 @@ async fn group_blockers(groups: &[u32], registered: &[u32], root: &AbsPath) -> V
 /// Processes that hold a file under `root` open for writing, as `lsof`
 /// reports them; empty when `lsof` is not there or finds none.
 async fn writers_under(root: &AbsPath) -> Vec<(u32, RelPath)> {
-    let Ok(output) = tokio::process::Command::new(LSOF)
-        .args(["-w", "-F", "pan", "+D", root.as_str()])
+    let args = ["-w", "-F", "pan", "+D", root.as_str()];
+    // Darwin's -X enumerates descriptors and file ports only. The writer
+    // parser consumes only write and update access modes, never the blank
+    // access mode of cwd, text or memory mappings. Do not apply this to
+    // the rollout guard: it must detect *any* holder, including mappings.
+    #[cfg(target_os = "macos")]
+    if let Ok(output) = tokio::process::Command::new("/usr/sbin/lsof")
+        .arg("-X")
+        .args(args)
+        .kill_on_drop(true)
         .output()
         .await
-    else {
+        && matches!(output.status.code(), Some(0 | 1))
+        && output.stderr.is_empty()
+    {
+        return parse_writers(root, &output.stdout);
+    }
+    let Ok(output) = tokio::process::Command::new(LSOF).args(args).output().await else {
         return Vec::new();
     };
     parse_writers(root, &output.stdout)
@@ -1832,6 +1845,37 @@ mod tests {
         b.executor.stop(b.attempt, budget(1_000)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!alive(*pid));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_descriptor_scan_matches_full_writer_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::parse(dir.path().to_str().unwrap()).unwrap();
+        let write = dir.path().join("write");
+        let update = dir.path().join("update");
+        let _writer = std::fs::File::create(write).unwrap();
+        let _both = std::fs::File::create_new(update).unwrap();
+        let read = dir.path().join("read");
+        std::fs::write(&read, b"input").unwrap();
+        let _reader = std::fs::File::open(read).unwrap();
+        let full = tokio::process::Command::new("/usr/sbin/lsof")
+            .args(["-w", "-F", "pan", "+D", root.as_str()])
+            .output()
+            .await
+            .unwrap();
+        let ours = |writers: Vec<(u32, RelPath)>| {
+            let mut paths: Vec<_> = writers
+                .into_iter()
+                .filter(|(pid, _)| *pid == std::process::id())
+                .map(|(_, path)| path.as_str().to_owned())
+                .collect();
+            paths.sort();
+            paths
+        };
+        let expected = ours(parse_writers(&root, &full.stdout));
+        assert_eq!(expected, ["update", "write"]);
+        assert_eq!(ours(writers_under(&root).await), expected);
     }
 
     #[tokio::test]
