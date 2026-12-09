@@ -115,8 +115,8 @@ pub(crate) struct PolicyArgs {
     /// The free disk a node needs to run the job, in bytes.
     #[arg(long)]
     disk_bytes: Option<u64>,
-    /// Require a runner platform such as linux/x86_64 or macos/aarch64.
-    #[arg(long, value_parser = platform_arg, value_name = "OS/ARCH")]
+    #[arg(long, value_parser = platform_arg, value_name = "OS/ARCH",
+        help = "Require a runner platform such as linux/x86_64 or macos/aarch64")]
     platform: Option<String>,
     /// The one node the job may run on.
     #[arg(long)]
