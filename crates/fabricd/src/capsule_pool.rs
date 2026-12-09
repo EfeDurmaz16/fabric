@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use fabric_core::id::{JobId, NodeId};
-use fabric_core::managed::{JobState, OperationId, OperationStatus, ResourceRef};
+use fabric_core::managed::{AttemptStatus, JobState, OperationId, OperationStatus, ResourceRef};
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
@@ -96,6 +96,7 @@ struct Lease {
     child: Option<Child>,
     draining_since: Option<Instant>,
     retry_at: Instant,
+    verified_stop: bool,
 }
 
 impl Lease {
@@ -105,6 +106,7 @@ impl Lease {
             child: None,
             draining_since: None,
             retry_at: Instant::now(),
+            verified_stop: false,
         }
     }
 }
@@ -425,17 +427,67 @@ impl Pool {
                         )
                     })
             });
+            {
+                let mut leases = lock(&self.leases);
+                let Some(lease) = leases
+                    .get_mut(&node)
+                    .filter(|lease| lease.intent.operation == intent.operation)
+                else {
+                    continue;
+                };
+                self.advance(node, lease, !claimed && (intent.expired() || !pending));
+                if !lease.verified_stop {
+                    continue;
+                }
+            }
+            // Keep the slot reserved until the authority has made the stop
+            // durable. A crash before closing the lease replays the same drain.
+            if let Some(attempt) = state.as_ref().and_then(|state| {
+                state
+                    .attempts
+                    .iter()
+                    .find(|attempt| {
+                        attempt.granted_by == intent.operation
+                            && attempt.resource == (ResourceRef::Node { node })
+                            && matches!(attempt.status, AttemptStatus::Superseded { .. })
+                    })
+                    .map(|attempt| attempt.id)
+            }) && let Err(error) = authority
+                .write_journal(false, move |journal| {
+                    journal.confirm_runner_release(intent.job, attempt, intent.operation, node)?;
+                    Ok(())
+                })
+                .await
+            {
+                tracing::warn!(%node, %error, "Capsule stop could not be recorded");
+                continue;
+            }
             let mut leases = lock(&self.leases);
             if let Some(lease) = leases
                 .get_mut(&node)
                 .filter(|lease| lease.intent.operation == intent.operation)
             {
-                self.advance(node, lease, !claimed && (intent.expired() || !pending));
+                let closed = Intent {
+                    closed: true,
+                    ..intent
+                };
+                let receipt = self.release_receipt(node, intent.job);
+                match crate::durable::write_atomic(&receipt, b"released\n")
+                    .and_then(|()| self.persist(node, closed))
+                {
+                    Ok(()) => lease.intent = closed,
+                    Err(error) => {
+                        tracing::warn!(%node, %error, "Capsule lease release could not be persisted");
+                    }
+                }
             }
         }
     }
 
     fn advance(&self, node: NodeId, lease: &mut Lease, drain: bool) {
+        if lease.verified_stop {
+            return;
+        }
         let now = Instant::now();
         if let Some(child) = &mut lease.child {
             if drain && lease.draining_since.is_none() {
@@ -446,22 +498,8 @@ impl Pool {
                 Ok(Some(status)) => {
                     lease.child = None;
                     if status.success() && lease.draining_since.is_some() {
-                        let intent = Intent {
-                            closed: true,
-                            ..lease.intent
-                        };
-                        let receipt = self.release_receipt(node, intent.job);
-                        let persisted = crate::durable::write_atomic(&receipt, b"released\n")
-                            .and_then(|()| self.persist(node, intent));
-                        match persisted {
-                            Ok(()) => {
-                                lease.intent = intent;
-                                return;
-                            }
-                            Err(error) => {
-                                tracing::warn!(%node, %error, "Capsule lease release could not be persisted");
-                            }
-                        }
+                        lease.verified_stop = true;
+                        return;
                     }
                     lease.retry_at = now + RETRY;
                 }

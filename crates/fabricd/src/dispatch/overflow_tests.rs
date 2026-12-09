@@ -275,3 +275,40 @@ async fn overflow_concurrent_requests_do_not_overbook_or_restart_cancelled_work(
         2
     );
 }
+
+#[tokio::test]
+async fn overflow_never_actuates_a_cordoned_route() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = pool_config(&dir);
+    let pool = Pool::load(&config).unwrap().unwrap();
+    let effect = submit(&world.authority, "capsule-overflow-v1:cordon").await;
+    world
+        .authority
+        .write_journal(false, |journal| {
+            Ok(journal.set_runner_draining(REMOTE, true)?)
+        })
+        .await
+        .unwrap();
+    pool.reserve_overflow(&world.authority, &effect)
+        .await
+        .unwrap();
+    assert!(!pool.has_leases());
+    assert_eq!(
+        fs::read_dir(config.with_extension("leases"))
+            .unwrap()
+            .count(),
+        0
+    );
+    world
+        .authority
+        .write_journal(false, |journal| {
+            Ok(journal.set_runner_draining(REMOTE, false)?)
+        })
+        .await
+        .unwrap();
+    pool.reserve_overflow(&world.authority, &effect)
+        .await
+        .unwrap();
+    assert!(pool.owns(REMOTE, effect.job, effect.operation));
+}

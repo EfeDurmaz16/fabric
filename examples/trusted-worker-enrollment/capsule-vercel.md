@@ -63,4 +63,11 @@ Ordinary keys and remote facade requests never opt into overflow. The operator
 must approve the snapshot for these workers. A granted job can recover on its
 paired replacement only after verified release of the primary. An expired
 request does not get a fresh TTL. Keep routes configured until all their
-leases drain. A superseded grant still occupies its identity until reconciled.
+leases drain. Cordoned primaries stay out of the provisioning list.
+
+A missing heartbeat or a superseded grant still occupies the slot. After the
+actuator confirms that the VM stopped, the authority records the exact job,
+attempt, grant operation and runner in journal version 8 before closing the
+lease. That stop survives an authority restart. It frees no other grant and
+cannot restore the old worker's write access. The route is available again
+once both leases close. Older releases without matching evidence stay charged.
