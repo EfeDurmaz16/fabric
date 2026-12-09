@@ -1,5 +1,6 @@
 """Run the local fleet proof in its own process tree and emit a JSON record."""
 
+import argparse
 import json
 import resource
 import subprocess
@@ -22,8 +23,12 @@ def build():
 
 
 def run():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tcp", action="store_true", help="count encrypted TCP payload via local relays")
+    args = parser.parse_args()
+    test = "fleet_tcp_payload" if args.tcp else "one_command_ten_runners"
     binary = build()
-    command = [binary, "--exact", "fixed_burst::fleet::one_command_ten_runners",
+    command = [binary, "--exact", f"fixed_burst::fleet::{test}",
                "--ignored", "--nocapture"]
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.monotonic()
