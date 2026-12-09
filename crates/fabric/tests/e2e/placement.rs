@@ -1042,10 +1042,6 @@ async fn join_after_wait(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "opt-in comparison with a second build, two gated turns per run"]
-#[expect(
-    clippy::print_stdout,
-    reason = "opt-in benchmark emits JSON measurements"
-)]
 async fn late_runner_makespan() -> Fallible {
     use fabric_client::Client;
     let anchor = std::env::var_os("FABRIC_AB_ANCHOR").ok_or("set FABRIC_AB_ANCHOR")?;

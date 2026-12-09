@@ -131,7 +131,7 @@ async fn backfill<'a>(
                 Ok(false) => {}
                 Err(error) if error.runner_capacity() => {}
                 Err(error) => {
-                    tracing::warn!(%job, %operation, %error, "could not backfill a queued create")
+                    tracing::warn!(%job, %operation, %error, "could not backfill a queued create");
                 }
             }
         }
