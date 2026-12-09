@@ -133,9 +133,7 @@ impl Standby {
         // Reject a journal from another authority before normal restart
         // recovery can mark any in-flight operations unknown.
         let path = managed_dir(&self.cfg.state).join(fabric_journal::FILE_NAME);
-        let owner = fabric_journal::Journal::open(&path)
-            .map_err(|e| refuse(&path, e.to_string()))?
-            .authority()
+        let owner = fabric_journal::Journal::read_authority(&path)
             .map_err(|e| refuse(&path, e.to_string()))?;
         if owner != self.expected {
             return Err(refuse(&path, "journal belongs to another authority"));

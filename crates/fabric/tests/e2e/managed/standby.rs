@@ -136,8 +136,9 @@ async fn e2e_standby_refuses_a_foreign_journal_before_recovery() -> Fallible {
     fs::rename(&path, env.root.join("saved"))?;
     fs::create_dir(&path)?;
     let journal = path.join(fabric_journal::FILE_NAME);
-    let foreign = NodeId::from_bytes([42; 32]);
-    drop(fabric_journal::Journal::create(&journal, foreign, 10)?);
+    // A writable open would migrate this old journal before refusing it.
+    let original = include_bytes!("../../../../fabric-journal/tests/fixtures/v1.sqlite");
+    fs::write(&journal, original)?;
     let mut standby = arm(&env, &node)?;
     drop(lock);
     let start = Instant::now();
@@ -150,9 +151,6 @@ async fn e2e_standby_refuses_a_foreign_journal_before_recovery() -> Fallible {
         log.contains("journal belongs to another authority"),
         "{log}"
     );
-    assert_eq!(
-        fabric_journal::Journal::open(&journal)?.authority()?,
-        foreign
-    );
+    assert_eq!(fs::read(&journal)?.as_slice(), original.as_slice());
     Ok(())
 }

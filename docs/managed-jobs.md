@@ -24,7 +24,8 @@ The standby pins the directory, lock, key, store catalog and managed journal
 on local disk. It takes no work while waiting. It can become the writer
 only after obtaining the same exclusive kernel lock. An unresponsive
 incumbent or an inaccessible control socket never grants that right. It
-checks the pinned files, public identity and journal owner, opens the
+checks the pinned files and public identity. A read-only connection checks
+the journal owner before any schema migration. The standby opens the
 existing store and waits for managed journal verification and recovery
 before reporting readiness. A failed check stops promotion. Reconnect
 clients and retry interrupted commands with their original operation keys.
@@ -44,7 +45,8 @@ Run the local process tests with
 incumbent, unlink its control socket, kill it, and check that both
 commands committed before and after arming replay once. Separate cases
 reject an idle directory, an unexpected node, a replaced key and a journal
-from another authority.
+from another authority. The foreign version 1 journal stays byte-for-byte
+unchanged.
 
 ## Identity
 
