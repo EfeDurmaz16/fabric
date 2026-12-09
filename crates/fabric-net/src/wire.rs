@@ -970,6 +970,31 @@ impl<'de> Deserialize<'de> for ManifestChunks {
     }
 }
 
+// Postcard puts the same varint length and raw bytes on the wire for a
+// byte slice and a sequence of u8. Its byte path copies the entire slice
+// instead of visiting every element of a multi-MiB frame separately.
+mod chunk_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            bytes.serialize(serializer)
+        } else {
+            serializer.serialize_bytes(bytes)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        if deserializer.is_human_readable() {
+            Vec::deserialize(deserializer)
+        } else {
+            <&[u8]>::deserialize(deserializer).map(<[u8]>::to_vec)
+        }
+    }
+}
+
 /// What a response carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResponseBody {
@@ -986,6 +1011,7 @@ pub enum ResponseBody {
         /// The chunk.
         id: ChunkId,
         /// One zstd frame of its bytes (ADR 0004), sent as stored.
+        #[serde(with = "chunk_bytes")]
         zstd: Vec<u8>,
     },
     /// Every requested chunk was sent.
@@ -1838,6 +1864,21 @@ mod tests {
         fn random_bytes_never_panic(bytes in vec(any::<u8>(), 0..512)) {
             let _ = decode::<Request>(&bytes);
             let _ = decode::<Response>(&bytes);
+        }
+    }
+
+    #[test]
+    fn bulk_chunk_bytes_preserve_the_protocol_and_reject_short_frames() {
+        let id = ChunkId::of(b"content");
+        for len in [0, 1, 127, 128, 16_383, 16_384, 1 << 20] {
+            let zstd = vec![0xa5; len];
+            // Variant 4, followed by its fields as serialized by the old Vec<u8> path.
+            let mut original = encode(&(4_u32, id, &zstd)).unwrap();
+            let body = ResponseBody::Chunk { id, zstd };
+            assert_eq!(encode(&body).unwrap(), original);
+            assert_eq!(decode::<ResponseBody>(&original).unwrap(), body);
+            original.pop();
+            assert!(decode::<ResponseBody>(&original).is_err());
         }
     }
 
