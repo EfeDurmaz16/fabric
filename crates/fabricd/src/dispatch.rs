@@ -716,12 +716,12 @@ async fn dispatch_effect(
     let Some(request) = state.request(effect.operation).cloned() else {
         return Ok(());
     };
-    let stale = effect.kind == CommandKind::Continue
+    let obsolete = effect.kind == CommandKind::Continue
         && crate::authority::preemption::stale(authority, &state, effect).await?;
     let Some((attempt, instruction)) =
-        instruction_for(&state, effect.operation, &request).filter(|_| !stale)
+        instruction_for(&state, effect.operation, &request).filter(|_| !obsolete)
     else {
-        if !stale && let Some((task, _)) = request.continuation() {
+        if !obsolete && let Some((task, _)) = request.continuation() {
             seen.placed.insert((effect.job, effect.operation));
             return place_handoff(authority, link, &state, effect.operation, task).await;
         }

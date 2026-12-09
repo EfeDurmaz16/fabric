@@ -578,7 +578,7 @@ impl Authority {
             .await
     }
 
-    /// Like submit_derived, with related reads on the same single writer turn.
+    /// Like `submit_derived`, with related reads on the same single writer turn.
     async fn submit_checked<E: Send + 'static>(
         &self,
         key: OperationKey,
