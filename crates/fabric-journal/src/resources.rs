@@ -68,12 +68,11 @@ impl ResourceLimits {
         )
     }
 
-    fn usage(&self, tx: &Transaction<'_>) -> Result<HashMap<NodeId, Usage>, CommitError> {
+    fn usage(&self, tx: &rusqlite::Connection) -> Result<HashMap<NodeId, Usage>, CommitError> {
         let mut used = HashMap::<NodeId, Usage>::new();
         let mut stmt = tx.prepare_cached(
-            "SELECT a.resource, j.intent, j.policy FROM attempts a
-             JOIN jobs j ON j.job_id = a.job_id
-             WHERE a.status IN ('granted', 'running', 'unknown', 'superseded')",
+            "SELECT a.resource, j.intent, j.policy FROM runner_claims a
+             JOIN jobs j ON j.job_id = a.job_id",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -87,6 +86,22 @@ impl ResourceLimits {
             }
         }
         Ok(used)
+    }
+
+    pub(super) fn fits(
+        &self,
+        conn: &rusqlite::Connection,
+        node: NodeId,
+        state: &ManagedState,
+    ) -> Result<bool, CommitError> {
+        let used = self.usage(conn)?.get(&node).copied().unwrap_or_default();
+        let charge = self.charge(&state.job.intent, &state.job.policy);
+        Ok(self.shortage(node, used, charge).is_none())
+    }
+
+    pub(super) fn fits_empty(&self, node: NodeId, state: &ManagedState) -> bool {
+        let charge = self.charge(&state.job.intent, &state.job.policy);
+        self.shortage(node, Usage::default(), charge).is_none()
     }
 
     fn shortage(&self, node: NodeId, used: Usage, charge: Usage) -> Option<Exclusion> {

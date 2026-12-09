@@ -22,6 +22,14 @@ pub(crate) struct RunnerLimits {
 }
 
 impl RunnerLimits {
+    #[cfg(test)]
+    pub(crate) fn slots_only(slots: HashMap<NodeId, NonZeroU16>) -> Self {
+        Self {
+            slots: Arc::new(slots),
+            resources: None,
+        }
+    }
+
     pub(crate) fn apply(&self, journal: &mut Journal) {
         journal.set_runner_limits(Some(self.slots.clone()));
         journal.set_resource_limits(self.resources.clone());

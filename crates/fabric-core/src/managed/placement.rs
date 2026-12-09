@@ -213,6 +213,8 @@ pub enum Exclusion {
         /// The grants that still occupy slots.
         occupied: u64,
     },
+    /// Maintenance at this authority prohibits new grants.
+    RunnerDraining,
     /// The strict pool does not budget this runner.
     OutsideResourcePool,
     /// A reservation would exceed an authority budget.
