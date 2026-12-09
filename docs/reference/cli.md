@@ -26,6 +26,7 @@ Work on jobs:
   codex-runner     Submit and process detached Codex handoffs on a trusted SSH runner
 
 Managed jobs:
+  run              Submit the goals in a fleet manifest to the managed queue
   managed          Make, cancel and read managed jobs, and the M5 operations on them (experimental)
   facade           Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
   gateway          Serve the scoped job facade over HTTPS for one authority
@@ -740,6 +741,24 @@ Examples:
     fabric codex-runner status <RUNNER_JOB>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-codex-runner-status
+```
+
+### `fabric run`
+
+```text
+Usage: fabric run <MANIFEST>
+Submit the goals in a fleet manifest to the managed queue
+
+Arguments:
+  <MANIFEST>  Version 1 TOML manifest with a snapshot, harness, operation key and goals
+
+Global Options: See `fabric --help`
+
+Examples:
+  Submit every goal from a fleet manifest
+    fabric run <MANIFEST>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-run
 ```
 
 ### `fabric managed`
