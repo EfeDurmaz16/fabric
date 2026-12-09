@@ -1290,10 +1290,25 @@ async fn group_members(group: u32) -> Vec<u32> {
     group_members_with(group, PS).await
 }
 
+/// A signal-zero probe asks the kernel about the entire group, including
+/// descendants whose leader exited. Permission errors do not prove absence.
+/// Keep group 1 out of kill(-pgid, 0), where -1 means all processes.
+#[cfg(target_os = "macos")]
+fn group_absent(group: u32) -> bool {
+    group > 1
+        && i32::try_from(group)
+            .ok()
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| {
+                rustix::process::test_kill_process_group(pid) == Err(rustix::io::Errno::SRCH)
+            })
+}
+
 async fn group_members_with(group: u32, ps: &str) -> Vec<u32> {
     // BSD ps can select a process group directly, including processes
-    // without a terminal. Keep the full scan for empty groups, failures,
-    // test doubles and the separate portable hold/release proofs.
+    // without a terminal. Only trust an empty selection if the kernel
+    // agrees. Preserve the full scan for ambiguous results, test doubles
+    // and the separate portable hold/release proofs.
     #[cfg(target_os = "macos")]
     if ps == PS
         && let Ok(output) = tokio::process::Command::new("/bin/ps")
@@ -1301,12 +1316,18 @@ async fn group_members_with(group: u32, ps: &str) -> Vec<u32> {
             .kill_on_drop(true)
             .output()
             .await
-        && output.status.success()
         && output.stderr.is_empty()
     {
-        let members = parse_group_states(group, &output.stdout);
-        if !members.is_empty() {
-            return members.into_iter().map(|(pid, _)| pid).collect();
+        if output.status.success() {
+            let members = parse_group_states(group, &output.stdout);
+            if !members.is_empty() {
+                return members.into_iter().map(|(pid, _)| pid).collect();
+            }
+        } else if output.status.code() == Some(1)
+            && output.stdout.trim_ascii().is_empty()
+            && group_absent(group)
+        {
+            return Vec::new();
         }
     }
     group_states(group, ps)
@@ -1863,10 +1884,34 @@ mod tests {
             alive(*pid),
             "an escaped child is reported, never killed by a quiescence"
         );
+        #[cfg(target_os = "macos")]
+        assert!(
+            !group_absent(*group),
+            "the leader exited but its child lives"
+        );
         // A stop ends the whole group, the escaped child with it.
         b.executor.stop(b.attempt, budget(1_000)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!alive(*pid));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn group_absence_needs_a_reaped_group_and_a_valid_id() {
+        for invalid in [0, 1, u32::MAX] {
+            assert!(!group_absent(invalid));
+        }
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = child.id();
+        let was_missing = group_absent(group);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!was_missing);
+        assert!(group_absent(group));
     }
 
     #[cfg(target_os = "macos")]
