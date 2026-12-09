@@ -30,7 +30,7 @@ mod schema;
 #[cfg(test)]
 mod crash_tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::num::NonZeroU16;
@@ -380,13 +380,14 @@ fn exclude_draining(
 ) -> Result<Option<PlacementDecision>, CommitError> {
     let mut adjusted = None;
     let mut drains = tx.prepare_cached("SELECT node FROM runner_drains")?;
-    let nodes = drains.query_map([], |row| row.get::<_, [u8; 32]>(0))?;
-    for node in nodes {
-        let node = NodeId::from_bytes(node?);
-        if let Some(i) = decision
-            .candidates
-            .iter()
-            .position(|c| c.node == node && matches!(c.verdict, Verdict::Eligible { .. }))
+    let nodes = drains
+        .query_map([], |row| row.get::<_, [u8; 32]>(0).map(NodeId::from_bytes))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    for (i, candidate) in decision.candidates.iter().enumerate() {
+        if matches!(candidate.verdict, Verdict::Eligible { .. }) && nodes.contains(&candidate.node)
         {
             let next = adjusted.get_or_insert_with(|| decision.clone());
             next.candidates[i].verdict = Verdict::Excluded {
@@ -532,6 +533,12 @@ fn choose_placement(
         decision,
     } = observation
     {
+        if decision.kind == fabric_core::managed::PlacementKind::Initial
+            && let Some(node) = state.job.policy.placement.pin
+            && draining(tx, node)?
+        {
+            return Err(CommitError::RunnerDraining { node });
+        }
         defer_pinned_probe(tx, state, *operation, decision, limits, at_ms)?;
         let pin = match state.request(*operation) {
             Some(

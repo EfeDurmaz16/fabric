@@ -7,7 +7,8 @@
 //! `make_v4_fixture` from that, with an M6 job on top (ADR 0028); the
 //! tests below pin what each holds. `make_v5_fixture` migrates that record
 //! and reserves an unadmitted checkpoint consumer plan. The v6 fixture
-//! migrates the v5 history and preserves the reservation.
+//! migrates the v5 history and preserves the reservation. The v7 fixture
+//! adds a runner admission barrier.
 //! The v1 and v2 makers ran under codec format 1 and cannot be run again
 //! byte for byte by this binary, which writes format 2; they stay as the
 //! record of what the fixtures hold.
@@ -890,6 +891,7 @@ fn every_version_fixture_opens_migrates_and_verifies() {
         std::fs::copy(fixture(version), &path).unwrap();
         let journal = Journal::open(&path).unwrap();
         assert_eq!(journal.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(journal.runner_draining(RUNNER).unwrap(), version >= 7);
         let report = journal.verify().unwrap();
         let (jobs, operations) = pinned(version);
         assert_eq!(report.jobs, jobs, "v{version}");

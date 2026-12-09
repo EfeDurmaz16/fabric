@@ -1283,6 +1283,10 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
         generation: attempt.generation,
     };
     silent(&mut f, &token, 13_000);
+    assert_eq!(
+        f.journal.runner_blockers(NODE).unwrap(),
+        vec![(job, attempt.id, "unknown".into())]
+    );
     let (other, other_task) = second_capacity_job(&mut f, "capacity-other");
     let waiting = envelope("capacity-retry", Some(other), start(other_task));
     assert!(matches!(
@@ -1297,6 +1301,11 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
             reason: "lost link".into(),
         },
     );
+    assert_eq!(
+        f.journal.runner_blockers(NODE).unwrap(),
+        vec![(job, attempt.id, "superseded".into())]
+    );
+    assert!(!f.journal.runner_available(NODE).unwrap());
     let before = f.journal.job(job).unwrap().unwrap().job.revision;
     assert!(matches!(
         f.journal.submit(&waiting, ids(15)),
@@ -1623,6 +1632,21 @@ fn capacity_fallback_never_moves_a_pinned_job_to_a_different_runner() {
     ));
     assert!(f.journal.job(ids.job).unwrap().unwrap().attempts.is_empty());
     assert!(f.journal.placements(ids.job).unwrap().is_empty());
+    f.journal.set_runner_limits(None);
+    f.journal.set_runner_draining(NODE, true).unwrap();
+    assert!(matches!(
+        f.journal.observe_authority(ids.job, &placement, 1_800),
+        Err(CommitError::RunnerDraining { node: NODE })
+    ));
+    assert!(f.journal.job(ids.job).unwrap().unwrap().attempts.is_empty());
+    f.journal.set_runner_draining(NODE, false).unwrap();
+    f.journal
+        .observe_authority(ids.job, &placement, 1_900)
+        .unwrap();
+    assert_eq!(
+        f.journal.placements(ids.job).unwrap()[0].1.chosen,
+        Some(NODE)
+    );
 }
 
 #[test]
