@@ -273,6 +273,9 @@ async fn fetch_batch(
 }
 
 #[cfg(test)]
+mod peer_bench;
+
+#[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
