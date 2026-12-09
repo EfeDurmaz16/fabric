@@ -201,7 +201,9 @@ impl Env {
     /// and answers three seconds later. With `FAKE_CODEX_LATE_STDERR` set
     /// it leaves a process behind that writes `codex: late diagnostics` to
     /// its standard error half a second after the turn ends, with its
-    /// standard output already closed. `FAKE_CODEX_BURST_DELAY` gives each
+    /// standard output already closed. Managed bursts have no standalone
+    /// session marker. Skip that polling loop to avoid adding 100 sleeps
+    /// to each measured turn. `FAKE_CODEX_BURST_DELAY` gives each
     /// managed job its own thread and waits that many seconds before
     /// completing its turn. `FAKE_CODEX_TEST_EXIT_FILE` waits
     /// for `.fake-codex-exit` in a managed workspace before completing.
@@ -252,7 +254,7 @@ impl Env {
                    exec sleep 3600\n\
                  fi\n\
                  [ -z \"$FAKE_CODEX_HOLD\" ] || {{ exec 3>>\"$file\"; exec sleep 3600; }}\n\
-                 if [ -z \"$FAKE_CODEX_TEST_EXIT_FILE\" ]; then\n\
+                 if [ -z \"$FAKE_CODEX_TEST_EXIT_FILE\" ] && [ -z \"$FAKE_CODEX_BURST_DELAY\" ]; then\n\
                    record=\"$FABRIC_HOME/jobs/$(basename \"$(dirname \"$(pwd -P)\")\")/session\"\n\
                    tries=0\n\
                    while [ ! -f \"$record\" ] && [ $tries -lt 100 ]; do sleep 0.05; tries=$((tries + 1)); done\n\
