@@ -160,20 +160,36 @@ async fn take_waiter(
         return Ok(false);
     };
     let decision = node.backfill_job(&state.job, &ask).await;
+    admit_backfill(&node.authority, job, operation, ask.task, decision).await
+}
+
+async fn admit_backfill(
+    authority: &Authority,
+    job: JobId,
+    operation: OperationId,
+    task: TaskId,
+    decision: PlacementDecision,
+) -> Result<bool, AuthorityError> {
     if decision.chosen.is_none() {
         return Ok(false);
     }
-    let placed = node
-        .authority
-        .observe_authority(
+    // A connected-only round can miss the original runner. If admission
+    // filters every new peer, leave the create untouched for a later arrival.
+    let placed = match authority
+        .observe_requiring_grant(
             job,
             Observation::Placed {
                 operation,
-                task: ask.task,
+                task,
                 decision,
             },
         )
-        .await?;
+        .await
+    {
+        Ok(placed) => placed,
+        Err(error) if error.no_runner_grant() => return Ok(false),
+        Err(error) => return Err(error),
+    };
     tracing::info!(%job, %operation, chosen = ?recorded_choice(&placed).map(|id| id.to_string()), "backfilled waiting create");
     Ok(true)
 }
@@ -1322,6 +1338,97 @@ mod tests {
 
     use super::*;
     use crate::launch::fixture::{Asked, FakeLink, OTHER, OWN, REMOTE, World};
+
+    #[tokio::test]
+    async fn backfill_cannot_park_a_waiter_when_the_full_runner_disconnects() {
+        use fabric_journal::{ResourceLimits, Workload};
+
+        let world = World::new();
+        let busy = world.created("busy").await;
+        let job = world.created("waiter").await;
+        let compute = Workload {
+            cpu_millis: 1000,
+            memory_mib: 512,
+            gpus: 0,
+        };
+        let small = Workload {
+            cpu_millis: 500,
+            ..compute
+        };
+        world
+            .authority
+            .write_journal(false, move |journal| {
+                journal.set_resource_limits(Some(Arc::new(ResourceLimits {
+                    runners: HashMap::from([
+                        (REMOTE, (compute, u64::MAX)),
+                        (OWN, (small, u64::MAX)),
+                        (OTHER, (compute, u64::MAX)),
+                    ]),
+                    default: compute,
+                    profiles: HashMap::new(),
+                })));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        world.granted(busy, REMOTE).await;
+        let before = world.state(job).await;
+        let operation = before.operations[0].id;
+        let task = before.job.primary;
+        let decision = |node| {
+            let mut round = World::decision(PlacementKind::Initial, node);
+            round.candidates.push(Candidate {
+                node,
+                verdict: Verdict::Eligible { rank: Vec::new() },
+            });
+            if node != REMOTE {
+                round.candidates.push(Candidate {
+                    node: REMOTE,
+                    verdict: Verdict::Excluded {
+                        reasons: vec![Exclusion::NoAnswer { within_ms: 5000 }],
+                    },
+                });
+            }
+            round
+        };
+        // First probe sees a suitable but full runner. It then disconnects.
+        let full = world
+            .authority
+            .observe_authority(
+                job,
+                Observation::Placed {
+                    operation,
+                    task,
+                    decision: decision(REMOTE),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(full.runner_capacity());
+
+        // A new peer passes the advert filters, but its CPU budget is too small.
+        assert!(
+            !admit_backfill(&world.authority, job, operation, task, decision(OWN))
+                .await
+                .unwrap()
+        );
+        let waiting = world.state(job).await;
+        assert_eq!(waiting.job.revision, before.job.revision);
+        assert_eq!(waiting.operations[0].status, OperationStatus::Accepted);
+        assert!(waiting.attempts.is_empty());
+
+        assert!(
+            admit_backfill(&world.authority, job, operation, task, decision(OTHER))
+                .await
+                .unwrap()
+        );
+        let placed = world.state(job).await;
+        assert_eq!(placed.attempts.len(), 1);
+        assert_eq!(
+            placed.attempts[0].resource,
+            ResourceRef::Node { node: OTHER }
+        );
+    }
 
     #[tokio::test]
     async fn capsule_requires_an_opted_in_owner_branch_b() {

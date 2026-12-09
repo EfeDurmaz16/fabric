@@ -32,7 +32,8 @@ test-only patch `069e0a25`. Candidate source: `136796d70022679b23f219befa8692dbd
 before rebasing onto `338546de`. Rebased candidate `17e73ebf` differs
 from the measured source only in Cargo.lock (serde 1.0.230 instead of
 the yanked 1.0.229). To reconstruct the original measured source from
-the PR after a rebase, apply only its changes to crates/ on the anchor.
+the PR after a rebase, apply the changes in `17e73ebf` under crates/
+on the anchor.
 
 From separate clean anchor and candidate checkouts, use distinct Cargo
 target directories. In the anchor checkout build the e2e binary with the
@@ -48,3 +49,21 @@ cargo test --locked -p fabric --test e2e placement:: -- --test-threads=2
 ```
 
 Each measurement starts with `BACKFILL ` followed by a JSON object.
+
+## Admission after a partial probe
+
+The timing measurements above predate resource budgets. To reproduce the
+separate correctness check, run:
+
+```sh
+cargo test --locked -p fabricd --lib backfill_cannot_park
+```
+
+The test uses the real authority and journal with scripted probe decisions.
+A job needs 1000 CPU millis. Its only suitable runner is full and then
+stops answering. A peer with 500 CPU millis passes the advert checks.
+Before the fix, admission reported success and parked the job without a
+grant. The test now checks that the revision is unchanged, the operation
+remains accepted and there are no attempts. A later peer with 1000 CPU
+millis receives exactly one grant. This test simulates the missing reply.
+The separate daemon test above exercises real session arrival.
