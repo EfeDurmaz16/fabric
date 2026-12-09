@@ -66,7 +66,7 @@ impl Pin {
 }
 
 /// A standby is tied to an already running authority on this host.
-/// It does not bind listeners or open SQLite connections while waiting.
+/// It does not bind listeners or open `SQLite` connections while waiting.
 pub struct Standby {
     cfg: NodeConfig,
     expected: NodeId,
