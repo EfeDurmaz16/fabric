@@ -921,6 +921,37 @@ count. Current clients accept the new reason and older journal history
 still replays. Older Rust journal readers cannot replay new history
 containing `runner_capacity`, so retain it on a compatible Fabric version.
 
+### Yield one slot to a queued job
+
+An operator on the authority can give an urgent job a turn on a runner
+configured with exactly one slot in `authority.toml`. Pin the urgent job to
+that runner at creation. Inspect both jobs before requesting the cut.
+
+```sh
+fabric managed inspect "$BATCH" --json
+fabric managed inspect "$URGENT" --json
+fabric managed preempt "$BATCH" --attempt "$ATTEMPT" --urgent "$URGENT" --replay-safe
+```
+
+The attempt ID must name the running primary. The urgent job must still be
+waiting for its first grant and the runner must pass its placement probe.
+The authority accepts a native session continuation for the same runner.
+The runner checkpoints the batch job before giving up the grant. Dispatch
+prioritizes the urgent create, then resumes the batch from its cut when
+capacity is free. Competing creates pinned to the runner wait for that
+regrant. Unpinned work and recovery use their usual placement rules.
+Leased Capsule workers are excluded. Check both jobs with `managed inspect`. Acceptance only
+records the request. Repeating the same three IDs returns that operation.
+An unavailable runner or a failed checkpoint can still prevent progress.
+
+Use this only for work you know can resume safely. Fabric cannot undo a
+network request made by a tool or infer whether it can be repeated.
+`--replay-safe` is an explicit operator assertion. This path requires a
+Codex or Claude Code primary, a snapshot or empty workspace, and permission
+to restore the native session. It refuses jobs with child tasks, declared
+secrets, exports or recorded provider operations. It does not transfer
+memory, kill an unresponsive worker or change a runner's slot limit.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:

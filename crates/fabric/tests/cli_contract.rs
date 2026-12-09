@@ -236,7 +236,7 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "token_id" | "TOKEN_ID" => "01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned(),
         "parent" | "TASK" => "01JABCDEFGHJKMNPQRSTVWXYZ2".to_owned(),
         "attempt" | "ATTEMPT" => "01JABCDEFGHJKMNPQRSTVWXYZ3".to_owned(),
-        "child_a" | "JOB_A" => "01JABCDEFGHJKMNPQRSTVWXYZ4".to_owned(),
+        "urgent" | "child_a" | "JOB_A" => "01JABCDEFGHJKMNPQRSTVWXYZ4".to_owned(),
         "child_b" | "JOB_B" => "01JABCDEFGHJKMNPQRSTVWXYZ5".to_owned(),
         "input_a" | "INPUT_A" => format!(
             "{}:01JABCDEFGHJKMNPQRSTVWXYZ6:1:{}",

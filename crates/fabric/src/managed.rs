@@ -513,6 +513,20 @@ pub(crate) enum ManagedCommand {
         #[arg(long, value_parser = operation_key_arg, value_name = "KEY")]
         operation_key: Option<OperationKey>,
     },
+    /// Yield one runner slot to a queued job and continue from the cut after it exits.
+    Preempt {
+        /// The running job.
+        job: JobId,
+        /// The exact attempt to interrupt.
+        #[arg(long)]
+        attempt: AttemptId,
+        /// The urgent job pinned to this runner.
+        #[arg(long)]
+        urgent: JobId,
+        /// Confirm the job has no unsafe external effects when resumed.
+        #[arg(long, required = true)]
+        replay_safe: bool,
+    },
     /// Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on.
     Supersede {
         /// The job.
@@ -1015,6 +1029,17 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
                 },
             }
         }
+        ManagedCommand::Preempt {
+            job,
+            attempt,
+            urgent,
+            replay_safe,
+        } => Request::ManagedPreempt {
+            job,
+            attempt,
+            urgent,
+            replay_safe,
+        },
         ManagedCommand::Supersede {
             job,
             attempt,

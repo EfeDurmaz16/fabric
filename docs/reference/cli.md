@@ -760,6 +760,7 @@ Commands:
   register        Register a build or test task with the program it runs under a task of a job
   checkpoint      Take a checkpoint cut of the job's live attempt; the attempt goes on
   continue        Continue the job on a newly placed attempt: a quiescence, a cut, a placement
+  preempt         Yield one runner slot to a queued job and continue from the cut after it exits
   supersede       Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
   recover         Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
   inspect         Everything the journal holds about a job: placements, continuations, notes, provider operations
@@ -1118,6 +1119,29 @@ Examples:
     fabric managed continue <JOB> --pin <NODE>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-continue
+```
+
+#### `fabric managed preempt`
+
+```text
+Usage: fabric managed preempt --attempt <ATTEMPT> --urgent <URGENT> --replay-safe <JOB>
+Yield one runner slot to a queued job and continue from the cut after it exits
+
+Arguments:
+  <JOB>  The running job
+
+Options:
+      --attempt <ATTEMPT>  The exact attempt to interrupt
+      --replay-safe        Confirm the job has no unsafe external effects when resumed
+      --urgent <URGENT>    The urgent job pinned to this runner
+
+Global Options: See `fabric --help`
+
+Examples:
+  Yield to a queued job after checking replay safety
+    fabric managed preempt <JOB> --attempt <ATTEMPT> --urgent <JOB> --replay-safe
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-preempt
 ```
 
 #### `fabric managed supersede`

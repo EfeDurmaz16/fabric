@@ -255,6 +255,15 @@ impl Node {
                     .await?;
                 Ok(Reply::ManagedCheckpoint(Box::new(operation)))
             }
+            Request::ManagedPreempt {
+                job,
+                attempt,
+                urgent,
+                replay_safe,
+            } => {
+                let operation = self.preempt(job, attempt, urgent, replay_safe).await?;
+                Ok(Reply::ManagedContinue(Box::new(operation)))
+            }
             Request::ManagedContinueWithHarness {
                 operation_key,
                 job,

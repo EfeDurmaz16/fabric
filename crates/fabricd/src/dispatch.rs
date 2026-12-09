@@ -601,7 +601,7 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
             return;
         }
     };
-    for state in jobs {
+    for state in &jobs {
         for op in &state.operations {
             if op.kind != CommandKind::Continue
                 || op.status != OperationStatus::Dispatched
@@ -613,10 +613,12 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
             let Some((task, _)) = state.request(op.id).and_then(EffectRequest::continuation) else {
                 continue;
             };
-            if live_of(&state, task).is_some() {
+            if live_of(state, task).is_some()
+                || crate::authority::preemption::waiting(state, op, &jobs)
+            {
                 continue;
             }
-            if let Err(e) = place_handoff(authority, link, &state, op.id, task).await {
+            if let Err(e) = place_handoff(authority, link, state, op.id, task).await {
                 if e.runner_capacity() {
                     continue;
                 }
@@ -714,8 +716,12 @@ async fn dispatch_effect(
     let Some(request) = state.request(effect.operation).cloned() else {
         return Ok(());
     };
-    let Some((attempt, instruction)) = instruction_for(&state, effect.operation, &request) else {
-        if let Some((task, _)) = request.continuation() {
+    let stale = effect.kind == CommandKind::Continue
+        && crate::authority::preemption::stale(authority, &state, effect).await?;
+    let Some((attempt, instruction)) =
+        instruction_for(&state, effect.operation, &request).filter(|_| !stale)
+    else {
+        if !stale && let Some((task, _)) = request.continuation() {
             seen.placed.insert((effect.job, effect.operation));
             return place_handoff(authority, link, &state, effect.operation, task).await;
         }
