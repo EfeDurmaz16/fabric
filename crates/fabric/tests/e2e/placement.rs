@@ -573,15 +573,8 @@ async fn e2e_resource_budget_waits_across_restart_and_releases_after_failure() -
     race_pinned_submissions(true).await
 }
 
-async fn race_pinned_submissions(resources: bool) -> Fallible {
-    use fabric_client::Client;
-    use fabric_client::api::{ManagedPolicy, ManagedSource};
-    use fabric_client::facade::Submit;
-    use fabric_core::harness::HarnessKind;
-    use fabric_core::managed::OperationKey;
-
-    let env = Env::new()?;
-    let (mut authority, mut runners) = capped_runners(&env, &["runner"])?;
+fn reservation_pair(env: &std::sync::Arc<Env>, resources: bool) -> Fallible<(Node, Node)> {
+    let (mut authority, mut runners) = capped_runners(env, &["runner"])?;
     let runner = runners.pop().ok_or("fixture runner is missing")?;
     if resources {
         authority.kill()?;
@@ -595,6 +588,18 @@ async fn race_pinned_submissions(resources: bool) -> Fallible {
         authority.start(None)?;
         runner.ok(&["node", "ping", &authority.id])?;
     }
+    Ok((authority, runner))
+}
+
+async fn race_pinned_submissions(resources: bool) -> Fallible {
+    use fabric_client::Client;
+    use fabric_client::api::{ManagedPolicy, ManagedSource};
+    use fabric_client::facade::Submit;
+    use fabric_core::harness::HarnessKind;
+    use fabric_core::managed::OperationKey;
+
+    let env = Env::new()?;
+    let (mut authority, runner) = reservation_pair(&env, resources)?;
     let client = Client::new(authority.state().join("fabric.sock"));
     let request = Submit {
         goal: "finish after the test releases this workspace".into(),
