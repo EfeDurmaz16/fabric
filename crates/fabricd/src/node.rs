@@ -173,18 +173,7 @@ impl Node {
         let trust: Arc<dyn Trust> = peers.clone();
         let endpoint = Endpoint::bind(&identity, &trust, cfg.listen)?.with_dial_order(cfg.dial);
 
-        let socket = cfg.state.socket();
-        if socket.as_os_str().len() >= MAX_SOCKET_PATH {
-            return Err(NodeError::SocketPathTooLong(socket));
-        }
-        // The lock proves no other daemon serves this directory, so a socket
-        // file left here belongs to a daemon that died.
-        match fs::remove_file(&socket) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(NodeError::io(&socket, e)),
-        }
-        let control = UnixListener::bind(&socket).map_err(|e| NodeError::io(&socket, e))?;
+        let control = bind_control(&cfg.state)?;
 
         let version = VersionText::new(env!("CARGO_PKG_VERSION"))?;
         let client_env = crate::local::read(&cfg.state.client_env()).unwrap_or_else(|e| {
@@ -207,23 +196,7 @@ impl Node {
             runner_limits,
         )
         .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?;
-        // The launch path's runner: its executor's launch records, and the
-        // records of the launches taken, live under the state directory.
-        let runs = cfg.state.root().join("runs");
-        let capturer = Arc::new(crate::capturer::NodeCapturer::new(
-            store.handle(),
-            identity.node_id(),
-            runs.join("harness-states"),
-            Arc::new(crate::runner::AdapterSuspend::new(std::sync::Weak::new())),
-            Arc::new(crate::runner::NodeFactsNow::new(std::sync::Weak::new())),
-        ));
-        let executor = Arc::new(crate::executor::Executor::new(
-            runs.join("records"),
-            crate::secrets::LocalResolver::open(cfg.state.root()),
-            capturer.clone(),
-        ));
-        executor.set_traceparent(trace.on());
-        let runner = Arc::new(crate::runner::Runner::new(executor, runs.join("taken")));
+        let (runner, capturer) = prepare_runner(&cfg.state, &store, identity.node_id(), trace.on());
         let node = Arc::new(Self {
             id: identity.node_id(),
             cfg,
@@ -593,6 +566,53 @@ impl Node {
         let mut done = self.recovered.subscribe();
         let _ = done.wait_for(|done| *done).await;
     }
+}
+
+/// The caller must already hold the state directory lock.
+fn bind_control(state: &StateDir) -> Result<UnixListener, NodeError> {
+    let socket = state.socket();
+    if socket.as_os_str().len() >= MAX_SOCKET_PATH {
+        return Err(NodeError::SocketPathTooLong(socket));
+    }
+    // The lock proves no other daemon serves this directory, so a socket
+    // file left here belongs to a daemon that died.
+    match fs::remove_file(&socket) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(NodeError::io(&socket, e)),
+    }
+    UnixListener::bind(&socket).map_err(|e| NodeError::io(&socket, e))
+}
+
+/// Prepare execution records before the node exists. The capturer gets
+/// its weak references to the node only after construction.
+fn prepare_runner(
+    state: &StateDir,
+    store: &Store,
+    node: NodeId,
+    tracing: bool,
+) -> (
+    Arc<crate::runner::Runner>,
+    Arc<crate::capturer::NodeCapturer>,
+) {
+    // The launch path's runner: its executor's launch records, and the
+    // records of the launches taken, live under the state directory.
+    let runs = state.root().join("runs");
+    let capturer = Arc::new(crate::capturer::NodeCapturer::new(
+        store.handle(),
+        node,
+        runs.join("harness-states"),
+        Arc::new(crate::runner::AdapterSuspend::new(std::sync::Weak::new())),
+        Arc::new(crate::runner::NodeFactsNow::new(std::sync::Weak::new())),
+    ));
+    let executor = Arc::new(crate::executor::Executor::new(
+        runs.join("records"),
+        crate::secrets::LocalResolver::open(state.root()),
+        capturer.clone(),
+    ));
+    executor.set_traceparent(tracing);
+    let runner = Arc::new(crate::runner::Runner::new(executor, runs.join("taken")));
+    (runner, capturer)
 }
 
 /// Which side opened a session's connection.
