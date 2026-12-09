@@ -259,6 +259,59 @@ fn empty_git(width: usize, bundle_base: Option<SnapshotId>) -> Fallible<GitState
 }
 
 #[test]
+fn cold_bytes_counts_distinct_compressed_objects_including_bundle_bases() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::create(dir.path(), params()?)?;
+    let shared = file_entry(&store, "shared", &[5; 2000])?;
+    let mut base = manifest(
+        vec![shared.clone(), file_entry(&store, "base", b"base")?],
+        1,
+    )?;
+    base.git = Some(empty_git(40, None)?);
+    let parent = store.publish(&base)?;
+    let mut child = manifest(vec![shared, file_entry(&store, "new", b"new")?], 2)?;
+    child.git = Some(empty_git(40, Some(parent))?);
+    let tip = store.publish(&child)?;
+    let mut ids = std::collections::HashSet::new();
+    let mut bytes = 0;
+    for (id, m) in [(parent, base), (tip, child)] {
+        for chunk in store
+            .manifest_chunks(id)?
+            .1
+            .into_iter()
+            .chain(Store::data_chunks(&m))
+        {
+            if ids.insert(chunk) {
+                bytes += store.objects().stored_len(chunk)?;
+            }
+        }
+        assert_eq!(store.cold_bytes(id)?, Some(bytes));
+    }
+    assert_eq!(store.cold_bytes(SnapshotId::of(b"absent"))?, None);
+    Ok(())
+}
+
+#[test]
+fn cold_bytes_skips_oversized_reference_lists_instead_of_counting_a_prefix() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::create(dir.path(), params()?)?;
+    let snapshot = store.publish(&manifest(Vec::new(), 1)?)?;
+    let chunk = store.manifest_chunks(snapshot)?.1[0];
+    drop(store);
+    let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
+    db.execute(
+        "WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i < 65535)
+         INSERT INTO snapshot_chunks(snapshot_id, role, ordinal, chunk_id)
+         SELECT ?1, 1, i, ?2 FROM ids",
+        rusqlite::params![snapshot.to_bytes(), chunk.to_bytes()],
+    )?;
+    drop(db);
+    let store = Store::open(dir.path())?;
+    assert_eq!(store.cold_bytes(snapshot)?, None);
+    Ok(())
+}
+
+#[test]
 fn publish_refuses_a_bundle_base_without_git_state_in_the_same_format() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::create(dir.path(), params().unwrap()).unwrap();
@@ -448,6 +501,7 @@ fn check_sees_a_wrong_refcount_and_a_broken_chain() {
     let report = store.check(CheckDepth::Presence).unwrap();
     assert_eq!(report.refcount_mismatches, vec![chunk]);
     assert_eq!(report.broken_chains, vec![(id, ghost)]);
+    assert_eq!(store.cold_bytes(id).unwrap(), None);
     assert!(!report.is_clean());
 }
 
