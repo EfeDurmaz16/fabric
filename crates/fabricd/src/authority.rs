@@ -54,6 +54,7 @@ use crate::authority_config::RunnerLimits;
 use crate::clock::{mono_ms, now_ms};
 use crate::paths::StateDir;
 
+mod drain;
 mod presence;
 
 pub(crate) use presence::Overdue;
