@@ -2731,3 +2731,59 @@ ID, selection and timestamp return after restart. A changed selection or
 candidate under that key conflicts. This records local approval in journal
 schema v6. Draft delivery and verification of any external target ref
 require a separate operation.
+
+### Opt a fleet goal into a Capsule route
+
+Use the owner socket on an authority configured with
+[paired primary and replacement identities](../examples/trusted-worker-enrollment/capsule-vercel.md).
+This can incur provider and model charges. Review every goal and the base
+snapshot before running `fabric run fleet.toml`.
+
+```toml
+version = 1
+operation_key = "release42-mixed"
+base = "<snapshot ID>"
+harness = "codex"
+runners = ["<steady node ID>"]
+goals = ["Check the parser", "Check the serializer"]
+
+[[capsule]]
+goal_index = 1
+primary = "<approved primary node ID>"
+replay_safe = true
+```
+
+The parser stays on the steady node. The serializer may run on the specified
+Capsule primary and restart on its configured replacement. The authority owns
+the mapping, actuator and lease limits. The manifest cannot select credentials,
+a replacement, or a provider command. Each Capsule entry needs a distinct
+zero based goal index and a distinct primary outside the ordinary runners
+list. Other goals keep their original round robin position or automatic
+placement and default to blocking on loss.
+
+Only declare replay safety when redoing work since the last acknowledged
+checkpoint is safe. Fabric cannot make external effects idempotent for you.
+Use `fabric managed checkpoint JOB` while work runs and check acknowledgement
+before relying on recovery. The authority requires verified primary release
+before starting the replacement. Keep the routes configured through cleanup.
+
+The CLI checks the whole file before submission. The authority checks each
+route at admission, so a bad route can leave earlier jobs admitted. Use the
+same file to retry after correcting the authority configuration. Changing the
+route or removing the entry for an admitted job conflicts with its original
+request. It cannot allocate a new job under the same position.
+
+To verify the path locally, run:
+
+```sh
+cargo test --locked -p fabric --test e2e fleet_capsule -- --nocapture
+```
+
+The test pairs three real daemons on one host. A test actuator launches
+the primary and replacement and a scripted Codex writes the result. The
+test also submits a steady goal, rejects a replacement used as a primary,
+replays both IDs, requests a checkpoint, waits for its acknowledgement,
+writes an extra file and kills the primary daemon. The replacement must
+start at the recorded snapshot with the protected result and without the
+extra file. Each worker receives one lease and drains. The test makes no
+cloud or model calls and does not measure provider startup latency.
