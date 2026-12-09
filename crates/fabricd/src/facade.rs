@@ -1098,6 +1098,16 @@ fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
         }
         Exclusion::Pin { pinned } => detailed(json!({ "pin": { "pinned": pinned.to_string() } })),
         Exclusion::Unavailable => ExclusionWire::Named("unavailable".into()),
+        Exclusion::RunnerDraining => ExclusionWire::Named("runner_draining".into()),
+        Exclusion::OutsideResourcePool => ExclusionWire::Named("outside_resource_pool".into()),
+        Exclusion::RunnerResource {
+            dimension,
+            limit,
+            occupied,
+            need,
+        } => detailed(
+            json!({"runner_resource": {"dimension":dimension,"limit":limit.to_string(),"occupied":occupied.to_string(),"need":need.to_string()}}),
+        ),
         Exclusion::RunnerCapacity { limit, occupied } => detailed(
             json!({ "runner_capacity": { "limit": limit, "occupied": occupied.to_string() } }),
         ),

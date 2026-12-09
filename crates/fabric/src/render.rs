@@ -183,6 +183,16 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
         }
         Reply::ManagedStatus(job) => fabric_client::sentences::managed_job(job),
         Reply::ManagedInspect(inspection) => inspection_lines(inspection),
+        Reply::ManagedDrain(report) => {
+            let mode = if report.cordoned { "cordoned" } else { "accepting grants" };
+            let mut lines = vec![format!("{}: {mode}, {} managed blockers", report.node,
+                report.blockers.len().saturating_add(report.left_out as usize))];
+            lines.extend(report.blockers.iter().map(|b| format!("job {} attempt {}: {}", b.job, b.attempt, b.reason)));
+            if let Some(job) = report.requested {
+                lines.push(format!("handoff requested for {job}; verify with fabric managed inspect {job}"));
+            }
+            lines
+        }
         Reply::ManagedPlacementPlan(plan) => placement_plan_lines(plan),
         Reply::Inspect(report) => inspect_lines(report),
         Reply::AuditExport(page) => page
@@ -1068,6 +1078,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         | Reply::ManagedStatus(_)
         | Reply::ManagedList(_)
         | Reply::ManagedInspect(_)
+        | Reply::ManagedDrain(_)
         | Reply::ManagedPlacementPlan(_)
         | Reply::Inspect(_)
         | Reply::AuditExport(_)
@@ -1110,6 +1121,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::JobStatus(_) | Reply::ManagedStatus(_) | Reply::ManagedInspect(_) => {
             json!({ "job": fields })
         }
+        Reply::ManagedDrain(_) => json!({ "drain": fields }),
         Reply::ManagedPlacementPlan(_) => json!({ "placement_plan": fields }),
         Reply::JobSuspend(_) => json!({ "job": with_job(fields), "outcome": "suspended" }),
         Reply::JobMove(_) => json!({ "job": with_job(fields), "outcome": "moved" }),

@@ -753,7 +753,15 @@ pub(crate) mod fixture {
                 PlacementDecision {
                     kind,
                     decided_at_ms: 2,
-                    candidates: Vec::new(),
+                    candidates: chosen
+                        .into_iter()
+                        .map(|node| fabric_core::managed::placement::Candidate {
+                            node,
+                            verdict: fabric_core::managed::placement::Verdict::Eligible {
+                                rank: Vec::new(),
+                            },
+                        })
+                        .collect(),
                     chosen,
                 }
             })

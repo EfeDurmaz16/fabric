@@ -34,7 +34,7 @@ use fabric_core::managed::launch::{
     AfterCut, InstructAnswer, InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal, TaskLaunch,
 };
 use fabric_core::managed::placement::{
-    CurrentPlacement, Exclusion, PlacementDecision, PlacementKind, Verdict,
+    Candidate, CurrentPlacement, Exclusion, PlacementDecision, PlacementKind, Verdict,
 };
 use fabric_core::managed::{
     Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedEvent,
@@ -313,6 +313,65 @@ fn capsule_branch(state: &ManagedState) -> bool {
         })
 }
 
+/// Overflow is a separate owner-only opt-in. Facade keys are prefixed
+/// with the authenticated principal, so a remote caller cannot opt in.
+/// A route has a declared Codex and disk profile; stricter placement
+/// contracts stay on the ordinary pool until advertised by the operator.
+fn overflow_job(state: &ManagedState) -> bool {
+    let job = &state.job;
+    job.policy.placement.pin.is_none()
+        && job.policy.placement.platform.is_none()
+        && job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged
+        && job.policy.secrets.is_empty()
+        && job.policy.export_allowlist.is_empty()
+        && matches!(
+            job.source,
+            fabric_core::managed::SourceBinding::Snapshot { .. }
+        )
+        && job.intent.harness == fabric_core::harness::HarnessKind::Codex
+        && state.operations.iter().any(|operation| {
+            operation.kind == CommandKind::CreateJob
+                && operation
+                    .key
+                    .as_str()
+                    .strip_prefix("capsule-overflow-v1:")
+                    .is_some_and(|key| !key.is_empty())
+        })
+}
+
+/// A pool identity outside the configured resource policy can never become
+/// usable by waiting or by paying to start its worker.
+async fn park_route(
+    authority: &Authority,
+    effect: &PendingEffect,
+    ask: &PlacementAsk,
+    node: NodeId,
+    reason: Exclusion,
+) -> Result<PlacementProgress, AuthorityError> {
+    let decision = PlacementDecision {
+        kind: ask.kind,
+        decided_at_ms: crate::clock::now_ms(),
+        candidates: vec![Candidate {
+            node,
+            verdict: Verdict::Excluded {
+                reasons: vec![reason],
+            },
+        }],
+        chosen: None,
+    };
+    authority
+        .observe_authority(
+            effect.job,
+            Observation::Placed {
+                operation: effect.operation,
+                task: ask.task,
+                decision,
+            },
+        )
+        .await?;
+    Ok(PlacementProgress::Settled)
+}
+
 /// Places `effect`'s create once and records the decision.
 async fn place_create(
     authority: &Authority,
@@ -327,23 +386,83 @@ async fn place_create(
         return Ok(PlacementProgress::Settled);
     };
     let task = ask.task;
+    let overflow = pool.filter(|pool| {
+        pool.permits_overflow(state.job.policy.placement.disk_bytes) && overflow_job(&state)
+    });
+    let assigned = overflow.and_then(|pool| pool.assigned(effect.job, effect.operation));
     let cloud = pool
         .zip(state.job.policy.placement.pin)
-        .filter(|(pool, pin)| pool.has_primary(*pin) && capsule_branch(&state));
+        .filter(|(pool, pin)| pool.has_primary(*pin) && capsule_branch(&state))
+        .or_else(|| overflow.zip(assigned));
+    let mut job = state.job;
+    if let Some((_, pin)) = cloud {
+        if let Some(reason) = authority.empty_exclusion(pin, &job) {
+            return park_route(authority, effect, &ask, pin, reason).await;
+        }
+        if !authority.runner_available_for(pin, effect.job).await? {
+            return Ok(PlacementProgress::PendingWorker);
+        }
+    }
     if let Some((pool, pin)) = cloud
         && pool.ensure(pin, effect.job, effect.operation)
     {
         if !pool.owns(pin, effect.job, effect.operation) {
             return Ok(PlacementProgress::PendingWorker);
         }
+        job.policy.placement.pin = Some(pin);
         ask.capsule_lease = Some((pin, effect.operation));
     }
     crate::faults::hit(crate::faults::Point::BeforePlacement).await;
-    let decision = link.place(&state.job, &ask).await;
+    let mut decision = link.place(&job, &ask).await;
     if let Some((pin, _)) = ask.capsule_lease
         && needs_capsule_worker(&decision, pin)
     {
         return Ok(PlacementProgress::PendingWorker);
+    }
+    if let Some(pool) = overflow.filter(|_| assigned.is_none()) {
+        // Only the writer can determine if the steady choice survived
+        // admission. Do not commit a park before trying the owner's pool.
+        if decision.chosen.is_some() {
+            let result = authority
+                .observe_requiring_grant(
+                    effect.job,
+                    Observation::Placed {
+                        operation: effect.operation,
+                        task,
+                        decision: decision.clone(),
+                    },
+                )
+                .await;
+            match result {
+                Ok(placed) => {
+                    tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed), "placed");
+                    return Ok(PlacementProgress::Settled);
+                }
+                Err(error) if error.no_runner_grant() || error.runner_capacity() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if pool.reserve_overflow(authority, effect, &job).await? {
+            return Ok(PlacementProgress::PendingWorker);
+        }
+        // Preserve static exclusions even for offline identities. A final
+        // ordinary admission still waits if a steady runner is merely full.
+        for &node in pool.overflow_primaries() {
+            if let Some(reason) = authority.empty_exclusion(node, &job) {
+                if let Some(candidate) = decision.candidates.iter_mut().find(|c| c.node == node) {
+                    if let Verdict::Excluded { reasons } = &mut candidate.verdict {
+                        reasons.push(reason);
+                    }
+                } else {
+                    decision.candidates.push(Candidate {
+                        node,
+                        verdict: Verdict::Excluded {
+                            reasons: vec![reason],
+                        },
+                    });
+                }
+            }
+        }
     }
     let placed = authority
         .observe_authority(
@@ -394,16 +513,28 @@ async fn place_failover(
     job.intent.harness = state.task_harness(task).clone();
     // Only the authority's configured replacement for this pin can be
     // considered, and only for a job that opted into checkpoint recovery.
+    let dynamic = overflow_job(&state)
+        && job.intent.harness == fabric_core::harness::HarnessKind::Codex
+        && pool.is_some_and(|pool| {
+            pool.overflow_primary(lost) && pool.permits_overflow(job.policy.placement.disk_bytes)
+        });
     let replacement = pool
-        .zip(job.policy.placement.pin)
+        .zip(job.policy.placement.pin.or_else(|| dynamic.then_some(lost)))
         .and_then(|(pool, primary)| {
-            if !capsule_branch(&state) {
+            if !dynamic && !capsule_branch(&state) {
                 return None;
             }
             pool.replacement(primary, lost).map(|node| (pool, node))
         });
     if let Some((pool, replacement)) = replacement {
-        if !pool.released(lost, effect.job) {
+        if let Some(reason) = authority.empty_exclusion(replacement, &state.job) {
+            return park_route(authority, effect, &ask, replacement, reason).await;
+        }
+        if !authority
+            .runner_available_for(replacement, effect.job)
+            .await?
+            || !pool.released(lost, effect.job)
+        {
             return Ok(PlacementProgress::PendingWorker);
         }
         job.policy.placement.pin = Some(replacement);
@@ -1689,11 +1820,10 @@ mod tests {
     /// superseded attempt's node named as the current placement, not
     /// healthy, and its grant is launched like any other: from the
     /// acknowledged checkpoint, held by this authority (ADR 0028).
-    #[tokio::test]
-    async fn a_recover_is_placed_as_a_failover_and_launched_like_any_grant() {
-        let world = World::new();
-        let link = FakeLink::new();
-        let job = world.created("create").await;
+    pub(super) async fn recover_from_remote(
+        world: &World,
+        job: JobId,
+    ) -> (OperationId, SnapshotId) {
         let first = world.granted(job, REMOTE).await;
         world.started(job, first).await;
         let state = world.state(job).await;
@@ -1755,6 +1885,15 @@ mod tests {
             )
             .await
             .unwrap();
+        (recover, snapshot)
+    }
+
+    #[tokio::test]
+    async fn a_recover_is_placed_as_a_failover_and_launched_like_any_grant() {
+        let world = World::new();
+        let link = FakeLink::new();
+        let job = world.created("create").await;
+        let (recover, snapshot) = recover_from_remote(&world, job).await;
         *link.place_on.lock().unwrap() = Some(OTHER);
         let mut seen = Seen::default();
         pass(&world.authority, &link, &mut seen).await;
@@ -1993,3 +2132,6 @@ mod crash_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod overflow_tests;

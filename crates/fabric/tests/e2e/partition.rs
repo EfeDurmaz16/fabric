@@ -191,7 +191,12 @@ fn two_daemons_talk_through_the_relay_and_lose_each_other_while_it_is_paused() -
 }
 
 /// The kinds of every event of `job`, read from `from` through `authority`.
-fn event_kinds(from: &Node, authority: &str, token: &str, job: &str) -> Fallible<Vec<Value>> {
+pub(super) fn event_kinds(
+    from: &Node,
+    authority: &str,
+    token: &str,
+    job: &str,
+) -> Fallible<Vec<Value>> {
     let events = answer(&from.ok(&[
         "facade",
         "watch",
@@ -548,7 +553,7 @@ async fn assert_refused_and_recorded(p: &Partition, placed: &Placed) -> Fallible
 
 /// The process group of the runner's harness for `attempt`, from the
 /// executor's launch record on the runner's node.
-fn harness_group(runner: &Node, attempt: AttemptId) -> Fallible<i32> {
+pub(super) fn harness_group(runner: &Node, attempt: AttemptId) -> Fallible<i32> {
     let dir = runner
         .state()
         .join("runs")
