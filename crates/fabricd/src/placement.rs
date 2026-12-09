@@ -302,9 +302,28 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
-        let (candidates, decided_at_ms) = self
-            .placement_probes(job, ask, ProbePeers::DialIfNeeded)
-            .await;
+        self.place_with_peers(job, ask, ProbePeers::DialIfNeeded)
+            .await
+    }
+
+    /// A session arrival can offer an idle runner to a queued job. Never dial
+    /// during this probe: a dial can itself signal another arrival.
+    pub(crate) async fn backfill_job(
+        self: &Arc<Self>,
+        job: &ManagedJob,
+        ask: &PlacementAsk,
+    ) -> PlacementDecision {
+        self.place_with_peers(job, ask, ProbePeers::ExistingSessions)
+            .await
+    }
+
+    async fn place_with_peers(
+        self: &Arc<Self>,
+        job: &ManagedJob,
+        ask: &PlacementAsk,
+        peers: ProbePeers,
+    ) -> PlacementDecision {
+        let (candidates, decided_at_ms) = self.placement_probes(job, ask, peers).await;
         ask.decide(job, candidates, decided_at_ms)
     }
 
