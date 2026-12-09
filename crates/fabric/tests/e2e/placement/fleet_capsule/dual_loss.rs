@@ -86,7 +86,9 @@ pid=$!
 echo "$pid" > "$FABRIC_HOME/pid"
 cat >/dev/null
 if [ -e "$FABRIC_HOME/fault" ]; then
-  wait "$pid" || true
+  status=0
+  wait "$pid" || status=$?
+  [ "$status" -eq 137 ] || exit 1
 else
   kill -TERM "$pid"
   wait "$pid"
@@ -236,10 +238,11 @@ async fn cut(
 
 fn kill_and_release(workers: &[Node], gates: &mut [File]) -> Fallible {
     for worker in &workers[..2] {
-        fs::write(worker.state().join("fault"), "SIGKILL")?;
         let pid = rustix::process::Pid::from_raw(read_pid(&worker.state().join("pid"))?)
             .ok_or("invalid pid")?;
         rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
+        // Keep normal actuator teardown active if PID lookup or signaling fails.
+        fs::write(worker.state().join("fault"), "SIGKILL")?;
     }
     for gate in gates {
         gate.write_all(b"release\n")?;
