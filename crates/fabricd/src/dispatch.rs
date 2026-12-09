@@ -325,7 +325,7 @@ async fn place_create(
         .await;
     // A full ranked set leaves the command accepted. Only the journal
     // sees the authoritative occupancy, including races with other jobs.
-    if placed.as_ref().is_err_and(|error| error.runner_capacity())
+    if placed.as_ref().is_err_and(AuthorityError::runner_capacity)
         && let Some(pool) = request
         && pool.reserve_overflow(authority, effect).await?
     {

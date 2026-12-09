@@ -111,7 +111,7 @@ async fn unpinned_overflow_launches_one_worker_and_drains_to_zero() -> Fallible 
         .join(format!("{primary}.{job}.released"));
     let start = std::time::Instant::now();
     while !receipt.exists() {
-        if start.elapsed() > Duration::from_secs(60) {
+        if start.elapsed() > Duration::from_mins(1) {
             return Err(format!(
                 "no release: {:?}\n{}",
                 client.managed_status(job, |_| {}).await?,
