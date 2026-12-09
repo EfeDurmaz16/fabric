@@ -18,13 +18,14 @@ use fabric_client::api::{PlacementMeasurement, PlacementPlan, PlacementPlanCandi
 use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
+use fabric_core::managed::place::{Locality, place_with_locality};
 use fabric_core::managed::placement::{
     Capacity, CurrentPlacement, HarnessInventory, MAX_CANDIDATES, PROBE_BOUND_MS, PathLayout,
     PlacementInput, PlacementKind, Probe, Warmth,
 };
 use fabric_core::managed::{
     ManagedJob, NodeAdvert, OperationId, PlacementDecision, SecretName, SecretRef, SecretScope,
-    SourceBinding, TaskId, place,
+    SourceBinding, TaskId,
 };
 use fabric_core::path::AbsPath;
 use fabric_core::snapshot::Platform;
@@ -84,16 +85,25 @@ impl PlacementAsk {
         })
     }
 
-    fn decide(&self, job: &ManagedJob, candidates: Vec<Probe>, now_ms: u64) -> PlacementDecision {
-        place(&PlacementInput {
-            job,
-            task: self.task,
-            kind: self.kind,
-            required_layout: self.required_layout.clone(),
-            current: self.current,
-            candidates,
-            now_ms,
-        })
+    fn decide(
+        &self,
+        job: &ManagedJob,
+        candidates: Vec<Probe>,
+        now_ms: u64,
+        locality: Option<Locality>,
+    ) -> PlacementDecision {
+        place_with_locality(
+            &PlacementInput {
+                job,
+                task: self.task,
+                kind: self.kind,
+                required_layout: self.required_layout.clone(),
+                current: self.current,
+                candidates,
+                now_ms,
+            },
+            locality,
+        )
     }
 }
 
@@ -296,16 +306,37 @@ impl Node {
         probe_round(asks).await
     }
 
+    /// Read only this authority's catalog. No peer learns a chunk identifier
+    /// or answers an additional cache query. Size before probing so slow SQL
+    /// cannot extend the lifetime of a fresh advert.
+    async fn locality_estimate(&self, ask: &PlacementAsk) -> Option<Locality> {
+        let config = self.locality?;
+        let snapshot = ask.snapshot?;
+        let cold_bytes =
+            crate::transfer::with_store(&self.store, move |store| Ok(store.cold_bytes(snapshot)?))
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not estimate snapshot transfer cost");
+                    None
+                })?;
+        Some(Locality {
+            cold_bytes,
+            transfer_mib_per_second: config.transfer_mib_per_second,
+            load_unit_ms: config.load_unit_ms,
+        })
+    }
+
     /// Decides where `job`'s task runs: one probe round, then `place`.
     pub(crate) async fn place_job(
         self: &Arc<Self>,
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
+        let locality = self.locality_estimate(ask).await;
         let (candidates, decided_at_ms) = self
             .placement_probes(job, ask, ProbePeers::DialIfNeeded)
             .await;
-        ask.decide(job, candidates, decided_at_ms)
+        ask.decide(job, candidates, decided_at_ms, locality)
     }
 
     /// Read the job and probe its registered candidates without making a grant or recording a decision.
@@ -323,10 +354,11 @@ impl Node {
             reason: Box::new(Reason::BadRequest),
             message: "a job bound to a local repository does not use runner placement".into(),
         })?;
+        let locality = self.locality_estimate(&ask).await;
         let (probes, decided_at_ms) = self
             .placement_probes(job, &ask, ProbePeers::ExistingSessions)
             .await;
-        Ok(preview(job, &ask, probes, decided_at_ms))
+        Ok(preview(job, &ask, probes, decided_at_ms, locality))
     }
 
     async fn placement_probes(
@@ -369,6 +401,7 @@ fn preview(
     ask: &PlacementAsk,
     probes: Vec<Probe>,
     decided_at_ms: u64,
+    locality: Option<Locality>,
 ) -> PlacementPlan {
     let mut observations = BTreeMap::new();
     for probe in &probes {
@@ -385,7 +418,7 @@ fn preview(
             (probe.probe_ms, measurement)
         });
     }
-    let decision = ask.decide(job, probes, decided_at_ms);
+    let decision = ask.decide(job, probes, decided_at_ms, locality);
     PlacementPlan {
         job: job.id,
         revision: job.revision,
@@ -699,7 +732,7 @@ mod tests {
     }
 
     fn decide(job: &ManagedJob, probes: Vec<Probe>, decided_ms: u64) -> PlacementDecision {
-        place(&PlacementInput {
+        fabric_core::managed::place(&PlacementInput {
             job,
             task: job.primary,
             kind: PlacementKind::Initial,

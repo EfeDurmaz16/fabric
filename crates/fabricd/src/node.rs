@@ -107,6 +107,8 @@ pub struct Node {
     client_env: Mutex<Option<ClientEnv>>,
     /// The managed authority, the one writer of the managed journal (ADR 0020).
     pub(crate) authority: crate::authority::Authority,
+    /// Optional placement calibration, read once at startup.
+    pub(crate) locality: Option<crate::authority_config::LocalityConfig>,
     /// Owner-configured Capsule runner leases, when enabled for this authority.
     pub(crate) capsule_pool: Option<crate::capsule_pool::Pool>,
     /// The attempts this node runs for an authority (the launch path).
@@ -140,8 +142,7 @@ impl Node {
         prepare_state_dir(root)?;
         let lock_file = take_lock(root, &cfg.state.lock(), STOPPING_DAEMON_WAIT)?;
 
-        let runner_limits =
-            crate::authority_config::load_runner_limits(&cfg.state.authority_config())?;
+        let policy = crate::authority_config::load(&cfg.state.authority_config())?;
         let capsule_pool = crate::capsule_pool::Pool::load(&root.join("capsule-pool.toml"))?;
         crate::faults::arm()?;
         let identity = NodeIdentity::load_or_generate(&cfg.state.node_key())?;
@@ -183,7 +184,7 @@ impl Node {
             &cfg.state,
             identity.node_id(),
             trace.clone(),
-            runner_limits,
+            policy.runner_limits,
         )
         .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?;
         // The launch path's runner: its executor's launch records, and the
@@ -223,6 +224,7 @@ impl Node {
             waiting_catch_up: Mutex::new(BTreeSet::new()),
             client_env: Mutex::new(client_env),
             authority,
+            locality: policy.locality,
             capsule_pool,
             runner,
             verifier: crate::recovery::Verifier::default(),

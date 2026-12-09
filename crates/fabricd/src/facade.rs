@@ -1066,6 +1066,15 @@ fn rank_wire(reason: &RankReason) -> RankWire {
         RankReason::CurrentHealthy => RankWire::Named("current_healthy".into()),
         RankReason::BundleChain => RankWire::Named("bundle_chain".into()),
         RankReason::Workspace => RankWire::Named("workspace".into()),
+        RankReason::Locality {
+            transfer_ms,
+            load_ms,
+        } => RankWire::Detailed(object(json!({
+            "locality": {
+                "transfer_ms": transfer_ms.to_string(),
+                "load_ms": load_ms.map(|ms| ms.to_string()),
+            }
+        }))),
         RankReason::Identity => RankWire::Named("identity".into()),
         RankReason::Load { milli } => RankWire::Detailed(object(json!({ "load": milli }))),
     }
