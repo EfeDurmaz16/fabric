@@ -1,5 +1,7 @@
 //! The owner CLI admits Git checkpoints from two runner daemons into one consumer job.
 
+mod fleet_faults;
+
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -182,7 +184,7 @@ async fn e2e_owner_cli_runs_one_git_consumer_from_two_runner_daemons() -> Fallib
 
     runner_a.kill()?;
     runner_b.kill()?;
-    verify_single_consumer(&env, &mut node, base, &head, [a, b], None).await
+    verify_single_consumer(&env, &mut node, base, &head, [a, b], &[], 0).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -318,7 +320,8 @@ async fn e2e_recovers_one_git_producer_while_the_other_runs_then_admits_once() -
         base,
         &head,
         [result_a, result_b],
-        Some(stale),
+        &[stale],
+        0,
     )
     .await
 }
@@ -474,7 +477,8 @@ async fn verify_single_consumer(
     base: SnapshotId,
     head: &str,
     [a, b]: [AcceptedCheckpointPair; 2],
-    stale: Option<AcceptedCheckpointPair>,
+    stale: &[AcceptedCheckpointPair],
+    bystanders: usize,
 ) -> Fallible {
     let client = Client::new(node.state().join("fabric.sock"));
     // Change the producer's checkout after acceptance. C must read the cut.
@@ -502,15 +506,27 @@ async fn verify_single_consumer(
         &authority_id,
     ];
     node.ok(&[&["managed", "consumer-plan"], plan.as_slice()].concat())?;
-    if let Some(stale) = stale {
-        let inputs = ["--input-a", &input_arg(stale), "--input-b", &input_arg(b)];
+    let previous = 2 + bystanders;
+    assert_eq!(client.managed_list(|_| {}).await?.jobs.len(), previous);
+    for &stale in stale {
+        let other = if stale.token().job == a.token().job {
+            b
+        } else {
+            a
+        };
+        let inputs = [
+            "--input-a",
+            &input_arg(stale),
+            "--input-b",
+            &input_arg(other),
+        ];
         let refusal =
             node.fails(&[&["managed", "consumer-admit"], plan.as_slice(), &inputs].concat())?;
         assert!(
             refusal.contains("not the current successful primary attempt"),
             "{refusal}"
         );
-        assert_eq!(client.managed_list(|_| {}).await?.jobs.len(), 2);
+        assert_eq!(client.managed_list(|_| {}).await?.jobs.len(), previous);
     }
     let admit = |a: AcceptedCheckpointPair, b: AcceptedCheckpointPair| -> Fallible<JobId> {
         let inputs = ["--input-a", &input_arg(a), "--input-b", &input_arg(b)];
@@ -546,7 +562,7 @@ async fn verify_single_consumer(
         provenance
     );
     let jobs = client.managed_list(|_| {}).await?.jobs;
-    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs.len(), previous + 1);
     let consumer = jobs
         .iter()
         .find(|state| state.job == job)
