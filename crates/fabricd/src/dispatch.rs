@@ -1119,6 +1119,76 @@ mod tests {
     use crate::launch::fixture::{Asked, FakeLink, OTHER, OWN, REMOTE, World};
 
     #[tokio::test]
+    async fn fair_dispatch_rotates_on_grant_across_a_restart_and_an_owner_burst() {
+        let mut world = World::new();
+        let mut burst = Vec::new();
+        for i in 0..12 {
+            burst.push(world.created(&format!("batch-{i}")).await);
+        }
+        // These are the stored keys after the facade authenticates its token.
+        // Colons in a caller's key never turn one actor into two queues.
+        let b1 = world.created("facade:b:facade:a:key").await;
+        let b2 = world.created("facade:b:h:digest").await;
+        let c1 = world.created("facade:c:one").await;
+        let c2 = world.created("facade:c:two").await;
+        let link = FakeLink::new();
+        *link.place_on.lock().unwrap() = Some(REMOTE);
+        world = world.reopen_fair();
+        let mut seen = Seen::default();
+        let expected = [burst[0], b1, c1, burst[1], b2, c2, burst[2]];
+        for (i, job) in expected.into_iter().enumerate() {
+            pass(&world.authority, &link, &mut seen).await;
+            // More commits and capacity refusals cannot spend the next turn.
+            pass(&world.authority, &link, &mut seen).await;
+            assert_eq!(link.started(), i + 1);
+            let state = world.state(job).await;
+            assert_eq!(state.attempts.len(), 1, "wrong grant at turn {i}");
+            let attempt = &state.attempts[0];
+            world.started(job, attempt.id).await;
+            report(
+                &world,
+                job,
+                REMOTE,
+                Observation::Exited {
+                    attempt: attempt.id,
+                    generation: attempt.generation,
+                    outcome: ExitOutcome::Failed { code: Some(1) },
+                },
+            )
+            .await;
+            if i == 0 || i == 3 {
+                world = world.reopen_fair();
+                seen = Seen::default();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fair_dispatch_default_retains_journal_order() {
+        let world = World::new();
+        for key in ["owner1", "owner2", "facade:b:one", "facade:b:two"] {
+            world.created(key).await;
+        }
+        let expected: Vec<_> = world
+            .authority
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|state| state.job.id)
+            .collect();
+        let pending: Vec<_> = world
+            .authority
+            .pending()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|effect| effect.job)
+            .collect();
+        assert_eq!(pending, expected);
+    }
+
+    #[tokio::test]
     async fn capsule_requires_an_opted_in_owner_branch_b() {
         use fabric_core::managed::OperationKey;
 

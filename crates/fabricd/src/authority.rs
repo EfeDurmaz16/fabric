@@ -54,6 +54,7 @@ use crate::authority_config::RunnerLimits;
 use crate::clock::{mono_ms, now_ms};
 use crate::paths::StateDir;
 
+mod fair;
 mod presence;
 
 pub(crate) use presence::Overdue;
@@ -177,7 +178,7 @@ enum Call {
     Tick(u64, Reply<Vec<Overdue>>),
     Job(JobId, Reply<Option<ManagedState>>),
     List(Reply<Vec<ManagedState>>),
-    Pending(Reply<Vec<PendingEffect>>),
+    Pending(bool, Reply<Vec<PendingEffect>>),
     /// Work on the open journal by the facade and the inspect read (owner
     /// B, M5): the closure returns its caller's answer, sent after the
     /// counter moved. `create` makes the
@@ -257,6 +258,7 @@ enum Ids {
 /// The handle the daemon's tasks call the authority through.
 #[derive(Debug, Clone)]
 pub(crate) struct Authority {
+    fair_dispatch: bool,
     writer: Arc<Mutex<Writer>>,
     runner_limits: Option<Arc<RunnerLimits>>,
     /// The commit counter once the thread runs, `None` before: what the
@@ -334,6 +336,7 @@ impl Authority {
         // which fails closed on it.
         let journal = !matches!(managed_dir(state).join(FILE_NAME).try_exists(), Ok(false));
         let authority = Authority {
+            fair_dispatch: false,
             writer: Arc::new(Mutex::new(Writer::Idle(state.clone(), node))),
             runner_limits,
             started: Arc::new(watch::channel(None).0),
@@ -345,6 +348,12 @@ impl Authority {
             authority.running()?;
         }
         Ok(authority)
+    }
+
+    /// Select the owner-configured order for new placements.
+    pub(crate) fn with_fair_dispatch(mut self, enabled: bool) -> Self {
+        self.fair_dispatch = enabled;
+        self
     }
 
     /// How many threads this authority started.
@@ -800,7 +809,8 @@ impl Authority {
         if self.idle() {
             return Ok(Vec::new());
         }
-        self.call(Call::Pending).await
+        self.call(|reply| Call::Pending(self.fair_dispatch, reply))
+            .await
     }
 }
 
@@ -1134,8 +1144,13 @@ fn serve(
             Call::List(reply) => {
                 let _ = reply.send(list(&holder));
             }
-            Call::Pending(reply) => {
-                let _ = reply.send(list(&holder).map(|jobs| pending(&jobs)));
+            Call::Pending(fair_dispatch, reply) => {
+                let _ = reply.send(list(&holder).and_then(|mut jobs| {
+                    if fair_dispatch && let Holder::Open(journal) = &holder {
+                        fair::order(journal, &mut jobs)?;
+                    }
+                    Ok(pending(&jobs))
+                }));
             }
         }
     }

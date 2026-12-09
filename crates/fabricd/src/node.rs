@@ -140,8 +140,7 @@ impl Node {
         prepare_state_dir(root)?;
         let lock_file = take_lock(root, &cfg.state.lock(), STOPPING_DAEMON_WAIT)?;
 
-        let runner_limits =
-            crate::authority_config::load_runner_limits(&cfg.state.authority_config())?;
+        let policy = crate::authority_config::load(&cfg.state.authority_config())?;
         let capsule_pool = crate::capsule_pool::Pool::load(&root.join("capsule-pool.toml"))?;
         crate::faults::arm()?;
         let identity = NodeIdentity::load_or_generate(&cfg.state.node_key())?;
@@ -183,9 +182,10 @@ impl Node {
             &cfg.state,
             identity.node_id(),
             trace.clone(),
-            runner_limits,
+            policy.runner_limits,
         )
-        .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?;
+        .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?
+        .with_fair_dispatch(policy.fair_dispatch);
         // The launch path's runner: its executor's launch records, and the
         // records of the launches taken, live under the state directory.
         let runs = cfg.state.root().join("runs");
