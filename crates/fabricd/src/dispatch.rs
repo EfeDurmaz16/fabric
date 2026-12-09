@@ -174,10 +174,13 @@ async fn pass_with_pool(
                             }
                             if error.runner_capacity() {
                                 // Never coalesce a pool actuator: it also owns lease upkeep.
-                                if let Some(pin) = effect.create_pin
-                                    && !pool.is_some_and(|pool| pool.contains(pin))
+                                if let AuthorityError::Commit(
+                                    fabric_journal::CommitError::RunnerCapacity { node, .. },
+                                ) = error
+                                    && effect.create_pin == Some(*node)
+                                    && !pool.is_some_and(|pool| pool.contains(*node))
                                 {
-                                    full_pins.insert(pin);
+                                    full_pins.insert(*node);
                                 }
                                 // The operation remains accepted. A later commit wakes dispatch.
                                 tracing::info!(job = %effect.job, operation = %effect.operation,
