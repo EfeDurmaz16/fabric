@@ -28,3 +28,39 @@ The authority requests a Capsule lease while branch B waits for its configured w
 The runtime holds the stable request timestamp, operation key and TTL on disk. Capsule checks provider ownership before any release. A lost response leaves the reservation occupied until reconciling the same operation proves its status. When the authority has no remaining claim for a lease, it requests drain by closing the actuator's stdin. Subsequent jobs can reuse the slot after the actuator confirms absence. The provider TTL bounds VM life if the authority or actuator stops permanently.
 
 Use new, dedicated identities when configuring a route. Remote facade clients cannot opt into this route. The owner socket is the administrative boundary for submitting this workflow.
+
+## Let an unpinned job use spare Capsule routes
+
+This is optional and can incur provider charges. Add a dedicated list of primary
+identities to the same file. Every entry must already be a key in `[routes]`.
+Declare a conservative minimum disk size common to these Codex workers. Keep
+the identities paired and reserve a single slot per identity as above.
+
+```toml
+[overflow]
+primaries = ["<primary-node-id>"]
+disk_bytes = 4294967296
+```
+
+Restart the authority, then submit from its owner socket. The operation key
+prefix opts this job into paid capacity. Keep the full key on retry.
+
+```sh
+fabric managed create --snapshot "$SNAPSHOT" --goal "$GOAL" --harness codex \
+  --operation-key "capsule-overflow-v1:$RUN" --recovery restart_from_acknowledged
+```
+
+The authority first tries ordinary runners. If none qualify or all qualifying
+runners are at their grant limit, it reserves the first free configured primary.
+The list bounds the number of initial overflow leases. A busy pool leaves the
+job queued and checks again for steady capacity. Once a lease is reserved,
+the authority waits for that identity and checks its live placement facts.
+The configured disk size only limits which jobs may request a VM.
+
+Only unpinned Codex jobs from snapshots with acknowledged recovery, no
+platform constraint, no secret references and no export exceptions qualify.
+Ordinary keys and remote facade requests never opt into overflow. The operator
+must approve the snapshot for these workers. A granted job can recover on its
+paired replacement only after verified release of the primary. An expired
+request does not get a fresh TTL. Keep routes configured until all their
+leases drain. A superseded grant still occupies its identity until reconciled.

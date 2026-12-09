@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
-use crate::authority::Authority;
+use crate::authority::{Authority, AuthorityError, PendingEffect};
 use crate::error::NodeError;
 use crate::node::lock;
 
@@ -28,6 +28,51 @@ struct Config {
     command: Vec<String>,
     ttl_ms: u64,
     routes: HashMap<String, String>,
+    #[serde(default)]
+    overflow: Option<OverflowConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverflowConfig {
+    primaries: Vec<String>,
+    disk_bytes: u64,
+}
+
+#[derive(Debug)]
+struct Overflow {
+    primaries: Vec<NodeId>,
+    disk_bytes: u64,
+}
+
+impl OverflowConfig {
+    fn validate(
+        self,
+        path: &Path,
+        routes: &HashMap<NodeId, NodeId>,
+    ) -> Result<Overflow, NodeError> {
+        let mut primaries = Vec::new();
+        for raw in &self.primaries {
+            let node = canonical_node(path, raw)?;
+            if !routes.contains_key(&node) || primaries.contains(&node) {
+                return Err(invalid(
+                    path,
+                    "overflow needs distinct configured primary routes",
+                ));
+            }
+            primaries.push(node);
+        }
+        if primaries.is_empty() || self.disk_bytes == 0 {
+            return Err(invalid(
+                path,
+                "overflow needs primary routes and positive disk_bytes",
+            ));
+        }
+        Ok(Overflow {
+            primaries,
+            disk_bytes: self.disk_bytes,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -69,6 +114,7 @@ pub(crate) struct Pool {
     command: Vec<String>,
     ttl_ms: u64,
     routes: HashMap<NodeId, NodeId>,
+    overflow: Option<Overflow>,
     directory: PathBuf,
     leases: Mutex<HashMap<NodeId, Lease>>,
 }
@@ -119,6 +165,10 @@ impl Pool {
             }
             routes.insert(primary, replacement);
         }
+        let overflow = config
+            .overflow
+            .map(|cfg| cfg.validate(path, &routes))
+            .transpose()?;
         let directory = path.with_extension("leases");
         match fs::create_dir(&directory) {
             Ok(()) => crate::durable::sync_dir(path.parent().unwrap_or(Path::new(".")))
@@ -146,9 +196,109 @@ impl Pool {
             command: config.command,
             ttl_ms: config.ttl_ms,
             routes,
+            overflow,
             directory,
             leases: Mutex::new(leases),
         }))
+    }
+
+    pub(crate) fn permits_overflow(&self, disk_bytes: u64) -> bool {
+        self.overflow
+            .as_ref()
+            .is_some_and(|policy| policy.disk_bytes >= disk_bytes)
+    }
+
+    pub(crate) fn overflow_primary(&self, node: NodeId) -> bool {
+        self.overflow
+            .as_ref()
+            .is_some_and(|policy| policy.primaries.contains(&node))
+    }
+
+    /// Never forget an in-flight assignment on restart, even if the operator
+    /// reordered the list of routes. Expired attempts cannot gain a second TTL.
+    pub(crate) fn assigned(&self, job: JobId, operation: OperationId) -> Option<NodeId> {
+        lock(&self.leases).iter().find_map(|(&node, lease)| {
+            (lease.intent.job == job
+                && lease.intent.operation == operation
+                && !lease.intent.closed
+                && !lease.intent.expired()
+                && self.overflow_primary(node))
+            .then_some(node)
+        })
+    }
+
+    /// Queue until this job owns a route, or until a steady runner frees up.
+    /// The lease mutex spans selection, durable intent and actuator launch.
+    pub(crate) async fn reserve_overflow(
+        &self,
+        authority: &Authority,
+        effect: &PendingEffect,
+    ) -> Result<bool, AuthorityError> {
+        let Some(overflow) = &self.overflow else {
+            return Ok(false);
+        };
+        let (job, operation) = (effect.job, effect.operation);
+        // Skip the journal scan when all routes are occupied. Recheck
+        // leases under the lock after any asynchronous journal read.
+        let candidates: Vec<_> = {
+            let leases = lock(&self.leases);
+            if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
+                return Ok(!previous.intent.closed && !previous.intent.expired());
+            }
+            overflow
+                .primaries
+                .iter()
+                .copied()
+                .filter(|&node| self.route_idle(&leases, node))
+                .collect()
+        };
+        for &node in self.routes.keys() {
+            if self
+                .release_receipt(node, job)
+                .try_exists()
+                .map_err(|error| AuthorityError::Unavailable(error.to_string()))?
+            {
+                return Ok(false);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(true);
+        }
+        let idle = authority
+            .read_journal(move |journal| {
+                let Some(journal) = journal else {
+                    return Ok(Vec::new());
+                };
+                // The original probe may have taken seconds. Recheck cancellation
+                // and any superseded grants before requesting a paid worker.
+                if !journal.job(job)?.is_some_and(|state| {
+                    state.job.state == JobState::Active
+                        && state
+                            .operation(operation)
+                            .is_some_and(|op| op.status == OperationStatus::Accepted)
+                }) {
+                    return Ok(Vec::new());
+                }
+                Ok(journal.idle_runners(candidates)?)
+            })
+            .await?;
+        let mut leases = lock(&self.leases);
+        if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
+            return Ok(!previous.intent.closed && !previous.intent.expired());
+        }
+        if let Some(node) = idle
+            .into_iter()
+            .find(|&node| self.route_idle(&leases, node))
+        {
+            self.start_lease(&mut leases, node, job, operation);
+        }
+        Ok(true)
+    }
+
+    fn route_idle(&self, leases: &HashMap<NodeId, Lease>, primary: NodeId) -> bool {
+        [primary, self.routes[&primary]]
+            .iter()
+            .all(|node| leases.get(node).is_none_or(|lease| lease.intent.closed))
     }
 
     pub(crate) fn has_primary(&self, node: NodeId) -> bool {
@@ -198,6 +348,17 @@ impl Pool {
                 return true;
             }
         }
+        self.start_lease(&mut leases, node, job, operation);
+        true
+    }
+
+    fn start_lease(
+        &self,
+        leases: &mut HashMap<NodeId, Lease>,
+        node: NodeId,
+        job: JobId,
+        operation: OperationId,
+    ) {
         let intent = Intent {
             job,
             operation,
@@ -207,12 +368,11 @@ impl Pool {
         };
         if let Err(error) = self.persist(node, intent) {
             tracing::warn!(%node, %job, %error, "Capsule lease intent could not be persisted");
-            return true;
+            return;
         }
         let mut lease = Lease::new(intent);
         self.advance(node, &mut lease, false);
         leases.insert(node, lease);
-        true
     }
 
     pub(crate) fn owns(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
