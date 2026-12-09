@@ -187,6 +187,9 @@ pub enum CommitError {
         /// The job.
         job: JobId,
     },
+    /// A grant-only placement was filtered down to a park. Nothing committed.
+    #[error("placement did not produce a runner grant")]
+    NoRunnerGrant,
     /// A configured pinned runner did not return a usable probe before the waiting deadline.
     #[error("placement is waiting for a fresh probe from configured runner {node}")]
     RunnerProbeDeferred {
@@ -861,7 +864,7 @@ impl Journal {
     pub fn fits_empty_runner(&self, node: NodeId, state: &ManagedState) -> bool {
         self.resources
             .as_ref()
-            .is_none_or(|limits| limits.fits_empty(node, state))
+            .is_none_or(|limits| limits.empty_exclusion(node, &state.job).is_none())
     }
 
     /// The trusted actuator has confirmed removal of this exact lease.
@@ -1120,6 +1123,27 @@ impl Journal {
         observation: &Observation,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
+        self.observe_checked(job, observation, at_ms, false)
+    }
+
+    /// Try a placement without settling the operation if admission would park it.
+    /// A refused grant lets the caller try another route with the same operation.
+    pub fn observe_requiring_grant(
+        &mut self,
+        job: JobId,
+        observation: &Observation,
+        at_ms: u64,
+    ) -> Result<Transition, CommitError> {
+        self.observe_checked(job, observation, at_ms, true)
+    }
+
+    fn observe_checked(
+        &mut self,
+        job: JobId,
+        observation: &Observation,
+        at_ms: u64,
+        require_grant: bool,
+    ) -> Result<Transition, CommitError> {
         // A placement that grants is a replacement like any grant: the
         // barrier of ADR 0022 applies (docs/managed-jobs.md, M5 rules).
         let placing = matches!(
@@ -1145,10 +1169,20 @@ impl Journal {
             if let Some(operation) = blocker {
                 return Err(DomainError::ReplacementBlocked { operation }.into());
             }
-            if let Some(resources) = &resources {
-                return resources.place(tx, state, observation, limits.as_deref(), at_ms);
+            let transition = if let Some(resources) = &resources {
+                resources.place(tx, state, observation, limits.as_deref(), at_ms)?
+            } else {
+                choose_placement(tx, state, observation, limits.as_deref(), at_ms)?
+            };
+            if require_grant
+                && !transition
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, ManagedEvent::AttemptGranted { .. }))
+            {
+                return Err(CommitError::NoRunnerGrant);
             }
-            choose_placement(tx, state, observation, limits.as_deref(), at_ms)
+            Ok(transition)
         })?;
         if placing {
             crashpoint::reached("placement.after_commit");

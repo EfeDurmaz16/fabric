@@ -210,6 +210,12 @@ impl Pool {
             .is_some_and(|policy| policy.disk_bytes >= disk_bytes)
     }
 
+    pub(crate) fn overflow_primaries(&self) -> &[NodeId] {
+        self.overflow
+            .as_ref()
+            .map_or(&[], |p| p.primaries.as_slice())
+    }
+
     pub(crate) fn overflow_primary(&self, node: NodeId) -> bool {
         self.overflow
             .as_ref()
@@ -235,10 +241,20 @@ impl Pool {
         &self,
         authority: &Authority,
         effect: &PendingEffect,
+        request: &fabric_core::managed::ManagedJob,
     ) -> Result<bool, AuthorityError> {
         let Some(overflow) = &self.overflow else {
             return Ok(false);
         };
+        // Count even occupied routes for static fit. A busy fitting route
+        // beside an idle undersized one must keep the job pending.
+        if overflow
+            .primaries
+            .iter()
+            .all(|node| authority.empty_exclusion(*node, request).is_some())
+        {
+            return Ok(false);
+        }
         let (job, operation) = (effect.job, effect.operation);
         // Skip the journal scan when all routes are occupied. Recheck
         // leases under the lock after any asynchronous journal read.
