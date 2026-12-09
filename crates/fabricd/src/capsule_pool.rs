@@ -102,15 +102,15 @@ impl Intent {
         match result {
             Ok(Ok(answer)) => match answer.result {
                 StoredResult::Accepted(op) => {
-                    tracing::info!(%node, job = %self.job, operation = %op.operation, "requested checkpoint before Capsule lease expiry")
+                    tracing::info!(%node, job = %self.job, operation = %op.operation, "requested checkpoint before Capsule lease expiry");
                 }
                 StoredResult::Rejected(error) => {
-                    tracing::warn!(%node, job = %self.job, %error, "Capsule checkpoint refused")
+                    tracing::warn!(%node, job = %self.job, %error, "Capsule checkpoint refused");
                 }
             },
             Ok(Err(())) => (),
             Err(error) => {
-                tracing::warn!(%node, job = %self.job, %error, "Capsule checkpoint admission failed")
+                tracing::warn!(%node, job = %self.job, %error, "Capsule checkpoint admission failed");
             }
         }
     }
@@ -523,11 +523,11 @@ mod tests {
         intent
             .request_checkpoint(&world.authority, OTHER, &running)
             .await;
-        let stale = Intent {
+        let old_lease = Intent {
             operation: OperationId::from_bytes([0; 16]),
             ..intent
         };
-        stale
+        old_lease
             .request_checkpoint(&world.authority, REMOTE, &running)
             .await;
         assert_eq!(world.state(job).await.operations, running.operations);
