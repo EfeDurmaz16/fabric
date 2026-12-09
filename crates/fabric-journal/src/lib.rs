@@ -342,7 +342,7 @@ fn check_runner_capacity(
 
 /// Add occupied slots for the requested runner identities.
 fn add_runner_usage(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     occupied: &mut HashMap<NodeId, u64>,
 ) -> Result<(), CommitError> {
     // Supersession fences writes. It cannot prove the old process stopped.

@@ -97,8 +97,7 @@ fn continuation(
     };
     let ResourceRef::Node { node } = live.resource;
     if policy
-        .and_then(|p| p.get(&node))
-        .copied()
+        .and_then(|p| p.slots_for(node))
         .map(std::num::NonZeroU16::get)
         != Some(1)
     {
@@ -118,6 +117,12 @@ fn continuation(
         return Err(refuse(
             "urgent job must be queued, eligible and pinned to this runner",
         ));
+    }
+    if !journal
+        .can_yield_runner(node, state, &next)
+        .map_err(super::AuthorityError::from)?
+    {
+        return Err(refuse("the runner cannot accommodate both jobs in turn"));
     }
     if state.job.state != JobState::Active
         || state.tasks.len() != 1

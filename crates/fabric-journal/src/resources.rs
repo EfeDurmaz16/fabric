@@ -56,6 +56,30 @@ impl Usage {
     }
 }
 
+impl super::Journal {
+    /// Preview both grants after a sole occupant yields its runner. A
+    /// superseded attempt still counts. Grant time repeats all checks.
+    #[doc(hidden)]
+    pub fn can_yield_runner(
+        &self,
+        node: NodeId,
+        source: &ManagedState,
+        urgent: &ManagedState,
+    ) -> Result<bool, CommitError> {
+        let mut occupied = HashMap::from([(node, 0)]);
+        super::add_runner_usage(&self.conn, &mut occupied)?;
+        if occupied.get(&node) != Some(&1) {
+            return Ok(false);
+        }
+        Ok(self.resources.as_ref().is_none_or(|limits| {
+            [source, urgent].iter().all(|state| {
+                let charge = limits.charge(&state.job.intent, &state.job.policy);
+                limits.shortage(node, Usage::default(), charge).is_none()
+            })
+        }))
+    }
+}
+
 impl ResourceLimits {
     fn charge(&self, intent: &Intent, policy: &JobPolicy) -> Usage {
         let class = match &intent.harness {
@@ -412,6 +436,29 @@ mod tests {
         assert!(!f.journal.submit(&waiting, ids(7)).unwrap().replayed);
         assert!(f.journal.submit(&waiting, ids(8)).unwrap().replayed);
         f.journal.verify().unwrap();
+    }
+
+    #[test]
+    fn preemption_requires_both_workloads_to_fit_after_release() {
+        let mut f = Fixture::new();
+        let first = accepted(&f.submit("source", None, create())).job;
+        let task = f.journal.job(first).unwrap().unwrap().job.primary;
+        f.submit("start", Some(first), start(task));
+        let (job, _) = crate::tests::second_capacity_job(&mut f, "urgent");
+        let source = f.journal.job(first).unwrap().unwrap();
+        let mut urgent = f.journal.job(job).unwrap().unwrap();
+        let mut limits = policy();
+        limits.runners.insert(NODE, (COST, 1 << 32));
+        f.journal.set_resource_limits(Some(Arc::new(limits)));
+        assert!(f.journal.can_yield_runner(NODE, &source, &urgent).unwrap());
+        urgent.job.policy.placement.disk_bytes = 1 << 33;
+        assert!(!f.journal.can_yield_runner(NODE, &source, &urgent).unwrap());
+        assert!(!f.journal.can_yield_runner(NODE, &urgent, &source).unwrap());
+        assert!(
+            !f.journal
+                .can_yield_runner(SECOND, &source, &source)
+                .unwrap()
+        );
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub(crate) struct RunnerLimits {
 }
 
 impl RunnerLimits {
+    pub(crate) fn slots_for(&self, node: NodeId) -> Option<NonZeroU16> {
+        self.slots.get(&node).copied()
+    }
+
     pub(crate) fn apply(&self, journal: &mut Journal) {
         journal.set_runner_limits(Some(self.slots.clone()));
         journal.set_resource_limits(self.resources.clone());
