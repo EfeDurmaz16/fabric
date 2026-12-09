@@ -57,8 +57,9 @@ impl Usage {
 }
 
 impl super::Journal {
-    /// Preview both grants after a sole occupant yields its runner. A
-    /// superseded attempt still counts. Grant time repeats all checks.
+    /// Preview a yield. Only the exact running source may currently hold
+    /// the runner. Superseded claims count until confirmed release.
+    /// Grant admission repeats the capacity checks after the cut.
     #[doc(hidden)]
     pub fn can_yield_runner(
         &self,
@@ -66,17 +67,17 @@ impl super::Journal {
         source: &ManagedState,
         urgent: &ManagedState,
     ) -> Result<bool, CommitError> {
-        let mut occupied = HashMap::from([(node, 0)]);
-        super::add_runner_usage(&self.conn, &mut occupied)?;
-        if occupied.get(&node) != Some(&1) {
+        if self.runner_draining(node)? {
             return Ok(false);
         }
-        Ok(self.resources.as_ref().is_none_or(|limits| {
-            [source, urgent].iter().all(|state| {
-                let charge = limits.charge(&state.job.intent, &state.job.policy);
-                limits.shortage(node, Usage::default(), charge).is_none()
-            })
-        }))
+        let Some(live) = source.live_attempt() else {
+            return Ok(false);
+        };
+        let claims = self.runner_blockers(node)?;
+        Ok(matches!(claims.as_slice(), [(job, attempt, status)]
+            if *job == source.job.id && *attempt == live.id && status == "running")
+            && self.fits_empty_runner(node, source)
+            && self.fits_empty_runner(node, urgent))
     }
 }
 
@@ -460,12 +461,29 @@ mod tests {
         let task = f.journal.job(first).unwrap().unwrap().job.primary;
         f.submit("start", Some(first), start(task));
         let (job, _) = crate::tests::second_capacity_job(&mut f, "urgent");
+        let attempt = f.journal.job(first).unwrap().unwrap().attempts.remove(0);
+        f.journal
+            .observe_authority(
+                first,
+                &Observation::Started {
+                    attempt: attempt.id,
+                    generation: attempt.generation,
+                },
+                2_000,
+            )
+            .unwrap();
         let source = f.journal.job(first).unwrap().unwrap();
         let mut urgent = f.journal.job(job).unwrap().unwrap();
         let mut limits = policy();
         limits.runners.insert(NODE, (COST, 1 << 32));
         f.journal.set_resource_limits(Some(Arc::new(limits)));
         assert!(f.journal.can_yield_runner(NODE, &source, &urgent).unwrap());
+        f.journal.set_runner_draining(NODE, true).unwrap();
+        assert!(!f.journal.can_yield_runner(NODE, &source, &urgent).unwrap());
+        f.journal.set_runner_draining(NODE, false).unwrap();
+        let mut stale = source.clone();
+        stale.attempts[0].id = ids(38).attempt;
+        assert!(!f.journal.can_yield_runner(NODE, &stale, &urgent).unwrap());
         urgent.job.policy.placement.disk_bytes = 1 << 33;
         assert!(!f.journal.can_yield_runner(NODE, &source, &urgent).unwrap());
         assert!(!f.journal.can_yield_runner(NODE, &urgent, &source).unwrap());

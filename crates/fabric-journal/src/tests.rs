@@ -1348,6 +1348,61 @@ fn resource_budget_reclaims_only_an_exact_confirmed_superseded_grant() {
 }
 
 #[test]
+fn preemption_waits_for_confirmed_release_of_an_older_claim() {
+    let mut f = Fixture::new();
+    // Two occupants predate the single-slot policy.
+    let first = accepted(&f.submit("first", None, create())).job;
+    let task = f.journal.job(first).unwrap().unwrap().job.primary;
+    f.submit("first-start", Some(first), start(task));
+    let older = f.journal.job(first).unwrap().unwrap().attempts.remove(0);
+    let (source, task) = second_capacity_job(&mut f, "source");
+    f.submit("source-start", Some(source), start(task));
+    let live = f.journal.job(source).unwrap().unwrap().attempts.remove(0);
+    f.journal
+        .observe_authority(
+            source,
+            &Observation::Started {
+                attempt: live.id,
+                generation: live.generation,
+            },
+            2_000,
+        )
+        .unwrap();
+    let mut next = f.ids();
+    next.job = JobId::from_bytes([0x03; 16]);
+    f.journal
+        .submit(&envelope("urgent", None, create()), next)
+        .unwrap();
+    let urgent = f.journal.job(next.job).unwrap().unwrap();
+    let source = f.journal.job(source).unwrap().unwrap();
+    f.journal
+        .set_runner_limits(Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)]))));
+    let token = GrantToken {
+        job: first,
+        attempt: older.id,
+        generation: older.generation,
+    };
+    silent(&mut f, &token, 13_000);
+    assert!(!f.journal.can_yield_runner(NODE, &source, &urgent).unwrap());
+    f.submit(
+        "supersede",
+        Some(first),
+        Command::Supersede {
+            attempt: older.id,
+            reason: "unreachable".into(),
+        },
+    );
+    assert!(!f.journal.can_yield_runner(NODE, &source, &urgent).unwrap());
+    assert!(
+        f.journal
+            .confirm_runner_release(first, older.id, older.granted_by, NODE)
+            .unwrap()
+    );
+    assert!(f.journal.can_yield_runner(NODE, &source, &urgent).unwrap());
+    f.journal.verify().unwrap();
+}
+
+#[test]
 fn runner_capacity_survives_unavailable_and_superseded_attempts() {
     let mut f = Fixture::new();
     f.journal

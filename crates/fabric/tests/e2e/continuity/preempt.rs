@@ -89,8 +89,14 @@ async fn e2e_failed_native_capture_keeps_the_source_pid_and_session_live() -> Fa
     scenario(Case::Writer).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_cordoned_runner_refuses_preemption_before_holding_the_source() -> Fallible {
+    scenario(Case::Cordon).await
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
+    Cordon,
     Yield,
     Export,
     Writer,
@@ -112,6 +118,30 @@ fn configure(authority: &Node, runner: &Node) -> Fallible {
         cfg,
         "[workload_resources.default]\ncpu_millis=1000\nmemory_mib=512\ngpus=1"
     )?;
+    Ok(())
+}
+
+fn reject_invalid_inputs(authority: &Node, args: &[&str; 9]) -> Fallible {
+    let batch_text = args[2];
+    assert!(!authority.run(&args[..7])?.status.success());
+    let mut wrong = *args;
+    wrong[6] = batch_text;
+    assert!(!authority.run(&wrong)?.status.success());
+    let mut stale = *args;
+    stale[4] = "01JABCDEFGHJKMNPQRSTVWXYZ3";
+    let text = authority.fails(&stale)?;
+    assert!(text.contains("named primary attempt"), "{text}");
+    assert!(
+        authority
+            .fails(&[
+                "managed",
+                "continue",
+                batch_text,
+                "--operation-key",
+                "preempt-v1:forged"
+            ])?
+            .contains("reserved")
+    );
     Ok(())
 }
 
@@ -160,25 +190,7 @@ async fn scenario(case: Case) -> Fallible {
         "--replay-safe",
         "--json",
     ];
-    assert!(!authority.run(&args[..7])?.status.success());
-    let mut wrong = args;
-    wrong[6] = &batch_text;
-    assert!(!authority.run(&wrong)?.status.success());
-    let mut stale = args;
-    stale[4] = "01JABCDEFGHJKMNPQRSTVWXYZ3";
-    let text = authority.fails(&stale)?;
-    assert!(text.contains("named primary attempt"), "{text}");
-    assert!(
-        authority
-            .fails(&[
-                "managed",
-                "continue",
-                &batch_text,
-                "--operation-key",
-                "preempt-v1:forged"
-            ])?
-            .contains("reserved")
-    );
+    reject_invalid_inputs(&authority, &args)?;
     assert!(
         client
             .managed_status(urgent, |_| {})
@@ -186,9 +198,13 @@ async fn scenario(case: Case) -> Fallible {
             .attempts
             .is_empty()
     );
-    if exports {
+    if exports || case == Case::Cordon {
+        if case == Case::Cordon {
+            authority.ok(&["managed", "drain", &runner.id])?;
+        }
         let text = authority.fails(&args)?;
-        assert!(text.contains("export"), "{text}");
+        let expected = if exports { "export" } else { "draining" };
+        assert!(text.contains(expected), "{text}");
         let unchanged = client.managed_inspect(batch, |_| {}).await?;
         assert_eq!(unchanged.job.attempts[0].status, "running");
         assert!(unchanged.continuations.is_empty());

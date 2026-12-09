@@ -980,8 +980,10 @@ fabric managed preempt "$BATCH" --attempt "$ATTEMPT" --urgent "$URGENT" --replay
 
 The attempt ID must name the running primary. The urgent job must still be
 waiting for its first grant and the runner must pass its placement probe.
-The authority checks that the source is the sole occupant and that both
-jobs fit the configured resource budgets in turn. Admission checks run
+The authority checks that the runner is not cordoned, the source holds
+the only claim and both jobs fit the resource budgets in turn. A superseded
+attempt counts until the actuator confirms release. Dispatch rechecks
+these conditions before requesting the hold. Admission checks run
 again at grant time. On a matching runner version, Fabric holds the sole
 harness process, captures its native session and workspace, and reads
 back the manifest and data chunks before terminating the source. Dispatch

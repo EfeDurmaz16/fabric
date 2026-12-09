@@ -122,7 +122,9 @@ fn continuation(
         .can_yield_runner(node, state, &next)
         .map_err(super::AuthorityError::from)?
     {
-        return Err(refuse("the runner cannot accommodate both jobs in turn"));
+        return Err(refuse(
+            "the runner is draining, claimed by another attempt or too small for either job",
+        ));
     }
     if state.job.state != JobState::Active
         || state.tasks.len() != 1
@@ -206,11 +208,30 @@ pub(crate) async fn stale(
     let Some(urgent) = beneficiary(state, op) else {
         return Ok(true);
     };
-    Ok(state.job.state != JobState::Active
-        || !state
-            .live_attempt()
-            .is_some_and(|a| a.status == AttemptStatus::Running)
-        || !authority.job(urgent).await?.as_ref().is_some_and(queued))
+    let Some(live) = state
+        .live_attempt()
+        .filter(|a| a.status == AttemptStatus::Running)
+    else {
+        return Ok(true);
+    };
+    let ResourceRef::Node { node } = live.resource;
+    let job = state.job.id;
+    let revision = state.job.revision;
+    // A cordon or an outstanding claim can appear after the initial
+    // probe. Recheck in one writer turn before sending the hold.
+    authority
+        .read_journal(move |journal| {
+            let Some(journal) = journal else {
+                return Ok(true);
+            };
+            let (Some(source), Some(next)) = (journal.job(job)?, journal.job(urgent)?) else {
+                return Ok(true);
+            };
+            Ok(source.job.revision != revision
+                || !queued(&next)
+                || !journal.can_yield_runner(node, &source, &next)?)
+        })
+        .await
 }
 
 /// Hold competing pinned creates while the cut, urgent work and regrant
