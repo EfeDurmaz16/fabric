@@ -50,7 +50,7 @@ printf '%s\n' "$prompt" > result.txt || exit 1
     authority.start(None)?;
     for worker in &workers {
         pair(authority, worker)?;
-        worker.ok(&["node", "ping", &authority.id])?;
+        authority.ok(&["node", "ping", &worker.id])?;
     }
     Ok(workers)
 }
@@ -102,7 +102,11 @@ async fn one_command_ten_runners() -> Fallible {
     let args = ["run", path.to_str().ok_or("fleet path")?, "--json"];
     let response: Value = serde_json::from_str(&authority.ok(&args)?)?;
     assert_eq!(response["base"], base.to_string());
-    let jobs: Vec<JobId> = serde_json::from_value(response["jobs"].clone())?;
+    let names: Vec<String> = serde_json::from_value(response["jobs"].clone())?;
+    let jobs: Vec<JobId> = names
+        .iter()
+        .map(|name| name.parse())
+        .collect::<Result<_, _>>()?;
     assert_eq!(jobs.len(), JOBS);
     assert_eq!(jobs.iter().collect::<BTreeSet<_>>().len(), JOBS);
     let mut samples = Vec::new();
