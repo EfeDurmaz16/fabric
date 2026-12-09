@@ -218,6 +218,8 @@ pub(crate) struct PendingEffect {
     pub operation: OperationId,
     /// Its kind.
     pub kind: CommandKind,
+    /// Hard target for initial placement only. Recovery may use a replacement.
+    pub create_pin: Option<NodeId>,
 }
 
 /// Work the facade or a read runs inside the authority's thread; it
@@ -1156,6 +1158,9 @@ fn pending(jobs: &[ManagedState]) -> Vec<PendingEffect> {
                     job: state.job.id,
                     operation: op.id,
                     kind: op.kind,
+                    create_pin: (op.kind == CommandKind::CreateJob)
+                        .then_some(state.job.policy.placement.pin)
+                        .flatten(),
                 });
             }
         }

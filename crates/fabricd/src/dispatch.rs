@@ -135,11 +135,19 @@ async fn pass_with_pool(
                 seen.probe_again
                     .retain(|effect, _| pending.contains(effect));
             }
+            // Once SQLite rejects a pinned create at capacity, a later create
+            // for that same pin cannot use a fallback. Do not ask every peer
+            // again in this pass. Releasing capacity commits to the journal
+            // and wakes a new pass, even if it happens during this one.
+            let mut full_pins = HashSet::new();
             for effect in effects {
                 let outcome = match effect.kind {
                     CommandKind::CreateJob | CommandKind::Recover => {
                         let key = (effect.job, effect.operation);
-                        if seen.failed.contains(&key)
+                        if effect
+                            .create_pin
+                            .is_some_and(|pin| full_pins.contains(&pin))
+                            || seen.failed.contains(&key)
                             || seen
                                 .probe_again
                                 .get(&key)
@@ -165,6 +173,12 @@ async fn pass_with_pool(
                                 continue;
                             }
                             if error.runner_capacity() {
+                                // Never coalesce a pool actuator: it also owns lease upkeep.
+                                if let Some(pin) = effect.create_pin
+                                    && !pool.is_some_and(|pool| pool.contains(pin))
+                                {
+                                    full_pins.insert(pin);
+                                }
                                 // The operation remains accepted. A later commit wakes dispatch.
                                 tracing::info!(job = %effect.job, operation = %effect.operation,
                                     "managed placement deferred at runner capacity");
@@ -1117,6 +1131,37 @@ mod tests {
 
     use super::*;
     use crate::launch::fixture::{Asked, FakeLink, OTHER, OWN, REMOTE, World};
+
+    #[tokio::test]
+    async fn full_pin_probes_once_per_pass_without_suppressing_flexible_work() {
+        let world = World::new();
+        let held = world.created("held").await;
+        world.granted(held, REMOTE).await;
+        world
+            .authority
+            .with_journal(false, |journal| {
+                journal.set_runner_limits(Some(Arc::new(HashMap::from([(
+                    REMOTE,
+                    std::num::NonZeroU16::MIN,
+                )]))));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for key in ["first", "second", "third"] {
+            world.created_on(key, Some(REMOTE)).await;
+        }
+        world.created("flexible").await;
+        let link = FakeLink::new();
+        *link.place_on.lock().unwrap() = Some(REMOTE);
+        let mut seen = Seen::default();
+        for _ in 0..2 {
+            pass(&world.authority, &link, &mut seen).await;
+            let mut probes = std::mem::take(&mut *link.placed_pins.lock().unwrap());
+            probes.sort_unstable();
+            assert_eq!(probes, [None, Some(REMOTE)]);
+        }
+    }
 
     #[tokio::test]
     async fn capsule_requires_an_opted_in_owner_branch_b() {
