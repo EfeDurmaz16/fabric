@@ -872,6 +872,17 @@ fn make_v6_fixture() {
 }
 
 #[test]
+#[ignore = "makes the v7 fixture; run by hand with FABRIC_JOURNAL_FIXTURE_OUT set"]
+fn make_v7_fixture() {
+    let out = std::env::var_os("FABRIC_JOURNAL_FIXTURE_OUT").unwrap();
+    let path = PathBuf::from(out).join("v7.sqlite");
+    std::fs::copy(fixture(6), &path).unwrap();
+    let mut journal = Journal::open(&path).unwrap();
+    journal.set_runner_draining(RUNNER, true).unwrap();
+    journal.verify().unwrap();
+}
+
+#[test]
 fn every_version_fixture_opens_migrates_and_verifies() {
     for version in (1..=SCHEMA_VERSION).filter(|v| *v != 3) {
         let dir = tempfile::tempdir().unwrap();

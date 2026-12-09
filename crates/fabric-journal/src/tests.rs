@@ -1740,3 +1740,77 @@ fn a_configured_pin_only_waits_on_temporary_probes_before_its_durable_deadline()
         assert_eq!(state.operations[0].status, OperationStatus::Succeeded);
     }
 }
+
+#[test]
+fn a_drain_survives_restart_and_blocks_direct_grants_until_resume() {
+    let mut f = Fixture::new();
+    let job = accepted(&f.submit("drain", None, create())).job;
+    let before = f.journal.job(job).unwrap().unwrap();
+    let request = envelope("wait", Some(job), start(before.job.primary));
+    assert!(!f.journal.runner_draining(NODE).unwrap());
+    for _ in 0..2 {
+        f.journal.set_runner_draining(NODE, true).unwrap();
+    }
+    f.reopen();
+    assert!(f.journal.runner_draining(NODE).unwrap());
+    assert!(matches!(
+        f.journal.submit(&request, ids(4)),
+        Err(CommitError::RunnerDraining { node: NODE })
+    ));
+    assert_eq!(f.journal.job(job).unwrap(), Some(before));
+    f.journal.set_runner_draining(NODE, false).unwrap();
+    f.journal.set_runner_draining(NODE, false).unwrap();
+    f.reopen();
+    assert!(!f.journal.runner_draining(NODE).unwrap());
+    f.journal.submit(&request, ids(5)).unwrap();
+    f.journal.set_runner_draining(NODE, true).unwrap();
+    assert!(f.journal.submit(&request, ids(6)).unwrap().replayed);
+    assert_eq!(f.journal.job(job).unwrap().unwrap().attempts.len(), 1);
+    f.journal.verify().unwrap();
+}
+
+#[test]
+fn a_drain_after_probes_excludes_only_that_runner_and_all_drained_waits() {
+    use fabric_core::managed::placement::{Candidate, PlacementKind};
+    let mut f = Fixture::new();
+    let job = accepted(&f.submit("drain-round", None, create())).job;
+    let state = f.journal.job(job).unwrap().unwrap();
+    let other = NodeId::from_bytes([9; 32]);
+    let probe = Observation::Placed {
+        operation: state.operations[0].id,
+        task: state.job.primary,
+        decision: PlacementDecision {
+            kind: PlacementKind::Initial,
+            decided_at_ms: 1500,
+            chosen: Some(NODE),
+            candidates: [NODE, other]
+                .map(|node| Candidate {
+                    node,
+                    verdict: Verdict::Eligible { rank: vec![] },
+                })
+                .to_vec(),
+        },
+    };
+    f.journal.set_runner_draining(NODE, true).unwrap();
+    f.journal.set_runner_draining(other, true).unwrap();
+    assert!(matches!(
+        f.journal.observe_authority(job, &probe, 1600),
+        Err(CommitError::RunnerDraining { .. })
+    ));
+    assert_eq!(f.journal.job(job).unwrap(), Some(state));
+    f.journal.set_runner_draining(other, false).unwrap();
+    f.journal.observe_authority(job, &probe, 1700).unwrap();
+    f.reopen();
+    let decision = f.journal.placements(job).unwrap().remove(0).1;
+    assert_eq!(decision.chosen, Some(other));
+    assert_eq!(
+        decision.candidates[1],
+        Candidate {
+            node: NODE,
+            verdict: Verdict::Excluded {
+                reasons: vec![Exclusion::RunnerDraining]
+            }
+        }
+    );
+    f.journal.verify().unwrap();
+}

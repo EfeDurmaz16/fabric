@@ -111,7 +111,10 @@ impl AuthorityError {
 
     /// The journal declined to reserve capacity and committed nothing.
     pub(crate) fn runner_capacity(&self) -> bool {
-        matches!(self, Self::Commit(CommitError::RunnerCapacity { .. }))
+        matches!(
+            self,
+            Self::Commit(CommitError::RunnerCapacity { .. } | CommitError::RunnerDraining { .. })
+        )
     }
 }
 
