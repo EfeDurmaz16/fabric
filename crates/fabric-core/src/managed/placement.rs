@@ -248,7 +248,7 @@ pub enum Verdict {
     },
 }
 
-/// One probed node and its verdict.
+/// One candidate and its verdict. A hard pin can exclude a node by identity alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     /// The node.

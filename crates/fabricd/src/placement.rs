@@ -1,5 +1,5 @@
 //! Placement among registered nodes (ADR 0026): what this node advertises
-//! for a job, how the authority probes every peer within the bound, and
+//! for a job, how the authority probes candidates within the bound, and
 //! the decision the pure `place` function makes from the probes.
 //!
 //! Invariant: facts used for a placement are measured at placement time;
@@ -19,8 +19,8 @@ use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::placement::{
-    Capacity, CurrentPlacement, HarnessInventory, MAX_CANDIDATES, PROBE_BOUND_MS, PathLayout,
-    PlacementInput, PlacementKind, Probe, Warmth,
+    Candidate, Capacity, CurrentPlacement, Exclusion, HarnessInventory, MAX_CANDIDATES,
+    PROBE_BOUND_MS, PathLayout, PlacementInput, PlacementKind, Probe, Verdict, Warmth,
 };
 use fabric_core::managed::{
     ManagedJob, NodeAdvert, OperationId, PlacementDecision, SecretName, SecretRef, SecretScope,
@@ -101,6 +101,13 @@ impl PlacementAsk {
 enum ProbePeers {
     ExistingSessions,
     DialIfNeeded,
+}
+
+/// An identity excluded by policy never contributes an advert or a timeout.
+struct Round {
+    probes: Vec<Probe>,
+    decided_at_ms: u64,
+    pin_exclusions: Vec<Candidate>,
 }
 
 /// The secrets of `names` this node cannot resolve now, asked of the
@@ -239,7 +246,8 @@ impl Node {
         ask: &Advertise,
         peer_scope: ProbePeers,
         capsule_lease: Option<(NodeId, OperationId)>,
-    ) -> (Vec<Probe>, u64) {
+        pin: Option<NodeId>,
+    ) -> Round {
         let permits = |candidate| {
             self.capsule_pool.as_ref().is_none_or(|pool| {
                 !pool.contains(candidate)
@@ -257,9 +265,26 @@ impl Node {
             .collect();
         peers.sort();
         peers.truncate(MAX_CANDIDATES.saturating_sub(1));
+        // Apply the hard pin after lease filtering and the candidate bound.
+        // A pin cannot add a peer, bypass the bound or grant access to a pool.
+        let mut pin_exclusions = Vec::new();
+        let mut should_probe = |node| {
+            if let Some(pinned) = pin
+                && pinned != node
+            {
+                pin_exclusions.push(Candidate {
+                    node,
+                    verdict: Verdict::Excluded {
+                        reasons: vec![Exclusion::Pin { pinned }],
+                    },
+                });
+                return false;
+            }
+            true
+        };
         let mut asks: Vec<(NodeId, BoxFuture<'static, Option<AdvertWire>>)> =
             Vec::with_capacity(peers.len() + 1);
-        if permits(self.id) {
+        if permits(self.id) && should_probe(self.id) {
             let own = Arc::clone(self);
             let own_ask = ask.clone();
             asks.push((
@@ -268,6 +293,10 @@ impl Node {
             ));
         }
         for peer in peers {
+            // As in place(), keep the authority's first observation on self-pair.
+            if (pin.is_some() && peer == self.id) || !should_probe(peer) {
+                continue;
+            }
             let node = Arc::clone(self);
             let ask = ask.clone();
             asks.push((
@@ -293,7 +322,12 @@ impl Node {
                 }),
             ));
         }
-        probe_round(asks).await
+        let (probes, decided_at_ms) = probe_round(asks).await;
+        Round {
+            probes,
+            decided_at_ms,
+            pin_exclusions,
+        }
     }
 
     /// Decides where `job`'s task runs: one probe round, then `place`.
@@ -302,10 +336,20 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
-        let (candidates, decided_at_ms) = self
+        let round = self
             .placement_probes(job, ask, ProbePeers::DialIfNeeded)
             .await;
-        ask.decide(job, candidates, decided_at_ms)
+        let mut decision = ask.decide(job, round.probes, round.decided_at_ms);
+        if !round.pin_exclusions.is_empty() {
+            decision.candidates.extend(round.pin_exclusions);
+            if decision.chosen.is_none() {
+                // All excluded: retain the original authority-first peer order.
+                decision
+                    .candidates
+                    .sort_by_key(|c| (c.node != self.id, c.node));
+            }
+        }
+        decision
     }
 
     /// Read the job and probe its registered candidates without making a grant or recording a decision.
@@ -323,10 +367,10 @@ impl Node {
             reason: Box::new(Reason::BadRequest),
             message: "a job bound to a local repository does not use runner placement".into(),
         })?;
-        let (probes, decided_at_ms) = self
+        let round = self
             .placement_probes(job, &ask, ProbePeers::ExistingSessions)
             .await;
-        Ok(preview(job, &ask, probes, decided_at_ms))
+        Ok(preview(job, &ask, round.probes, round.decided_at_ms))
     }
 
     async fn placement_probes(
@@ -334,14 +378,18 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
         peer_scope: ProbePeers,
-    ) -> (Vec<Probe>, u64) {
+    ) -> Round {
         let root = crate::paths::job_root(&self.cfg.home, job.id);
         let root = AbsPath::parse(&root.to_string_lossy())
             .ok()
             .or_else(|| AbsPath::parse("/").ok());
         let Some(root) = root else {
             // No absolute root to name: no probe can be made, so the job parks.
-            return (Vec::new(), now_ms());
+            return Round {
+                probes: Vec::new(),
+                decided_at_ms: now_ms(),
+                pin_exclusions: Vec::new(),
+            };
         };
         let advertise = Advertise {
             job: job.id,
@@ -355,7 +403,11 @@ impl Node {
                 .map(|s| SecretNameText::truncated(s.name.as_str()))
                 .collect(),
         };
-        self.probe_candidates(&advertise, peer_scope, ask.capsule_lease)
+        let pin = match (peer_scope, ask.kind) {
+            (ProbePeers::DialIfNeeded, PlacementKind::Initial) => job.policy.placement.pin,
+            _ => None,
+        };
+        self.probe_candidates(&advertise, peer_scope, ask.capsule_lease, pin)
             .await
     }
 }
@@ -671,6 +723,49 @@ mod tests {
             &decision.candidates[0].verdict,
             Verdict::Excluded { reasons } if matches!(reasons[0], Exclusion::Secret { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn hard_pin_keeps_real_silence_and_only_skips_unrelated_initial_probes() {
+        let (_dir, node) = node();
+        let target = NodeId::from_bytes([7; 32]);
+        let unrelated = NodeId::from_bytes([8; 32]);
+        node.peers
+            .update(|book| {
+                for id in [node.id, target, unrelated] {
+                    book.pair(id, None);
+                }
+            })
+            .unwrap();
+        let job = job_on(&node, Some(target));
+        let mut request = ask(job.primary);
+        let round = node
+            .placement_probes(&job, &request, ProbePeers::DialIfNeeded)
+            .await;
+        assert_eq!(round.probes.len(), 1);
+        assert_eq!(round.probes[0].node, target);
+        assert!(round.probes[0].advert.is_none());
+        let decision = node.place_job(&job, &request).await;
+        assert!(decision.chosen.is_none());
+        assert_eq!(
+            decision
+                .candidates
+                .iter()
+                .map(|c| c.node)
+                .collect::<Vec<_>>(),
+            [node.id, target, unrelated]
+        );
+        assert!(
+            matches!(&decision.candidates[1].verdict, Verdict::Excluded { reasons } if matches!(reasons[..], [Exclusion::NoAnswer { .. }]))
+        );
+        for kind in [PlacementKind::Failover, PlacementKind::PlannedHandoff] {
+            request.kind = kind;
+            let round = node
+                .placement_probes(&job, &request, ProbePeers::DialIfNeeded)
+                .await;
+            assert!(round.pin_exclusions.is_empty());
+            assert!(round.probes.iter().any(|p| p.node == unrelated));
+        }
     }
 
     /// A wire advert for `node` that can run `job_on`'s job, measured at `at_ms`.

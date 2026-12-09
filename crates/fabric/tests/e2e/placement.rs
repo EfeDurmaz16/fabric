@@ -227,6 +227,52 @@ fn e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing() -> Fal
 }
 
 #[test]
+fn e2e_initial_pin_skips_unrelated_dials_but_preview_reports_all_peers() -> Fallible {
+    let env = Env::new()?;
+    let (a, b, token) = world(&env, &[])?;
+    let mut offline = Node::new(&env, "offline", Wire::TcpTls)?;
+    offline.start(None)?;
+    offline.kill()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    a.ok(&[
+        "node",
+        "add",
+        &offline.id,
+        &listener.local_addr()?.to_string(),
+    ])?;
+
+    // The pin cannot waive a secret requirement. Unrelated machines need
+    // neither a connection nor the secret name to explain their exclusion.
+    let job = submit(
+        &b,
+        &a,
+        &token,
+        "pinned-secret",
+        &["--pin", &b.id, "--secret", "NEVER_SET_FOR_THIS_PIN"],
+    )?;
+    let inspection = placed(&b, &a, &token, &job)?;
+    let placement = &inspection["placements"][0];
+    assert_eq!(inspection["parked"], true);
+    assert_eq!(exclusions(candidate(placement, &b.id)?), ["secret"]);
+    assert_eq!(exclusions(candidate(placement, &a.id)?), ["pin"]);
+    assert_eq!(exclusions(candidate(placement, &offline.id)?), ["pin"]);
+
+    let output: Value =
+        serde_json::from_str(&a.ok(&["--json", "managed", "placement-plan", &job])?)?;
+    let plan = &output["placement_plan"];
+    assert_eq!(exclusions(candidate(plan, &offline.id)?), ["no_answer"]);
+    assert_eq!(exclusions(candidate(plan, &a.id)?), ["secret", "pin"]);
+    assert_eq!(exclusions(candidate(plan, &b.id)?), ["secret"]);
+    assert_eq!(placed(&b, &a, &token, &job)?, inspection);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
 fn e2e_a_submit_names_no_machine_and_the_decision_is_recorded() -> Fallible {
     let env = Env::new()?;
     let (a, b, token) = world(&env, &[("FABRIC_SECRET_DEPLOY_KEY", "only-b-has-it")])?;
