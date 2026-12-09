@@ -655,7 +655,15 @@ fn instruction_for(
             (
                 a.id,
                 Instruction::Checkpoint {
-                    then: AfterCut::End,
+                    then: if state.operation(operation).is_some_and(|op| {
+                        op.key
+                            .as_str()
+                            .starts_with(crate::authority::preemption::PREFIX)
+                    }) {
+                        AfterCut::PrepareNative
+                    } else {
+                        AfterCut::End
+                    },
                 },
             )
         }),

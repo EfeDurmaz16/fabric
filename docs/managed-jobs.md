@@ -935,14 +935,24 @@ fabric managed preempt "$BATCH" --attempt "$ATTEMPT" --urgent "$URGENT" --replay
 
 The attempt ID must name the running primary. The urgent job must still be
 waiting for its first grant and the runner must pass its placement probe.
-The authority accepts a native session continuation for the same runner.
-The runner checkpoints the batch job before giving up the grant. Dispatch
+The authority checks that the source is the sole occupant and that both
+jobs fit the configured resource budgets in turn. Admission checks run
+again at grant time. On a matching runner version, Fabric holds the sole
+harness process, captures its native session and workspace, and reads
+back the manifest and data chunks before terminating the source. Dispatch
 prioritizes the urgent create, then resumes the batch from its cut when
 capacity is free. Competing creates pinned to the runner wait for that
 regrant. Unpinned work and recovery use their usual placement rules.
-Leased Capsule workers are excluded. Check both jobs with `managed inspect`. Acceptance only
-records the request. Repeating the same three IDs returns that operation.
-An unavailable runner or a failed checkpoint can still prevent progress.
+Leased Capsule workers are excluded. Check both jobs with `managed inspect`.
+Acceptance only records the request. Repeating the same three IDs returns
+that operation.
+
+A harness that holds a session writer lock or keeps its rollout open
+may refuse capture even while suspended. A failed capture lifts the hold,
+keeps the original process running and leaves the urgent job queued.
+The runner verifies the published state locally. This does not protect
+against losing the runner's disk or the authority connection after
+termination. Upgrade both sides before using this instruction.
 
 Use this only for work you know can resume safely. Fabric cannot undo a
 network request made by a tool or infer whether it can be repeated.

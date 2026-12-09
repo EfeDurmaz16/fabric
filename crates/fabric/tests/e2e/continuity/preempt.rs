@@ -31,7 +31,9 @@ if [ "$prompt" = older ]; then thread=019f233e-bb33-7342-85fa-f2d33b14368c; fi
   touch "$HOME/resumed" || exit 14
 elif [ "$prompt" = batch ]; then
   echo original > proof || exit 15
-  exec 3>>"$file"
+  echo "$$" > "$HOME/source-pid"
+  echo "$file" > "$HOME/source-session"
+  if [ -f "$HOME/keep-writer" ]; then exec 3>>"$file"; fi
   touch "$HOME/ready" || exit 16
   exec sleep 3600
 elif [ "$prompt" = older ]; then
@@ -63,7 +65,7 @@ fn submit(authority: &Node, runner: &Node, name: &str, exports: bool) -> Fallibl
         "--operation-key",
         name,
         "--drain-budget",
-        "1000",
+        "20000",
     ];
     if exports {
         args.extend(["--export", "proof"]);
@@ -74,21 +76,37 @@ fn submit(authority: &Node, runner: &Node, name: &str, exports: bool) -> Fallibl
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_owner_yields_a_slot_to_one_urgent_job_and_resumes() -> Fallible {
-    scenario(false).await
+    scenario(Case::Yield).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_owner_yields_nothing_with_a_declared_export() -> Fallible {
-    scenario(true).await
+    scenario(Case::Export).await
 }
 
-async fn scenario(exports: bool) -> Fallible {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_failed_native_capture_keeps_the_source_pid_and_session_live() -> Fallible {
+    scenario(Case::Writer).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Yield,
+    Export,
+    Writer,
+}
+
+async fn scenario(case: Case) -> Fallible {
+    let exports = case == Case::Export;
     let env = Env::new()?;
     fixture(&env)?;
     let mut authority = Node::new(&env, "owner", Wire::TcpTls)?;
     let mut runner = Node::new(&env, "worker", Wire::TcpTls)?;
     let home = env.root.join("worker-home");
     fs::create_dir(&home)?;
+    if case == Case::Writer {
+        fs::write(home.join("keep-writer"), "yes")?;
+    }
     runner.daemon_env("HOME", home.clone().into_os_string());
     runner.start(None)?;
     let mut cfg = fs::OpenOptions::new()
@@ -97,6 +115,15 @@ async fn scenario(exports: bool) -> Fallible {
         .mode(0o600)
         .open(authority.state().join("authority.toml"))?;
     writeln!(cfg, "[runner_slots]\n\"{}\" = 1", runner.id)?;
+    writeln!(
+        cfg,
+        "[runner_resources.{}]\ncpu_millis=1000\nmemory_mib=512\ngpus=1\ndisk_bytes=4294967296",
+        runner.id
+    )?;
+    writeln!(
+        cfg,
+        "[workload_resources.default]\ncpu_millis=1000\nmemory_mib=512\ngpus=1"
+    )?;
     drop(cfg);
     authority.start(None)?;
     pair(&authority, &runner)?;
@@ -163,6 +190,9 @@ async fn scenario(exports: bool) -> Fallible {
         assert!(unchanged.continuations.is_empty());
         return Ok(());
     }
+    if case == Case::Writer {
+        return verify_rollback(&authority, &client, &home, batch, urgent, &args).await;
+    }
     let accepted = authority.run(&args)?;
     assert!(
         accepted.status.success() && accepted.stderr.is_empty(),
@@ -175,6 +205,49 @@ async fn scenario(exports: bool) -> Fallible {
     })
     .await?;
     wait_for(&home.join("older"), "older create after regrant")?;
+    Ok(())
+}
+
+async fn verify_rollback(
+    authority: &Node,
+    client: &Client,
+    home: &std::path::Path,
+    batch: JobId,
+    urgent: JobId,
+    args: &[&str],
+) -> Fallible {
+    let pid = fs::read_to_string(home.join("source-pid"))?;
+    let session = fs::read_to_string(home.join("source-session"))?;
+    let original = fs::read(session.trim())?;
+    let attempt = client.managed_inspect(batch, |_| {}).await?.job.attempts[0].attempt;
+    authority.ok(args)?;
+    super::until_report(authority, client, batch, "capture refusal", |r| {
+        r.operations
+            .iter()
+            .any(|op| op.operation_key.starts_with("preempt-v1:") && op.status == "failed")
+    })
+    .await?;
+    let process = std::process::Command::new("ps")
+        .args(["-p", pid.trim(), "-o", "stat=,comm="])
+        .output()?;
+    let status = String::from_utf8(process.stdout)?;
+    assert!(
+        process.status.success() && status.contains("sleep"),
+        "{status}"
+    );
+    assert!(!status.trim_start().starts_with(['T', 'Z']), "{status}");
+    assert_eq!(fs::read(session.trim())?, original);
+    let source = client.managed_inspect(batch, |_| {}).await?;
+    assert_eq!(source.job.attempts.len(), 1);
+    assert_eq!(source.job.attempts[0].attempt, attempt);
+    assert_eq!(source.job.attempts[0].status, "running");
+    assert!(
+        client
+            .managed_status(urgent, |_| {})
+            .await?
+            .attempts
+            .is_empty()
+    );
     Ok(())
 }
 
