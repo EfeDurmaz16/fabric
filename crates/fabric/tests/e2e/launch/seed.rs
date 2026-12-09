@@ -1,7 +1,7 @@
 //! A real authority and two runner daemons. Only Codex is a fixture.
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 use fabric_client::Client;
 use fabric_client::api::SystemPath;
@@ -93,6 +93,7 @@ async fn seed_serves_one_approved_base_and_misses_another() -> Fallible {
     let miss = import(&env, &client, "missing").await?;
     let private = import(&env, &client, "private").await?;
     run(&authority, &seed, &client, hit, "prime", "shared").await?;
+    fs::set_permissions(runner.state(), fs::Permissions::from_mode(0o700))?;
     let mut policy = OpenOptions::new()
         .create_new(true)
         .write(true)

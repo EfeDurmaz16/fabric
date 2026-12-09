@@ -27,7 +27,8 @@ have inspected, including their Git history and any bundle bases.
 1. Import the workspace at the authority. Run the first job there with A
    as its pinned runner so A has the base.
 2. Pair B with A and the authority. Give B a dialable address for A.
-3. Before starting B, create `$FABRIC_HOME/seed.toml` owned by B's user with
+3. Use a dedicated `$FABRIC_HOME` with mode `0700`. Before starting B,
+   create `$FABRIC_HOME/seed.toml` owned by B's user with
    mode `0600`. Replace all three placeholders with canonical IDs.
 
 ```toml
