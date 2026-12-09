@@ -1271,6 +1271,82 @@ fn runner_capacity_survives_reopen_and_start_keys_remain_retryable() {
     f.journal.verify().unwrap();
 }
 
+fn reject_mismatched_stops(journal: &mut Journal, attempt: &Attempt, spare: NodeId, other: JobId) {
+    for (j, id, operation, node) in [
+        (attempt.job, attempt.id, attempt.granted_by, spare),
+        (other, attempt.id, attempt.granted_by, NODE),
+        (attempt.job, attempt.id, ids(17).operation, NODE),
+        (attempt.job, ids(17).attempt, attempt.granted_by, NODE),
+    ] {
+        assert!(
+            !journal
+                .confirm_runner_release(j, id, operation, node)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn resource_budget_reclaims_only_an_exact_confirmed_superseded_grant() {
+    let mut f = Fixture::new();
+    let charge = Workload {
+        cpu_millis: 1000,
+        memory_mib: 1024,
+        gpus: 1,
+    };
+    let limits = Arc::new(ResourceLimits {
+        runners: HashMap::from([(NODE, (charge, u64::MAX))]),
+        default: charge,
+        profiles: HashMap::new(),
+    });
+    f.journal.set_resource_limits(Some(limits.clone()));
+    let job = accepted(&f.submit("first", None, create())).job;
+    let task = f.journal.job(job).unwrap().unwrap().job.primary;
+    f.submit("first-start", Some(job), start(task));
+    let attempt = f.journal.job(job).unwrap().unwrap().attempts.remove(0);
+    let token = GrantToken {
+        job,
+        attempt: attempt.id,
+        generation: attempt.generation,
+    };
+    let (other, task) = second_capacity_job(&mut f, "second");
+    let waiting = envelope("second-start", Some(other), start(task));
+    silent(&mut f, &token, 13_000);
+    assert!(!f.journal.runner_available_for(NODE, other).unwrap());
+    f.submit(
+        "supersede",
+        Some(job),
+        Command::Supersede {
+            attempt: attempt.id,
+            reason: "unreachable".into(),
+        },
+    );
+    reject_mismatched_stops(
+        &mut f.journal,
+        &attempt,
+        NodeId::from_bytes([81; 32]),
+        other,
+    );
+    assert!(matches!(
+        f.journal.submit(&waiting, ids(14)),
+        Err(CommitError::RunnerResources { node: NODE, .. })
+    ));
+    assert!(
+        f.journal
+            .confirm_runner_release(job, attempt.id, attempt.granted_by, NODE)
+            .unwrap()
+    );
+    f.reopen();
+    f.journal.set_resource_limits(Some(limits));
+    assert!(f.journal.runner_available_for(NODE, other).unwrap());
+    f.journal.set_runner_draining(NODE, true).unwrap();
+    assert!(!f.journal.runner_available_for(NODE, other).unwrap());
+    f.journal.set_runner_draining(NODE, false).unwrap();
+    assert!(!f.journal.submit(&waiting, ids(15)).unwrap().replayed);
+    assert!(!f.journal.runner_available_for(NODE, other).unwrap());
+    f.journal.verify().unwrap();
+}
+
 #[test]
 fn runner_capacity_survives_unavailable_and_superseded_attempts() {
     let mut f = Fixture::new();
@@ -1286,6 +1362,15 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
         generation: attempt.generation,
     };
     silent(&mut f, &token, 13_000);
+    assert_eq!(
+        f.journal.runner_blockers(NODE).unwrap(),
+        vec![(job, attempt.id, "unknown".into())]
+    );
+    assert!(
+        !f.journal
+            .confirm_runner_release(job, attempt.id, attempt.granted_by, NODE)
+            .unwrap()
+    );
     let (other, other_task) = second_capacity_job(&mut f, "capacity-other");
     let waiting = envelope("capacity-retry", Some(other), start(other_task));
     assert!(matches!(
@@ -1300,6 +1385,16 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
             reason: "lost link".into(),
         },
     );
+    let spare = NodeId::from_bytes([81; 32]);
+    assert_eq!(
+        f.journal.idle_runners(vec![NODE, spare]).unwrap(),
+        vec![spare]
+    );
+    assert_eq!(
+        f.journal.runner_blockers(NODE).unwrap(),
+        vec![(job, attempt.id, "superseded".into())]
+    );
+    assert!(!f.journal.runner_available(NODE).unwrap());
     let before = f.journal.job(job).unwrap().unwrap().job.revision;
     assert!(matches!(
         f.journal.submit(&waiting, ids(15)),
@@ -1326,6 +1421,27 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
         f.journal.submit(&waiting, ids(16)),
         Err(CommitError::RunnerCapacity { node: NODE, .. })
     ));
+    reject_mismatched_stops(&mut f.journal, &attempt, spare, other);
+    assert!(!f.journal.runner_available(NODE).unwrap());
+    assert!(
+        f.journal
+            .confirm_runner_release(job, attempt.id, attempt.granted_by, NODE)
+            .unwrap()
+    );
+    f.reopen();
+    f.journal
+        .set_runner_limits(Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)]))));
+    assert!(
+        !f.journal
+            .confirm_runner_release(job, attempt.id, attempt.granted_by, NODE)
+            .unwrap()
+    );
+    assert!(f.journal.runner_blockers(NODE).unwrap().is_empty());
+    assert!(f.journal.runner_available(NODE).unwrap());
+    assert_eq!(f.journal.idle_runners(vec![NODE]).unwrap(), vec![NODE]);
+    f.journal.submit(&waiting, ids(18)).unwrap();
+    assert!(!f.journal.runner_available(NODE).unwrap());
+    f.journal.verify().unwrap();
 }
 
 #[test]
@@ -1626,6 +1742,21 @@ fn capacity_fallback_never_moves_a_pinned_job_to_a_different_runner() {
     ));
     assert!(f.journal.job(ids.job).unwrap().unwrap().attempts.is_empty());
     assert!(f.journal.placements(ids.job).unwrap().is_empty());
+    f.journal.set_runner_limits(None);
+    f.journal.set_runner_draining(NODE, true).unwrap();
+    assert!(matches!(
+        f.journal.observe_authority(ids.job, &placement, 1_800),
+        Err(CommitError::RunnerDraining { node: NODE })
+    ));
+    assert!(f.journal.job(ids.job).unwrap().unwrap().attempts.is_empty());
+    f.journal.set_runner_draining(NODE, false).unwrap();
+    f.journal
+        .observe_authority(ids.job, &placement, 1_900)
+        .unwrap();
+    assert_eq!(
+        f.journal.placements(ids.job).unwrap()[0].1.chosen,
+        Some(NODE)
+    );
 }
 
 #[test]
@@ -1742,4 +1873,78 @@ fn a_configured_pin_only_waits_on_temporary_probes_before_its_durable_deadline()
         assert!(state.attempts.is_empty());
         assert_eq!(state.operations[0].status, OperationStatus::Succeeded);
     }
+}
+
+#[test]
+fn a_drain_survives_restart_and_blocks_direct_grants_until_resume() {
+    let mut f = Fixture::new();
+    let job = accepted(&f.submit("drain", None, create())).job;
+    let before = f.journal.job(job).unwrap().unwrap();
+    let request = envelope("wait", Some(job), start(before.job.primary));
+    assert!(!f.journal.runner_draining(NODE).unwrap());
+    for _ in 0..2 {
+        f.journal.set_runner_draining(NODE, true).unwrap();
+    }
+    f.reopen();
+    assert!(f.journal.runner_draining(NODE).unwrap());
+    assert!(matches!(
+        f.journal.submit(&request, ids(4)),
+        Err(CommitError::RunnerDraining { node: NODE })
+    ));
+    assert_eq!(f.journal.job(job).unwrap(), Some(before));
+    f.journal.set_runner_draining(NODE, false).unwrap();
+    f.journal.set_runner_draining(NODE, false).unwrap();
+    f.reopen();
+    assert!(!f.journal.runner_draining(NODE).unwrap());
+    f.journal.submit(&request, ids(5)).unwrap();
+    f.journal.set_runner_draining(NODE, true).unwrap();
+    assert!(f.journal.submit(&request, ids(6)).unwrap().replayed);
+    assert_eq!(f.journal.job(job).unwrap().unwrap().attempts.len(), 1);
+    f.journal.verify().unwrap();
+}
+
+#[test]
+fn a_drain_after_probes_excludes_only_that_runner_and_all_drained_waits() {
+    use fabric_core::managed::placement::{Candidate, PlacementKind};
+    let mut f = Fixture::new();
+    let job = accepted(&f.submit("drain-round", None, create())).job;
+    let state = f.journal.job(job).unwrap().unwrap();
+    let other = NodeId::from_bytes([9; 32]);
+    let probe = Observation::Placed {
+        operation: state.operations[0].id,
+        task: state.job.primary,
+        decision: PlacementDecision {
+            kind: PlacementKind::Initial,
+            decided_at_ms: 1500,
+            chosen: Some(NODE),
+            candidates: [NODE, other]
+                .map(|node| Candidate {
+                    node,
+                    verdict: Verdict::Eligible { rank: vec![] },
+                })
+                .to_vec(),
+        },
+    };
+    f.journal.set_runner_draining(NODE, true).unwrap();
+    f.journal.set_runner_draining(other, true).unwrap();
+    assert!(matches!(
+        f.journal.observe_authority(job, &probe, 1600),
+        Err(CommitError::RunnerDraining { .. })
+    ));
+    assert_eq!(f.journal.job(job).unwrap(), Some(state));
+    f.journal.set_runner_draining(other, false).unwrap();
+    f.journal.observe_authority(job, &probe, 1700).unwrap();
+    f.reopen();
+    let decision = f.journal.placements(job).unwrap().remove(0).1;
+    assert_eq!(decision.chosen, Some(other));
+    assert_eq!(
+        decision.candidates[1],
+        Candidate {
+            node: NODE,
+            verdict: Verdict::Excluded {
+                reasons: vec![Exclusion::RunnerDraining]
+            }
+        }
+    );
+    f.journal.verify().unwrap();
 }

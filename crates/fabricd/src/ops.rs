@@ -177,6 +177,9 @@ impl Node {
                 )
                 .await?,
             ),
+            Request::ManagedDrain { node, action } => {
+                Reply::ManagedDrain(self.managed_drain(node, action).await?)
+            }
             Request::ManagedPlacementPlan { job } => {
                 Reply::ManagedPlacementPlan(Box::new(self.placement_plan(job).await?))
             }

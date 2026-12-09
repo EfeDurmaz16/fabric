@@ -68,6 +68,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "checkpoint_producers.rs: branch_producers checks both result streams against a live authority",
     ),
     (
+        "managed drain",
+        "continuity.rs: e2e_a_drain_refuses_a_busy_destination_then_relocates_the_exact_attempt",
+    ),
+    (
         "managed placement-plan",
         "placement.rs: e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing",
     ),

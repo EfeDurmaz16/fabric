@@ -239,6 +239,32 @@ fn capsule_branch(state: &ManagedState) -> bool {
         })
 }
 
+/// Overflow is a separate owner-only opt-in. Facade keys are prefixed
+/// with the authenticated principal, so a remote caller cannot opt in.
+/// A route has a declared Codex and disk profile; stricter placement
+/// contracts stay on the ordinary pool until advertised by the operator.
+fn overflow_job(state: &ManagedState) -> bool {
+    let job = &state.job;
+    job.policy.placement.pin.is_none()
+        && job.policy.placement.platform.is_none()
+        && job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged
+        && job.policy.secrets.is_empty()
+        && job.policy.export_allowlist.is_empty()
+        && matches!(
+            job.source,
+            fabric_core::managed::SourceBinding::Snapshot { .. }
+        )
+        && job.intent.harness == fabric_core::harness::HarnessKind::Codex
+        && state.operations.iter().any(|operation| {
+            operation.kind == CommandKind::CreateJob
+                && operation
+                    .key
+                    .as_str()
+                    .strip_prefix("capsule-overflow-v1:")
+                    .is_some_and(|key| !key.is_empty())
+        })
+}
+
 /// Places `effect`'s create once and records the decision.
 async fn place_create(
     authority: &Authority,
@@ -253,19 +279,40 @@ async fn place_create(
         return Ok(PlacementProgress::Settled);
     };
     let task = ask.task;
+    let overflow = pool.filter(|pool| {
+        pool.permits_overflow(state.job.policy.placement.disk_bytes) && overflow_job(&state)
+    });
+    let assigned = overflow.and_then(|pool| pool.assigned(effect.job, effect.operation));
     let cloud = pool
         .zip(state.job.policy.placement.pin)
-        .filter(|(pool, pin)| pool.has_primary(*pin) && capsule_branch(&state));
+        .filter(|(pool, pin)| pool.has_primary(*pin) && capsule_branch(&state))
+        .or_else(|| overflow.zip(assigned));
+    let mut job = state.job;
+    if let Some((_, pin)) = cloud
+        && !authority.runner_available_for(pin, effect.job).await?
+    {
+        return Ok(PlacementProgress::PendingWorker);
+    }
     if let Some((pool, pin)) = cloud
         && pool.ensure(pin, effect.job, effect.operation)
     {
         if !pool.owns(pin, effect.job, effect.operation) {
             return Ok(PlacementProgress::PendingWorker);
         }
+        job.policy.placement.pin = Some(pin);
         ask.capsule_lease = Some((pin, effect.operation));
     }
     crate::faults::hit(crate::faults::Point::BeforePlacement).await;
-    let decision = link.place(&state.job, &ask).await;
+    let decision = link.place(&job, &ask).await;
+    // An unanswered worker being prepared is already paid for. Do not
+    // also allocate a second route, or bypass an answered refusal.
+    let request = overflow.filter(|_| assigned.is_none());
+    if decision.chosen.is_none()
+        && let Some(pool) = request
+        && pool.reserve_overflow(authority, effect).await?
+    {
+        return Ok(PlacementProgress::PendingWorker);
+    }
     if let Some((pin, _)) = ask.capsule_lease
         && needs_capsule_worker(&decision, pin)
     {
@@ -280,7 +327,16 @@ async fn place_create(
                 decision,
             },
         )
-        .await?;
+        .await;
+    // A full ranked set leaves the command accepted. Only the journal
+    // sees the authoritative occupancy, including races with other jobs.
+    if placed.as_ref().is_err_and(AuthorityError::runner_capacity)
+        && let Some(pool) = request
+        && pool.reserve_overflow(authority, effect).await?
+    {
+        return Ok(PlacementProgress::PendingWorker);
+    }
+    let placed = placed?;
     tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "placed");
     Ok(PlacementProgress::Settled)
 }
@@ -320,16 +376,25 @@ async fn place_failover(
     job.intent.harness = state.task_harness(task).clone();
     // Only the authority's configured replacement for this pin can be
     // considered, and only for a job that opted into checkpoint recovery.
+    let dynamic = overflow_job(&state)
+        && job.intent.harness == fabric_core::harness::HarnessKind::Codex
+        && pool.is_some_and(|pool| {
+            pool.overflow_primary(lost) && pool.permits_overflow(job.policy.placement.disk_bytes)
+        });
     let replacement = pool
-        .zip(job.policy.placement.pin)
+        .zip(job.policy.placement.pin.or_else(|| dynamic.then_some(lost)))
         .and_then(|(pool, primary)| {
-            if !capsule_branch(&state) {
+            if !dynamic && !capsule_branch(&state) {
                 return None;
             }
             pool.replacement(primary, lost).map(|node| (pool, node))
         });
     if let Some((pool, replacement)) = replacement {
-        if !pool.released(lost, effect.job) {
+        if !authority
+            .runner_available_for(replacement, effect.job)
+            .await?
+            || !pool.released(lost, effect.job)
+        {
             return Ok(PlacementProgress::PendingWorker);
         }
         job.policy.placement.pin = Some(replacement);
@@ -1933,3 +1998,6 @@ mod crash_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod overflow_tests;

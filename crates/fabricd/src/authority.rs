@@ -54,6 +54,7 @@ use crate::authority_config::RunnerLimits;
 use crate::clock::{mono_ms, now_ms};
 use crate::paths::StateDir;
 
+mod drain;
 pub(crate) mod preemption;
 mod presence;
 
@@ -114,7 +115,11 @@ impl AuthorityError {
     pub(crate) fn runner_capacity(&self) -> bool {
         matches!(
             self,
-            Self::Commit(CommitError::RunnerCapacity { .. } | CommitError::RunnerResources { .. })
+            Self::Commit(
+                CommitError::RunnerCapacity { .. }
+                    | CommitError::RunnerDraining { .. }
+                    | CommitError::RunnerResources { .. }
+            )
         )
     }
 }
