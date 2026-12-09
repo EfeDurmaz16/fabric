@@ -565,6 +565,15 @@ fn set_fake_codex_exit(env: &Env, job: fabric_core::id::JobId, code: &str) -> Fa
 
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_runner_capacity_waits_across_restart_and_releases_after_failure() -> Fallible {
+    race_pinned_submissions(false).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_resource_budget_waits_across_restart_and_releases_after_failure() -> Fallible {
+    race_pinned_submissions(true).await
+}
+
+async fn race_pinned_submissions(resources: bool) -> Fallible {
     use fabric_client::Client;
     use fabric_client::api::{ManagedPolicy, ManagedSource};
     use fabric_client::facade::Submit;
@@ -574,6 +583,18 @@ async fn e2e_runner_capacity_waits_across_restart_and_releases_after_failure() -
     let env = Env::new()?;
     let (mut authority, mut runners) = capped_runners(&env, &["runner"])?;
     let runner = runners.pop().ok_or("fixture runner is missing")?;
+    if resources {
+        authority.kill()?;
+        std::fs::write(
+            authority.state().join("authority.toml"),
+            format!(
+                "[runner_resources.{}]\ncpu_millis=2000\nmemory_mib=768\ndisk_bytes=8589934592\n[workload_resources.default]\ncpu_millis=500\nmemory_mib=512\n",
+                runner.id
+            ),
+        )?;
+        authority.start(None)?;
+        runner.ok(&["node", "ping", &authority.id])?;
+    }
     let client = Client::new(authority.state().join("fabric.sock"));
     let request = Submit {
         goal: "finish after the test releases this workspace".into(),
