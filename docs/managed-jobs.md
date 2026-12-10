@@ -1015,6 +1015,8 @@ fabric --json managed placement-plan JOB_ID
 
 The report has the job revision, the recommended node (or `null`), and each candidate's rank or exclusions. Candidates that answered include their measured platform, free disk on the Fabric state volume, and one-minute load. A failed disk measurement is reported as zero free bytes, matching the scheduler's conservative value. A disconnected or silent node has `no_answer` and a `null` measurement. Free disk and the values in a disk exclusion are decimal strings to preserve precision. The report includes up to 64 candidates and applies the scheduler's ranking and filters. Scheduling can dial paired peers.
 
+For a hard pin, initial dispatch checks the pin against the same bounded list of registered and permitted nodes. It probes only the pinned node and records `pin` for the others without contacting them. This avoids sending them the job’s secret names. A recorded `pin` alone says nothing about connectivity or any other requirement. The target still needs a fresh answer and must satisfy every filter and the journal’s capacity checks. Use the preview for current measurements and secondary exclusions on other nodes. Unpinned jobs, failover and planned handoffs keep their full probe rounds.
+
 Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
 
 #### Compare a preview with an operator assignment
@@ -1029,6 +1031,38 @@ fabric --json managed placement-plan "$JOB_ID" |
 For replay, feed a saved CLI JSON response to the same script on stdin. The script checks the job ID, compares the two targets and prints the authority revision, decision time, and each target's verdict. Observation age is measured at the preview decision time. A null age means the probe supplied no usable timestamp. A null verdict means the target was absent from the preview. A null recommendation yields `no_recommendation`.
 
 The comparison runs offline and prints to stdout. The assignment is operator-supplied. A preview collected later reflects the later pool state and cannot establish what the scheduler would have selected at the original assignment time.
+
+### Trade snapshot transfer time against runner load
+
+The default ranking prefers a complete snapshot over any cold runner.
+To let an idle runner win when very little data needs moving, put both
+positive integer weights in the authority's `authority.toml` and restart
+`fabric serve`. Use observed **compressed** payload throughput and tune
+the load weight on representative jobs. These example values are illustrative.
+
+```toml
+[locality]
+transfer_mib_per_second = 10
+load_unit_ms = 500
+```
+
+After hard filters and the healthy current runner, Fabric minimizes the sum
+of two estimates rounded up to milliseconds. For example, a runner with
+load 2 and a complete snapshot scores 1,000 ms. An idle cold runner scores
+100 ms for 1 MiB and 2,000 ms for 20 MiB. Unknown load ranks last. Ties
+use the usual bundle, workspace, load and identity order. Slot limits still
+apply at grant time. Inspect `locality.transfer_ms` and `locality.load_ms`
+in each eligible candidate's rank in `fabric --json managed placement-plan JOB`
+or inspect the recorded decision. The weights do not measure queue latency.
+
+The authority counts each compressed object once across the manifest, its
+data and required Git bundle bases. Only the existing complete snapshot
+advertisement earns a zero transfer estimate. A partially cached runner
+may transfer less than estimated. No chunk inventories are exchanged.
+Without a locally cataloged chain, above 65,536 chunk references or when
+the estimate fails, Fabric uses its usual ranking. Paired runners need no
+upgrade. Once the authority records this new rank reason, older authority
+binaries cannot decode those events. Upgrade the authority before enabling it.
 
 ### Configure managed runner slots
 
@@ -1064,9 +1098,16 @@ standalone jobs and grants from other authorities have separate accounting.
 The writer checks slot usage inside the grant transaction. An unpinned
 placement uses the first otherwise eligible candidate with a free slot. A
 pinned placement waits for its target. If all eligible runners are full,
-the operation waits for a later authority commit without writing a
-placement or grant. An explicit journal `StartAttempt` can retry with the
-same key. With at least one runner limit configured, a continuation with a
+the operation waits without writing a placement or grant. A later
+authority commit wakes dispatch. An unpinned initial create can also
+start when a newly connected, paired runner offers capacity. The
+authority probes already connected candidates in response to the
+arrival and applies the normal eligibility, slot and resource checks.
+Only a grant commits the arrival placement. If the original runner is
+offline and the new peer is undersized, the create keeps waiting.
+This does not move a grant or retry a provider operation. A worker that
+never connects cannot trigger this scan. An explicit journal
+`StartAttempt` can retry with the same key. With at least one runner limit configured, a continuation with a
 completed cut and no replacement grant can resume placement when the journal
 reopens. A retried placement probes again and follows ordinary parking when
 it finds no eligible runner.
@@ -1076,6 +1117,29 @@ The recorded placement reports excluded full runners with a
 count. Current clients accept the new reason and older journal history
 still replays. Older Rust journal readers cannot replay new history
 containing `runner_capacity`, so retain it on a compatible Fabric version.
+
+### Share a busy runner across submitters
+
+Set `fair_dispatch = true` at the top of `authority.toml`, before any
+TOML table such as `[locality]` or `[runner_slots]`. Restart the authority.
+The default is off. With one slot and a backlog of A1, A2, A3, B1 and B2,
+the initial placement order is A1, B1, A2, B2, A3 if each job is eligible
+for that slot.
+
+Each facade actor gets one queue across all tokens minted for that actor.
+All owner socket submissions share a separate queue. Issue distinct actors
+only to submitters that should have separate shares. The authority uses
+the stored actor namespace, so putting another name in the goal or the
+client's operation key does not buy a second queue.
+
+Each pass visits one create per queue per round, in acceptance order
+within each queue. Queues are ordered by the later of their oldest waiting
+create and their last initial grant. These are journal sequence numbers,
+so a restart, a repeated probe and a full runner cannot reset that order.
+Blocked jobs may be bypassed. A placement already granted keeps its slot.
+This controls initial placement opportunities, without guaranteeing equal
+CPU time or completion order. Recovery, continuations, explicit starts
+and standalone jobs keep their existing paths.
 
 ### Yield one slot to a queued job
 

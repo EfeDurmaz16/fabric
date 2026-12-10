@@ -94,6 +94,8 @@ pub struct Node {
     pub(crate) broken: Mutex<BTreeMap<JobId, String>>,
     endpoint: Endpoint,
     sessions: Mutex<HashMap<NodeId, Arc<Session>>>,
+    /// Every first live session may add capacity to the managed queue.
+    pub(crate) arrivals: tokio::sync::Notify,
     /// The caps every session with one peer shares, so a peer that connects again gets no fresh ones.
     serve_limits: ServeLimits,
     /// The live session per peer and direction; a newer one closes the older.
@@ -114,6 +116,8 @@ pub struct Node {
     client_env: Mutex<Option<ClientEnv>>,
     /// The managed authority, the one writer of the managed journal (ADR 0020).
     pub(crate) authority: crate::authority::Authority,
+    /// Optional placement calibration, read once at startup.
+    pub(crate) locality: Option<crate::authority_config::LocalityConfig>,
     pub(crate) seed_route: Option<crate::seed::Route>,
     /// Owner-configured Capsule runner leases, when enabled for this authority.
     pub(crate) capsule_pool: Option<crate::capsule_pool::Pool>,
@@ -157,8 +161,7 @@ impl Node {
         existing: Option<NodeIdentity>,
     ) -> Result<Arc<Self>, NodeError> {
         let root = cfg.state.root();
-        let runner_limits =
-            crate::authority_config::load_runner_limits(&cfg.state.authority_config())?;
+        let policy = crate::authority_config::load(&cfg.state.authority_config())?;
         let seed_route = crate::seed::Route::load(&root.join("seed.toml"))?;
         let capsule_pool = crate::capsule_pool::Pool::load(&root.join("capsule-pool.toml"))?;
         crate::faults::arm()?;
@@ -198,9 +201,10 @@ impl Node {
             &cfg.state,
             identity.node_id(),
             trace.clone(),
-            runner_limits,
+            policy.runner_limits,
         )
-        .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?;
+        .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?
+        .with_fair_dispatch(policy.fair_dispatch);
         let (runner, capturer) = prepare_runner(&cfg.state, &store, identity.node_id(), trace.on());
         let node = Arc::new(Self {
             id: identity.node_id(),
@@ -214,6 +218,7 @@ impl Node {
             broken: Mutex::new(broken),
             endpoint,
             sessions: Mutex::new(HashMap::new()),
+            arrivals: tokio::sync::Notify::new(),
             serve_limits: ServeLimits::new(),
             opened: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashMap::new()),
@@ -224,6 +229,7 @@ impl Node {
             waiting_catch_up: Mutex::new(BTreeSet::new()),
             client_env: Mutex::new(client_env),
             authority,
+            locality: policy.locality,
             seed_route,
             capsule_pool,
             runner,
@@ -374,7 +380,12 @@ impl Node {
     fn register(self: &Arc<Self>, session: Arc<Session>, side: Side) {
         let peer = session.peer();
         let displaced = lock(&self.opened).insert((peer, side), Arc::clone(&session));
-        lock(&self.sessions).insert(peer, Arc::clone(&session));
+        if lock(&self.sessions)
+            .insert(peer, Arc::clone(&session))
+            .is_none()
+        {
+            self.arrivals.notify_waiters();
+        }
         if let Some(old) = displaced {
             tracing::info!(%peer, ?side, "a newer session replaced a live one; closing the older");
             old.close();

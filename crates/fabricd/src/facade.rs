@@ -1078,6 +1078,15 @@ fn rank_wire(reason: &RankReason) -> RankWire {
         RankReason::CurrentHealthy => RankWire::Named("current_healthy".into()),
         RankReason::BundleChain => RankWire::Named("bundle_chain".into()),
         RankReason::Workspace => RankWire::Named("workspace".into()),
+        RankReason::Locality {
+            transfer_ms,
+            load_ms,
+        } => RankWire::Detailed(object(json!({
+            "locality": {
+                "transfer_ms": transfer_ms.to_string(),
+                "load_ms": load_ms.map(|ms| ms.to_string()),
+            }
+        }))),
         RankReason::Identity => RankWire::Named("identity".into()),
         RankReason::Load { milli } => RankWire::Detailed(object(json!({ "load": milli }))),
     }
@@ -1866,6 +1875,26 @@ mod tests {
             "unknown_token",
         );
         assert_eq!(jobs_held(&node).await, 0);
+    }
+
+    #[tokio::test]
+    async fn fair_dispatch_groups_real_submissions_by_actor_across_tokens() {
+        let (_dir, node) = node();
+        for (id, actor) in [(1, "ci"), (2, "ci"), (3, "interactive")] {
+            seed_token(&node, bearer(id), any_token(id, actor, NOW + 1_000)).await;
+        }
+        let (first, _) = accepted(&submit(&node, &hex_of(1), "one", "a").await);
+        let (second, _) = accepted(&submit(&node, &hex_of(2), "facade:another:two", "b").await);
+        let (other, _) = accepted(&submit(&node, &hex_of(3), "one", "c").await);
+        let fair = node.authority.clone().with_fair_dispatch(true);
+        let order: Vec<_> = fair
+            .pending()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|effect| effect.job)
+            .collect();
+        assert_eq!(order, [first, other, second]);
     }
 
     #[tokio::test]

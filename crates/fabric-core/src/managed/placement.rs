@@ -260,6 +260,13 @@ pub enum RankReason {
     },
     /// The final tiebreak by node identity.
     Identity,
+    /// Operator-calibrated time weights. These are estimates, not timestamps.
+    Locality {
+        /// Full compressed payload transfer time, zero on a complete hit.
+        transfer_ms: u64,
+        /// Weighted one-minute load. Unknown load sorts last.
+        load_ms: Option<u64>,
+    },
 }
 
 /// A candidate's verdict.
@@ -277,7 +284,7 @@ pub enum Verdict {
     },
 }
 
-/// One probed node and its verdict.
+/// One candidate and its verdict. A hard pin can exclude a node by identity alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     /// The node.
