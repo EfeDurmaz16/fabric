@@ -413,6 +413,41 @@ pub(crate) mod fixture {
             }
         }
 
+        /// Reopen the same durable queue with one slot for the fake peer.
+        pub(crate) fn reopen_fair(self) -> World {
+            let Self {
+                _dir: dir,
+                authority,
+            } = self;
+            drop(authority);
+            let state =
+                StateDir::resolve(Some(dir.path().as_os_str()), std::path::Path::new("/")).unwrap();
+            let path = state.authority_config();
+            std::fs::write(
+                &path,
+                format!("fair_dispatch = true\n[runner_slots]\n\"{REMOTE}\" = 1\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                &path,
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+            )
+            .unwrap();
+            let policy = crate::authority_config::load(&path).unwrap();
+            let authority = Authority::start_traced(
+                &state,
+                OWN,
+                crate::otel::Tracer::off(),
+                policy.runner_limits,
+            )
+            .unwrap()
+            .with_fair_dispatch(policy.fair_dispatch);
+            Self {
+                _dir: dir,
+                authority,
+            }
+        }
+
         pub(crate) async fn submit(
             &self,
             job: JobId,

@@ -1111,6 +1111,29 @@ count. Current clients accept the new reason and older journal history
 still replays. Older Rust journal readers cannot replay new history
 containing `runner_capacity`, so retain it on a compatible Fabric version.
 
+### Share a busy runner across submitters
+
+Set `fair_dispatch = true` at the top of `authority.toml`, before any
+TOML table such as `[locality]` or `[runner_slots]`. Restart the authority.
+The default is off. With one slot and a backlog of A1, A2, A3, B1 and B2,
+the initial placement order is A1, B1, A2, B2, A3 if each job is eligible
+for that slot.
+
+Each facade actor gets one queue across all tokens minted for that actor.
+All owner socket submissions share a separate queue. Issue distinct actors
+only to submitters that should have separate shares. The authority uses
+the stored actor namespace, so putting another name in the goal or the
+client's operation key does not buy a second queue.
+
+Each pass visits one create per queue per round, in acceptance order
+within each queue. Queues are ordered by the later of their oldest waiting
+create and their last initial grant. These are journal sequence numbers,
+so a restart, a repeated probe and a full runner cannot reset that order.
+Blocked jobs may be bypassed. A placement already granted keeps its slot.
+This controls initial placement opportunities, without guaranteeing equal
+CPU time or completion order. Recovery, continuations, explicit starts
+and standalone jobs keep their existing paths.
+
 ### Yield one slot to a queued job
 
 An operator on the authority can give an urgent job a turn on a runner

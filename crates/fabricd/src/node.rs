@@ -201,7 +201,8 @@ impl Node {
             trace.clone(),
             policy.runner_limits,
         )
-        .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?;
+        .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?
+        .with_fair_dispatch(policy.fair_dispatch);
         let (runner, capturer) = prepare_runner(&cfg.state, &store, identity.node_id(), trace.on());
         let node = Arc::new(Self {
             id: identity.node_id(),

@@ -132,6 +132,8 @@ fn budgets(
 struct AuthorityConfig {
     #[serde(default)]
     runner_slots: HashMap<String, NonZeroU16>,
+    #[serde(default)]
+    fair_dispatch: bool,
     locality: Option<LocalityConfig>,
     #[serde(default)]
     runner_resources: HashMap<String, Budget>,
@@ -150,6 +152,7 @@ pub(crate) struct LocalityConfig {
 pub(crate) struct Policy {
     pub(crate) runner_limits: Option<Arc<RunnerLimits>>,
     pub(crate) locality: Option<LocalityConfig>,
+    pub(crate) fair_dispatch: bool,
 }
 
 pub(crate) fn load(path: &Path) -> Result<Policy, NodeError> {
@@ -201,6 +204,7 @@ pub(crate) fn load(path: &Path) -> Result<Policy, NodeError> {
             })
         }),
         locality: config.locality,
+        fair_dispatch: config.fair_dispatch,
     })
 }
 
@@ -277,6 +281,43 @@ mod tests {
             fs::write(&path, format!("[locality]\n{body}")).unwrap();
             assert!(load(&path).is_err());
         }
+    }
+
+    #[test]
+    fn fair_dispatch_is_an_explicit_boolean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.toml");
+        assert!(!load(&path).unwrap().fair_dispatch);
+        let node = NodeId::from_bytes([1; 32]);
+        fs::write(
+            &path,
+            format!(
+                r#"fair_dispatch = true
+[locality]
+transfer_mib_per_second = 64
+load_unit_ms = 200
+[runner_slots]
+"{node}" = 2
+[runner_resources.{node}]
+cpu_millis = 2000
+memory_mib = 2048
+disk_bytes = 4096
+[workload_resources.default]
+cpu_millis = 500
+memory_mib = 512
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let policy = load(&path).unwrap();
+        assert!(policy.fair_dispatch);
+        assert_eq!(policy.locality.unwrap().load_unit_ms.get(), 200);
+        let limits = policy.runner_limits.unwrap();
+        assert_eq!(limits.slots_for(node).unwrap().get(), 2);
+        assert_eq!(limits.resources.as_ref().unwrap().default.cpu_millis, 500);
+        fs::write(&path, "fair_dispatch = 1").unwrap();
+        assert!(load(&path).is_err());
     }
 
     #[test]
