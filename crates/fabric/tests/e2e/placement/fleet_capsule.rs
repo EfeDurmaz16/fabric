@@ -1,0 +1,269 @@
+//! The actuator starts and stops a real paired peer. Codex is scripted,
+//! no provider is contacted, and all three daemons run on the same host.
+use std::fs;
+use std::io::Write;
+use std::time::Duration;
+
+use fabric_client::Client;
+use fabric_client::api::SystemPath;
+use fabric_core::id::{JobId, SnapshotId};
+use fabric_journal::{FILE_NAME, Journal};
+
+use crate::checkpoint_producers::{install_checkpoint_harness, producer_gate};
+use crate::partition::{isolated_home, workspace};
+use crate::world::{Env, Fallible, Node, Wire, pair, read_pid, wait_for};
+
+fn configure_actuator(env: &Env, authority: &Node, runner: &Node, spare: &Node) -> Fallible {
+    env.install(
+        "actuator",
+        r#"#!/bin/sh
+set -eu
+case "$8" in
+  "$2") export FABRIC_HOME="$3"; addr="$4" ;;
+  "$5") export FABRIC_HOME="$6"; addr="$7" ;;
+  *) exit 1 ;;
+esac
+export HOME="$FABRIC_HOME.home"
+echo "$8 $9" >> "$FABRIC_HOME/requests"
+"$1" serve --listen "$addr" --wire tcp-tls </dev/null &
+pid=$!
+echo "$pid" > "$FABRIC_HOME/actuator-pid"
+cat >/dev/null
+if [ ! -f "$FABRIC_HOME/fault" ]; then
+  kill -TERM "$pid"
+  wait "$pid"
+else
+  wait "$pid" || true
+fi
+echo stopped > "$FABRIC_HOME/stopped"
+"#,
+    )?;
+    let command = serde_json::json!([
+        env.bin().join("actuator"),
+        env.fabric(),
+        runner.id,
+        runner.state(),
+        runner.addr(),
+        spare.id,
+        spare.state(),
+        spare.addr(),
+    ]);
+    let primary = &runner.id;
+    let spare = &spare.id;
+    fs::write(
+        authority.state().join("capsule-pool.toml"),
+        format!(
+            r#"
+command = {command}
+ttl_ms = 120000
+[routes]
+"{primary}" = "{spare}"
+"#
+        ),
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_capsule_recovers_the_same_job_on_its_configured_replacement() -> Fallible {
+    let env = Env::new()?;
+    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+    let mut runner = Node::new(&env, "burst", Wire::TcpTls)?;
+    let mut spare = Node::new(&env, "spare", Wire::TcpTls)?;
+    install_checkpoint_harness(&env)?;
+    let script = fs::read_to_string(env.bin().join("codex"))?;
+    let anchor = "case \"$prompt\" in";
+    assert!(script.contains(anchor));
+    env.install(
+        "codex",
+        &script.replacen(
+            anchor,
+            r#"if [ -f answer.bin ]; then
+    [ "$(cat answer.bin)" = answer-a ] && [ ! -f after-cut ] || exit 1
+    touch "$FABRIC_HOME/restored"
+    exit 0
+fi
+case "$prompt" in"#,
+            1,
+        ),
+    )?;
+    authority.start(None)?;
+    for peer in [&mut runner, &mut spare] {
+        let home = isolated_home(peer);
+        fs::create_dir(&home)?;
+        peer.daemon_env("HOME", home.into_os_string());
+        peer.start(None)?;
+        pair(&authority, peer)?;
+        peer.kill()?;
+    }
+    authority.kill()?;
+
+    let mut gate = producer_gate(&runner, "produce-a")?;
+    configure_actuator(&env, &authority, &runner, &spare)?;
+    authority.start(None)?;
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let jobs = admit(&env, &client, &authority, &runner, &spare).await?;
+    let checkpoint = cut_and_kill(&authority, &runner, jobs[0], &mut gate).await?;
+    verify(&client, &authority, &runner, &spare, &jobs, checkpoint).await
+}
+
+async fn admit(
+    env: &Env,
+    client: &Client,
+    authority: &Node,
+    runner: &Node,
+    spare: &Node,
+) -> Fallible<Vec<JobId>> {
+    let primary = &runner.id;
+    let source = env.root.join("input");
+    fs::create_dir(&source)?;
+    fs::write(source.join("base.txt"), "imported")?;
+    let snapshot = client
+        .managed_import(
+            SystemPath::parse(source.to_str().ok_or("input path")?)?,
+            Vec::new(),
+            |_| {},
+        )
+        .await?
+        .snapshot;
+    let file = env.root.join("fleet.toml");
+    let args = ["run", file.to_str().ok_or("invalid path")?];
+    let normal = format!(
+        r#"version = 1
+operation_key = "mixed"
+base = "{snapshot}"
+harness = "codex"
+runners = ["{}"]
+goals = ["produce-a", "local"]
+"#,
+        authority.id
+    );
+    let manifest = format!(
+        r#"{normal}
+[[capsule]]
+goal_index = 0
+primary = "{primary}"
+replay_safe = true
+"#
+    );
+    fs::write(&file, manifest.replace(primary, &spare.id))?;
+    assert!(
+        authority
+            .fails(&args)?
+            .contains("configured Capsule primary")
+    );
+    assert!(client.managed_list(|_| {}).await?.jobs.is_empty());
+    assert!(!runner.state().join("requests").exists());
+    fs::write(&file, &manifest)?;
+    let result = authority.ok(&args)?;
+    let jobs = result
+        .lines()
+        .map(str::parse::<JobId>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(jobs.len(), 2);
+
+    assert_eq!(authority.ok(&args)?, result);
+    fs::write(&file, normal)?;
+    authority.fails(&args)?;
+    assert_eq!(client.managed_list(|_| {}).await?.jobs.len(), 2);
+    Ok(jobs)
+}
+
+async fn cut_and_kill(
+    authority: &Node,
+    runner: &Node,
+    job: JobId,
+    gate: &mut fs::File,
+) -> Fallible<SnapshotId> {
+    let primary = &runner.id;
+    wait_for(&runner.state().join("f7-ready-produce-a"), "primary output")?;
+    let journal = Journal::open(&authority.state().join("managed").join(FILE_NAME))?;
+    authority.ok(&[
+        "managed",
+        "checkpoint",
+        &job.to_string(),
+        "--operation-key",
+        "cut",
+    ])?;
+    let start = std::time::Instant::now();
+    let checkpoint = loop {
+        let state = journal.job(job)?.ok_or("job missing")?;
+        if let [cut] = state.checkpoints.as_slice()
+            && let Some(ack) = &cut.ack
+        {
+            assert_eq!(ack.fetched_from, primary.parse()?);
+            break cut.snapshot;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err(format!("checkpoint missing {state:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    fs::write(workspace(runner, job).join("after-cut"), "unprotected")?;
+    let pid = rustix::process::Pid::from_raw(read_pid(&runner.state().join("actuator-pid"))?)
+        .ok_or("invalid pid")?;
+    fs::write(runner.state().join("fault"), "kill")?;
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
+    gate.write_all(b"release\n")?;
+    Ok(checkpoint)
+}
+
+async fn verify(
+    client: &Client,
+    authority: &Node,
+    runner: &Node,
+    spare: &Node,
+    jobs: &[JobId],
+    checkpoint: SnapshotId,
+) -> Fallible {
+    let primary = &runner.id;
+    let job = jobs[0];
+    let receipt = authority
+        .state()
+        .join("capsule-pool.leases")
+        .join(format!("{}.{job}.released", spare.id));
+    let start = std::time::Instant::now();
+    while !receipt.exists()
+        || !client
+            .managed_status(jobs[1], |_| {})
+            .await?
+            .attempts
+            .iter()
+            .any(|a| a.status == "succeeded")
+    {
+        if start.elapsed() > Duration::from_mins(1) {
+            return Err(format!(
+                "no release: {:?}\n{}",
+                client.managed_status(job, |_| {}).await?,
+                authority.log()
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let local = client.managed_status(jobs[1], |_| {}).await?;
+    assert_eq!(local.attempts.len(), 1);
+    assert_eq!(
+        local.attempts[0].assigned_runner,
+        Some(authority.id.parse()?)
+    );
+    let status = client.managed_status(job, |_| {}).await?;
+    assert_eq!(status.attempts.len(), 2);
+    assert_eq!(status.attempts[0].status, "superseded");
+    assert_eq!(status.attempts[1].assigned_runner, Some(spare.id.parse()?));
+    assert_eq!(status.attempts[1].initial_checkpoint, Some(checkpoint));
+    assert!(spare.state().join("restored").exists());
+    assert!(spare.state().join("stopped").exists());
+    assert_eq!(
+        fs::read_to_string(spare.state().join("requests"))?,
+        format!("{} {job}\n", spare.id)
+    );
+    assert_eq!(status.attempts[0].assigned_runner, Some(primary.parse()?));
+    assert_eq!(status.attempts[1].status, "succeeded", "{status:?}");
+    assert_eq!(
+        fs::read_to_string(runner.state().join("requests"))?,
+        format!("{primary} {job}\n")
+    );
+    assert!(runner.state().join("stopped").exists());
+    Ok(())
+}

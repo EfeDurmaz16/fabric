@@ -221,21 +221,85 @@ fn needs_capsule_worker(decision: &PlacementDecision, node: NodeId) -> bool {
             })
 }
 
-/// Cloud provisioning requires the second branch of an owner-local
-/// submission with explicit checkpoint recovery. The facade namespaces
-/// its operation keys; ordinary and historical branch jobs default to Block.
+/// Recognize only the exact owner CLI key, never a facade namespace.
+fn fleet_key(key: &str) -> bool {
+    let Some((digest, index)) = key
+        .strip_prefix("managed-fleet-v1:")
+        .and_then(|s| s.split_once(':'))
+    else {
+        return false;
+    };
+    digest
+        .parse::<ChunkId>()
+        .is_ok_and(|id| id.to_string() == digest)
+        && index
+            .parse::<usize>()
+            .is_ok_and(|n| n < 1000 && n.to_string() == index)
+}
+
+/// Recheck at dispatch too. An operator can remove a route between
+/// admission and a restart. Never fall back to an ordinary unleased peer.
+pub(crate) fn check_fleet_route(
+    key: &str,
+    policy: &fabric_core::managed::JobPolicy,
+    intent: &fabric_core::managed::Intent,
+    source: &fabric_core::managed::SourceBinding,
+    pool: Option<&Pool>,
+) -> Result<(), &'static str> {
+    if policy.recovery != RecoveryPolicy::RestartFromAcknowledged || !fleet_key(key) {
+        return Ok(());
+    }
+    if policy
+        .placement
+        .pin
+        .is_some_and(|node| pool.is_some_and(|p| p.has_primary(node)))
+        && intent.harness == fabric_core::harness::HarnessKind::Codex
+        && matches!(source, fabric_core::managed::SourceBinding::Snapshot { .. })
+        && policy.secrets.is_empty()
+        && policy.export_allowlist.is_empty()
+    {
+        return Ok(());
+    }
+    Err(
+        "fleet recovery requires a configured Capsule primary and a Codex snapshot without secrets or export exceptions",
+    )
+}
+
+fn check_pending_route(state: &ManagedState, pool: Option<&Pool>) -> Result<(), AuthorityError> {
+    let job = &state.job;
+    if job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged
+        && let Some(op) = state
+            .operations
+            .iter()
+            .find(|op| op.kind == CommandKind::CreateJob)
+    {
+        check_fleet_route(op.key.as_str(), &job.policy, &job.intent, &job.source, pool)
+            .map_err(|reason| AuthorityError::Unavailable(reason.into()))?;
+    }
+    Ok(())
+}
+
+/// Ordinary fleet entries default to Block. Only an explicitly replayable
+/// entry can lease a configured primary and its single replacement.
 fn capsule_branch(state: &ManagedState) -> bool {
     state.job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged
         && state.job.policy.secrets.is_empty()
         && state.job.policy.export_allowlist.is_empty()
         && state.operations.iter().any(|operation| {
             operation.kind == CommandKind::CreateJob
-                && operation
+                && (operation
                     .key
                     .as_str()
                     .strip_prefix("managed-branch-v1:")
                     .and_then(|key| key.strip_suffix(":b"))
                     .is_some_and(|digest| digest.parse::<ChunkId>().is_ok())
+                    || (fleet_key(operation.key.as_str())
+                        && state.job.policy.placement.pin.is_some()
+                        && matches!(
+                            state.job.source,
+                            fabric_core::managed::SourceBinding::Snapshot { .. }
+                        )
+                        && state.job.intent.harness == fabric_core::harness::HarnessKind::Codex))
         })
 }
 
@@ -249,6 +313,7 @@ async fn place_create(
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
     };
+    check_pending_route(&state, pool)?;
     let Some(mut ask) = PlacementAsk::initial(&state.job) else {
         return Ok(PlacementProgress::Settled);
     };
@@ -305,6 +370,7 @@ async fn place_failover(
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
     };
+    check_pending_route(&state, pool)?;
     let Some(EffectRequest::Recover { task, from, lost }) =
         state.request(effect.operation).cloned()
     else {
@@ -1122,6 +1188,40 @@ mod tests {
 
     use super::*;
     use crate::launch::fixture::{Asked, FakeLink, OTHER, OWN, REMOTE, World};
+
+    #[tokio::test]
+    async fn only_local_replayable_fleet_snapshots_can_request_leases() {
+        use fabric_core::managed::{OperationKey, SourceBinding};
+        let world = World::new();
+        let digest = ChunkId::of(b"fleet");
+        let key = format!("managed-fleet-v1:{digest}:999");
+        let mut state = world.state(world.created(&key).await).await;
+        state.job.intent.harness = fabric_core::harness::HarnessKind::Codex;
+        state.job.source = SourceBinding::Snapshot {
+            snapshot: SnapshotId::from_bytes([1; 32]),
+        };
+        state.job.policy.placement.pin = Some(REMOTE);
+        assert!(!capsule_branch(&state));
+        state.job.policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+        assert!(capsule_branch(&state));
+        assert!(check_pending_route(&state, None).is_err());
+        for bad in [
+            format!("facade:owner:{key}"),
+            format!("managed-fleet-v1:{digest}:1000"),
+            format!("managed-fleet-v1:{digest}:01"),
+            format!("{key}:1"),
+            "managed-fleet-v1:bad:0".into(),
+        ] {
+            state.operations[0].key = OperationKey::parse(&bad).unwrap();
+            assert!(!capsule_branch(&state));
+        }
+        state.operations[0].key = OperationKey::parse(&key).unwrap();
+        state.job.policy.placement.pin = None;
+        assert!(!capsule_branch(&state));
+        state.job.policy.placement.pin = Some(REMOTE);
+        state.job.source = SourceBinding::Empty;
+        assert!(!capsule_branch(&state));
+    }
 
     #[tokio::test]
     async fn capsule_requires_an_opted_in_owner_branch_b() {
