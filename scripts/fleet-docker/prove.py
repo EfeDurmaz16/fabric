@@ -1,5 +1,6 @@
 """One authority and ten Linux workers on a private Docker bridge."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -75,14 +76,16 @@ def start(stack, network, image, binary, name, config=None):
     raise RuntimeError(f"{name} failed to start: {docker('logs', node)}")
 
 
-def submit(authority, workers, nonce):
+def submit(authority, workers, nonce, auto):
     docker("exec", authority, "sh", "-ec", "mkdir /tmp/input; echo $1 >/tmp/input/input.txt",
            "sh", nonce)
     base = json.loads(cli(authority, "managed", "import", "/tmp/input", "--json"))["snapshot"]["snapshot"]
     runners = [key for _, key in workers]
     goals = [f"shard-{i}" for i in range(COUNT)]
     manifest = ('version = 1\noperation_key = "docker-proof"\nharness = "codex"\n'
-                f'base = "{base}"\nrunners = {json.dumps(runners)}\ngoals = {json.dumps(goals)}\n')
+                f'base = "{base}"\ngoals = {json.dumps(goals)}\n')
+    if not auto:
+        manifest += f"runners = {json.dumps(runners)}\n"
     docker("exec", "-i", authority, "sh", "-ec", "cat >/tmp/fleet.toml", data=manifest)
     result = json.loads(cli(authority, "run", "/tmp/fleet.toml", "--json"))
     jobs = result["jobs"]
@@ -91,7 +94,7 @@ def submit(authority, workers, nonce):
     return result
 
 
-def wait(authority, result, workers):
+def wait(authority, result, workers, auto):
     jobs = result["jobs"]
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
@@ -103,24 +106,31 @@ def wait(authority, result, workers):
             if statuses not in ([], ["granted"], ["running"], ["succeeded"]):
                 raise ValueError(f"unexpected attempts for {job}: {statuses}")
         if all(s == ["succeeded"] for s in attempts.values()):
-            by_id = {job["job"]: job for job in report["jobs"]}
+            by_id = {row["job"]: row["attempts"][0] for row in report["jobs"]}
+            lanes = {key: i for i, (_, key) in enumerate(workers)}
+            placements = []
             for i, job in enumerate(jobs):
-                attempt = by_id[job]["attempts"][0]
-                if (attempt["assigned_runner"] != workers[i % len(workers)][1]
+                attempt = by_id[job]
+                lane = lanes.get(attempt["assigned_runner"])
+                if (lane is None or (not auto and lane != i % len(workers))
                         or attempt["initial_checkpoint"] != result["base"]):
                     raise ValueError(f"incorrect runner or input for {job}")
-            return
+                placements.append((lane, attempt["attempt"]))
+            return placements
         time.sleep(1)
     raise TimeoutError("fleet did not finish in five minutes")
 
 
-def verify(workers, jobs, nonce):
+def verify(workers, jobs, nonce, lanes):
     for lane, (node, _) in enumerate(workers):
         outputs = docker("exec", node, "sh", "-ec",
-                         'cd "$HOME/fabric/jobs"; for f in */work/result.txt; do '
-                         'echo "${f%%/*} $(cat "$f")"; done')
+                         '[ -d "$HOME/fabric/jobs" ] || exit 0; cd "$HOME/fabric/jobs"; '
+                         'for f in */work/result.txt; do if [ -f "$f" ]; then '
+                         'value=$(cat "$f"); echo "${f%%/*} $value"; fi; done')
         expected = []
-        for i in range(lane, COUNT, len(workers)):
+        for i, assigned in enumerate(lanes):
+            if assigned != lane:
+                continue
             raw = f"{nonce}:shard-{i}:{jobs[i]}:runner{lane}\n"
             expected.append(f"{jobs[i]} {hashlib.sha256(raw.encode()).hexdigest()}  -")
         if sorted(outputs.splitlines()) != sorted(expected):
@@ -139,7 +149,7 @@ def counters(nodes):
     return cpu, tx
 
 
-def summarize(records, jobs):
+def summarize(records, jobs, lanes, auto):
     kinds = ["command_accepted", "attempt_granted", "attempt_observed", "attempt_observed"]
     timeline = []
     samples = []
@@ -152,7 +162,7 @@ def summarize(records, jobs):
         if times != sorted(times):
             raise ValueError("authority clock moved backwards")
         samples.append(times)
-        timeline.extend([(rows[1]["seq"], i % 10, True), (rows[-1]["seq"], i % 10, False)])
+        timeline.extend([(rows[1]["seq"], lanes[i], True), (rows[-1]["seq"], lanes[i], False)])
     active = set()
     peak = 0
     for _, lane, grant in sorted(timeline):
@@ -171,8 +181,11 @@ def summarize(records, jobs):
         return [values[i - 1] for i in (50, 95, 99)]
 
     elapsed = max(row[-1] for row in samples) - min(row[0] for row in samples)
+    counts = [lanes.count(i) for i in range(10)]
     return {
-        "mode": "docker_scripted_pinned", "hosts": 1, "runner_containers": 10,
+        "mode": "docker_scripted_auto" if auto else "docker_scripted_pinned",
+        "hosts": 1, "runner_containers": 10, "jobs_per_runner": counts,
+        "jain_job_count": round(sum(counts) ** 2 / (len(counts) * sum(n * n for n in counts)), 4),
         "verified_outputs": len(jobs), "peak_reserved_runners": peak,
         "elapsed_ms": elapsed, "jobs_per_second": round(len(jobs) * 1000 / elapsed, 3),
         "queue_ms_p50_p95_p99": quantiles(0, 1),
@@ -183,7 +196,7 @@ def summarize(records, jobs):
     }
 
 
-def run():
+def run(auto):
     endpoint = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
     if not all(host.startswith("unix://") for host in (endpoint, os.getenv("DOCKER_HOST", endpoint))):
         raise ValueError("use a local Docker socket")
@@ -199,6 +212,8 @@ def run():
         config.write_text("[runner_slots]\n" + "".join(f'"{key}" = 1\n' for _, key in workers))
         config.chmod(0o644)
         authority, key = start(stack, network, image, binary, "authority", config)
+        # The authority has the Fabric CLI but no scripted or real Codex.
+        docker("exec", authority, "sh", "-ec", "! command -v codex")
         for node, runner in workers:
             ip = docker("inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", node)
             cli(node, "node", "add", key)
@@ -207,15 +222,17 @@ def run():
         print("Ten runners paired. Submitting fleet.", file=sys.stderr)
         nodes = [authority] + [node for node, _ in workers]
         cpu, tx = counters(nodes)
-        result = submit(authority, workers, nonce)
-        wait(authority, result, workers)
+        result = submit(authority, workers, nonce, auto)
+        placements = wait(authority, result, workers, auto)
         end_cpu, end_tx = counters(nodes)
         if result != json.loads(cli(authority, "run", "/tmp/fleet.toml", "--json")):
             raise ValueError("admission changed on replay")
-        wait(authority, result, workers)
-        verify(workers, result["jobs"], nonce)
+        if placements != wait(authority, result, workers, auto):
+            raise ValueError("attempt or runner changed on replay")
+        lanes = [lane for lane, _ in placements]
+        verify(workers, result["jobs"], nonce, lanes)
         records = json.loads(cli(authority, "audit", "export", "--json"))["records"]
-        report = summarize(records, result["jobs"])
+        report = summarize(records, result["jobs"], lanes, auto)
         report.update(container_cpu_us=end_cpu - cpu, container_tx_bytes=end_tx - tx)
     print(json.dumps(report, indent=2))
 
@@ -226,4 +243,6 @@ def interrupt(signum, frame):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupt)
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--auto", action="store_true", help="let Fabric select each runner")
+    run(parser.parse_args().auto)
