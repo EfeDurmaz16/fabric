@@ -90,6 +90,11 @@ pub(crate) struct Cli {
 enum Command {
     /// Restore two independent workspace copies from one local checkpoint (offline).
     CheckpointFork(checkpoint_fork::Args),
+    /// Submit the goals in a fleet manifest to the managed queue.
+    Run {
+        /// Version 1 TOML manifest with a snapshot, harness, operation key and goals.
+        manifest: PathBuf,
+    },
     /// Run the node daemon in the foreground.
     Serve(ServeArgs),
     /// Serve the scoped job facade over HTTPS for one authority.
@@ -601,7 +606,8 @@ fn runtime_for(command: &Command) -> std::io::Result<tokio::runtime::Runtime> {
     }
     if matches!(
         command,
-        Command::Node(_)
+        Command::Run { .. }
+            | Command::Node(_)
             | Command::Job(
                 JobCommand::New { .. }
                     | JobCommand::Suspend { .. }
@@ -638,6 +644,7 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     let state = state_dir(&home)?;
     let client = client(&state);
     match cli.command {
+        Command::Run { manifest } => managed::fleet::submit(&client, &manifest, run).await,
         Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
         Command::Serve(args) => serve(state, home, args, run).await,
         Command::Gateway(args) => gateway::serve(client, args).await,
