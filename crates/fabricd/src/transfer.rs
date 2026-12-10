@@ -11,9 +11,10 @@
 //! still lacks, so a dropped connection costs the chunks in flight and
 //! nothing more.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fabric_core::id::{ChunkId, SnapshotId};
+use fabric_core::managed::GrantToken;
 use fabric_core::snapshot::SnapshotManifest;
 use fabric_net::rpc::Session;
 use fabric_net::wire::{ChunkBatch, MAX_CHUNK_BATCH};
@@ -70,6 +71,37 @@ pub async fn fetch_snapshot(
     session: &Session,
     snapshot: SnapshotId,
 ) -> Result<(), NodeError> {
+    fetch_snapshot_inner(store, session, snapshot, None).await
+}
+
+pub(crate) async fn fetch_recovery_snapshot(
+    store: &Store,
+    session: &Session,
+    snapshot: SnapshotId,
+    token: GrantToken,
+) -> Result<(), NodeError> {
+    fetch_snapshot_inner(store, session, snapshot, Some(token)).await
+}
+
+pub(crate) fn log_transfer_phase(token: Option<GrantToken>, phase: &'static str, start: Instant) {
+    if let Some(token) = token {
+        tracing::info!(
+            job = %token.job,
+            attempt = %token.attempt,
+            generation = token.generation.get(),
+            phase,
+            elapsed_us = start.elapsed().as_micros() as u64,
+            "managed runner phase"
+        );
+    }
+}
+
+async fn fetch_snapshot_inner(
+    store: &Store,
+    session: &Session,
+    snapshot: SnapshotId,
+    trace: Option<GrantToken>,
+) -> Result<(), NodeError> {
     let fail = |reason: String| NodeError::Fetch {
         snapshot,
         peer: session.peer(),
@@ -85,7 +117,7 @@ pub async fn fetch_snapshot(
         if manifests.len() >= MAX_CHAIN {
             return Err(fail(format!("the bundle chain is longer than {MAX_CHAIN}")));
         }
-        let manifest = fetch_manifest(store, session, next).await?;
+        let manifest = fetch_manifest(store, session, next, trace).await?;
         if let Some(base) = manifest.git.as_ref().and_then(|git| git.bundle_base) {
             pending.push(base);
         }
@@ -93,8 +125,12 @@ pub async fn fetch_snapshot(
     }
     for (id, manifest) in manifests.into_iter().rev() {
         // The manifest hashed to its id, so its chunk ids are its own.
+        let data_start = Instant::now();
         fetch_chunks(store, session, Store::data_chunks(&manifest), true, None).await?;
+        log_transfer_phase(trace, "checkpoint_data_fetch", data_start);
+        let publish_start = Instant::now();
         let published = with_store(store, move |store| Ok(store.publish(&manifest)?)).await?;
+        log_transfer_phase(trace, "checkpoint_publish", publish_start);
         if published != id {
             return Err(fail(format!("the manifest published as {published}")));
         }
@@ -107,21 +143,27 @@ async fn fetch_manifest(
     store: &Store,
     session: &Session,
     snapshot: SnapshotId,
+    trace: Option<GrantToken>,
 ) -> Result<SnapshotManifest, NodeError> {
     let fail = |reason: String| NodeError::Fetch {
         snapshot,
         peer: session.peer(),
         reason,
     };
+    let list_start = Instant::now();
     let listed = session
         .want_snapshot(snapshot, MANIFEST_DEADLINE)
         .await
         .map_err(|e| fail(e.to_string()))?;
+    log_transfer_phase(trace, "checkpoint_manifest_list", list_start);
     let ids = listed.ids().to_vec();
     let len = listed.byte_len();
     // The ids are the peer's word until the joined bytes hash to the
     // snapshot id, so what they hold is bounded by the declared length.
+    let fetch_start = Instant::now();
     fetch_chunks(store, session, ids.clone(), false, Some(len)).await?;
+    log_transfer_phase(trace, "checkpoint_manifest_fetch", fetch_start);
+    let decode_start = Instant::now();
     let peer = session.peer();
     let bytes = with_store(store, move |store| {
         let mut bytes = Vec::new();
@@ -143,7 +185,9 @@ async fn fetch_manifest(
             "the manifest bytes do not hash to the snapshot id".to_owned(),
         ));
     }
-    SnapshotManifest::decode(&bytes).map_err(|e| fail(e.to_string()))
+    let decoded = SnapshotManifest::decode(&bytes).map_err(|e| fail(e.to_string()))?;
+    log_transfer_phase(trace, "checkpoint_manifest_decode", decode_start);
+    Ok(decoded)
 }
 
 /// Fetches every chunk in `ids` the store lacks, in batches, asking again for what a failure left out.

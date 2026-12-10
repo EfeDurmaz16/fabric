@@ -595,6 +595,7 @@ async fn place_failover(
     effect: &PendingEffect,
     pool: Option<&Pool>,
 ) -> Result<PlacementProgress, AuthorityError> {
+    let preflight = Instant::now();
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
     };
@@ -654,7 +655,10 @@ async fn place_failover(
             ask.capsule_lease = Some((replacement, effect.operation));
         }
     }
+    let preflight_us = preflight.elapsed().as_micros();
+    let probe = Instant::now();
     let decision = link.place(&job, &ask).await;
+    let probe_us = probe.elapsed().as_micros();
     if let Some(node) = ask
         .prewarmed_replacement
         .or(ask.capsule_lease.map(|(node, _)| node))
@@ -662,6 +666,7 @@ async fn place_failover(
     {
         return Ok(PlacementProgress::PendingWorker);
     }
+    let commit = Instant::now();
     let placed = authority
         .observe_authority(
             effect.job,
@@ -672,7 +677,16 @@ async fn place_failover(
             },
         )
         .await?;
-    tracing::info!(job = %effect.job, lost = %lost, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "failover placed");
+    tracing::info!(
+        job = %effect.job,
+        operation = %effect.operation,
+        lost = %lost,
+        chosen = ?recorded_choice(&placed).map(|n| n.to_string()),
+        preflight_us,
+        probe_us,
+        commit_us = commit.elapsed().as_micros(),
+        "failover placed"
+    );
     Ok(PlacementProgress::Settled)
 }
 
@@ -1355,6 +1369,7 @@ async fn launch_one(
 ) -> Result<(), AuthorityError> {
     let job = state.job.id;
     crate::faults::hit(crate::faults::Point::BeforeLaunch).await;
+    let planning = Instant::now();
     let planned = authority
         .with_journal(false, move |journal| {
             let Some(state) = journal.job(job)? else {
@@ -1375,10 +1390,19 @@ async fn launch_one(
         }
     };
     let target = plan.node;
+    let planning_us = planning.elapsed().as_micros();
+    let send = Instant::now();
     match link.launch(target, plan.request).await {
         Ok(LaunchAnswer::Accepted) => {
             seen.launched.insert(attempt);
-            tracing::info!(%job, %attempt, node = %target, "launched");
+            tracing::info!(
+                %job,
+                %attempt,
+                node = %target,
+                planning_us,
+                launch_rpc_us = send.elapsed().as_micros(),
+                "launched"
+            );
             crate::faults::hit(crate::faults::Point::AfterLaunchAccepted).await;
             Ok(())
         }

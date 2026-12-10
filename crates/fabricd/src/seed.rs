@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::error::NodeError;
 use crate::node::Node;
-use crate::transfer::fetch_snapshot;
+use crate::transfer::{fetch_recovery_snapshot, fetch_snapshot, log_transfer_phase};
 
 const MAX_BYTES: u64 = 64 * 1024;
 const SEED_BUDGET: Duration = Duration::from_secs(2);
@@ -136,6 +136,12 @@ impl Node {
             if complete {
                 return Ok(());
             }
+        }
+        if request.initial_checkpoint == Some(snapshot) {
+            let start = Instant::now();
+            let session = self.session(origin).await?;
+            log_transfer_phase(Some(request.token), "checkpoint_session", start);
+            return fetch_recovery_snapshot(&self.store, &session, snapshot, request.token).await;
         }
         let session = self.session(origin).await?;
         fetch_snapshot(&self.store, &session, snapshot).await
