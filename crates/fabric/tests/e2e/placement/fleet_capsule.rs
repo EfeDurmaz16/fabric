@@ -33,7 +33,9 @@ if [ ! -f "$FABRIC_HOME/fault" ]; then
   kill -TERM "$pid"
   wait "$pid"
 else
-  wait "$pid" || true
+  status=0
+  wait "$pid" || status=$?
+  [ "$status" -eq 137 ] || exit 1
 fi
 echo stopped > "$FABRIC_HOME/stopped"
 "#,
@@ -202,8 +204,9 @@ async fn cut_and_kill(
     fs::write(workspace(runner, job).join("after-cut"), "unprotected")?;
     let pid = rustix::process::Pid::from_raw(read_pid(&runner.state().join("actuator-pid"))?)
         .ok_or("invalid pid")?;
-    fs::write(runner.state().join("fault"), "kill")?;
     rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
+    // A failed signal must leave the actuator on its normal shutdown path.
+    fs::write(runner.state().join("fault"), "SIGKILL")?;
     gate.write_all(b"release\n")?;
     Ok(checkpoint)
 }
@@ -267,3 +270,5 @@ async fn verify(
     assert!(runner.state().join("stopped").exists());
     Ok(())
 }
+
+mod dual_loss;
