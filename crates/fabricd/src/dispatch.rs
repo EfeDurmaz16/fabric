@@ -371,7 +371,7 @@ async fn place_create(
         .or_else(|| overflow.zip(assigned));
     let mut job = state.job;
     if let Some((_, pin)) = cloud
-        && authority.runner_draining(pin).await?
+        && !authority.runner_available_for(pin, effect.job).await?
     {
         return Ok(PlacementProgress::PendingWorker);
     }
@@ -473,7 +473,11 @@ async fn place_failover(
             pool.replacement(primary, lost).map(|node| (pool, node))
         });
     if let Some((pool, replacement)) = replacement {
-        if authority.runner_draining(replacement).await? || !pool.released(lost, effect.job) {
+        if !authority
+            .runner_available_for(replacement, effect.job)
+            .await?
+            || !pool.released(lost, effect.job)
+        {
             return Ok(PlacementProgress::PendingWorker);
         }
         job.policy.placement.pin = Some(replacement);

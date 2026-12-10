@@ -1188,7 +1188,10 @@ fn the_receipts_read_searches_one_jobs_events() {
     );
 }
 
-fn second_capacity_job(fixture: &mut Fixture, key: &str) -> (JobId, fabric_core::managed::TaskId) {
+pub(crate) fn second_capacity_job(
+    fixture: &mut Fixture,
+    key: &str,
+) -> (JobId, fabric_core::managed::TaskId) {
     let mut ids = fixture.ids();
     ids.job = JobId::from_bytes([0x02; 16]);
     let answer = fixture
@@ -1281,6 +1284,67 @@ fn reject_mismatched_stops(journal: &mut Journal, attempt: &Attempt, spare: Node
                 .unwrap()
         );
     }
+}
+
+#[test]
+fn resource_budget_reclaims_only_an_exact_confirmed_superseded_grant() {
+    let mut f = Fixture::new();
+    let charge = Workload {
+        cpu_millis: 1000,
+        memory_mib: 1024,
+        gpus: 1,
+    };
+    let limits = Arc::new(ResourceLimits {
+        runners: HashMap::from([(NODE, (charge, u64::MAX))]),
+        default: charge,
+        profiles: HashMap::new(),
+    });
+    f.journal.set_resource_limits(Some(limits.clone()));
+    let job = accepted(&f.submit("first", None, create())).job;
+    let task = f.journal.job(job).unwrap().unwrap().job.primary;
+    f.submit("first-start", Some(job), start(task));
+    let attempt = f.journal.job(job).unwrap().unwrap().attempts.remove(0);
+    let token = GrantToken {
+        job,
+        attempt: attempt.id,
+        generation: attempt.generation,
+    };
+    let (other, task) = second_capacity_job(&mut f, "second");
+    let waiting = envelope("second-start", Some(other), start(task));
+    silent(&mut f, &token, 13_000);
+    assert!(!f.journal.runner_available_for(NODE, other).unwrap());
+    f.submit(
+        "supersede",
+        Some(job),
+        Command::Supersede {
+            attempt: attempt.id,
+            reason: "unreachable".into(),
+        },
+    );
+    reject_mismatched_stops(
+        &mut f.journal,
+        &attempt,
+        NodeId::from_bytes([81; 32]),
+        other,
+    );
+    assert!(matches!(
+        f.journal.submit(&waiting, ids(14)),
+        Err(CommitError::RunnerResources { node: NODE, .. })
+    ));
+    assert!(
+        f.journal
+            .confirm_runner_release(job, attempt.id, attempt.granted_by, NODE)
+            .unwrap()
+    );
+    f.reopen();
+    f.journal.set_resource_limits(Some(limits));
+    assert!(f.journal.runner_available_for(NODE, other).unwrap());
+    f.journal.set_runner_draining(NODE, true).unwrap();
+    assert!(!f.journal.runner_available_for(NODE, other).unwrap());
+    f.journal.set_runner_draining(NODE, false).unwrap();
+    assert!(!f.journal.submit(&waiting, ids(15)).unwrap().replayed);
+    assert!(!f.journal.runner_available_for(NODE, other).unwrap());
+    f.journal.verify().unwrap();
 }
 
 #[test]

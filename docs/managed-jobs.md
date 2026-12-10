@@ -1053,9 +1053,10 @@ Limits count managed attempt grants recorded by this authority, including
 grants whose launch has not started. Active, unknown and superseded attempts
 occupy slots. A recorded exit, ended cut or verified loss frees a slot.
 Supersession fences writes and keeps the original slot charged because the
-runner may still be executing. This version has no reclaim operation for
-a superseded slot. Late reports remain fenced and restarting preserves the
-charge when it recomputes journal usage.
+runner may still be executing. Only a trusted actuator confirming the
+exact superseded grant stopped frees its slot and its resource budget.
+Late reports remain fenced. Restarting preserves both the outstanding
+charges and the confirmed releases.
 Lowering a limit leaves existing grants in place and blocks new grants until
 usage falls below it. The limit covers this authority's managed grants, so
 standalone jobs and grants from other authorities have separate accounting.
@@ -1075,6 +1076,57 @@ The recorded placement reports excluded full runners with a
 count. Current clients accept the new reason and older journal history
 still replays. Older Rust journal readers cannot replay new history
 containing `runner_capacity`, so retain it on a compatible Fabric version.
+
+### Reserve CPU, memory, GPU and disk together
+
+On an authority that runs mixed workloads, add both tables to the same
+owner-controlled `authority.toml`, then restart the daemon:
+
+```toml
+[runner_resources.fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq]
+cpu_millis = 4000
+memory_mib = 8192
+gpus = 1
+disk_bytes = 17179869184
+
+[workload_resources.default]
+cpu_millis = 500
+memory_mib = 1024
+
+[workload_resources.codex]
+cpu_millis = 1500
+memory_mib = 3072
+gpus = 1
+```
+
+This example reserves the only GPU for one Codex attempt while a smaller
+job can still use the remaining CPU, RAM and disk. Each attempt reserves
+its job's `--disk-bytes` value (default 2 GiB). Profiles are keyed by the
+initial harness class: `codex`, `claude-code`, `opencode`, `pi`, `gemini-cli`,
+`cursor-agent` or `acp` for all ACP programs. The required default covers
+every unspecified class. CPU and memory are positive 32-bit integers.
+Disk budgets are positive integers in bytes. GPU counts are whole units
+from 0 to 65535 and default to zero. Choose charges that cover the entire
+job, including any later harness switch. A switch retains the original
+job class.
+
+A nonempty resource configuration makes the runner list **exclusive**.
+Include the authority if it should run jobs. Any `runner_slots` limits
+still apply. Within the original placement order the first eligible
+runner with room in every dimension wins. A pin never falls back.
+Temporary contention leaves the operation pending. An impossible ranked
+request parks with no grant. Inspect the placement for
+`outside_resource_pool` or `runner_resource` with the limiting dimension,
+limit, occupied value and need. These values are decimal strings.
+Placement previews do not reserve or inspect this budget. Keep the
+journal on a compatible reader after recording new exclusions.
+
+Admission uses the same transaction and charged attempt states as slots.
+On restart it recomputes even existing charges under the current profiles.
+Changing the config can thus change reservations for work still running.
+These are accounting units for grants from one authority. Configure OS
+limits and device access on the runner separately. No hardware discovery,
+GPU assignment or process isolation is implied.
 
 ### What M2 to M4 already provide
 

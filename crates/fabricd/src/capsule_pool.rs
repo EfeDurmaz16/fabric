@@ -355,15 +355,21 @@ impl Pool {
                 };
                 // The original probe may have taken seconds. Recheck cancellation
                 // and any superseded grants before requesting a paid worker.
-                if !journal.job(job)?.is_some_and(|state| {
-                    state.job.state == JobState::Active
-                        && state
-                            .operation(operation)
-                            .is_some_and(|op| op.status == OperationStatus::Accepted)
-                }) {
+                let Some(state) = journal.job(job)? else {
+                    return Ok(Vec::new());
+                };
+                if state.job.state != JobState::Active
+                    || !state
+                        .operation(operation)
+                        .is_some_and(|op| op.status == OperationStatus::Accepted)
+                {
                     return Ok(Vec::new());
                 }
-                Ok(journal.idle_runners(candidates)?)
+                let eligible = candidates
+                    .into_iter()
+                    .filter(|node| journal.fits_empty_runner(*node, &state))
+                    .collect();
+                Ok(journal.idle_runners(eligible)?)
             })
             .await?;
         let mut leases = lock(&self.leases);

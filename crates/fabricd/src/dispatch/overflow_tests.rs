@@ -184,7 +184,9 @@ async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
         &state,
         OWN,
         crate::otel::Tracer::off(),
-        Some(Arc::new(HashMap::from([(OWN, NonZeroU16::MIN)]))),
+        Some(Arc::new(crate::authority_config::RunnerLimits::slots_only(
+            HashMap::from([(OWN, NonZeroU16::MIN)]),
+        ))),
     )
     .unwrap();
     let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
@@ -312,4 +314,45 @@ async fn overflow_never_actuates_a_cordoned_route() {
         .await
         .unwrap();
     assert!(pool.owns(REMOTE, effect.job, effect.operation));
+}
+
+#[tokio::test]
+async fn overflow_never_actuates_an_undersized_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let state =
+        crate::paths::StateDir::resolve(Some(dir.path().as_os_str()), std::path::Path::new("/"))
+            .unwrap();
+    let path = dir.path().join("authority.toml");
+    fs::write(
+        &path,
+        format!(
+            r"
+[runner_resources.{REMOTE}]
+cpu_millis = 500
+memory_mib = 4096
+disk_bytes = 4294967296
+[workload_resources.default]
+cpu_millis = 1000
+memory_mib = 512
+"
+        ),
+    )
+    .unwrap();
+    let authority = Authority::start_traced(
+        &state,
+        OWN,
+        crate::otel::Tracer::off(),
+        crate::authority_config::load_runner_limits(&path).unwrap(),
+    )
+    .unwrap();
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    let effect = submit(&authority, "capsule-overflow-v1:budget").await;
+    assert!(
+        !authority
+            .runner_available_for(REMOTE, effect.job)
+            .await
+            .unwrap()
+    );
+    pool.reserve_overflow(&authority, &effect).await.unwrap();
+    assert!(!pool.has_leases());
 }

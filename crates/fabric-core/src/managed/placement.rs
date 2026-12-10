@@ -215,6 +215,33 @@ pub enum Exclusion {
     },
     /// Maintenance at this authority prohibits new grants.
     RunnerDraining,
+    /// The strict pool does not budget this runner.
+    OutsideResourcePool,
+    /// A reservation would exceed an authority budget.
+    RunnerResource {
+        /// Resource unit.
+        dimension: ResourceDimension,
+        /// Configured total.
+        limit: u64,
+        /// Already charged.
+        occupied: u64,
+        /// Requested by this grant.
+        need: u64,
+    },
+}
+
+/// Authority reservation unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceDimension {
+    /// Thousandths of a CPU.
+    CpuMillis,
+    /// Memory in MiB.
+    MemoryMib,
+    /// Whole GPU units.
+    Gpus,
+    /// Workspace disk in bytes.
+    DiskBytes,
 }
 
 /// Why an eligible node ranks where it does.

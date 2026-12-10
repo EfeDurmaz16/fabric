@@ -24,6 +24,7 @@ mod crashpoint;
 mod facade;
 mod project;
 mod provider;
+mod resources;
 mod review_approval;
 mod schema;
 
@@ -65,6 +66,7 @@ pub use provider::{
     LocatorRecord, MAX_ABANDON_REASON, ProviderAnswer, ProviderDispatch, ProviderError,
     ProviderOperation, ProviderStatus, Purpose, Residual, ResourceKey,
 };
+pub use resources::{ResourceLimits, Workload};
 pub use review_approval::{CheckpointReviewApproval, ReviewApprovalRequest};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
@@ -200,6 +202,14 @@ pub enum CommitError {
         /// The cordoned runner.
         node: NodeId,
     },
+    /// An authority resource reservation would exceed the configured budget.
+    #[error("managed runner {node} cannot fit request: {reason:?}")]
+    RunnerResources {
+        /// The target runner.
+        node: NodeId,
+        /// The first insufficient dimension or pool exclusion.
+        reason: Box<Exclusion>,
+    },
     /// The authority's opt-in managed attempt limit was reached. No write occurred.
     #[error("managed runner {node} reached its limit of {limit} attempt slots")]
     RunnerCapacity {
@@ -288,6 +298,7 @@ pub struct Journal {
     path: PathBuf,
     /// The authority's opt-in limits. Occupancy is derived from attempts.
     runner_limits: Option<Arc<HashMap<NodeId, NonZeroU16>>>,
+    resources: Option<Arc<ResourceLimits>>,
     /// The last refusal recorded per attempt and covered path while this
     /// journal is open, so a runner that keeps writing under a grant it
     /// lost grows the job's history by one event per verdict, not one per
@@ -772,6 +783,7 @@ impl Journal {
             path: path.to_owned(),
             refused: HashMap::new(),
             runner_limits: None,
+            resources: None,
         })
     }
 
@@ -856,6 +868,28 @@ impl Journal {
             .is_some_and(|n| *n < u64::from(limit.get())))
     }
 
+    /// Advisory capacity check before an owner drain or provisioning request.
+    /// Admission is checked again under the grant transaction.
+    pub fn runner_available_for(&self, node: NodeId, job: JobId) -> Result<bool, CommitError> {
+        if !self.runner_available(node)? {
+            return Ok(false);
+        }
+        let Some(limits) = &self.resources else {
+            return Ok(true);
+        };
+        let Some(state) = self.job(job)? else {
+            return Ok(false);
+        };
+        limits.fits(&self.conn, node, &state)
+    }
+
+    /// Whether this workload could ever use an otherwise empty pool runner.
+    pub fn fits_empty_runner(&self, node: NodeId, state: &ManagedState) -> bool {
+        self.resources
+            .as_ref()
+            .is_none_or(|limits| limits.fits_empty(node, state))
+    }
+
     /// The trusted actuator has confirmed removal of this exact lease.
     /// An unavailable runner, a stale operation or a different attempt cannot
     /// clear a claim. Keep the superseded attempt in the job's immutable history.
@@ -917,6 +951,12 @@ impl Journal {
     #[doc(hidden)]
     pub fn set_runner_limits(&mut self, limits: Option<Arc<HashMap<NodeId, NonZeroU16>>>) {
         self.runner_limits = limits;
+    }
+
+    /// Sets authority resource budgets before processing any managed work.
+    #[doc(hidden)]
+    pub fn set_resource_limits(&mut self, limits: Option<Arc<ResourceLimits>>) {
+        self.resources = limits;
     }
 
     /// Keep only dedicated worker identities with no outstanding grants.
@@ -1016,6 +1056,9 @@ impl Journal {
             }
             Ok(transition) => {
                 check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
+                if let Some(resources) = &self.resources {
+                    resources.check(&tx, state.as_ref(), &transition)?;
+                }
                 write_accepted(&tx, envelope, &ids, digest, state, &transition)?
             }
         };
@@ -1123,9 +1166,13 @@ impl Journal {
             None
         };
         let limits = self.runner_limits.clone();
+        let resources = self.resources.clone();
         let transition = self.change(job, at_ms, |tx, state| {
             if let Some(operation) = blocker {
                 return Err(DomainError::ReplacementBlocked { operation }.into());
+            }
+            if let Some(resources) = &resources {
+                return resources.place(tx, state, observation, limits.as_deref(), at_ms);
             }
             choose_placement(tx, state, observation, limits.as_deref(), at_ms)
         })?;
@@ -1267,6 +1314,9 @@ impl Journal {
             return Ok(Ok(transition));
         }
         check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
+        if let Some(resources) = &self.resources {
+            resources.check(&tx, Some(&state), &transition)?;
+        }
         write_transition(&tx, Some(state), &transition, None, at_ms)?;
         tx.commit()?;
         Ok(Ok(transition))
@@ -1566,6 +1616,7 @@ impl Journal {
                     // for this continue, dispatch can place it without
                     // repeating the cut or any runner-side effect.
                     if (self.runner_limits.is_some()
+                        || self.resources.is_some()
                         || self.conn.query_row(
                             "SELECT EXISTS(SELECT 1 FROM runner_drains)",
                             [],

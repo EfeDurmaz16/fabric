@@ -58,6 +58,23 @@ impl Authority {
         .await
     }
 
+    pub(crate) async fn runner_available_for(
+        &self,
+        node: NodeId,
+        job: JobId,
+    ) -> Result<bool, AuthorityError> {
+        if self.runner_limits.is_none() {
+            return Ok(!self.runner_draining(node).await?);
+        }
+        self.read_journal(move |journal| {
+            Ok(journal
+                .map(|j| j.runner_available_for(node, job))
+                .transpose()?
+                .unwrap_or(false))
+        })
+        .await
+    }
+
     /// The probe is advisory. Check the barrier, target capacity and exact
     /// revision again on the writer thread before requesting quiescence.
     async fn evacuate(
@@ -71,7 +88,7 @@ impl Authority {
             Call::Derived(Box::new(move |place, holder, _| {
                 let result = (|| {
                     let journal = open(holder, job)?;
-                    if !journal.runner_draining(node)? || !journal.runner_available(to)? {
+                    if !journal.runner_draining(node)? || !journal.runner_available_for(to, job)? {
                         return Ok(None);
                     }
                     Ok(Some(submit(place, holder, &command)?.result))
