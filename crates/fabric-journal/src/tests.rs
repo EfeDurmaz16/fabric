@@ -1268,6 +1268,21 @@ fn runner_capacity_survives_reopen_and_start_keys_remain_retryable() {
     f.journal.verify().unwrap();
 }
 
+fn reject_mismatched_stops(journal: &mut Journal, attempt: &Attempt, spare: NodeId, other: JobId) {
+    for (j, id, operation, node) in [
+        (attempt.job, attempt.id, attempt.granted_by, spare),
+        (other, attempt.id, attempt.granted_by, NODE),
+        (attempt.job, attempt.id, ids(17).operation, NODE),
+        (attempt.job, ids(17).attempt, attempt.granted_by, NODE),
+    ] {
+        assert!(
+            !journal
+                .confirm_runner_release(j, id, operation, node)
+                .unwrap()
+        );
+    }
+}
+
 #[test]
 fn runner_capacity_survives_unavailable_and_superseded_attempts() {
     let mut f = Fixture::new();
@@ -1287,6 +1302,11 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
         f.journal.runner_blockers(NODE).unwrap(),
         vec![(job, attempt.id, "unknown".into())]
     );
+    assert!(
+        !f.journal
+            .confirm_runner_release(job, attempt.id, attempt.granted_by, NODE)
+            .unwrap()
+    );
     let (other, other_task) = second_capacity_job(&mut f, "capacity-other");
     let waiting = envelope("capacity-retry", Some(other), start(other_task));
     assert!(matches!(
@@ -1300,6 +1320,11 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
             attempt: token.attempt,
             reason: "lost link".into(),
         },
+    );
+    let spare = NodeId::from_bytes([81; 32]);
+    assert_eq!(
+        f.journal.idle_runners(vec![NODE, spare]).unwrap(),
+        vec![spare]
     );
     assert_eq!(
         f.journal.runner_blockers(NODE).unwrap(),
@@ -1332,6 +1357,27 @@ fn runner_capacity_survives_unavailable_and_superseded_attempts() {
         f.journal.submit(&waiting, ids(16)),
         Err(CommitError::RunnerCapacity { node: NODE, .. })
     ));
+    reject_mismatched_stops(&mut f.journal, &attempt, spare, other);
+    assert!(!f.journal.runner_available(NODE).unwrap());
+    assert!(
+        f.journal
+            .confirm_runner_release(job, attempt.id, attempt.granted_by, NODE)
+            .unwrap()
+    );
+    f.reopen();
+    f.journal
+        .set_runner_limits(Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)]))));
+    assert!(
+        !f.journal
+            .confirm_runner_release(job, attempt.id, attempt.granted_by, NODE)
+            .unwrap()
+    );
+    assert!(f.journal.runner_blockers(NODE).unwrap().is_empty());
+    assert!(f.journal.runner_available(NODE).unwrap());
+    assert_eq!(f.journal.idle_runners(vec![NODE]).unwrap(), vec![NODE]);
+    f.journal.submit(&waiting, ids(18)).unwrap();
+    assert!(!f.journal.runner_available(NODE).unwrap());
+    f.journal.verify().unwrap();
 }
 
 #[test]
