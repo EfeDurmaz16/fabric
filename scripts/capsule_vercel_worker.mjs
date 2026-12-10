@@ -167,6 +167,13 @@ function gatewayPolicy(token) {
 
 async function prepare(spec, sandbox, token) {
   const runner = guestRunner(sandbox);
+  const phases = {};
+  const measure = async (name, action) => {
+    const start = performance.now();
+    const value = await action();
+    phases[name] = Math.round(performance.now() - start);
+    return value;
+  };
   const marker = await sandbox.readFileToBuffer({ path: ROOT + '/configured.sha256' }).catch(error => {
     if (error.response?.status === 404) return null;
     throw error;
@@ -179,22 +186,14 @@ async function prepare(spec, sandbox, token) {
     await runner.run('mkdir', ['-p', ROOT + '/bin', STATE, HOME + '/.codex',
       ...spec.files.map(file => path.posix.dirname(file.path))]);
     const content = await readFile(new URL('./capsule_vercel_guest.mjs', import.meta.url));
-    await sandbox.writeFiles([
+    const files = [
       { path: BINARY, content: spec.binary },
       { path: RELAY, content },
       { path: STATE + '/node.key', content: spec.key },
       ...spec.files,
-    ]);
-    await runner.run('chmod', ['755', BINARY]);
-    await runner.run('chmod', ['600', STATE + '/node.key']);
-    requireValue((await runner.run('sha256sum', [BINARY])).split(' ')[0] === spec.config.sha256,
-      'Worker binary digest does not match uploaded artifact');
+    ];
     if (spec.codex) {
       const executable = spec.codex.executable ?? ROOT + '/tools/node_modules/.bin/codex';
-      if (!spec.codex.executable) {
-        await runner.run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund',
-          '--prefix', ROOT + '/tools', '@openai/codex@' + spec.codex.version]);
-      }
       const cfg = [
         'model_provider="vercel"', 'model=' + JSON.stringify(spec.codex.model),
         'web_search="disabled"', 'sandbox_mode="workspace-write"', 'approval_policy="never"',
@@ -204,12 +203,29 @@ async function prepare(spec, sandbox, token) {
         'wire_api="responses"',
       ];
       const shim = '#!/bin/sh\nexport FABRIC_FIREWALL_PLACEHOLDER=replaced-on-egress\nexec ' + executable + ' "$@"\n';
-      await sandbox.writeFiles([
+      files.push(
         { path: HOME + '/.codex/config.toml', content: Buffer.from(cfg.join('\n') + '\n') },
         { path: ROOT + '/bin/codex', content: Buffer.from(shim) },
-      ]);
-      await runner.run('chmod', ['755', ROOT + '/bin/codex']);
+      );
     }
+    const upload = async () => {
+      await measure('artifact_upload', () => sandbox.writeFiles(files));
+      const executable = [BINARY, ...(spec.codex ? [ROOT + '/bin/codex'] : [])];
+      const output = await runner.run('sh', ['-ec',
+        'key=$1; binary=$2; shift; chmod 600 "$key"; chmod 755 "$@"; sha256sum "$binary"',
+        'fabric-worker-verify', STATE + '/node.key', ...executable]);
+      requireValue(output.split(' ')[0] === spec.config.sha256, 'Worker binary digest does not match uploaded artifact');
+    };
+    // Codex installs in tools/, disjoint from the identity and shim uploads.
+    // Wait for both operations to settle before starting the runner or draining the VM.
+    const tasks = [upload()];
+    if (spec.codex && !spec.codex.executable) {
+      tasks.push(measure('npm_install', () => runner.run('npm', ['install',
+        '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', ROOT + '/tools',
+        '@openai/codex@' + spec.codex.version])));
+    }
+    const failed = (await Promise.allSettled(tasks)).find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
     if (spec.worker.bootstrap) {
       const { cmd, args } = spec.worker.bootstrap;
       await runner.run(cmd, args);
@@ -222,17 +238,20 @@ async function prepare(spec, sandbox, token) {
     await sandbox.writeFiles([{ path: ROOT + '/configured.sha256', content: Buffer.from(spec.fingerprint) }]);
   }
 
-  await sandbox.updateNetworkPolicy(spec.codex ? gatewayPolicy(token) : 'deny-all');
-  let identity = await runner.identity().catch(() => null);
-  if (!identity) {
-    await runner.run(BINARY, ['serve', '--listen', '127.0.0.1:' + PORT, '--wire', 'tcp-tls'], { detached: true });
-    for (let attempts = 0; attempts < 15 && !identity; attempts++) {
-      identity = await runner.identity().catch(() => null);
-      if (!identity) await sleep(400);
+  await measure('network_policy', () => sandbox.updateNetworkPolicy(spec.codex ? gatewayPolicy(token) : 'deny-all'));
+  await measure('runner_start', async () => {
+    let identity = marker || spec.worker.bootstrap ? await runner.identity().catch(() => null) : null;
+    if (!identity) {
+      await runner.run(BINARY, ['serve', '--listen', '127.0.0.1:' + PORT, '--wire', 'tcp-tls'], { detached: true });
+      for (let attempts = 0; attempts < 15 && !identity; attempts++) {
+        identity = await runner.identity().catch(() => null);
+        if (!identity) await sleep(400);
+      }
     }
-  }
-  requireValue(identity === spec.node, 'Vercel runner did not present its approved public identity');
-  await runner.run(BINARY, ['node', 'add', spec.config.authority]);
+    requireValue(identity === spec.node, 'Vercel runner did not present its approved public identity');
+    await runner.run(BINARY, ['node', 'add', spec.config.authority]);
+  });
+  return phases;
 }
 
 async function main(args, token) {
@@ -314,6 +333,7 @@ async function main(args, token) {
   const drainOnExit = () => drain ??= release({ allowMissingLease: true });
 
   try {
+    const provisionStart = performance.now();
     let observation;
     while (!released && Date.now() < spec.expiresAtMs && observation?.status !== 'observed') {
       dispatched = true;
@@ -332,17 +352,20 @@ async function main(args, token) {
       'Capsule worker was not observed before lease expiry');
     requireValue(providerName === observation.id && observation.expiresAtMs === spec.expiresAtMs,
       'Capsule lease observation changed');
-    await update('provisioned', { providerName });
+    const provisionMs = Math.round(performance.now() - provisionStart);
+    await update('provisioned', { providerName, provisionMs });
     const sandbox = await Sandbox.get({ ...credentials, name: providerName, resume: false });
     requireValue(sandbox.name === providerName && sandbox.status === 'running' && !sandbox.persistent,
       'Vercel did not return the running nonpersistent worker');
-    await prepare(spec, sandbox, token);
+    const setupStart = performance.now();
+    const phases = await prepare(spec, sandbox, token);
+    const setupMs = Math.round(performance.now() - setupStart);
     if (released) {
       await drainOnExit();
       return;
     }
     bridge.attach(sandbox);
-    await update('ready', { providerName, localPort: spec.worker.localPort });
+    await update('ready', { providerName, localPort: spec.worker.localPort, provisionMs, setupMs, phases });
     while (!released && Date.now() < spec.expiresAtMs) {
       await Promise.race([shutdown, sleep(3000)]);
       if (released || Date.now() >= spec.expiresAtMs) break;

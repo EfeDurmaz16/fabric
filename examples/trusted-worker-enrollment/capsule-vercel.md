@@ -30,6 +30,13 @@ The optional `checkpoint_before_expiry_ms` requests one checkpoint on a running 
 
 The agent resumes after capture. Recovery uses the latest checkpoint the authority has acknowledged when it makes the recovery decision. If verification runs past the loss, changes since the previous acknowledged checkpoint may be lost. Without any acknowledgement the harness waits for intervention. Inspect the job for acknowledgement before relying on a recovery point.
 
+The actuator emits `provisionMs` when it observes the Vercel VM. Its
+`ready` event also includes `setupMs` for guest preparation, plus phase
+durations for artifact upload, Codex installation, network policy, and runner
+startup when those steps run. Upload and installation may overlap. Use the
+setup total for elapsed time. Use the journal grant and first running
+observation to bound checkpoint preparation and harness launch together.
+
 The runtime holds the stable request timestamp, operation key and TTL on disk. Capsule checks provider ownership before any release. A lost response leaves the reservation occupied until reconciling the same operation proves its status. When the authority has no remaining claim for a lease, it requests drain by closing the actuator's stdin. Subsequent jobs can reuse the slot after the actuator confirms absence. The provider TTL bounds VM life if the authority or actuator stops permanently.
 
 Use new, dedicated identities when configuring a route. Remote facade clients cannot opt into this route. The owner socket is the administrative boundary for submitting this workflow.
