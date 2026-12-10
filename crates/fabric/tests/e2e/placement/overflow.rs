@@ -29,6 +29,11 @@ else
     addr=$4
     if [ -f "$state/hold" ]; then export FAKE_CODEX_HOLD=1; fi
 fi
+if [ "$FABRIC_CAPSULE_DRAIN" = 1 ]; then
+    test "$(cat "$state/stopped")" = "$9 ${10}"
+    echo "$9 ${10}" > "$state/replayed"
+    exit 0
+fi
 export FABRIC_HOME="$state" PATH="$3:$PATH" HOME="$state.home"
 echo "$8 $9" >> "$state/requests"
 "$1" serve --listen "$addr" --wire tcp-tls </dev/null &
@@ -42,7 +47,7 @@ else
     kill -TERM "$pid"
     wait "$pid"
 fi
-echo stopped > "$state/stopped"
+echo "$9 ${10}" > "$state/stopped"
 "#,
     )?;
     let command = serde_json::json!([
@@ -138,6 +143,16 @@ async fn run(failover: bool) -> Fallible {
             format!("{} {job}\n", spare.id)
         );
         authority.kill()?;
+        // Recreate the crash window between the durable stop receipt and
+        // the lease's closed bit. Restart must replay only the same drain.
+        let path = authority
+            .state()
+            .join("capsule-pool.leases")
+            .join(&spare.id);
+        let mut lease: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(lease["job"], serde_json::to_value(job)?);
+        lease["closed"] = false.into();
+        fs::write(path, serde_json::to_vec(&lease)?)?;
         authority.start(None)?;
     }
     let next = if failover {
@@ -151,6 +166,14 @@ async fn run(failover: bool) -> Fallible {
     assert_eq!(status.attempts[0].assigned_runner, Some(primary.parse()?));
     assert_eq!(status.attempts[0].status, "succeeded", "{status:?}");
     let expected = if failover {
+        assert_eq!(
+            fs::read_to_string(spare.state().join("replayed"))?,
+            fs::read_to_string(spare.state().join("stopped"))?
+        );
+        assert_eq!(
+            fs::read_to_string(spare.state().join("requests"))?,
+            format!("{} {job}\n", spare.id)
+        );
         format!("{primary} {job}\n{primary} {next}\n")
     } else {
         format!("{primary} {job}\n")
