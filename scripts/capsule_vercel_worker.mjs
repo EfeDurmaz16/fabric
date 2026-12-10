@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readFile, rename, writeFile } from 'node:fs/promise
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { privateStopInbox, watchStop } from './capsule_vercel_stop_webhook.mjs';
 import { openBridge } from './capsule_vercel_transport.mjs';
 
 const ROOT = '/vercel/sandbox/fabric-worker';
@@ -87,9 +88,16 @@ async function settings([filename, node, job, operation, at, ttl, ...extra], tok
   requireValue(directory.isDirectory() && directory.uid === process.getuid() && !(directory.mode & 0o077),
     'State directory must be private and operator-owned');
 
+  const stopInbox = config.stopInbox === undefined ? null : await privateStopInbox(localPath(config.stopInbox));
   const binary = await privateFile(config.linuxBinary, 160 * 1024 * 1024);
   requireValue(typeof config.sha256 === 'string' && /^[a-f0-9]{64}$/.test(config.sha256) && sha(binary) === config.sha256,
     'Fabric Linux binary digest does not match');
+  const fabricExecutable = config.preinstalledFabric ?? BINARY;
+  requireValue(fabricExecutable === BINARY || (
+    typeof fabricExecutable === 'string' && fabricExecutable.startsWith('/usr/local/bin/')
+    && guestRelative(fabricExecutable.slice(1))
+    && typeof config.image === 'string' && /@sha256:[a-f0-9]{64}$/.test(config.image)
+  ), 'Preinstalled Fabric requires a digest-pinned image and a path under /usr/local/bin');
   const key = await privateFile(worker.keyFile, 4096, 0o077);
   const codex = config.codex;
   if (codex) {
@@ -119,13 +127,13 @@ async function settings([filename, node, job, operation, at, ttl, ...extra], tok
   };
   const bootstrapHosts = allowedHosts(config.bootstrapHosts ?? []);
   const fingerprint = sha(JSON.stringify({
-    request, node, job, authority: config.authority, sha: config.sha256, keySha: sha(key), localPort: worker.localPort,
+    request, node, job, authority: config.authority, sha: config.sha256, ...(fabricExecutable !== BINARY ? { fabricExecutable } : {}), keySha: sha(key), localPort: worker.localPort,
     account: config.account, project: config.project, codex, bootstrapHosts,
     bootstrap: bootstrap ? {
       cmd: bootstrap.cmd, args: bootstrap.args, files: files.map(file => [file.path, sha(file.content)]),
     } : null,
   }));
-  return { config, worker, node, job, operation, expiresAtMs, request, stateDirectory, binary, key, codex, files, bootstrapHosts, fingerprint };
+  return { config, worker, node, job, operation, expiresAtMs, request, stateDirectory, stopInbox, binary, fabricExecutable, key, codex, files, bootstrapHosts, fingerprint };
 }
 
 async function freezeRequest(spec) {
@@ -140,7 +148,7 @@ async function freezeRequest(spec) {
   }
 }
 
-function guestRunner(sandbox) {
+function guestRunner(sandbox, fabricExecutable) {
   async function run(cmd, args = [], { detached = false, env = ENV } = {}) {
     const result = await sandbox.runCommand({ cmd: 'setpriv', args: [...NO_PRIVS, cmd, ...args], env, detached });
     if (detached) return result;
@@ -150,7 +158,7 @@ function guestRunner(sandbox) {
   return {
     run,
     async identity() {
-      const info = JSON.parse(await run(BINARY, ['--json', 'node', 'id']));
+      const info = JSON.parse(await run(fabricExecutable, ['--json', 'node', 'id']));
       return info.node.node;
     },
   };
@@ -167,7 +175,7 @@ function gatewayPolicy(token) {
 }
 
 async function prepare(spec, sandbox, token) {
-  const runner = guestRunner(sandbox);
+  const runner = guestRunner(sandbox, spec.fabricExecutable);
   const phases = {};
   const measure = async (name, action) => {
     const start = performance.now();
@@ -188,7 +196,7 @@ async function prepare(spec, sandbox, token) {
       ...spec.files.map(file => path.posix.dirname(file.path))]);
     const content = await readFile(new URL('./capsule_vercel_guest.mjs', import.meta.url));
     const files = [
-      { path: BINARY, content: spec.binary },
+      ...(spec.fabricExecutable === BINARY ? [{ path: BINARY, content: spec.binary }] : []),
       { path: RELAY, content },
       { path: STATE + '/node.key', content: spec.key },
       ...spec.files,
@@ -211,10 +219,11 @@ async function prepare(spec, sandbox, token) {
     }
     const upload = async () => {
       await measure('artifact_upload', () => sandbox.writeFiles(files));
-      const executable = [BINARY, ...(spec.codex ? [ROOT + '/bin/codex'] : [])];
+      const executable = [...(spec.fabricExecutable === BINARY ? [BINARY] : []),
+        ...(spec.codex ? [ROOT + '/bin/codex'] : [])];
       const output = await runner.run('sh', ['-ec',
-        'key=$1; binary=$2; shift; chmod 600 "$key"; chmod 755 "$@"; sha256sum "$binary"',
-        'fabric-worker-verify', STATE + '/node.key', ...executable]);
+        'key=$1; binary=$2; shift 2; chmod 600 "$key"; if [ "$#" -gt 0 ]; then chmod 755 "$@"; fi; test -x "$binary"; sha256sum "$binary"',
+        'fabric-worker-verify', STATE + '/node.key', spec.fabricExecutable, ...executable]);
       requireValue(output.split(' ')[0] === spec.config.sha256, 'Worker binary digest does not match uploaded artifact');
     };
     // Codex installs in tools/, disjoint from the identity and shim uploads.
@@ -243,14 +252,14 @@ async function prepare(spec, sandbox, token) {
   await measure('runner_start', async () => {
     let identity = marker || spec.worker.bootstrap ? await runner.identity().catch(() => null) : null;
     if (!identity) {
-      await runner.run(BINARY, ['serve', '--listen', '127.0.0.1:' + PORT, '--wire', 'tcp-tls'], { detached: true });
+      await runner.run(spec.fabricExecutable, ['serve', '--listen', '127.0.0.1:' + PORT, '--wire', 'tcp-tls'], { detached: true });
       for (let attempts = 0; attempts < 15 && !identity; attempts++) {
         identity = await runner.identity().catch(() => null);
         if (!identity) await sleep(400);
       }
     }
     requireValue(identity === spec.node, 'Vercel runner did not present its approved public identity');
-    await runner.run(BINARY, ['node', 'add', spec.config.authority]);
+    await runner.run(spec.fabricExecutable, ['node', 'add', spec.config.authority]);
   });
   return phases;
 }
@@ -340,6 +349,7 @@ async function main(args, token) {
   });
   let dispatched = Boolean(providerName);
   let drain;
+  let stopHint;
   const drainOnExit = () => drain ??= release({ allowMissingLease: true });
 
   try {
@@ -374,14 +384,33 @@ async function main(args, token) {
       await drainOnExit();
       return;
     }
+    if (fastStop && spec.stopInbox) {
+      stopHint = watchStop(spec.stopInbox, {
+        account: config.account, project: config.project, name: providerName,
+        session: sandbox.currentSession().sessionId,
+      });
+    }
     bridge.attach(sandbox);
     await update('ready', { providerName, localPort: spec.worker.localPort, provisionMs, setupMs, phases });
     while (!released && Date.now() < spec.expiresAtMs) {
-      await Promise.race([shutdown, sleep(3000)]);
+      const stopSignal = new AbortController();
+      let wokeByWebhook;
+      try {
+        wokeByWebhook = await Promise.race([
+          shutdown, sleep(3000, false, { signal: stopSignal.signal }), stopHint?.promise,
+        ].filter(Boolean));
+      } finally {
+        stopSignal.abort();
+      }
+      if (wokeByWebhook) {
+        stopHint.close();
+        stopHint = undefined;
+        await update('stop_webhook_wake', { providerName });
+      }
       if (released || Date.now() >= spec.expiresAtMs) break;
       const current = await pool.observe(operation).catch(() => null);
       if (current?.status === 'absent') {
-        if (fastStop && current.id === providerName) {
+        if (fastStop) {
           await release({ providerStopped: true });
           process.exitCode = VERIFIED_PROVIDER_STOP_EXIT;
           return;
@@ -409,6 +438,7 @@ async function main(args, token) {
     if (!released) throw error;
     if (dispatched) await drainOnExit();
   } finally {
+    stopHint?.close();
     process.stdin.destroy();
     await bridge.close();
   }
