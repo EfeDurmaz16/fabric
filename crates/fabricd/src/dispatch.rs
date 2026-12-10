@@ -609,6 +609,7 @@ async fn place_failover(
         }),
         snapshot: Some(from),
         capsule_lease: None,
+        prewarmed_replacement: None,
     };
     let mut job = state.job.clone();
     job.intent.harness = state.task_harness(task).clone();
@@ -639,7 +640,9 @@ async fn place_failover(
             return Ok(PlacementProgress::PendingWorker);
         }
         job.policy.placement.pin = Some(replacement);
-        if pool.ensure(replacement, effect.job, effect.operation) {
+        if pool.is_prewarmed(replacement) {
+            ask.prewarmed_replacement = Some(replacement);
+        } else if pool.ensure(replacement, effect.job, effect.operation) {
             if !pool.owns(replacement, effect.job, effect.operation) {
                 return Ok(PlacementProgress::PendingWorker);
             }
@@ -647,7 +650,9 @@ async fn place_failover(
         }
     }
     let decision = link.place(&job, &ask).await;
-    if let Some((node, _)) = ask.capsule_lease
+    if let Some(node) = ask
+        .prewarmed_replacement
+        .or(ask.capsule_lease.map(|(node, _)| node))
         && needs_capsule_worker(&decision, node)
     {
         return Ok(PlacementProgress::PendingWorker);
@@ -771,6 +776,7 @@ async fn place_handoff(
         }),
         snapshot: start.from,
         capsule_lease: None,
+        prewarmed_replacement: None,
     };
     let job = continuation_job(state, operation, task);
     let decision = link.place(&job, &ask).await;
@@ -887,6 +893,7 @@ async fn switch_blocker(
         current: None,
         snapshot: Some(snapshot),
         capsule_lease: None,
+        prewarmed_replacement: None,
     };
     let job = continuation_job(state, operation, attempt.task);
     Ok(link

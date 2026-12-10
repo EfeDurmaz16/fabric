@@ -65,6 +65,8 @@ pub(crate) struct PlacementAsk {
     pub(crate) snapshot: Option<SnapshotId>,
     /// A pool runner this specific job and placement operation leased.
     pub(crate) capsule_lease: Option<(NodeId, OperationId)>,
+    /// A separately managed, connected spare admitted only for this failover.
+    pub(crate) prewarmed_replacement: Option<NodeId>,
 }
 
 impl PlacementAsk {
@@ -82,6 +84,7 @@ impl PlacementAsk {
             current: None,
             snapshot,
             capsule_lease: None,
+            prewarmed_replacement: None,
         })
     }
 
@@ -255,13 +258,16 @@ impl Node {
         self: &Arc<Self>,
         ask: &Advertise,
         peer_scope: ProbePeers,
-        capsule_lease: Option<(NodeId, OperationId)>,
+        placement: &PlacementAsk,
         pin: Option<NodeId>,
     ) -> Round {
         let permits = |candidate| {
             self.capsule_pool.as_ref().is_none_or(|pool| {
                 !pool.contains(candidate)
-                    || capsule_lease.is_some_and(|(node, operation)| {
+                    || (placement.kind == PlacementKind::Failover
+                        && placement.prewarmed_replacement == Some(candidate)
+                        && pool.is_prewarmed(candidate))
+                    || placement.capsule_lease.is_some_and(|(node, operation)| {
                         candidate == node && pool.owns(node, ask.job, operation)
                     })
             })
@@ -460,11 +466,16 @@ impl Node {
                 .map(|s| SecretNameText::truncated(s.name.as_str()))
                 .collect(),
         };
-        let pin = match (peer_scope, ask.kind) {
+        let peer_scope = if ask.prewarmed_replacement.is_some() {
+            ProbePeers::ExistingSessions
+        } else {
+            peer_scope
+        };
+        let pin = ask.prewarmed_replacement.or(match (peer_scope, ask.kind) {
             (ProbePeers::DialIfNeeded, PlacementKind::Initial) => job.policy.placement.pin,
             _ => None,
-        };
-        self.probe_candidates(&advertise, peer_scope, ask.capsule_lease, pin)
+        });
+        self.probe_candidates(&advertise, peer_scope, ask, pin)
             .await
     }
 }
@@ -689,6 +700,7 @@ mod tests {
             current: None,
             snapshot: None,
             capsule_lease: None,
+            prewarmed_replacement: None,
         }
     }
 

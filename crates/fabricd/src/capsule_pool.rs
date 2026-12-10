@@ -36,6 +36,8 @@ struct Config {
     verified_provider_stop: bool,
     routes: HashMap<String, String>,
     #[serde(default)]
+    prewarmed_replacements: Vec<String>,
+    #[serde(default)]
     overflow: Option<OverflowConfig>,
 }
 
@@ -194,6 +196,7 @@ pub(crate) struct Pool {
     checkpoint_before_expiry_ms: Option<u64>,
     verified_provider_stop: bool,
     routes: HashMap<NodeId, NodeId>,
+    prewarmed_replacements: HashSet<NodeId>,
     overflow: Option<Overflow>,
     directory: PathBuf,
     leases: Mutex<HashMap<NodeId, Lease>>,
@@ -254,6 +257,16 @@ impl Pool {
             }
             routes.insert(primary, replacement);
         }
+        let mut prewarmed_replacements = HashSet::new();
+        for raw in &config.prewarmed_replacements {
+            let node = canonical_node(path, raw)?;
+            if !routes.values().any(|id| *id == node) || !prewarmed_replacements.insert(node) {
+                return Err(invalid(
+                    path,
+                    "prewarmed nodes must be distinct configured replacements",
+                ));
+            }
+        }
         let overflow = config
             .overflow
             .map(|cfg| cfg.validate(path, &routes))
@@ -268,25 +281,14 @@ impl Pool {
         let meta =
             fs::symlink_metadata(&directory).map_err(|error| NodeError::io(&directory, error))?;
         check_owner(&directory, &meta, true)?;
-        let mut leases = HashMap::new();
-        for node in nodes {
-            let path = directory.join(node.to_string());
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    let intent = serde_json::from_slice(&bytes)
-                        .map_err(|error| invalid(&path, error.to_string()))?;
-                    leases.insert(node, Lease::new(intent));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(NodeError::io(&path, error)),
-            }
-        }
+        let leases = load_leases(&directory, nodes, &prewarmed_replacements)?;
         Ok(Some(Self {
             command: config.command,
             ttl_ms: config.ttl_ms,
             checkpoint_before_expiry_ms: config.checkpoint_before_expiry_ms,
             verified_provider_stop: config.verified_provider_stop,
             routes,
+            prewarmed_replacements,
             overflow,
             directory,
             leases: Mutex::new(leases),
@@ -429,6 +431,10 @@ impl Pool {
             .filter(|_| primary == lost)
     }
 
+    pub(crate) fn is_prewarmed(&self, node: NodeId) -> bool {
+        self.prewarmed_replacements.contains(&node)
+    }
+
     pub(crate) fn has_leases(&self) -> bool {
         lock(&self.leases)
             .values()
@@ -445,7 +451,7 @@ impl Pool {
     /// Persist before a provider effect. Wait for verified release before
     /// reusing a slot for another operation.
     pub(crate) fn ensure(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
-        if !self.contains(node) {
+        if !self.contains(node) || self.is_prewarmed(node) {
             return false;
         }
         let mut leases = lock(&self.leases);
@@ -700,6 +706,34 @@ async fn record_verified_stop(
     Ok(())
 }
 
+fn load_leases(
+    directory: &Path,
+    nodes: HashSet<NodeId>,
+    prewarmed: &HashSet<NodeId>,
+) -> Result<HashMap<NodeId, Lease>, NodeError> {
+    let mut leases = HashMap::new();
+    for node in nodes {
+        let path = directory.join(node.to_string());
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let intent = serde_json::from_slice(&bytes)
+                    .map_err(|error| invalid(&path, error.to_string()))?;
+                let lease = Lease::new(intent);
+                if prewarmed.contains(&node) && !lease.intent.closed {
+                    return Err(invalid(
+                        &path,
+                        "prewarmed replacement still has a managed lease",
+                    ));
+                }
+                leases.insert(node, lease);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(NodeError::io(&path, error)),
+        }
+    }
+    Ok(leases)
+}
+
 fn canonical_node(path: &Path, raw: &str) -> Result<NodeId, NodeError> {
     raw.parse::<NodeId>()
         .ok()
@@ -889,6 +923,39 @@ mod tests {
         assert!(!pool.released(primary, job));
         let restored = Pool::load(&config).unwrap().unwrap();
         assert!(restored.owns(primary, job, operation));
+    }
+
+    #[tokio::test]
+    async fn prewarmed_replacement_never_starts_an_actuator_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("pool.toml");
+        let primary = NodeId::from_bytes([1; 32]);
+        let spare = NodeId::from_bytes([2; 32]);
+        let configure = |warm| {
+            fs::write(
+                &config,
+                format!(
+                    r#"command = ["/bin/sh", "-c", "cat >/dev/null", "capsule-test"]
+ttl_ms = 120000
+prewarmed_replacements = ["{warm}"]
+[routes]
+"{primary}" = "{spare}"
+"#,
+                ),
+            )
+            .unwrap();
+        };
+        configure(spare);
+        let pool = Pool::load(&config).unwrap().unwrap();
+        let job = JobId::from_bytes([3; 16]);
+        let operation = OperationId::from_bytes([4; 16]);
+        assert!(pool.contains(spare));
+        assert!(pool.is_prewarmed(spare));
+        assert!(!pool.ensure(spare, job, operation));
+        assert!(!pool.owns(spare, job, operation));
+        assert!(!pool.released(primary, job));
+        configure(primary);
+        assert!(Pool::load(&config).is_err());
     }
 
     #[test]
