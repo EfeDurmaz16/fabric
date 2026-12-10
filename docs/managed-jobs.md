@@ -1032,6 +1032,38 @@ For replay, feed a saved CLI JSON response to the same script on stdin. The scri
 
 The comparison runs offline and prints to stdout. The assignment is operator-supplied. A preview collected later reflects the later pool state and cannot establish what the scheduler would have selected at the original assignment time.
 
+### Trade snapshot transfer time against runner load
+
+The default ranking prefers a complete snapshot over any cold runner.
+To let an idle runner win when very little data needs moving, put both
+positive integer weights in the authority's `authority.toml` and restart
+`fabric serve`. Use observed **compressed** payload throughput and tune
+the load weight on representative jobs. These example values are illustrative.
+
+```toml
+[locality]
+transfer_mib_per_second = 10
+load_unit_ms = 500
+```
+
+After hard filters and the healthy current runner, Fabric minimizes the sum
+of two estimates rounded up to milliseconds. For example, a runner with
+load 2 and a complete snapshot scores 1,000 ms. An idle cold runner scores
+100 ms for 1 MiB and 2,000 ms for 20 MiB. Unknown load ranks last. Ties
+use the usual bundle, workspace, load and identity order. Slot limits still
+apply at grant time. Inspect `locality.transfer_ms` and `locality.load_ms`
+in each eligible candidate's rank in `fabric --json managed placement-plan JOB`
+or inspect the recorded decision. The weights do not measure queue latency.
+
+The authority counts each compressed object once across the manifest, its
+data and required Git bundle bases. Only the existing complete snapshot
+advertisement earns a zero transfer estimate. A partially cached runner
+may transfer less than estimated. No chunk inventories are exchanged.
+Without a locally cataloged chain, above 65,536 chunk references or when
+the estimate fails, Fabric uses its usual ranking. Paired runners need no
+upgrade. Once the authority records this new rank reason, older authority
+binaries cannot decode those events. Upgrade the authority before enabling it.
+
 ### Configure managed runner slots
 
 On the authority, list the paired runners with `fabric node ls`. Use

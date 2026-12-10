@@ -538,6 +538,14 @@ impl Store {
             .ok_or(StoreError::UnknownSnapshot(id))
     }
 
+    /// Compressed payload bytes for a peer with no objects. Count shared
+    /// chunks only once across the snapshot and all of its Git bundle bases.
+    /// Missing, overlong or very large chains (over 65,536 references) have
+    /// no estimate. This catalog hint does not attest object integrity.
+    pub fn cold_bytes(&self, id: SnapshotId) -> Result<Option<u64>, StoreError> {
+        Ok(self.catalog().cold_bytes(id)?)
+    }
+
     /// Assembles, verifies and decodes the manifest of a snapshot.
     ///
     /// Assembly stops at the recorded length: a catalog that lists more

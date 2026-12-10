@@ -356,7 +356,7 @@ memory_mib = 512
         &state,
         OWN,
         crate::otel::Tracer::off(),
-        crate::authority_config::load_runner_limits(&path).unwrap(),
+        crate::authority_config::load(&path).unwrap().runner_limits,
     )
     .unwrap()
 }

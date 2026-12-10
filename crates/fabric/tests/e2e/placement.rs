@@ -1050,5 +1050,70 @@ async fn e2e_configured_pin_reprobes_an_offline_runner_after_authority_restart()
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_locality_ranks_snapshot_transfer_in_journal_and_preview() -> Fallible {
+    use fabric_client::Client;
+    use fabric_client::api::SystemPath;
+
+    let env = Env::new()?;
+    let (mut a, b, token) = world(&env, &[])?;
+    a.kill()?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(a.state().join("authority.toml"))?
+        .write_all(b"[locality]\ntransfer_mib_per_second = 1\nload_unit_ms = 200\n")?;
+    a.start(None)?;
+    b.ok(&["node", "ping", &a.id])?;
+    let source = env.root.join("input");
+    std::fs::create_dir(&source)?;
+    std::fs::write(source.join("input.txt"), "fixture")?;
+    let client = Client::new(a.state().join("fabric.sock"));
+    let base = client
+        .managed_import(
+            SystemPath::parse(source.to_str().ok_or("input path")?)?,
+            Vec::new(),
+            |_| {},
+        )
+        .await?
+        .snapshot;
+    let submitted = a.ok(&[
+        "managed",
+        "create",
+        "--snapshot",
+        &base.to_string(),
+        "--goal",
+        "read input",
+        "--harness",
+        "codex",
+        "--operation-key",
+        "snapshot-locality",
+        "--disk-bytes",
+        "1048576",
+    ])?;
+    let job = submitted.lines().next().ok_or("no id")?;
+    let recorded = placed(&b, &a, &token, job)?;
+    let initial = &recorded["placements"][0];
+    let warm = candidate(initial, &a.id)?;
+    assert_eq!(
+        warm["verdict"]["eligible"]["rank"][0]["locality"]["transfer_ms"], "0",
+        "{initial}"
+    );
+    let cold = candidate(initial, &b.id)?;
+    let penalty = cold["verdict"]["eligible"]["rank"][0]["locality"]["transfer_ms"]
+        .as_str()
+        .ok_or("no transfer estimate")?
+        .parse::<u64>()?;
+    assert!(penalty > 0, "{initial}");
+    let preview = answer(&a.ok(&["--json", "managed", "placement-plan", job])?)?;
+    let local = candidate(&preview["placement_plan"], &a.id)?;
+    assert_eq!(
+        local["verdict"]["eligible"]["rank"][0]["locality"]["transfer_ms"], "0",
+        "{preview}"
+    );
+    Ok(())
+}
+
 mod fleet_capsule;
 mod overflow;

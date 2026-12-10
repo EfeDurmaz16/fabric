@@ -8,6 +8,8 @@
 //! probed in. No warmth, load or pin ever admits a node a filter excluded;
 //! a rank reason is only ever given to a node that passed every filter.
 
+use std::num::NonZeroU32;
+
 use super::placement::{
     Candidate, CurrentPlacement, Exclusion, MAX_CANDIDATES, NodeAdvert, PROBE_BOUND_MS,
     PlacementDecision, PlacementInput, PlacementKind, Probe, RankReason, Verdict,
@@ -22,6 +24,60 @@ use crate::harness::HarnessKind;
 /// `chosen` is `None` and the job is parked.
 #[must_use]
 pub fn place(input: &PlacementInput<'_>) -> PlacementDecision {
+    place_with_locality(input, None)
+}
+
+/// Authority-local calibration and payload for one placement. A missing
+/// snapshot estimate leaves the default ordering intact.
+#[derive(Clone, Copy, Debug)]
+pub struct Locality {
+    /// Compressed object bytes across the complete bundle chain.
+    pub cold_bytes: u64,
+    /// Operator estimate of effective payload bandwidth in MiB per second.
+    pub transfer_mib_per_second: NonZeroU32,
+    /// Operator weight in milliseconds per unit of one-minute load.
+    pub load_unit_ms: NonZeroU32,
+}
+
+#[derive(Clone, Copy)]
+struct Estimate {
+    transfer_ms: u64,
+    load_ms: Option<u64>,
+}
+
+impl Estimate {
+    fn total(self) -> u64 {
+        self.load_ms
+            .map_or(u64::MAX, |ms| ms.saturating_add(self.transfer_ms))
+    }
+}
+
+impl Locality {
+    fn estimate(self, advert: &NodeAdvert) -> Estimate {
+        let bytes = if advert.warmth.bundle_chain {
+            0
+        } else {
+            self.cold_bytes
+        };
+        let rate = u128::from(self.transfer_mib_per_second.get()) << 20;
+        let transfer = (u128::from(bytes) * 1000).div_ceil(rate);
+        let load = advert.capacity.load_1m_milli;
+        let penalty = (load != u32::MAX)
+            .then(|| (u64::from(load) * u64::from(self.load_unit_ms.get())).div_ceil(1000));
+        Estimate {
+            transfer_ms: u64::try_from(transfer).unwrap_or(u64::MAX),
+            load_ms: penalty,
+        }
+    }
+}
+
+/// Apply hard requirements and healthy current preference before an optional
+/// transfer plus load estimate. Equal estimates keep the usual tiebreakers.
+#[must_use]
+pub fn place_with_locality(
+    input: &PlacementInput<'_>,
+    locality: Option<Locality>,
+) -> PlacementDecision {
     let mut eligible: Vec<(Key, Candidate)> = Vec::new();
     let mut excluded: Vec<Candidate> = Vec::new();
     let mut seen: Vec<crate::id::NodeId> = Vec::new();
@@ -34,13 +90,14 @@ pub fn place(input: &PlacementInput<'_>) -> PlacementDecision {
         if reasons.is_empty() {
             // `exclusions` is empty only when the advert answered.
             if let Some(advert) = &probe.advert {
-                let key = Key::of(input.current, probe.node, advert);
+                let cost = locality.map(|model| model.estimate(advert));
+                let key = Key::of(input.current, probe.node, advert, cost);
                 eligible.push((
                     key,
                     Candidate {
                         node: probe.node,
                         verdict: Verdict::Eligible {
-                            rank: key.reasons(),
+                            rank: key.reasons(cost),
                         },
                     },
                 ));
@@ -145,6 +202,7 @@ fn same_harness(have: &HarnessKind, need: &HarnessKind) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     not_current_healthy: bool,
+    estimated_ms: Option<u64>,
     no_bundle_chain: bool,
     no_workspace: bool,
     load_1m_milli: u32,
@@ -156,10 +214,16 @@ impl Key {
     /// the authenticated identity; the id the advert claims is never used,
     /// so a peer that names another node can take neither its current
     /// rank nor its place in the identity order.
-    fn of(current: Option<CurrentPlacement>, node: crate::id::NodeId, advert: &NodeAdvert) -> Key {
+    fn of(
+        current: Option<CurrentPlacement>,
+        node: crate::id::NodeId,
+        advert: &NodeAdvert,
+        cost: Option<Estimate>,
+    ) -> Key {
         let current_healthy = current.is_some_and(|c| c.healthy && c.node == node);
         Key {
             not_current_healthy: !current_healthy,
+            estimated_ms: cost.map(Estimate::total),
             no_bundle_chain: !advert.warmth.bundle_chain,
             no_workspace: !advert.warmth.workspace,
             load_1m_milli: advert.capacity.load_1m_milli,
@@ -168,10 +232,20 @@ impl Key {
     }
 
     /// The rank reasons, in the order of weight.
-    fn reasons(self) -> Vec<RankReason> {
-        let mut out = Vec::with_capacity(5);
+    fn reasons(self, cost: Option<Estimate>) -> Vec<RankReason> {
+        let mut out = Vec::with_capacity(5 + usize::from(cost.is_some()));
         if !self.not_current_healthy {
             out.push(RankReason::CurrentHealthy);
+        }
+        if let Some(Estimate {
+            transfer_ms,
+            load_ms,
+        }) = cost
+        {
+            out.push(RankReason::Locality {
+                transfer_ms,
+                load_ms,
+            });
         }
         if !self.no_bundle_chain {
             out.push(RankReason::BundleChain);
