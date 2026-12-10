@@ -82,8 +82,8 @@ pub(crate) fn load(path: &Path) -> Result<Policy, NodeError> {
     }
     Ok(Policy {
         runner_limits: (!limits.is_empty()).then(|| Arc::new(limits)),
-        fair_dispatch: config.fair_dispatch,
         locality: config.locality,
+        fair_dispatch: config.fair_dispatch,
     })
 }
 
@@ -166,9 +166,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("authority.toml");
         assert!(!load(&path).unwrap().fair_dispatch);
-        fs::write(&path, "fair_dispatch = true\n[runner_slots]\n").unwrap();
+        let node = NodeId::from_bytes([1; 32]);
+        fs::write(
+            &path,
+            format!(
+                r#"fair_dispatch = true
+[locality]
+transfer_mib_per_second = 64
+load_unit_ms = 200
+[runner_slots]
+"{node}" = 2
+"#
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(load(&path).unwrap().fair_dispatch);
+        let policy = load(&path).unwrap();
+        assert!(policy.fair_dispatch);
+        assert_eq!(policy.locality.unwrap().load_unit_ms.get(), 200);
+        assert!(policy.runner_limits.is_some());
         fs::write(&path, "fair_dispatch = 1").unwrap();
         assert!(load(&path).is_err());
     }

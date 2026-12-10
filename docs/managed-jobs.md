@@ -999,10 +999,11 @@ containing `runner_capacity`, so retain it on a compatible Fabric version.
 
 ### Share a busy runner across submitters
 
-Set `fair_dispatch = true` at the top of `authority.toml`, before
-`[runner_slots]`, then restart the authority. The default is off. With one
-slot and a backlog of A1, A2, A3, B1 and B2, the initial placement order is
-A1, B1, A2, B2, A3 if each job is eligible for that slot.
+Set `fair_dispatch = true` at the top of `authority.toml`, before any
+TOML table such as `[locality]` or `[runner_slots]`. Restart the authority.
+The default is off. With one slot and a backlog of A1, A2, A3, B1 and B2,
+the initial placement order is A1, B1, A2, B2, A3 if each job is eligible
+for that slot.
 
 Each facade actor gets one queue across all tokens minted for that actor.
 All owner socket submissions share a separate queue. Issue distinct actors
