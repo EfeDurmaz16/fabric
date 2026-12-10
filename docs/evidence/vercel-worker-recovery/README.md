@@ -83,3 +83,7 @@ These runs used the same revised two-job fixture, pinned image and Codex version
 Provider evidence remained variable. A separate valid warm-cache run reached running 448 ms after its exact terminal fence, yet took 9,425 ms from disconnect to running while the provider read remained pending. This campaign demonstrates that the two one-second thresholds can be reached together under the tested conditions. A service-level target requires a repeated distribution across failure modes.
 
 [Transfer timing instrumentation](https://github.com/EfeDurmaz16/fabric/commit/c36142b9) · [Bounded relay batching](https://github.com/EfeDurmaz16/fabric/commit/b15d52ea)
+
+Follow-up SDK relay trials with bounded staggered stop reads reached running after 4,527 ms and 1,032 ms from disconnect, with both code outputs and cleanup verified. In the second trial, four parallel shadow reads of the exact provider session returned HTTP 200 and `stopping` with the project's OIDC credential. The shadow reads had no authority to grant a replacement. The regular scoped observation supplied the terminal proof.
+
+Two repeat WSS setups failed before any job started. A diagnostic repeat stopped before provisioning when the authenticated WebSocket upgrade to the temporary tunnel failed. Establishing and monitoring a stable reverse relay is a separate requirement for repeatable results.
