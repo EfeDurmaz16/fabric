@@ -8,7 +8,7 @@
 //! tests below pin what each holds. `make_v5_fixture` migrates that record
 //! and reserves an unadmitted checkpoint consumer plan. The v6 fixture
 //! migrates the v5 history and preserves the reservation. The v7 fixture
-//! adds a runner admission barrier.
+//! adds a runner admission barrier. Version 8 preserves it with no release evidence.
 //! The v1 and v2 makers ran under codec format 1 and cannot be run again
 //! byte for byte by this binary, which writes format 2; they stay as the
 //! record of what the fixtures hold.
@@ -881,6 +881,15 @@ fn make_v7_fixture() {
     let mut journal = Journal::open(&path).unwrap();
     journal.set_runner_draining(RUNNER, true).unwrap();
     journal.verify().unwrap();
+}
+
+#[test]
+#[ignore = "makes the v8 fixture; run by hand with FABRIC_JOURNAL_FIXTURE_OUT set"]
+fn make_v8_fixture() {
+    let out = std::env::var_os("FABRIC_JOURNAL_FIXTURE_OUT").unwrap();
+    let path = PathBuf::from(out).join("v8.sqlite");
+    std::fs::copy(fixture(7), &path).unwrap();
+    Journal::open(&path).unwrap().verify().unwrap();
 }
 
 #[test]

@@ -942,3 +942,4 @@ async fn e2e_configured_pin_reprobes_an_offline_runner_after_authority_restart()
 }
 
 mod fleet_capsule;
+mod overflow;
