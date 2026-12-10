@@ -57,6 +57,7 @@ async fn submit(authority: &Authority, key: &str) -> PendingEffect {
         job: created.job,
         operation: created.operation,
         kind: CommandKind::CreateJob,
+        create_pin: None,
     }
 }
 

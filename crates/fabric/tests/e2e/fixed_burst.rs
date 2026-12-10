@@ -107,7 +107,7 @@ async fn collect(
     authority: NodeId,
     token: &Bearer,
     job: JobId,
-    runners: &[NodeId; 2],
+    runners: &[NodeId],
 ) -> BurstResult<Sample> {
     let mut history = Vec::new();
     let mut cursor = None;
@@ -513,3 +513,5 @@ async fn fixed_runner_capacity_comparison() -> Fallible {
     }
     Ok(())
 }
+
+mod fleet;
