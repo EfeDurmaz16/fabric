@@ -113,6 +113,7 @@ pub struct Node {
     pub(crate) authority: crate::authority::Authority,
     /// Optional placement calibration, read once at startup.
     pub(crate) locality: Option<crate::authority_config::LocalityConfig>,
+    pub(crate) seed_route: Option<crate::seed::Route>,
     /// Owner-configured Capsule runner leases, when enabled for this authority.
     pub(crate) capsule_pool: Option<crate::capsule_pool::Pool>,
     /// The attempts this node runs for an authority (the launch path).
@@ -156,6 +157,7 @@ impl Node {
     ) -> Result<Arc<Self>, NodeError> {
         let root = cfg.state.root();
         let policy = crate::authority_config::load(&cfg.state.authority_config())?;
+        let seed_route = crate::seed::Route::load(&root.join("seed.toml"))?;
         let capsule_pool = crate::capsule_pool::Pool::load(&root.join("capsule-pool.toml"))?;
         crate::faults::arm()?;
         let standby = existing.is_some();
@@ -219,6 +221,7 @@ impl Node {
             client_env: Mutex::new(client_env),
             authority,
             locality: policy.locality,
+            seed_route,
             capsule_pool,
             runner,
             verifier: crate::recovery::Verifier::default(),
