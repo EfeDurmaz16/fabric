@@ -66,8 +66,8 @@ sed 's/| Stay on the source |/| Moves |/' "$work/repo/docs/start/what-moves.md" 
 expect fail 'the matrix changed but not copied' python3 scripts/docs/gen.py --check
 
 fresh
-sed 's/| Stay on the source |/| Moves |/' "$work/repo/README.md" > "$work/repo/x" && mv "$work/repo/x" "$work/repo/README.md"
-expect fail 'the README matrix edited by hand' python3 scripts/docs/gen.py --check
+sed 's/| Stay on the source |/| Moves |/' "$work/repo/docs/README.md" > "$work/repo/x" && mv "$work/repo/x" "$work/repo/docs/README.md"
+expect fail 'the docs matrix edited by hand' python3 scripts/docs/gen.py --check
 
 fresh
 sed '/^- `while_stopping`/d' "$work/repo/docs/concepts/ledger.md" > "$work/repo/x" \

@@ -4,7 +4,7 @@
 - docs/adr/README.md, the ADR index, from the title and status line of
   every docs/adr/NNNN-*.md, and the ADR list in docs/SUMMARY.md.
 - docs/reference/evidence.md, the evidence index, from docs/evidence.
-- The "what moves" matrix in README.md and docs/README.md, copied from
+- The "what moves" matrix in docs/README.md, copied from
   docs/start/what-moves.md, where it is written once.
 - The fault points in docs/concepts/ledger.md, from the node's fault
   module and the end-to-end tests that arm them, so the page never counts
@@ -237,7 +237,6 @@ def main():
         "docs/adr/README.md": adr_index(entries),
         "docs/SUMMARY.md": replace_block(read("docs/SUMMARY.md"), "adr", summary_block(entries), "docs/SUMMARY.md"),
         "docs/reference/evidence.md": evidence_index(),
-        "README.md": replace_block(read("README.md"), "matrix", matrix, "README.md"),
         "docs/README.md": replace_block(read("docs/README.md"), "matrix", matrix, "docs/README.md"),
         "docs/concepts/ledger.md": replace_block(
             read("docs/concepts/ledger.md"), "faults", fault_points(), "docs/concepts/ledger.md"
