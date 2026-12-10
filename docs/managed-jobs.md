@@ -4,6 +4,57 @@ Status: proposed with ADR 0019 and ADR 0020, 2026-10-27; implemented on the M2 b
 
 The spans a node exports for these operations, `fabric inspect --json` over the journal's tables and `fabric audit export` of them are in [observability.md](observability.md) (ADR 0031).
 
+## Submit a fleet
+
+Start the authority and pair trusted runners first. Publish a common base with
+`fabric managed import ./project` and put the printed snapshot ID in `fleet.toml`.
+Review the manifest before running it. Each goal authorizes a separate harness
+invocation and may incur model and compute charges.
+
+```toml
+version = 1
+operation_key = "release42"
+base = "<snapshot ID>"
+harness = "codex"
+goals = ["Check the parser", "Check the serializer"]
+```
+
+Run `fabric run fleet.toml --json`. The CLI submits goals in order. The authority
+can run them concurrently as capacity allows. The response contains `base` and
+a `jobs` array of job IDs in goal order. In plain output each line holds one ID.
+Use `fabric managed inspect <JOB>` to follow execution after admission.
+
+Omit `runners` for automatic placement. For fixed placement, supply a nonempty
+array of distinct node IDs. The CLI cycles through the list in order. A busy
+pinned runner keeps its work queued. To prepare 100 test shards for ten paired
+runners, put their IDs in `runners.txt`, one per line, and the snapshot ID in
+`base.txt`. Adapt the shard instruction to the project before submission.
+
+```sh
+python3 - <<'PYTHON' > shards.toml
+import json
+from pathlib import Path
+
+nodes = Path("runners.txt").read_text().splitlines()
+assert len(nodes) == len(set(nodes)) == 10
+print("version = 1")
+print('operation_key = "release42-shards"')
+print("base =", json.dumps(Path("base.txt").read_text().strip()))
+print('harness = "codex"')
+print("runners =", json.dumps(nodes))
+print("goals =", json.dumps([f"Run test shard {i} of 100" for i in range(1, 101)]))
+PYTHON
+fabric run shards.toml --json
+```
+
+The manifest accepts 1 to 1000 nonempty goals and up to 4 MiB of UTF-8 TOML.
+Each position has its own durable operation key derived from `operation_key`
+and the zero based index. After interruption, repeat the identical manifest
+on the same authority. A failure after partial admission reports the IDs
+acknowledged so far in `data.jobs`. A lost response can leave another job
+committed. Replay returns its ID too. Changing an admitted request at the
+same position causes a conflict. Use a fresh key for a new batch.
+
 ## Local authority standby
 
 Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:

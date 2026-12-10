@@ -443,3 +443,73 @@ async fn e2e_branch_reports_partial_admission_without_duplicate_a() -> Fallible 
     assert!(jobs.iter().any(|job| job.job.to_string() == admitted_a));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_fleet_replays_admitted_jobs() -> Fallible {
+    use fabric_core::id::NodeId;
+
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "fleet", Wire::TcpTls)?;
+    node.start(None)?;
+    let client = Client::new(node.state().join("fabric.sock"));
+    let source = env.root.join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("base.txt"), "base")?;
+    let base = client
+        .managed_import(
+            SystemPath::parse(source.to_str().ok_or("non-UTF-8 source")?)?,
+            Vec::new(),
+            |_| {},
+        )
+        .await?
+        .snapshot;
+    let manifest = env.root.join("fleet.toml");
+    let path = manifest.to_str().ok_or("non-UTF-8 path")?;
+    let write = |goals: &str| {
+        fs::write(
+            &manifest,
+            format!(
+                r#"version = 1
+operation_key = "retry"
+base = "{base}"
+harness = "codex"
+runners = ["{}", "{}"]
+goals = [{goals}]
+"#,
+                NodeId::from_bytes([17; 32]),
+                NodeId::from_bytes([18; 32])
+            ),
+        )
+    };
+    let args = ["run", path, "--json"];
+    write(r#""first", " ""#)?;
+    assert!(!node.run(&args)?.status.success());
+    assert!(client.managed_list(|_| {}).await?.jobs.is_empty());
+
+    // Seed the exact prefix an interrupted client leaves behind.
+    write(r#""first""#)?;
+    let first = node.ok(&["run", path])?;
+    node.kill()?;
+    node.start(None)?;
+    write(r#""first", "second", "first""#)?;
+    let output = node.run(&args)?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["base"], base.to_string());
+    let jobs = result["jobs"].as_array().ok_or("missing jobs")?;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[0], first.trim());
+    assert_ne!(jobs[0], jobs[2]);
+    assert_eq!(node.run(&args)?.stdout, output.stdout);
+
+    write(r#""first", "changed", "third""#)?;
+    let refusal = node.run(&args)?;
+    assert!(!refusal.status.success());
+    assert!(refusal.stdout.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&refusal.stderr)?;
+    assert_eq!(error["data"]["jobs"], serde_json::json!([first.trim()]));
+    assert_eq!(error["data"]["operation_key"], "retry");
+    assert_eq!(client.managed_list(|_| {}).await?.jobs.len(), 3);
+    Ok(())
+}

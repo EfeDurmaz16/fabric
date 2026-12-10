@@ -97,8 +97,11 @@ pub(crate) trait Host: Send + Sync {
     /// Whether this node can start `harness`.
     fn has_harness(&self, harness: &HarnessKind) -> BoxFuture<'_, bool>;
     /// Prepares the attempt's root (the launch path, step 2).
-    fn prepare<'a>(&'a self, request: &'a LaunchRequest)
-    -> BoxFuture<'a, Result<Prepared, String>>;
+    fn prepare<'a>(
+        &'a self,
+        from: Option<NodeId>,
+        request: &'a LaunchRequest,
+    ) -> BoxFuture<'a, Result<Prepared, String>>;
     /// Starts the harness task, held.
     fn launch_harness(
         &self,
@@ -540,7 +543,7 @@ impl Runner {
         };
         let outcome = async {
             // Step 2: the root.
-            let prepared = match host.prepare(&request).await {
+            let prepared = match host.prepare(from, &request).await {
                 Ok(prepared) => prepared,
                 Err(reason) => {
                     reporter.fail_to_start(request.task, reason).await?;
@@ -1461,6 +1464,7 @@ impl Host for NodeHost {
 
     fn prepare<'a>(
         &'a self,
+        from: Option<NodeId>,
         request: &'a LaunchRequest,
     ) -> BoxFuture<'a, Result<Prepared, String>> {
         Box::pin(async move {
@@ -1477,8 +1481,7 @@ impl Host for NodeHost {
                         && let Some(peer) = request.snapshot_at
                         && peer != node.id
                     {
-                        let session = node.session(peer).await.map_err(|e| e.to_string())?;
-                        crate::transfer::fetch_snapshot(&node.store, &session, snapshot)
+                        node.fetch_launch_base(from, peer, snapshot, request)
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -1948,6 +1951,7 @@ mod tests {
         }
         fn prepare<'a>(
             &'a self,
+            _from: Option<NodeId>,
             request: &'a LaunchRequest,
         ) -> BoxFuture<'a, Result<Prepared, String>> {
             Box::pin(async move {
@@ -2108,6 +2112,39 @@ mod tests {
             continuation: None,
             package: None,
         }
+    }
+
+    #[test]
+    fn seed_requires_the_authenticated_authority_and_first_base() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seed.toml");
+        let authority = NodeId::from_bytes([1; 32]);
+        let seed = NodeId::from_bytes([2; 32]);
+        let base = SnapshotId::of(b"approved");
+        let private = SnapshotId::of(b"private");
+        std::fs::write(
+            &path,
+            format!("authority='{authority}'\nseed='{seed}'\nsnapshots=['{base}']"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let route = crate::seed::Route::load(&path).unwrap().unwrap();
+        let mut req = request(1);
+        req.source = SourceBinding::Snapshot { snapshot: base };
+        req.initial_checkpoint = Some(base);
+        req.snapshot_at = Some(authority);
+        assert!(route.permits(Some(authority), authority, base, &req));
+        assert!(!route.permits(None, authority, base, &req));
+        assert!(!route.permits(Some(seed), authority, base, &req));
+        assert!(!route.permits(Some(authority), seed, base, &req));
+        req.source = SourceBinding::Snapshot { snapshot: private };
+        assert!(!route.permits(Some(authority), authority, base, &req));
+        assert!(!route.permits(Some(authority), authority, private, &req));
+        req.source = SourceBinding::Snapshot { snapshot: base };
+        req.token.generation = Generation::FIRST.next().unwrap();
+        assert!(!route.permits(Some(authority), authority, base, &req));
     }
 
     fn test_task(n: u8, argv: &[&str]) -> TaskLaunch {
