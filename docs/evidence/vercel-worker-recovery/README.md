@@ -36,3 +36,30 @@ Fabric now waits asynchronously for actuator exit while holding its stdin separa
 Both trials verified the exact acknowledged checkpoint on the connected spare. The first timed out waiting for the independent code check. The second verified both files with independent code tests. B's replacement succeeded. A was canceled by the harness after its terminal event missed the deadline. The repeat used the same worker image and a different local Rust toolchain. The subsecond target for verified stop to running remains open. The late-result authority regression asserts that a success report from the old attempt receives `Superseded`.
 
 [Actuator exit change](https://github.com/EfeDurmaz16/fabric/commit/15d581c3f508ee76e5b07e2853222f58a27031ec)
+
+## Replacement runner phase timings
+
+A third live two-job run used the same pinned Codex image and a connected spare. The test uploaded an instrumented x86-64 Fabric release build to each sandbox during worker setup, before either job started. The build disabled LTO and used 16 codegen units. Job A was still running when the operator stopped job B's sandbox. The spare loaded the exact acknowledged checkpoint, and the restored untracked marker matched B's original Linux boot ID on a different boot. Both jobs passed their independent code checks and reached succeeded. The original attempt for B was superseded. All three live sandboxes were released and the temporary webhook was removed.
+
+| Authority interval | Time |
+| --- | ---: |
+| Disconnect to running | 5,031.181 ms |
+| Verified stop to launch accepted | 622.097 ms |
+| Launch accepted to journal running | 1,058.503 ms |
+| Verified stop to journal running | 1,680.600 ms |
+
+| Replacement runner phase | Time |
+| --- | ---: |
+| Checkpoint presence check | 1.502 ms |
+| Checkpoint fetch | 1,021.405 ms |
+| Workspace materialization | 22.175 ms |
+| Total workspace preparation | 1,045.159 ms |
+| Harness spawn | 0.975 ms |
+| Executor adoption and harness release | 4.964 ms |
+| Started report round trip | 266.165 ms |
+
+Runner durations come from its monotonic clock and are matched by job, attempt and generation. Workspace preparation includes the presence check, fetch and materialization. The report round trip ends after the authority acknowledges the running observation. It overlaps the authority interval and must not be added to it. Running marks process release and the journal accepting the observation. It excludes the first model response.
+
+Checkpoint fetch accounts for 96% of the observed launch to running interval. It includes CAS network exchange, validation and publication. This sample does not separate those components or establish a latency distribution. The next comparison is an empty spare CAS versus an authorized spare with the same acknowledged checkpoint already verified in its CAS. Keep the current grant and fencing semantics in both arms. A cache hit needs to use the exact checkpoint selected by the authority. Record bytes transferred after the stop and verify that an old attempt still cannot commit a result.
+
+[Runner instrumentation](https://github.com/EfeDurmaz16/fabric/commit/7f439e7a)
