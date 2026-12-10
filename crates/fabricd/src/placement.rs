@@ -421,7 +421,13 @@ impl Node {
         let round = self
             .placement_probes(job, &ask, ProbePeers::ExistingSessions)
             .await;
-        Ok(preview(job, &ask, round.probes, round.decided_at_ms, locality))
+        Ok(preview(
+            job,
+            &ask,
+            round.probes,
+            round.decided_at_ms,
+            locality,
+        ))
     }
 
     async fn placement_probes(
