@@ -189,6 +189,7 @@ enum Call {
     /// One tick of the authority's clock: overdue attempts become
     /// unavailable, and the recovery policy runs for each.
     Tick(u64, Reply<Vec<Overdue>>),
+    ProviderStopped(JobId, AttemptId, OperationId, NodeId, Reply<()>),
     Job(JobId, Reply<Option<ManagedState>>),
     List(Reply<Vec<ManagedState>>),
     Pending(bool, Reply<Vec<PendingEffect>>),
@@ -822,6 +823,18 @@ impl Authority {
         self.call(|reply| Call::Tick(now, reply)).await
     }
 
+    /// The owner-configured actuator verified that this exact VM is gone.
+    pub(crate) async fn provider_stopped(
+        &self,
+        job: JobId,
+        attempt: AttemptId,
+        operation: OperationId,
+        node: NodeId,
+    ) -> Result<(), AuthorityError> {
+        self.call(|reply| Call::ProviderStopped(job, attempt, operation, node, reply))
+            .await
+    }
+
     /// Ticks every `HEARTBEAT_INTERVAL_MS` until the authority is gone.
     /// Nothing runs while no thread does: no journal, no attempts.
     pub(crate) async fn run_ticker(self) {
@@ -1199,6 +1212,47 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
+            Call::ProviderStopped(job, attempt, operation, node, reply) => {
+                let (now, wall) = (mono_ms(), now_ms());
+                let mut wrote = false;
+                let answer = open(&mut holder, job).and_then(|journal| {
+                    let Some(state) = journal.job(job)? else {
+                        return Ok(());
+                    };
+                    let Some(active) = state.attempt(attempt) else {
+                        return Ok(());
+                    };
+                    let generation = active.generation;
+                    if journal
+                        .record_provider_stop(job, attempt, operation, node, wall)?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                    wrote = true;
+                    presence.track_unavailable(job, attempt, generation, node, now);
+                    presence.mark_unavailable(attempt, now);
+                    tracing::info!(%job, %attempt, %node, "confirmed provider stop");
+                    recover(
+                        place,
+                        journal,
+                        &mut presence,
+                        &Overdue {
+                            job,
+                            attempt,
+                            generation,
+                            last_heartbeat_ms: None,
+                        },
+                        now,
+                        wall,
+                        &mut wrote,
+                    )
+                });
+                if wrote {
+                    bump();
+                }
+                let _ = reply.send(answer);
+            }
             Call::Job(job, reply) => {
                 let _ = reply.send(match &holder {
                     Holder::Absent => Ok(None),
@@ -1377,6 +1431,11 @@ fn presence_of(
     let mut wrote = false;
     match attempt.status {
         AttemptStatus::Unknown if attempt.unavailable_since_ms.is_some() => {
+            // Buffered heartbeats and reports cannot revive a VM after a
+            // verified provider stop. On a read error keep it fenced.
+            if !matches!(journal.runner_stop_confirmed(token.attempt), Ok(false)) {
+                return false;
+            }
             let back = Observation::ResourceReachable {
                 attempt: token.attempt,
                 generation: token.generation,

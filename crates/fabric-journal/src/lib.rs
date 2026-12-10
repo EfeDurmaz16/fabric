@@ -932,6 +932,69 @@ impl Journal {
         Ok(changed == 1)
     }
 
+    /// Records an authenticated provider removal and makes the exact live grant
+    /// unwritable in the same transaction. An unknown grant remains charged
+    /// until recovery supersedes it.
+    pub fn record_provider_stop(
+        &mut self,
+        job: JobId,
+        attempt: AttemptId,
+        operation: OperationId,
+        node: NodeId,
+        at_ms: u64,
+    ) -> Result<Option<Transition>, CommitError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(state) = load_state(&tx, job)? else {
+            return Ok(None);
+        };
+        let Some(active) = state.live_attempt().filter(|active| {
+            active.id == attempt
+                && active.granted_by == operation
+                && active.resource == (ResourceRef::Node { node })
+        }) else {
+            return Ok(None);
+        };
+        let transition = apply_observation(
+            &state,
+            &Observation::ResourceUnavailable {
+                attempt,
+                generation: active.generation,
+                last_heartbeat_ms: None,
+                at_ms,
+            },
+        )?;
+        let resource = active
+            .resource
+            .to_stored()
+            .map_err(|e| CommitError::Encode(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO runner_releases (attempt_id, job_id, granted_by, resource)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(attempt_id) DO NOTHING",
+            params![
+                attempt.to_bytes(),
+                job.to_bytes(),
+                operation.to_bytes(),
+                resource
+            ],
+        )?;
+        if !transition.events.is_empty() {
+            write_transition(&tx, Some(state), &transition, None, at_ms)?;
+        }
+        tx.commit()?;
+        Ok(Some(transition))
+    }
+
+    /// Whether the authority durably verified that this attempt's VM was removed.
+    pub fn runner_stop_confirmed(&self, attempt: AttemptId) -> Result<bool, CommitError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM runner_releases WHERE attempt_id = ?1)",
+            [attempt.to_bytes()],
+            |row| row.get(0),
+        )?)
+    }
+
     /// All claims that can still occupy a runner. A fence alone never proves a stop.
     pub fn runner_blockers(
         &self,

@@ -23,6 +23,7 @@ use crate::error::NodeError;
 use crate::node::lock;
 
 const RETRY: Duration = Duration::from_secs(5);
+const VERIFIED_PROVIDER_STOP_EXIT: i32 = 42;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Deserialize)]
@@ -31,6 +32,8 @@ struct Config {
     command: Vec<String>,
     ttl_ms: u64,
     checkpoint_before_expiry_ms: Option<u64>,
+    #[serde(default)]
+    verified_provider_stop: bool,
     routes: HashMap<String, String>,
     #[serde(default)]
     overflow: Option<OverflowConfig>,
@@ -168,6 +171,7 @@ struct Lease {
     draining_since: Option<Instant>,
     retry_at: Instant,
     verified_stop: bool,
+    provider_stopped: bool,
 }
 
 impl Lease {
@@ -178,6 +182,7 @@ impl Lease {
             draining_since: None,
             retry_at: Instant::now(),
             verified_stop: false,
+            provider_stopped: false,
         }
     }
 }
@@ -187,6 +192,7 @@ pub(crate) struct Pool {
     command: Vec<String>,
     ttl_ms: u64,
     checkpoint_before_expiry_ms: Option<u64>,
+    verified_provider_stop: bool,
     routes: HashMap<NodeId, NodeId>,
     overflow: Option<Overflow>,
     directory: PathBuf,
@@ -279,6 +285,7 @@ impl Pool {
             command: config.command,
             ttl_ms: config.ttl_ms,
             checkpoint_before_expiry_ms: config.checkpoint_before_expiry_ms,
+            verified_provider_stop: config.verified_provider_stop,
             routes,
             overflow,
             directory,
@@ -537,7 +544,7 @@ impl Pool {
                         )
                     })
             });
-            {
+            let provider_stopped = {
                 let mut leases = lock(&self.leases);
                 let Some(lease) = leases
                     .get_mut(&node)
@@ -549,27 +556,15 @@ impl Pool {
                 if !lease.verified_stop {
                     continue;
                 }
-            }
+                lease.provider_stopped
+            };
             // Keep the slot reserved until the authority has made the stop
             // durable. A crash before closing the lease replays the same drain.
-            if let Some(attempt) = state.as_ref().and_then(|state| {
-                state
-                    .attempts
-                    .iter()
-                    .find(|attempt| {
-                        attempt.granted_by == intent.operation
-                            && attempt.resource == (ResourceRef::Node { node })
-                            && matches!(attempt.status, AttemptStatus::Superseded { .. })
-                    })
-                    .map(|attempt| attempt.id)
-            }) && let Err(error) = authority
-                .write_journal(false, move |journal| {
-                    journal.confirm_runner_release(intent.job, attempt, intent.operation, node)?;
-                    Ok(())
-                })
-                .await
+            if let Err(error) =
+                record_verified_stop(authority, state.as_ref(), intent, node, provider_stopped)
+                    .await
             {
-                tracing::warn!(%node, %error, "Capsule stop could not be recorded");
+                tracing::warn!(%node, %error, "Capsule stop could not be applied");
                 continue;
             }
             let mut leases = lock(&self.leases);
@@ -611,6 +606,13 @@ impl Pool {
                         lease.verified_stop = true;
                         return;
                     }
+                    if self.verified_provider_stop
+                        && status.code() == Some(VERIFIED_PROVIDER_STOP_EXIT)
+                    {
+                        lease.verified_stop = true;
+                        lease.provider_stopped = true;
+                        return;
+                    }
                     lease.retry_at = now + RETRY;
                 }
                 Ok(None) => {
@@ -642,6 +644,14 @@ impl Pool {
                 lease.intent.ttl_ms.to_string(),
             ])
             .env("FABRIC_CAPSULE_DRAIN", if drain { "1" } else { "0" })
+            .env(
+                "FABRIC_CAPSULE_VERIFIED_STOP",
+                if self.verified_provider_stop {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
@@ -657,6 +667,37 @@ impl Pool {
         }
         lease.retry_at = now + RETRY;
     }
+}
+
+async fn record_verified_stop(
+    authority: &Authority,
+    state: Option<&ManagedState>,
+    intent: Intent,
+    node: NodeId,
+    provider_stopped: bool,
+) -> Result<(), AuthorityError> {
+    let Some(attempt) = state.and_then(|state| {
+        state.attempts.iter().find(|attempt| {
+            attempt.granted_by == intent.operation
+                && attempt.resource == (ResourceRef::Node { node })
+        })
+    }) else {
+        return Ok(());
+    };
+    let id = attempt.id;
+    if provider_stopped && attempt.status.may_run() {
+        authority
+            .provider_stopped(intent.job, id, intent.operation, node)
+            .await?;
+    } else if matches!(attempt.status, AttemptStatus::Superseded { .. }) {
+        authority
+            .write_journal(false, move |journal| {
+                journal.confirm_runner_release(intent.job, id, intent.operation, node)?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 fn canonical_node(path: &Path, raw: &str) -> Result<NodeId, NodeError> {
@@ -692,6 +733,40 @@ fn invalid(path: &Path, reason: impl Into<String>) -> NodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn provider_stop_exit_code_requires_owner_opt_in() {
+        let primary = NodeId::from_bytes([1; 32]);
+        let replacement = NodeId::from_bytes([2; 32]);
+        let job = JobId::from_bytes([3; 16]);
+        let operation = OperationId::from_bytes([4; 16]);
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("pool.toml");
+            fs::write(
+                &config,
+                format!(
+                    "command = ['/bin/sh', '-c', 'exit 42']\nttl_ms = 120000\nverified_provider_stop = {enabled}\n[routes]\n'{primary}' = '{replacement}'\n"
+                ),
+            )
+            .unwrap();
+            let pool = Pool::load(&config).unwrap().unwrap();
+            assert!(pool.ensure(primary, job, operation));
+            let mut child = lock(&pool.leases)
+                .get_mut(&primary)
+                .unwrap()
+                .child
+                .take()
+                .unwrap();
+            child.wait().await.unwrap();
+            let mut leases = lock(&pool.leases);
+            let lease = leases.get_mut(&primary).unwrap();
+            lease.child = Some(child);
+            pool.advance(primary, lease, false);
+            assert_eq!(lease.verified_stop, enabled);
+            assert_eq!(lease.provider_stopped, enabled);
+        }
+    }
 
     #[tokio::test]
     async fn primary_requests_one_checkpoint_across_pool_reload_and_waits_for_ack() {

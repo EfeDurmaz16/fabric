@@ -13,6 +13,7 @@ const HOME = ROOT + '/runner-home';
 const RELAY = ROOT + '/relay.mjs';
 const PORT = 7777;
 const GATEWAY = 'ai-gateway.vercel.sh';
+const VERIFIED_PROVIDER_STOP_EXIT = 42;
 const NO_PRIVS = ['--no-new-privs', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all'];
 const NODE_ID = /^fab1[a-z2-7]{52}$/;
 const sha = buffer => createHash('sha256').update(buffer).digest('hex');
@@ -276,18 +277,22 @@ async function main(args, token) {
   };
 
   let providerName = null;
+  const fastStop = process.env.FABRIC_CAPSULE_VERIFIED_STOP === '1';
   let previousEvent;
+  let verifiedProviderStop = false;
   try {
     const previous = JSON.parse((await privateFile(eventPath, 16 * 1024, 0o077)).toString('utf8'));
     requireValue(previous.operation === operation && previous.node === node && previous.job === job,
       'Worker state does not match the requested lease');
     providerName = previous.providerName ?? null;
     previousEvent = previous.event;
+    verifiedProviderStop = previous.event === 'released' && previous.verifiedProviderStop === true
+      && previous.providerHttpStatus === 404 && Boolean(providerName);
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
 
-  async function release({ allowMissingLease = false } = {}) {
+  async function release({ allowMissingLease = false, providerStopped = false } = {}) {
     if (!providerName) {
       let observation;
       try { observation = await pool.observe(operation); }
@@ -309,7 +314,12 @@ async function main(args, token) {
     try { await Sandbox.get({ ...credentials, name: providerName, resume: false }); }
     catch (error) { missing = error.response?.status === 404; }
     requireValue(missing, 'Vercel did not independently confirm worker deletion');
-    await update('released', { providerName, providerHttpStatus: 404 });
+    await update('released', { providerName, providerHttpStatus: 404, ...(providerStopped ? { verifiedProviderStop: true } : {}) });
+  }
+
+  if (fastStop && verifiedProviderStop) {
+    process.exitCode = VERIFIED_PROVIDER_STOP_EXIT;
+    return;
   }
 
   if (process.env.FABRIC_CAPSULE_DRAIN === '1') {
@@ -371,12 +381,23 @@ async function main(args, token) {
       if (released || Date.now() >= spec.expiresAtMs) break;
       const current = await pool.observe(operation).catch(() => null);
       if (current?.status === 'absent') {
+        if (fastStop && current.id === providerName) {
+          await release({ providerStopped: true });
+          process.exitCode = VERIFIED_PROVIDER_STOP_EXIT;
+          return;
+        }
         await update('provider_lost', { providerName });
         throw new Error('Vercel worker disappeared');
       }
       if (current?.status === 'pending') {
         const sandbox = await Sandbox.get({ ...credentials, name: providerName, resume: false }).catch(() => null);
-        if (sandbox && ['stopping', 'stopped', 'failed'].includes(sandbox.status)) {
+        if (fastStop && current.id === providerName && sandbox?.name === providerName
+          && !sandbox.persistent && ['stopped', 'failed'].includes(sandbox.status)) {
+          await release({ providerStopped: true });
+          process.exitCode = VERIFIED_PROVIDER_STOP_EXIT;
+          return;
+        }
+        if (!fastStop && sandbox && ['stopping', 'stopped', 'failed'].includes(sandbox.status)) {
           await update('provider_lost', { providerName, providerStatus: sandbox.status });
           throw new Error('Vercel worker is no longer running');
         }
