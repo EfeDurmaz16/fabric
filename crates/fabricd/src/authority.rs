@@ -54,6 +54,8 @@ use crate::authority_config::RunnerLimits;
 use crate::clock::{mono_ms, now_ms};
 use crate::paths::StateDir;
 
+mod drain;
+pub(crate) mod preemption;
 mod presence;
 
 pub(crate) use presence::Overdue;
@@ -109,9 +111,20 @@ impl AuthorityError {
         matches!(self, Self::Commit(CommitError::RunnerProbeDeferred { .. }))
     }
 
+    pub(crate) fn no_runner_grant(&self) -> bool {
+        matches!(self, Self::Commit(CommitError::NoRunnerGrant))
+    }
+
     /// The journal declined to reserve capacity and committed nothing.
     pub(crate) fn runner_capacity(&self) -> bool {
-        matches!(self, Self::Commit(CommitError::RunnerCapacity { .. }))
+        matches!(
+            self,
+            Self::Commit(
+                CommitError::RunnerCapacity { .. }
+                    | CommitError::RunnerDraining { .. }
+                    | CommitError::RunnerResources { .. }
+            )
+        )
     }
 }
 
@@ -153,7 +166,7 @@ enum Call {
         NewIds,
         Reply<Answer>,
     ),
-    Observe(JobId, Observation, Reply<Transition>),
+    Observe(JobId, Observation, bool, Reply<Transition>),
     Mark(JobId, OperationId, OperationMark, Reply<Transition>),
     /// An executor's report behind the fence (ADR 0028).
     Report(
@@ -218,6 +231,8 @@ pub(crate) struct PendingEffect {
     pub operation: OperationId,
     /// Its kind.
     pub kind: CommandKind,
+    /// Hard target for initial placement only. Recovery may use a replacement.
+    pub create_pin: Option<NodeId>,
 }
 
 /// Work the facade or a read runs inside the authority's thread; it
@@ -573,6 +588,18 @@ impl Authority {
         job: JobId,
         derive: impl FnOnce(&ManagedState) -> Result<Envelope<Command>, E> + Send + 'static,
     ) -> Result<Result<Answer, E>, AuthorityError> {
+        self.submit_checked(key, request, job, move |state, _| derive(state))
+            .await
+    }
+
+    /// Like `submit_derived`, with related reads on the same single writer turn.
+    async fn submit_checked<E: Send + 'static>(
+        &self,
+        key: OperationKey,
+        request: [u8; 32],
+        job: JobId,
+        derive: impl FnOnce(&ManagedState, &Journal) -> Result<Envelope<Command>, E> + Send + 'static,
+    ) -> Result<Result<Answer, E>, AuthorityError> {
         let span = self
             .trace
             .on()
@@ -602,6 +629,19 @@ impl Authority {
         answer
     }
 
+    /// This policy is immutable for the lifetime of the writer.
+    pub(crate) fn empty_exclusion(
+        &self,
+        node: NodeId,
+        job: &fabric_core::managed::ManagedJob,
+    ) -> Option<fabric_core::managed::placement::Exclusion> {
+        self.runner_limits
+            .as_ref()?
+            .resources
+            .as_ref()?
+            .empty_exclusion(node, job)
+    }
+
     /// Records the authority's own observation of an attempt or an
     /// operation, or what an executor on this node reports: no runner
     /// presents a grant, so no fence runs (ADR 0028).
@@ -610,12 +650,29 @@ impl Authority {
         job: JobId,
         observation: Observation,
     ) -> Result<Transition, AuthorityError> {
+        self.observe_checked(job, observation, false).await
+    }
+
+    pub(crate) async fn observe_requiring_grant(
+        &self,
+        job: JobId,
+        observation: Observation,
+    ) -> Result<Transition, AuthorityError> {
+        self.observe_checked(job, observation, true).await
+    }
+
+    async fn observe_checked(
+        &self,
+        job: JobId,
+        observation: Observation,
+        require_grant: bool,
+    ) -> Result<Transition, AuthorityError> {
         let span = self
             .trace
             .on()
             .then(|| crate::otel::hooks::observation_begin(job, &observation));
         let recorded = self
-            .call(|reply| Call::Observe(job, observation, reply))
+            .call(|reply| Call::Observe(job, observation, require_grant, reply))
             .await;
         if let Some(mut span) = span {
             crate::otel::hooks::observation_end(&mut span, recorded.as_ref());
@@ -898,7 +955,9 @@ fn open_existing(place: &Place, ids: &watch::Sender<Ids>) -> Holder {
             return stopped(&e);
         }
     };
-    journal.set_runner_limits(place.runner_limits.clone());
+    if let Some(limits) = &place.runner_limits {
+        limits.apply(&mut journal);
+    }
     match journal.verify() {
         Ok(report) => tracing::info!(
             jobs = report.jobs,
@@ -1049,16 +1108,22 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
-            Call::Observe(job, observation, reply) => {
-                let answer = open(&mut holder, job)
-                    .and_then(|j| Ok(j.observe_authority(job, &observation, now_ms())?));
+            Call::Observe(job, observation, require_grant, reply) => {
+                let answer = open(&mut holder, job).and_then(|j| {
+                    Ok(if require_grant {
+                        j.observe_requiring_grant(job, &observation, now_ms())?
+                    } else {
+                        j.observe_authority(job, &observation, now_ms())?
+                    })
+                });
                 if let Ok(t) = &answer {
                     note(place, &mut presence, job, &t.events, mono_ms());
                 }
-                if !answer
-                    .as_ref()
-                    .is_err_and(|error| error.runner_capacity() || error.runner_probe_deferred())
-                {
+                if !answer.as_ref().is_err_and(|error| {
+                    error.runner_capacity()
+                        || error.runner_probe_deferred()
+                        || error.no_runner_grant()
+                }) {
                     bump();
                 }
                 let _ = reply.send(answer);
@@ -1144,9 +1209,11 @@ fn serve(
 /// The accepted effects of `jobs`: grants that may still be dispatched
 /// and M5 commands still `accepted`.
 fn pending(jobs: &[ManagedState]) -> Vec<PendingEffect> {
+    let mut priority = preemption::Priority::default();
     let mut out = Vec::new();
     for state in jobs {
         for op in &state.operations {
+            priority.observe(state, op);
             let waits = match op.kind {
                 CommandKind::StartAttempt => state.grant_may_dispatch(op.id),
                 _ => op.status == OperationStatus::Accepted,
@@ -1156,10 +1223,14 @@ fn pending(jobs: &[ManagedState]) -> Vec<PendingEffect> {
                     job: state.job.id,
                     operation: op.id,
                     kind: op.kind,
+                    create_pin: (op.kind == CommandKind::CreateJob)
+                        .then_some(state.job.policy.placement.pin)
+                        .flatten(),
                 });
             }
         }
     }
+    priority.apply(jobs, &mut out);
     out
 }
 
@@ -1563,7 +1634,7 @@ fn derived<E>(
     key: &OperationKey,
     request: &[u8; 32],
     job: JobId,
-    derive: impl FnOnce(&ManagedState) -> Result<Envelope<Command>, E>,
+    derive: impl FnOnce(&ManagedState, &Journal) -> Result<Envelope<Command>, E>,
 ) -> Result<Result<Answer, E>, AuthorityError> {
     let unknown = || -> AuthorityError {
         if place.standalone(job) {
@@ -1593,7 +1664,7 @@ fn derived<E>(
     let Some(state) = journal.job(job)? else {
         return Err(unknown());
     };
-    let envelope = match derive(&state) {
+    let envelope = match derive(&state, journal) {
         Ok(envelope) => envelope,
         Err(e) => return Ok(Err(e)),
     };
@@ -1688,7 +1759,9 @@ fn create(place: &Place) -> Result<Journal, AuthorityError> {
     })?;
     tracing::info!(path = %place.journal().display(), "made the managed journal");
     let mut journal = Journal::create(&place.journal(), place.node, now_ms())?;
-    journal.set_runner_limits(place.runner_limits.clone());
+    if let Some(limits) = &place.runner_limits {
+        limits.apply(&mut journal);
+    }
     Ok(journal)
 }
 

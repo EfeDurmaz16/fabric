@@ -10,8 +10,13 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::world::{Env, Fallible, Wire, text};
+
+// Resume checks every process named gemini on the host. Separate homes
+// cannot isolate two running shell scripts with that same process name.
+static GEMINI: Mutex<()> = Mutex::new(());
 
 /// The session the fake makes.
 const SESSION: &str = "6f1d2c3b-4a5e-4b6c-8d7e-9f0a1b2c3d4e";
@@ -102,6 +107,9 @@ fn chats(env: &Env) -> PathBuf {
 /// that travelled, under the same id and model, at `native_session`.
 #[test]
 fn e2e_a_gemini_session_found_by_its_short_id_moves_and_answers_about_its_first_turn() -> Fallible {
+    let _guard = GEMINI
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let p = crate::setup(Wire::TcpTls, None, None)?;
     install(&p.env)?;
     let job = crate::new_job(&p.env, &p.a, "gemini")?;
@@ -200,6 +208,9 @@ fn e2e_a_gemini_session_found_by_its_short_id_moves_and_answers_about_its_first_
 /// 0.67.0 on the other, which never starts on it.
 #[test]
 fn e2e_an_older_gemini_is_refused_a_session_a_newer_one_continued() -> Fallible {
+    let _guard = GEMINI
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let p = crate::setup(Wire::TcpTls, None, None)?;
     install(&p.env)?;
     fs::write(p.b.state().join("gemini-version"), "0.68.0\n")?;

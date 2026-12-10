@@ -14,6 +14,8 @@ use fabric_core::id::{JobId, NodeId, SnapshotId};
 
 use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
+mod warm;
+
 /// How long a step of the handoff may take to show.
 const WITHIN: Duration = Duration::from_secs(40);
 
@@ -934,5 +936,122 @@ async fn e2e_a_continue_on_a_node_with_another_layout_starts_a_new_session_with_
         handoff.recalled, None,
         "no resume asked about the first turn"
     );
+    Ok(())
+}
+
+mod preempt;
+
+/// A cordon is independent of placement probes and of the job's checkpoint.
+/// This uses a real socket and both real daemons, with a scripted Codex turn.
+#[tokio::test(flavor = "multi_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the same attempt crosses both refusals and the successful handoff"
+)]
+async fn e2e_a_drain_refuses_a_busy_destination_then_relocates_the_exact_attempt() -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    let mut a = Node::new(&env, "a", Wire::TcpTls)?;
+    let mut b = Node::new(&env, "b", Wire::TcpTls)?;
+    for runner in [&mut a, &mut b] {
+        runner.daemon_env("FAKE_CODEX_HOLD", OsString::from("1"));
+        let home = env.root.join(format!("home-{}", runner.name));
+        std::fs::create_dir_all(&home)?;
+        runner.daemon_env("HOME", home.into_os_string());
+        runner.start(None)?;
+    }
+    pair(&a, &b)?;
+    let client = Client::new(a.state().join("fabric.sock"));
+    let made = a.ok(&[
+        "managed",
+        "create",
+        "--empty",
+        "--goal",
+        "remember the word fern",
+        "--harness",
+        "codex",
+        "--drain-budget",
+        "1000",
+        "--operation-key",
+        "drain-1",
+    ])?;
+    let job: JobId = made.lines().next().ok_or("missing managed id")?.parse()?;
+    let before = until(&a, &client, job, "original running", |i| {
+        i.job.attempts.last().is_some_and(|x| x.status == "running")
+    })
+    .await?;
+    let attempt = before.job.attempts[0].attempt;
+    let chosen = before.placements[0]
+        .chosen
+        .ok_or("missing placement")?
+        .to_string();
+    let (source, target) = if chosen == a.id { (&a, &b) } else { (&b, &a) };
+    wait_for(
+        &env.root
+            .join(format!("home-{}", source.name))
+            .join("codex-args"),
+        "the first turn",
+    )?;
+    let movement = [
+        "managed",
+        "drain",
+        &source.id,
+        "--attempt",
+        &attempt.to_string(),
+        "--to",
+        &target.id,
+    ];
+    assert!(
+        !a.run(&movement)?.status.success(),
+        "the source must be cordoned"
+    );
+    let output = a.run(&["managed", "drain", &source.id, "--json"])?;
+    assert!(output.status.success() && output.stderr.is_empty());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(value["drain"]["cordoned"], true);
+    assert_eq!(
+        value["drain"]["blockers"][0]["attempt"],
+        attempt.to_string()
+    );
+    a.ok(&["managed", "drain", &target.id])?;
+    assert!(!a.run(&movement)?.status.success(), "target is cordoned");
+    let still = client.managed_status(job, |_| {}).await?;
+    assert_eq!(still.attempts.len(), 1);
+    assert_eq!(still.attempts[0].status, "running");
+    a.ok(&["managed", "drain", &target.id, "--resume"])?;
+    assert!(a.ok(&movement)?.contains("handoff requested"));
+    let after = until(&a, &client, job, "replacement running", |i| {
+        i.job.attempts.len() == 2 && i.job.attempts[1].status == "running"
+    })
+    .await?;
+    assert_eq!(after.job.attempts[0].status, "checkpointed");
+    assert!(after.job.attempts[0].snapshot.is_some());
+    assert_eq!(
+        after.job.attempts[1].initial_checkpoint,
+        after.job.attempts[0].snapshot
+    );
+    assert_eq!(
+        after.job.attempts[1].assigned_runner,
+        Some(target.id.parse()?)
+    );
+    assert!(
+        !a.run(&movement)?.status.success(),
+        "a stale operator cannot move the replacement"
+    );
+    let report = client
+        .managed_drain(
+            source.id.parse()?,
+            fabric_client::api::DrainAction::Status,
+            |_| {},
+        )
+        .await?;
+    assert!(report.cordoned && report.blockers.is_empty() && report.left_out == 0);
+    a.ok(&[
+        "managed",
+        "cancel",
+        &job.to_string(),
+        "--operation-key",
+        "drain-cleanup",
+    ])?;
     Ok(())
 }

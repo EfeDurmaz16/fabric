@@ -9,13 +9,16 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use fabric_core::id::{JobId, NodeId};
-use fabric_core::managed::{JobState, OperationId, OperationStatus, ResourceRef};
+use fabric_core::managed::{
+    AttemptStatus, Command as ManagedCommand, CommandKind, Envelope, JobState, ManagedState,
+    OperationId, OperationKey, OperationStatus, RecoveryPolicy, ResourceRef, StoredResult,
+};
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
-use crate::authority::Authority;
+use crate::authority::{Authority, AuthorityError, PendingEffect, request_digest};
 use crate::error::NodeError;
 use crate::node::lock;
 
@@ -27,7 +30,53 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 struct Config {
     command: Vec<String>,
     ttl_ms: u64,
+    checkpoint_before_expiry_ms: Option<u64>,
     routes: HashMap<String, String>,
+    #[serde(default)]
+    overflow: Option<OverflowConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverflowConfig {
+    primaries: Vec<String>,
+    disk_bytes: u64,
+}
+
+#[derive(Debug)]
+struct Overflow {
+    primaries: Vec<NodeId>,
+    disk_bytes: u64,
+}
+
+impl OverflowConfig {
+    fn validate(
+        self,
+        path: &Path,
+        routes: &HashMap<NodeId, NodeId>,
+    ) -> Result<Overflow, NodeError> {
+        let mut primaries = Vec::new();
+        for raw in &self.primaries {
+            let node = canonical_node(path, raw)?;
+            if !routes.contains_key(&node) || primaries.contains(&node) {
+                return Err(invalid(
+                    path,
+                    "overflow needs distinct configured primary routes",
+                ));
+            }
+            primaries.push(node);
+        }
+        if primaries.is_empty() || self.disk_bytes == 0 {
+            return Err(invalid(
+                path,
+                "overflow needs primary routes and positive disk_bytes",
+            ));
+        }
+        Ok(Overflow {
+            primaries,
+            disk_bytes: self.disk_bytes,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -43,6 +92,73 @@ impl Intent {
     fn expired(self) -> bool {
         crate::clock::now_ms() >= self.requested_at_ms.saturating_add(self.ttl_ms)
     }
+
+    fn in_window(self, now: u64, lead: u64) -> bool {
+        let end = self.requested_at_ms.saturating_add(self.ttl_ms);
+        !self.closed && (end.saturating_sub(lead)..end).contains(&now)
+    }
+
+    // The journal owns deduplication across restarts and the normal capture
+    // verifier owns acknowledgement. This timer never releases a writer.
+    async fn request_checkpoint(self, authority: &Authority, node: NodeId, state: &ManagedState) {
+        let Ok(key) = OperationKey::parse(&format!("capsule.ttl.{}.{}", self.job, self.operation))
+        else {
+            return;
+        };
+        if state.operations.iter().any(|op| op.key == key) {
+            return;
+        }
+        let digest = request_digest(&[key.as_str().as_bytes()]);
+        let result = authority
+            .submit_derived(key.clone(), digest, self.job, move |current| {
+                let attempt = current.live_attempt().ok_or(())?;
+                if self.expired()
+                    || current.job.state != JobState::Active
+                    || current.job.policy.recovery != RecoveryPolicy::RestartFromAcknowledged
+                    || current.job.policy.placement.pin != Some(node)
+                    || attempt.granted_by != self.operation
+                    || attempt.resource != (ResourceRef::Node { node })
+                    || attempt.status != AttemptStatus::Running
+                    || current.operations.iter().any(|op| {
+                        matches!(
+                            op.kind,
+                            CommandKind::Checkpoint
+                                | CommandKind::Continue
+                                | CommandKind::CancelJob
+                                | CommandKind::CancelTask
+                        ) && matches!(
+                            op.status,
+                            OperationStatus::Accepted | OperationStatus::Dispatched
+                        )
+                    })
+                {
+                    return Err(());
+                }
+                Ok(Envelope {
+                    key,
+                    job: Some(self.job),
+                    expected: None,
+                    body: ManagedCommand::Checkpoint {
+                        attempt: attempt.id,
+                    },
+                })
+            })
+            .await;
+        match result {
+            Ok(Ok(answer)) => match answer.result {
+                StoredResult::Accepted(op) => {
+                    tracing::info!(%node, job = %self.job, operation = %op.operation, "requested checkpoint before Capsule lease expiry");
+                }
+                StoredResult::Rejected(error) => {
+                    tracing::warn!(%node, job = %self.job, %error, "Capsule checkpoint refused");
+                }
+            },
+            Ok(Err(())) => (),
+            Err(error) => {
+                tracing::warn!(%node, job = %self.job, %error, "Capsule checkpoint admission failed");
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -51,6 +167,7 @@ struct Lease {
     child: Option<Child>,
     draining_since: Option<Instant>,
     retry_at: Instant,
+    verified_stop: bool,
 }
 
 impl Lease {
@@ -60,6 +177,7 @@ impl Lease {
             child: None,
             draining_since: None,
             retry_at: Instant::now(),
+            verified_stop: false,
         }
     }
 }
@@ -68,7 +186,9 @@ impl Lease {
 pub(crate) struct Pool {
     command: Vec<String>,
     ttl_ms: u64,
+    checkpoint_before_expiry_ms: Option<u64>,
     routes: HashMap<NodeId, NodeId>,
+    overflow: Option<Overflow>,
     directory: PathBuf,
     leases: Mutex<HashMap<NodeId, Lease>>,
 }
@@ -106,6 +226,15 @@ impl Pool {
                 "Capsule pool requires an absolute command, routes, and a TTL of 2 to 45 minutes",
             ));
         }
+        if config
+            .checkpoint_before_expiry_ms
+            .is_some_and(|lead| lead == 0 || lead >= config.ttl_ms)
+        {
+            return Err(invalid(
+                path,
+                "checkpoint_before_expiry_ms must be positive and shorter than ttl_ms",
+            ));
+        }
         let mut nodes = HashSet::new();
         let mut routes = HashMap::new();
         for (primary, replacement) in config.routes {
@@ -119,6 +248,10 @@ impl Pool {
             }
             routes.insert(primary, replacement);
         }
+        let overflow = config
+            .overflow
+            .map(|cfg| cfg.validate(path, &routes))
+            .transpose()?;
         let directory = path.with_extension("leases");
         match fs::create_dir(&directory) {
             Ok(()) => crate::durable::sync_dir(path.parent().unwrap_or(Path::new(".")))
@@ -145,10 +278,133 @@ impl Pool {
         Ok(Some(Self {
             command: config.command,
             ttl_ms: config.ttl_ms,
+            checkpoint_before_expiry_ms: config.checkpoint_before_expiry_ms,
             routes,
+            overflow,
             directory,
             leases: Mutex::new(leases),
         }))
+    }
+
+    pub(crate) fn permits_overflow(&self, disk_bytes: u64) -> bool {
+        self.overflow
+            .as_ref()
+            .is_some_and(|policy| policy.disk_bytes >= disk_bytes)
+    }
+
+    pub(crate) fn overflow_primaries(&self) -> &[NodeId] {
+        self.overflow
+            .as_ref()
+            .map_or(&[], |p| p.primaries.as_slice())
+    }
+
+    pub(crate) fn overflow_primary(&self, node: NodeId) -> bool {
+        self.overflow
+            .as_ref()
+            .is_some_and(|policy| policy.primaries.contains(&node))
+    }
+
+    /// Never forget an in-flight assignment on restart, even if the operator
+    /// reordered the list of routes. Expired attempts cannot gain a second TTL.
+    pub(crate) fn assigned(&self, job: JobId, operation: OperationId) -> Option<NodeId> {
+        lock(&self.leases).iter().find_map(|(&node, lease)| {
+            (lease.intent.job == job
+                && lease.intent.operation == operation
+                && !lease.intent.closed
+                && !lease.intent.expired()
+                && self.overflow_primary(node))
+            .then_some(node)
+        })
+    }
+
+    /// Queue until this job owns a route, or until a steady runner frees up.
+    /// The lease mutex spans selection, durable intent and actuator launch.
+    pub(crate) async fn reserve_overflow(
+        &self,
+        authority: &Authority,
+        effect: &PendingEffect,
+        request: &fabric_core::managed::ManagedJob,
+    ) -> Result<bool, AuthorityError> {
+        let Some(overflow) = &self.overflow else {
+            return Ok(false);
+        };
+        // Count even occupied routes for static fit. A busy fitting route
+        // beside an idle undersized one must keep the job pending.
+        if overflow
+            .primaries
+            .iter()
+            .all(|node| authority.empty_exclusion(*node, request).is_some())
+        {
+            return Ok(false);
+        }
+        let (job, operation) = (effect.job, effect.operation);
+        // Skip the journal scan when all routes are occupied. Recheck
+        // leases under the lock after any asynchronous journal read.
+        let candidates: Vec<_> = {
+            let leases = lock(&self.leases);
+            if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
+                return Ok(!previous.intent.closed && !previous.intent.expired());
+            }
+            overflow
+                .primaries
+                .iter()
+                .copied()
+                .filter(|&node| self.route_idle(&leases, node))
+                .collect()
+        };
+        for &node in self.routes.keys() {
+            if self
+                .release_receipt(node, job)
+                .try_exists()
+                .map_err(|error| AuthorityError::Unavailable(error.to_string()))?
+            {
+                return Ok(false);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(true);
+        }
+        let idle = authority
+            .read_journal(move |journal| {
+                let Some(journal) = journal else {
+                    return Ok(Vec::new());
+                };
+                // The original probe may have taken seconds. Recheck cancellation
+                // and any superseded grants before requesting a paid worker.
+                let Some(state) = journal.job(job)? else {
+                    return Ok(Vec::new());
+                };
+                if state.job.state != JobState::Active
+                    || !state
+                        .operation(operation)
+                        .is_some_and(|op| op.status == OperationStatus::Accepted)
+                {
+                    return Ok(Vec::new());
+                }
+                let eligible = candidates
+                    .into_iter()
+                    .filter(|node| journal.fits_empty_runner(*node, &state))
+                    .collect();
+                Ok(journal.idle_runners(eligible)?)
+            })
+            .await?;
+        let mut leases = lock(&self.leases);
+        if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
+            return Ok(!previous.intent.closed && !previous.intent.expired());
+        }
+        if let Some(node) = idle
+            .into_iter()
+            .find(|&node| self.route_idle(&leases, node))
+        {
+            self.start_lease(&mut leases, node, job, operation);
+        }
+        Ok(true)
+    }
+
+    fn route_idle(&self, leases: &HashMap<NodeId, Lease>, primary: NodeId) -> bool {
+        [primary, self.routes[&primary]]
+            .iter()
+            .all(|node| leases.get(node).is_none_or(|lease| lease.intent.closed))
     }
 
     pub(crate) fn has_primary(&self, node: NodeId) -> bool {
@@ -198,6 +454,17 @@ impl Pool {
                 return true;
             }
         }
+        self.start_lease(&mut leases, node, job, operation);
+        true
+    }
+
+    fn start_lease(
+        &self,
+        leases: &mut HashMap<NodeId, Lease>,
+        node: NodeId,
+        job: JobId,
+        operation: OperationId,
+    ) {
         let intent = Intent {
             job,
             operation,
@@ -207,12 +474,11 @@ impl Pool {
         };
         if let Err(error) = self.persist(node, intent) {
             tracing::warn!(%node, %job, %error, "Capsule lease intent could not be persisted");
-            return true;
+            return;
         }
         let mut lease = Lease::new(intent);
         self.advance(node, &mut lease, false);
         leases.insert(node, lease);
-        true
     }
 
     pub(crate) fn owns(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
@@ -251,6 +517,12 @@ impl Pool {
                     continue;
                 }
             };
+            if let (Some(lead), Some(state)) = (self.checkpoint_before_expiry_ms, state.as_ref())
+                && self.has_primary(node)
+                && intent.in_window(crate::clock::now_ms(), lead)
+            {
+                intent.request_checkpoint(authority, node, state).await;
+            }
             let claimed = state.as_ref().is_some_and(|state| {
                 state.attempts.iter().any(|attempt| {
                     attempt.resource == (ResourceRef::Node { node }) && attempt.status.may_run()
@@ -265,17 +537,67 @@ impl Pool {
                         )
                     })
             });
+            {
+                let mut leases = lock(&self.leases);
+                let Some(lease) = leases
+                    .get_mut(&node)
+                    .filter(|lease| lease.intent.operation == intent.operation)
+                else {
+                    continue;
+                };
+                self.advance(node, lease, !claimed && (intent.expired() || !pending));
+                if !lease.verified_stop {
+                    continue;
+                }
+            }
+            // Keep the slot reserved until the authority has made the stop
+            // durable. A crash before closing the lease replays the same drain.
+            if let Some(attempt) = state.as_ref().and_then(|state| {
+                state
+                    .attempts
+                    .iter()
+                    .find(|attempt| {
+                        attempt.granted_by == intent.operation
+                            && attempt.resource == (ResourceRef::Node { node })
+                            && matches!(attempt.status, AttemptStatus::Superseded { .. })
+                    })
+                    .map(|attempt| attempt.id)
+            }) && let Err(error) = authority
+                .write_journal(false, move |journal| {
+                    journal.confirm_runner_release(intent.job, attempt, intent.operation, node)?;
+                    Ok(())
+                })
+                .await
+            {
+                tracing::warn!(%node, %error, "Capsule stop could not be recorded");
+                continue;
+            }
             let mut leases = lock(&self.leases);
             if let Some(lease) = leases
                 .get_mut(&node)
                 .filter(|lease| lease.intent.operation == intent.operation)
             {
-                self.advance(node, lease, !claimed && (intent.expired() || !pending));
+                let closed = Intent {
+                    closed: true,
+                    ..intent
+                };
+                let receipt = self.release_receipt(node, intent.job);
+                match crate::durable::write_atomic(&receipt, b"released\n")
+                    .and_then(|()| self.persist(node, closed))
+                {
+                    Ok(()) => lease.intent = closed,
+                    Err(error) => {
+                        tracing::warn!(%node, %error, "Capsule lease release could not be persisted");
+                    }
+                }
             }
         }
     }
 
     fn advance(&self, node: NodeId, lease: &mut Lease, drain: bool) {
+        if lease.verified_stop {
+            return;
+        }
         let now = Instant::now();
         if let Some(child) = &mut lease.child {
             if drain && lease.draining_since.is_none() {
@@ -286,22 +608,8 @@ impl Pool {
                 Ok(Some(status)) => {
                     lease.child = None;
                     if status.success() && lease.draining_since.is_some() {
-                        let intent = Intent {
-                            closed: true,
-                            ..lease.intent
-                        };
-                        let receipt = self.release_receipt(node, intent.job);
-                        let persisted = crate::durable::write_atomic(&receipt, b"released\n")
-                            .and_then(|()| self.persist(node, intent));
-                        match persisted {
-                            Ok(()) => {
-                                lease.intent = intent;
-                                return;
-                            }
-                            Err(error) => {
-                                tracing::warn!(%node, %error, "Capsule lease release could not be persisted");
-                            }
-                        }
+                        lease.verified_stop = true;
+                        return;
                     }
                     lease.retry_at = now + RETRY;
                 }
@@ -384,6 +692,102 @@ fn invalid(path: &Path, reason: impl Into<String>) -> NodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn primary_requests_one_checkpoint_across_pool_reload_and_waits_for_ack() {
+        use crate::launch::fixture::{OTHER, REMOTE, World};
+        use fabric_core::managed::{CheckpointAck, JobPolicy, OperationMark, RestartPolicy};
+
+        let world = World::new();
+        let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
+        policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+        policy.placement.pin = Some(REMOTE);
+        let job = world.created_with_policy("burst", policy).await;
+        let attempt = world.granted(job, REMOTE).await;
+        let state = world.state(job).await;
+        let grant = state.attempt(attempt).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("pool.toml");
+        let write = |lead: &str| {
+            fs::write(&config, format!(
+                "command = ['/usr/bin/true']\nttl_ms = 120000\n{lead}\n[routes]\n'{REMOTE}' = '{OTHER}'\n"
+            )).unwrap();
+        };
+        write("checkpoint_before_expiry_ms = 120000");
+        assert!(Pool::load(&config).is_err());
+        write("");
+        let pool = Pool::load(&config).unwrap().unwrap();
+        let start = crate::clock::now_ms() - 70_000;
+        let intent = Intent {
+            job,
+            operation: grant.granted_by,
+            requested_at_ms: start,
+            ttl_ms: 120_000,
+            closed: false,
+        };
+        assert!(!intent.in_window(start + 59_999, 60_000));
+        assert!(intent.in_window(start + 60_000, 60_000));
+        assert!(!intent.in_window(start + 120_000, 60_000));
+        pool.persist(REMOTE, intent).unwrap();
+        let tick = || async {
+            let pool = Pool::load(&config).unwrap().unwrap();
+            pool.reap(&world.authority).await;
+        };
+        tick().await;
+        assert_eq!(world.state(job).await.operations, state.operations);
+        write("checkpoint_before_expiry_ms = 60000");
+        tick().await;
+        assert_eq!(world.state(job).await.operations, state.operations);
+        world.started(job, attempt).await;
+        let running = world.state(job).await;
+        intent
+            .request_checkpoint(&world.authority, OTHER, &running)
+            .await;
+        let old_lease = Intent {
+            operation: OperationId::from_bytes([0; 16]),
+            ..intent
+        };
+        old_lease
+            .request_checkpoint(&world.authority, REMOTE, &running)
+            .await;
+        assert_eq!(world.state(job).await.operations, running.operations);
+        tick().await;
+        tick().await;
+        let requested = world.state(job).await;
+        assert_eq!(requested.operations.len(), state.operations.len() + 1);
+        let operation = requested.operations.last().unwrap();
+        assert_eq!(operation.kind, CommandKind::Checkpoint);
+        world
+            .authority
+            .mark_authority(job, operation.id, OperationMark::Dispatched)
+            .await
+            .unwrap();
+        let snapshot = world.cut(job, attempt, REMOTE).await;
+        let captured = world.state(job).await;
+        assert!(captured.acknowledged().is_empty());
+        assert_eq!(captured.live_attempt().unwrap().id, attempt);
+        world
+            .authority
+            .acknowledge(
+                job,
+                CheckpointAck {
+                    attempt,
+                    generation: grant.generation,
+                    snapshot,
+                    cut: captured.checkpoint(snapshot).unwrap().cut,
+                    manifests: 1,
+                    chunks: 1,
+                    bytes: 1,
+                    fetched_from: REMOTE,
+                },
+            )
+            .await
+            .unwrap();
+        tick().await;
+        let verified = world.state(job).await;
+        assert_eq!(verified.acknowledged()[0].snapshot, snapshot);
+        assert_eq!(verified.operations.len(), requested.operations.len());
+    }
 
     #[tokio::test]
     async fn retry_keeps_the_original_intent_and_reserves_the_slot() {

@@ -556,3 +556,5 @@ async fn verify_single_consumer(
     assert_eq!(fs::read(env.root.join("base/tracked.txt"))?, b"base");
     Ok(())
 }
+
+mod speculation;

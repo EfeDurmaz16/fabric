@@ -51,6 +51,7 @@ export const OPS = [
   "managed_checkpoint",
   "managed_continue",
   "managed_inspect",
+  "managed_drain",
   "managed_placement_plan",
   "managed_submit",
   "managed_consumer_plan",
@@ -955,6 +956,9 @@ export const SecretRef = z.object({
 });
 export type SecretRef = z.infer<typeof SecretRef>;
 
+/** Exact OS and architecture reported in runner adverts. */
+export const RunnerPlatform = z.string().regex(/^[a-z0-9_]{1,64}\/[a-z0-9_]{1,64}$/);
+
 /** A managed job's policy (M5): every field optional, each taking its default on the node; `pin` is written as `null` when none. */
 export const ManagedPolicy = z.object({
   drain_budget_ms: optional(z.number().int().min(0).max(U32_MAX)),
@@ -962,6 +966,7 @@ export const ManagedPolicy = z.object({
   secrets: optional(z.array(SecretRef)),
   export_allowlist: optional(z.array(UnicodeText)),
   disk_bytes: optional(count),
+  platform: optional(RunnerPlatform),
   pin: NodeId.nullable().default(null),
   /** What the authority does when the job's node goes silent (ADR 0028); `block` when absent. */
   recovery: optional(z.enum(["block", "restart_from_acknowledged"])),
@@ -1367,6 +1372,14 @@ export const Request = z.discriminatedUnion("op", [
     pin: optional(NodeId),
   }),
   z.object({ op: z.literal("managed_inspect"), job: JobId }),
+  z.object({
+    op: z.literal("managed_drain"),
+    node: NodeId,
+    action: z.discriminatedUnion("kind", [
+      z.object({ kind: z.enum(["cordon", "status", "resume"]) }),
+      z.object({ kind: z.literal("evacuate"), attempt: AttemptId, to: NodeId }),
+    ]),
+  }),
   z.object({ op: z.literal("managed_placement_plan"), job: JobId }),
   z.object({
     op: z.literal("managed_submit"),
@@ -1650,6 +1663,14 @@ export const Reply = z.discriminatedUnion("kind", [
     ),
   }),
   z.object({
+    kind: z.literal("managed_drain"),
+    node: NodeId,
+    cordoned: z.boolean(),
+    blockers: z.array(z.object({ job: JobId, attempt: AttemptId, reason: UnicodeText })),
+    left_out: z.number().int().min(0).max(U32_MAX),
+    requested: optional(JobId),
+  }),
+  z.object({
     kind: z.literal("managed_placement_plan"),
     job: JobId,
     revision: Counter,
@@ -1803,7 +1824,11 @@ export function isReplyTo<K extends Op>(reply: Reply, op: K): reply is ReplyTo<K
 }
 
 /** The optional request fields a node lists as `<op>.<field>` once it applies them, as Rust's `Request::FIELDS`. */
-export const REQUEST_FIELDS = ["harness_started.planned", "harness_started.version"] as const;
+export const REQUEST_FIELDS = [
+  "harness_started.planned", "harness_started.version",
+  "managed_submit.policy.platform", "managed_create.policy.platform",
+  "managed_consumer_plan.plan.policy.platform", "managed_consumer_admit.plan.policy.platform",
+] as const;
 
 /**
  * Every capability a node of this api version lists in its welcome, in
@@ -1830,6 +1855,12 @@ export function capabilitiesNeeded(request: Request): readonly string[] {
     if (request.version !== undefined) {
       needs.push(REQUEST_FIELDS[1]);
     }
+  }
+  if ((request.op === "managed_submit" || request.op === "managed_create") && request.policy?.platform !== undefined) {
+    needs.push(request.op === "managed_submit" ? REQUEST_FIELDS[2] : REQUEST_FIELDS[3]);
+  }
+  if ((request.op === "managed_consumer_plan" || request.op === "managed_consumer_admit") && request.plan.policy?.platform !== undefined) {
+    needs.push(request.op === "managed_consumer_plan" ? REQUEST_FIELDS[4] : REQUEST_FIELDS[5]);
   }
   return needs;
 }

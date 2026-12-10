@@ -780,9 +780,11 @@ Commands:
   register        Register a build or test task with the program it runs under a task of a job
   checkpoint      Take a checkpoint cut of the job's live attempt; the attempt goes on
   continue        Continue the job on a newly placed attempt: a quiescence, a cut, a placement
+  preempt         Yield one runner slot to a queued job and continue from the cut after it exits
   supersede       Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
   recover         Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
   inspect         Everything the journal holds about a job: placements, continuations, notes, provider operations
+  drain           Stop new managed grants to a runner and list the attempts still blocking maintenance
   placement-plan  Preview initial placement among registered nodes without scheduling or provisioning
   import          Capture a directory on this node into a snapshot a job can start from, untouched
   status          One managed job: its revision, state, tasks and attempts
@@ -826,6 +828,8 @@ Options:
           The command's key; the same key and arguments again give the same job
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --repo <PATH>
@@ -859,6 +863,7 @@ Options:
       --operation-key <OPERATION_KEY>  Scope the pair's operation keys. Repeat with the same arguments after interruption
       --pin-a <PIN_A>                  Runner for branch A
       --pin-b <PIN_B>                  Distinct runner for branch B
+      --platform <OS/ARCH>             Require the same OS and architecture on both runners
       --recovery-b <POLICY>            What the authority does when branch B's node goes silent; block by default
 
 Global Options: See `fabric --help`
@@ -901,6 +906,8 @@ Options:
           A stable key shared by the plan and every admission retry
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>
@@ -950,6 +957,8 @@ Options:
           A stable key shared by the plan and every admission retry
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>
@@ -1140,6 +1149,29 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-continue
 ```
 
+#### `fabric managed preempt`
+
+```text
+Usage: fabric managed preempt --attempt <ATTEMPT> --urgent <URGENT> --replay-safe <JOB>
+Yield one runner slot to a queued job and continue from the cut after it exits
+
+Arguments:
+  <JOB>  The running job
+
+Options:
+      --attempt <ATTEMPT>  The exact attempt to interrupt
+      --replay-safe        Confirm the job has no unsafe external effects when resumed
+      --urgent <URGENT>    The urgent job pinned to this runner
+
+Global Options: See `fabric --help`
+
+Examples:
+  Yield to a queued job after checking replay safety
+    fabric managed preempt <JOB> --attempt <ATTEMPT> --urgent <JOB> --replay-safe
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-preempt
+```
+
 #### `fabric managed supersede`
 
 ```text
@@ -1208,6 +1240,39 @@ Examples:
     fabric managed inspect <JOB>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-inspect
+```
+
+#### `fabric managed drain`
+
+```text
+Usage: fabric managed drain [OPTIONS] <NODE>
+Stop new managed grants to a runner and list the attempts still blocking maintenance
+
+Arguments:
+  <NODE>  Runner identity at this authority
+
+Options:
+      --attempt <ATTEMPT>  The exact running attempt from the drain report
+      --resume             Admit new work again
+      --status             Read the barrier and blockers without changing them
+      --to <TO>            Ask for a checkpoint and handoff to this node while cordoned
+
+Global Options: See `fabric --help`
+
+Examples:
+  Stop new grants and list blocking attempts
+    fabric managed drain <NODE> --json
+
+  Move one running attempt after checking the target
+    fabric managed drain <NODE> --attempt <ATTEMPT> --to <NODE>
+
+  Read the remaining blockers
+    fabric managed drain <NODE> --status
+
+  Allow new grants again
+    fabric managed drain <NODE> --resume
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-drain
 ```
 
 #### `fabric managed placement-plan`
@@ -1379,6 +1444,8 @@ Options:
           The command's key; the same key and arguments again give the same answer
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>

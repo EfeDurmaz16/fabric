@@ -24,13 +24,14 @@ mod crashpoint;
 mod facade;
 mod project;
 mod provider;
+mod resources;
 mod review_approval;
 mod schema;
 
 #[cfg(test)]
 mod crash_tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::num::NonZeroU16;
@@ -65,6 +66,7 @@ pub use provider::{
     LocatorRecord, MAX_ABANDON_REASON, ProviderAnswer, ProviderDispatch, ProviderError,
     ProviderOperation, ProviderStatus, Purpose, Residual, ResourceKey,
 };
+pub use resources::{ResourceLimits, Workload};
 pub use review_approval::{CheckpointReviewApproval, ReviewApprovalRequest};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
@@ -188,11 +190,28 @@ pub enum CommitError {
         /// The job.
         job: JobId,
     },
+    /// A grant-only placement was filtered down to a park. Nothing committed.
+    #[error("placement did not produce a runner grant")]
+    NoRunnerGrant,
     /// A configured pinned runner did not return a usable probe before the waiting deadline.
     #[error("placement is waiting for a fresh probe from configured runner {node}")]
     RunnerProbeDeferred {
         /// The configured target.
         node: NodeId,
+    },
+    /// New grants on a cordoned runner wait until the owner resumes it.
+    #[error("managed runner {node} is draining")]
+    RunnerDraining {
+        /// The cordoned runner.
+        node: NodeId,
+    },
+    /// An authority resource reservation would exceed the configured budget.
+    #[error("managed runner {node} cannot fit request: {reason:?}")]
+    RunnerResources {
+        /// The target runner.
+        node: NodeId,
+        /// The first insufficient dimension or pool exclusion.
+        reason: Box<Exclusion>,
     },
     /// The authority's opt-in managed attempt limit was reached. No write occurred.
     #[error("managed runner {node} reached its limit of {limit} attempt slots")]
@@ -282,6 +301,7 @@ pub struct Journal {
     path: PathBuf,
     /// The authority's opt-in limits. Occupancy is derived from attempts.
     runner_limits: Option<Arc<HashMap<NodeId, NonZeroU16>>>,
+    resources: Option<Arc<ResourceLimits>>,
     /// The last refusal recorded per attempt and covered path while this
     /// journal is open, so a runner that keeps writing under a grant it
     /// lost grows the job's history by one event per verdict, not one per
@@ -296,15 +316,18 @@ impl std::fmt::Debug for Journal {
     }
 }
 
+fn draining(conn: &Connection, node: NodeId) -> Result<bool, CommitError> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM runner_drains WHERE node = ?1)")?
+        .query_row([node.to_bytes()], |row| row.get(0))?)
+}
+
 /// Runs inside the same immediate transaction that would insert the grants.
 fn check_runner_capacity(
     tx: &rusqlite::Transaction<'_>,
     limits: Option<&HashMap<NodeId, NonZeroU16>>,
     transition: &Transition,
 ) -> Result<(), CommitError> {
-    let Some(limits) = limits else {
-        return Ok(());
-    };
     let mut occupied = HashMap::<NodeId, u64>::new();
     for event in &transition.events {
         let ManagedEvent::AttemptGranted {
@@ -314,10 +337,16 @@ fn check_runner_capacity(
         else {
             continue;
         };
-        if limits.contains_key(node) {
+        if draining(tx, *node)? {
+            return Err(CommitError::RunnerDraining { node: *node });
+        }
+        if limits.is_some_and(|limits| limits.contains_key(node)) {
             *occupied.entry(*node).or_default() += 1;
         }
     }
+    let Some(limits) = limits else {
+        return Ok(());
+    };
     if occupied.is_empty() {
         return Ok(());
     }
@@ -334,17 +363,14 @@ fn check_runner_capacity(
 
 /// Add occupied slots for the requested runner identities.
 fn add_runner_usage(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     occupied: &mut HashMap<NodeId, u64>,
 ) -> Result<(), CommitError> {
     // Supersession fences writes. It cannot prove the old process stopped.
     // Group stored bytes, then decode. Older journal formats can encode
     // the same runner with a different prefix.
-    let mut stmt = tx.prepare_cached(
-        "SELECT resource, count(*) FROM attempts
-         WHERE status IN ('granted', 'running', 'unknown', 'superseded')
-         GROUP BY resource",
-    )?;
+    let mut stmt =
+        tx.prepare_cached("SELECT resource, count(*) FROM runner_claims GROUP BY resource")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let bytes: Vec<u8> = row.get(0)?;
@@ -358,6 +384,46 @@ fn add_runner_usage(
         }
     }
     Ok(())
+}
+
+/// Recheck a probe round under the write lock. A drain that committed while
+/// probes were outstanding must win even on an otherwise unlimited runner.
+fn exclude_draining(
+    tx: &rusqlite::Transaction<'_>,
+    decision: &PlacementDecision,
+) -> Result<Option<PlacementDecision>, CommitError> {
+    let mut adjusted = None;
+    let mut drains = tx.prepare_cached("SELECT node FROM runner_drains")?;
+    let nodes = drains
+        .query_map([], |row| row.get::<_, [u8; 32]>(0).map(NodeId::from_bytes))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    for (i, candidate) in decision.candidates.iter().enumerate() {
+        if matches!(candidate.verdict, Verdict::Eligible { .. }) && nodes.contains(&candidate.node)
+        {
+            let next = adjusted.get_or_insert_with(|| decision.clone());
+            next.candidates[i].verdict = Verdict::Excluded {
+                reasons: vec![Exclusion::RunnerDraining],
+            };
+        }
+    }
+    if let Some(next) = &mut adjusted {
+        next.candidates
+            .sort_by_key(|c| matches!(c.verdict, Verdict::Excluded { .. }));
+        next.chosen = next
+            .candidates
+            .first()
+            .filter(|c| matches!(c.verdict, Verdict::Eligible { .. }))
+            .map(|c| c.node);
+        if next.chosen.is_none()
+            && let Some(node) = decision.chosen
+        {
+            return Err(CommitError::RunnerDraining { node });
+        }
+    }
+    Ok(adjusted)
 }
 
 /// Applies current slot usage to the already-verified candidates in rank order.
@@ -473,15 +539,20 @@ fn choose_placement(
     at_ms: u64,
 ) -> Result<Transition, CommitError> {
     let transition = apply_observation(state, observation)?;
-    let Some(limits) = limits else {
-        return Ok(transition);
-    };
+    let empty = HashMap::new();
+    let limits = limits.unwrap_or(&empty);
     if let Observation::Placed {
         operation,
         task,
         decision,
     } = observation
     {
+        if decision.kind == fabric_core::managed::PlacementKind::Initial
+            && let Some(node) = state.job.policy.placement.pin
+            && draining(tx, node)?
+        {
+            return Err(CommitError::RunnerDraining { node });
+        }
         defer_pinned_probe(tx, state, *operation, decision, limits, at_ms)?;
         let pin = match state.request(*operation) {
             Some(
@@ -496,7 +567,9 @@ fn choose_placement(
             .find(|candidate| matches!(candidate.verdict, Verdict::Eligible { .. }))
             .map(|candidate| candidate.node);
         if pin.is_none() && decision.chosen.is_some() && decision.chosen == first_eligible {
-            if let Some(decision) = admit_ranked_placement(tx, limits, decision)? {
+            let available = exclude_draining(tx, decision)?;
+            let ranked = available.as_ref().unwrap_or(decision);
+            if let Some(decision) = admit_ranked_placement(tx, limits, ranked)?.or(available) {
                 return Ok(apply_observation(
                     state,
                     &Observation::Placed {
@@ -713,6 +786,7 @@ impl Journal {
             path: path.to_owned(),
             refused: HashMap::new(),
             runner_limits: None,
+            resources: None,
         })
     }
 
@@ -765,10 +839,142 @@ impl Journal {
         &self.path
     }
 
+    /// Sets a durable admission barrier without stopping existing attempts.
+    pub fn set_runner_draining(&mut self, node: NodeId, enabled: bool) -> Result<(), CommitError> {
+        let sql = if enabled {
+            "INSERT INTO runner_drains(node) VALUES (?1) ON CONFLICT(node) DO NOTHING"
+        } else {
+            "DELETE FROM runner_drains WHERE node = ?1"
+        };
+        self.conn.execute(sql, [node.to_bytes()])?;
+        Ok(())
+    }
+
+    /// Whether this authority has cordoned the runner.
+    pub fn runner_draining(&self, node: NodeId) -> Result<bool, CommitError> {
+        draining(&self.conn, node)
+    }
+
+    /// Advisory slot check before asking a live attempt to quiesce.
+    /// Grant admission repeats this check in its immediate transaction.
+    pub fn runner_available(&self, node: NodeId) -> Result<bool, CommitError> {
+        if self.runner_draining(node)? {
+            return Ok(false);
+        }
+        let Some(limit) = self.runner_limits.as_ref().and_then(|l| l.get(&node)) else {
+            return Ok(true);
+        };
+        let mut usage = HashMap::from([(node, 0)]);
+        add_runner_usage(&self.conn, &mut usage)?;
+        Ok(usage
+            .get(&node)
+            .is_some_and(|n| *n < u64::from(limit.get())))
+    }
+
+    /// Advisory capacity check before an owner drain or provisioning request.
+    /// Admission is checked again under the grant transaction.
+    pub fn runner_available_for(&self, node: NodeId, job: JobId) -> Result<bool, CommitError> {
+        if !self.runner_available(node)? {
+            return Ok(false);
+        }
+        let Some(limits) = &self.resources else {
+            return Ok(true);
+        };
+        let Some(state) = self.job(job)? else {
+            return Ok(false);
+        };
+        limits.fits(&self.conn, node, &state)
+    }
+
+    /// Whether this workload could ever use an otherwise empty pool runner.
+    pub fn fits_empty_runner(&self, node: NodeId, state: &ManagedState) -> bool {
+        self.resources
+            .as_ref()
+            .is_none_or(|limits| limits.empty_exclusion(node, &state.job).is_none())
+    }
+
+    /// The trusted actuator has confirmed removal of this exact lease.
+    /// An unavailable runner, a stale operation or a different attempt cannot
+    /// clear a claim. Keep the superseded attempt in the job's immutable history.
+    #[doc(hidden)]
+    pub fn confirm_runner_release(
+        &mut self,
+        job: JobId,
+        attempt: AttemptId,
+        operation: OperationId,
+        node: NodeId,
+    ) -> Result<bool, CommitError> {
+        let resource = ResourceRef::Node { node }
+            .to_stored()
+            .map_err(|e| CommitError::Encode(e.to_string()))?;
+        let changed = self.conn.execute(
+            "INSERT INTO runner_releases (attempt_id, job_id, granted_by, resource)
+             SELECT attempt_id, job_id, granted_by, resource FROM attempts
+             WHERE attempt_id = ?1 AND job_id = ?2 AND granted_by = ?3
+               AND resource = ?4 AND status = 'superseded'
+             ON CONFLICT(attempt_id) DO NOTHING",
+            params![
+                attempt.to_bytes(),
+                job.to_bytes(),
+                operation.to_bytes(),
+                resource
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// All claims that can still occupy a runner. A fence alone never proves a stop.
+    pub fn runner_blockers(
+        &self,
+        node: NodeId,
+    ) -> Result<Vec<(JobId, AttemptId, String)>, CommitError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT resource, job_id, attempt_id, status FROM runner_claims ORDER BY attempt_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let bytes: Vec<u8> = row.get(0)?;
+            let resource = ResourceRef::from_stored(&bytes).map_err(|e| CommitError::Corrupt {
+                job: None,
+                reason: format!("attempt resource: {e}"),
+            })?;
+            if resource == (ResourceRef::Node { node }) {
+                result.push((
+                    JobId::from_bytes(row.get(1)?),
+                    AttemptId::from_bytes(row.get(2)?),
+                    row.get(3)?,
+                ));
+            }
+        }
+        Ok(result)
+    }
+
     /// Configures private, authority-scoped limits before serving commands.
     #[doc(hidden)]
     pub fn set_runner_limits(&mut self, limits: Option<Arc<HashMap<NodeId, NonZeroU16>>>) {
         self.runner_limits = limits;
+    }
+
+    /// Sets authority resource budgets before processing any managed work.
+    #[doc(hidden)]
+    pub fn set_resource_limits(&mut self, limits: Option<Arc<ResourceLimits>>) {
+        self.resources = limits;
+    }
+
+    /// Keep only dedicated worker identities with no outstanding grants.
+    /// Advisory before provisioning; grant admission still checks in its transaction.
+    #[doc(hidden)]
+    pub fn idle_runners(&self, nodes: Vec<NodeId>) -> Result<Vec<NodeId>, CommitError> {
+        let mut usage = nodes.iter().map(|node| (*node, 0)).collect();
+        add_runner_usage(&self.conn, &mut usage)?;
+        let mut idle = Vec::new();
+        for node in nodes {
+            if usage.get(&node) == Some(&0) && !self.runner_draining(node)? {
+                idle.push(node);
+            }
+        }
+        Ok(idle)
     }
 
     /// Applies a command once.
@@ -853,6 +1059,9 @@ impl Journal {
             }
             Ok(transition) => {
                 check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
+                if let Some(resources) = &self.resources {
+                    resources.check(&tx, state.as_ref(), &transition)?;
+                }
                 write_accepted(&tx, envelope, &ids, digest, state, &transition)?
             }
         };
@@ -940,6 +1149,27 @@ impl Journal {
         observation: &Observation,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
+        self.observe_checked(job, observation, at_ms, false)
+    }
+
+    /// Try a placement without settling the operation if admission would park it.
+    /// A refused grant lets the caller try another route with the same operation.
+    pub fn observe_requiring_grant(
+        &mut self,
+        job: JobId,
+        observation: &Observation,
+        at_ms: u64,
+    ) -> Result<Transition, CommitError> {
+        self.observe_checked(job, observation, at_ms, true)
+    }
+
+    fn observe_checked(
+        &mut self,
+        job: JobId,
+        observation: &Observation,
+        at_ms: u64,
+        require_grant: bool,
+    ) -> Result<Transition, CommitError> {
         // A placement that grants is a replacement like any grant: the
         // barrier of ADR 0022 applies (docs/managed-jobs.md, M5 rules).
         let placing = matches!(
@@ -960,11 +1190,25 @@ impl Journal {
             None
         };
         let limits = self.runner_limits.clone();
+        let resources = self.resources.clone();
         let transition = self.change(job, at_ms, |tx, state| {
             if let Some(operation) = blocker {
                 return Err(DomainError::ReplacementBlocked { operation }.into());
             }
-            choose_placement(tx, state, observation, limits.as_deref(), at_ms)
+            let transition = if let Some(resources) = &resources {
+                resources.place(tx, state, observation, limits.as_deref(), at_ms)?
+            } else {
+                choose_placement(tx, state, observation, limits.as_deref(), at_ms)?
+            };
+            if require_grant
+                && !transition
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, ManagedEvent::AttemptGranted { .. }))
+            {
+                return Err(CommitError::NoRunnerGrant);
+            }
+            Ok(transition)
         })?;
         if placing {
             crashpoint::reached("placement.after_commit");
@@ -1104,6 +1348,9 @@ impl Journal {
             return Ok(Ok(transition));
         }
         check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
+        if let Some(resources) = &self.resources {
+            resources.check(&tx, Some(&state), &transition)?;
+        }
         write_transition(&tx, Some(state), &transition, None, at_ms)?;
         tx.commit()?;
         Ok(Ok(transition))
@@ -1402,7 +1649,13 @@ impl Journal {
                     // When no attempt remains live and no grant was written
                     // for this continue, dispatch can place it without
                     // repeating the cut or any runner-side effect.
-                    if self.runner_limits.is_some()
+                    if (self.runner_limits.is_some()
+                        || self.resources.is_some()
+                        || self.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM runner_drains)",
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        )?)
                         && state.live_attempt().is_none()
                         && !state.attempts.iter().any(|a| a.granted_by == op.id)
                         && matches!(

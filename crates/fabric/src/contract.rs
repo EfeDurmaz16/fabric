@@ -387,6 +387,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "managed preempt",
+        &[(
+            "Yield to a queued job after checking replay safety",
+            "fabric managed preempt <JOB> --attempt <ATTEMPT> --urgent <JOB> --replay-safe",
+        )],
+    ),
+    (
         "managed supersede",
         &[(
             "Take the grant from the job's unknown attempt",
@@ -471,6 +478,27 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             (
                 "Export everything as one JSON document",
                 "fabric audit export --json",
+            ),
+        ],
+    ),
+    (
+        "managed drain",
+        &[
+            (
+                "Stop new grants and list blocking attempts",
+                "fabric managed drain <NODE> --json",
+            ),
+            (
+                "Move one running attempt after checking the target",
+                "fabric managed drain <NODE> --attempt <ATTEMPT> --to <NODE>",
+            ),
+            (
+                "Read the remaining blockers",
+                "fabric managed drain <NODE> --status",
+            ),
+            (
+                "Allow new grants again",
+                "fabric managed drain <NODE> --resume",
             ),
         ],
     ),

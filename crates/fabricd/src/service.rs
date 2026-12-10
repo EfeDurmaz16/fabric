@@ -157,7 +157,12 @@ impl Service for Node {
             })
             .await;
             match read {
-                Ok(frame) => Ok(frame),
+                Ok(frame) => {
+                    #[cfg(test)]
+                    self.served_bytes
+                        .fetch_add(frame.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Ok(frame)
+                }
                 Err(NodeError::Store(StoreError::Object(ObjectError::Missing { .. }))) => {
                     Err(Fault::UnknownChunk(id))
                 }
