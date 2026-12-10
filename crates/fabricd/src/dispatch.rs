@@ -90,14 +90,18 @@ pub(crate) async fn run(node: Arc<Node>) {
     };
     let link = NodeLink(Arc::clone(&node));
     let mut seen = Seen::default();
+    let pool = node.capsule_pool.as_ref();
     loop {
         commits.borrow_and_update();
         // Sessions registered before this point are visible in the regular
         // probe. A connection racing that probe must still wake a waiter.
         let arrival = node.arrivals.notified();
-        let pool = node.capsule_pool.as_ref();
         if let Some(pool) = pool {
-            pool.reap(&node.authority).await;
+            let released = pool.reap(&node.authority).await;
+            if !released.is_empty() {
+                seen.probe_again
+                    .retain(|(job, _), _| !released.contains(job));
+            }
         }
         pass_with_pool(&node.authority, &link, &mut seen, pool).await;
         let retry = std::mem::take(&mut seen.retry) || pool.is_some_and(Pool::has_leases);
@@ -105,6 +109,7 @@ pub(crate) async fn run(node: Arc<Node>) {
         let next = seen.probe_again.values().copied().chain(wake).min();
         tokio::select! {
             biased;
+            () = async { if let Some(pool) = pool { pool.wait_for_exit().await; } }, if pool.is_some() => {}
             changed = commits.changed() => if changed.is_err() { return },
             () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {}
             () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}

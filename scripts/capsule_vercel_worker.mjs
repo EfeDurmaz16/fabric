@@ -324,6 +324,11 @@ async function main(args, token) {
     catch (error) { missing = error.response?.status === 404; }
     requireValue(missing, 'Vercel did not independently confirm worker deletion');
     await update('released', { providerName, providerHttpStatus: 404, ...(providerStopped ? { verifiedProviderStop: true } : {}) });
+    if (providerStopped) {
+      process.stdout.write(JSON.stringify({
+        event: 'verified_stop_receipt_ready', providerName, node, job, operation, atMs: Date.now(),
+      }) + '\n');
+    }
   }
 
   if (fastStop && verifiedProviderStop) {

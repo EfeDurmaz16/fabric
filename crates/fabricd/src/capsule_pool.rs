@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::task::Poll;
 use std::time::Duration;
 
 use fabric_core::id::{JobId, NodeId};
@@ -15,7 +16,7 @@ use fabric_core::managed::{
 };
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::Instant;
 
 use crate::authority::{Authority, AuthorityError, PendingEffect, request_digest};
@@ -170,6 +171,8 @@ impl Intent {
 struct Lease {
     intent: Intent,
     child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    exit_observed: Option<Instant>,
     draining_since: Option<Instant>,
     retry_at: Instant,
     verified_stop: bool,
@@ -181,6 +184,8 @@ impl Lease {
         Self {
             intent,
             child: None,
+            stdin: None,
+            exit_observed: None,
             draining_since: None,
             retry_at: Instant::now(),
             verified_stop: false,
@@ -514,9 +519,42 @@ impl Pool {
         self.release_receipt(node, job).is_file()
     }
 
+    /// Wait for a child to exit without closing its drain pipe or applying
+    /// policy. Tokio caches the status for advance to consume on the next pass.
+    pub(crate) async fn wait_for_exit(&self) {
+        std::future::poll_fn(|cx| {
+            let mut observed = false;
+            for (node, lease) in lock(&self.leases).iter_mut() {
+                if lease.exit_observed.is_some() {
+                    continue;
+                }
+                let Some(child) = &mut lease.child else {
+                    continue;
+                };
+                match std::pin::pin!(child.wait()).poll(cx) {
+                    Poll::Ready(Ok(_)) => {
+                        lease.exit_observed = Some(Instant::now());
+                        observed = true;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        tracing::warn!(%node, %error, "Capsule actuator wait failed");
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if observed {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
     /// Reconcile children against pending effects and live grants in the
     /// authority journal. A restart uses the original lease parameters.
-    pub(crate) async fn reap(&self, authority: &Authority) {
+    pub(crate) async fn reap(&self, authority: &Authority) -> HashSet<JobId> {
+        let mut released = HashSet::new();
         let active: Vec<_> = lock(&self.leases)
             .iter()
             .filter(|(_, lease)| !lease.intent.closed)
@@ -586,13 +624,17 @@ impl Pool {
                 match crate::durable::write_atomic(&receipt, b"released\n")
                     .and_then(|()| self.persist(node, closed))
                 {
-                    Ok(()) => lease.intent = closed,
+                    Ok(()) => {
+                        lease.intent = closed;
+                        released.insert(intent.job);
+                    }
                     Err(error) => {
                         tracing::warn!(%node, %error, "Capsule lease release could not be persisted");
                     }
                 }
             }
         }
+        released
     }
 
     fn advance(&self, node: NodeId, lease: &mut Lease, drain: bool) {
@@ -602,12 +644,18 @@ impl Pool {
         let now = Instant::now();
         if let Some(child) = &mut lease.child {
             if drain && lease.draining_since.is_none() {
-                drop(child.stdin.take());
+                drop(lease.stdin.take());
                 lease.draining_since = Some(now);
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     lease.child = None;
+                    lease.stdin = None;
+                    let observed = lease.exit_observed.take();
+                    tracing::info!(%node, job = %lease.intent.job, operation = %lease.intent.operation,
+                        code = status.code(), event_driven = observed.is_some(),
+                        observed_to_dispatch_us = observed.and_then(|at| u64::try_from(now.duration_since(at).as_micros()).ok()),
+                        "Capsule actuator exit collected");
                     if status.success() && lease.draining_since.is_some() {
                         lease.verified_stop = true;
                         return;
@@ -663,8 +711,9 @@ impl Pool {
             .stderr(Stdio::inherit());
         match command.spawn() {
             Ok(mut child) => {
+                lease.stdin = child.stdin.take();
                 if drain {
-                    drop(child.stdin.take());
+                    drop(lease.stdin.take());
                 }
                 lease.draining_since = drain.then_some(now);
                 lease.child = Some(child);
@@ -786,20 +835,54 @@ mod tests {
             .unwrap();
             let pool = Pool::load(&config).unwrap().unwrap();
             assert!(pool.ensure(primary, job, operation));
-            let mut child = lock(&pool.leases)
-                .get_mut(&primary)
-                .unwrap()
-                .child
-                .take()
+            tokio::time::timeout(Duration::from_secs(2), pool.wait_for_exit())
+                .await
                 .unwrap();
-            child.wait().await.unwrap();
             let mut leases = lock(&pool.leases);
             let lease = leases.get_mut(&primary).unwrap();
-            lease.child = Some(child);
+            assert!(lease.exit_observed.is_some());
             pool.advance(primary, lease, false);
             assert_eq!(lease.verified_stop, enabled);
             assert_eq!(lease.provider_stopped, enabled);
         }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_exit_keeps_stdin_open_until_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("pool.toml");
+        let primary = NodeId::from_bytes([1; 32]);
+        let replacement = NodeId::from_bytes([2; 32]);
+        let job = JobId::from_bytes([3; 16]);
+        let operation = OperationId::from_bytes([4; 16]);
+        fs::write(
+            &config,
+            format!(
+                "command = ['/bin/sh', '-c', 'cat >/dev/null']\nttl_ms = 120000\n[routes]\n'{primary}' = '{replacement}'\n",
+            ),
+        )
+        .unwrap();
+        let pool = Pool::load(&config).unwrap().unwrap();
+        assert!(pool.ensure(primary, job, operation));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), pool.wait_for_exit())
+                .await
+                .is_err()
+        );
+        {
+            let mut leases = lock(&pool.leases);
+            let lease = leases.get_mut(&primary).unwrap();
+            assert!(lease.stdin.is_some());
+            pool.advance(primary, lease, true);
+        }
+        tokio::time::timeout(Duration::from_secs(2), pool.wait_for_exit())
+            .await
+            .unwrap();
+        let mut leases = lock(&pool.leases);
+        let lease = leases.get_mut(&primary).unwrap();
+        pool.advance(primary, lease, true);
+        assert!(lease.verified_stop);
+        assert!(!lease.provider_stopped);
     }
 
     #[tokio::test]
