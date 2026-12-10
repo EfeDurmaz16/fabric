@@ -124,9 +124,14 @@ impl ResourceLimits {
         Ok(self.shortage(node, used, charge).is_none())
     }
 
-    pub(super) fn fits_empty(&self, node: NodeId, state: &ManagedState) -> bool {
-        let charge = self.charge(&state.job.intent, &state.job.policy);
-        self.shortage(node, Usage::default(), charge).is_none()
+    /// A static pool exclusion, independent of temporary reservations and drains.
+    pub fn empty_exclusion(
+        &self,
+        node: NodeId,
+        job: &fabric_core::managed::ManagedJob,
+    ) -> Option<Exclusion> {
+        let charge = self.charge(&job.intent, &job.policy);
+        self.shortage(node, Usage::default(), charge)
     }
 
     fn shortage(&self, node: NodeId, used: Usage, charge: Usage) -> Option<Exclusion> {

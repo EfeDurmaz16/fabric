@@ -1164,6 +1164,13 @@ limit, occupied value and need. These values are decimal strings.
 Placement previews do not reserve or inspect this budget. Keep the
 journal on a compatible reader after recording new exclusions.
 
+For a job that explicitly permits Capsule overflow, a reachable steady
+runner may still fall outside the resource pool. The writer leaves the
+operation accepted while dispatch tries a compatible cloud route. Include
+both primary and replacement identities in the resource configuration.
+A busy or cordoned route can wait. A route that cannot fit even when empty
+records its exclusion without requesting a worker when no alternative fits.
+
 Admission uses the same transaction and charged attempt states as slots.
 On restart it recomputes even existing charges under the current profiles.
 Changing the config can thus change reservations for work still running.

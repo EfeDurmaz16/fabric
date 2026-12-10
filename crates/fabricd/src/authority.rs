@@ -111,6 +111,10 @@ impl AuthorityError {
         matches!(self, Self::Commit(CommitError::RunnerProbeDeferred { .. }))
     }
 
+    pub(crate) fn no_runner_grant(&self) -> bool {
+        matches!(self, Self::Commit(CommitError::NoRunnerGrant))
+    }
+
     /// The journal declined to reserve capacity and committed nothing.
     pub(crate) fn runner_capacity(&self) -> bool {
         matches!(
@@ -162,7 +166,7 @@ enum Call {
         NewIds,
         Reply<Answer>,
     ),
-    Observe(JobId, Observation, Reply<Transition>),
+    Observe(JobId, Observation, bool, Reply<Transition>),
     Mark(JobId, OperationId, OperationMark, Reply<Transition>),
     /// An executor's report behind the fence (ADR 0028).
     Report(
@@ -625,6 +629,19 @@ impl Authority {
         answer
     }
 
+    /// This policy is immutable for the lifetime of the writer.
+    pub(crate) fn empty_exclusion(
+        &self,
+        node: NodeId,
+        job: &fabric_core::managed::ManagedJob,
+    ) -> Option<fabric_core::managed::placement::Exclusion> {
+        self.runner_limits
+            .as_ref()?
+            .resources
+            .as_ref()?
+            .empty_exclusion(node, job)
+    }
+
     /// Records the authority's own observation of an attempt or an
     /// operation, or what an executor on this node reports: no runner
     /// presents a grant, so no fence runs (ADR 0028).
@@ -633,12 +650,29 @@ impl Authority {
         job: JobId,
         observation: Observation,
     ) -> Result<Transition, AuthorityError> {
+        self.observe_checked(job, observation, false).await
+    }
+
+    pub(crate) async fn observe_requiring_grant(
+        &self,
+        job: JobId,
+        observation: Observation,
+    ) -> Result<Transition, AuthorityError> {
+        self.observe_checked(job, observation, true).await
+    }
+
+    async fn observe_checked(
+        &self,
+        job: JobId,
+        observation: Observation,
+        require_grant: bool,
+    ) -> Result<Transition, AuthorityError> {
         let span = self
             .trace
             .on()
             .then(|| crate::otel::hooks::observation_begin(job, &observation));
         let recorded = self
-            .call(|reply| Call::Observe(job, observation, reply))
+            .call(|reply| Call::Observe(job, observation, require_grant, reply))
             .await;
         if let Some(mut span) = span {
             crate::otel::hooks::observation_end(&mut span, recorded.as_ref());
@@ -1074,16 +1108,22 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
-            Call::Observe(job, observation, reply) => {
-                let answer = open(&mut holder, job)
-                    .and_then(|j| Ok(j.observe_authority(job, &observation, now_ms())?));
+            Call::Observe(job, observation, require_grant, reply) => {
+                let answer = open(&mut holder, job).and_then(|j| {
+                    Ok(if require_grant {
+                        j.observe_requiring_grant(job, &observation, now_ms())?
+                    } else {
+                        j.observe_authority(job, &observation, now_ms())?
+                    })
+                });
                 if let Ok(t) = &answer {
                     note(place, &mut presence, job, &t.events, mono_ms());
                 }
-                if !answer
-                    .as_ref()
-                    .is_err_and(|error| error.runner_capacity() || error.runner_probe_deferred())
-                {
+                if !answer.as_ref().is_err_and(|error| {
+                    error.runner_capacity()
+                        || error.runner_probe_deferred()
+                        || error.no_runner_grant()
+                }) {
                     bump();
                 }
                 let _ = reply.send(answer);

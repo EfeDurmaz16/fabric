@@ -8,6 +8,17 @@ use fabric_core::managed::{
 use std::fs;
 use std::num::NonZeroU16;
 
+impl Pool {
+    async fn reserve_test_job(
+        &self,
+        authority: &Authority,
+        effect: &PendingEffect,
+    ) -> Result<bool, AuthorityError> {
+        let state = authority.job(effect.job).await?.unwrap();
+        self.reserve_overflow(authority, effect, &state.job).await
+    }
+}
+
 fn pool_config(dir: &tempfile::TempDir) -> std::path::PathBuf {
     let path = dir.path().join("pool.toml");
     fs::write(
@@ -29,7 +40,12 @@ disk_bytes = 4294967296
 }
 
 async fn submit(authority: &Authority, key: &str) -> PendingEffect {
+    submit_with_pin(authority, key, None).await
+}
+
+async fn submit_with_pin(authority: &Authority, key: &str, pin: Option<NodeId>) -> PendingEffect {
     let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
+    policy.placement.pin = pin;
     policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
     let answer = authority
         .submit(Envelope {
@@ -146,7 +162,7 @@ async fn overflow_waits_for_release_and_reuses_the_original_intent() {
         .await
         .unwrap();
     assert!(
-        pool.reserve_overflow(&world.authority, &second)
+        pool.reserve_test_job(&world.authority, &second)
             .await
             .unwrap()
     );
@@ -161,14 +177,14 @@ async fn overflow_waits_for_release_and_reuses_the_original_intent() {
     .unwrap();
     assert!(pool.released(REMOTE, first.job));
     assert!(
-        pool.reserve_overflow(&world.authority, &second)
+        pool.reserve_test_job(&world.authority, &second)
             .await
             .unwrap()
     );
     assert!(pool.owns(REMOTE, second.job, second.operation));
     assert!(
         !pool
-            .reserve_overflow(&world.authority, &first)
+            .reserve_test_job(&world.authority, &first)
             .await
             .unwrap()
     );
@@ -250,16 +266,16 @@ async fn overflow_concurrent_requests_do_not_overbook_or_restart_cancelled_work(
         )
         .await
         .unwrap();
-    pool.reserve_overflow(owner, &cancelled).await.unwrap();
+    pool.reserve_test_job(owner, &cancelled).await.unwrap();
     assert!(!pool.has_leases());
     let a = submit(owner, "capsule-overflow-v1:a").await;
     let b = submit(owner, "capsule-overflow-v1:b").await;
     let c = submit(owner, "capsule-overflow-v1:c").await;
     let (one, replay, two, three) = tokio::join!(
-        pool.reserve_overflow(owner, &a),
-        pool.reserve_overflow(owner, &a),
-        pool.reserve_overflow(owner, &b),
-        pool.reserve_overflow(owner, &c),
+        pool.reserve_test_job(owner, &a),
+        pool.reserve_test_job(owner, &a),
+        pool.reserve_test_job(owner, &b),
+        pool.reserve_test_job(owner, &c),
     );
     for result in [one, replay, two, three] {
         assert!(result.unwrap());
@@ -293,7 +309,7 @@ async fn overflow_never_actuates_a_cordoned_route() {
         })
         .await
         .unwrap();
-    pool.reserve_overflow(&world.authority, &effect)
+    pool.reserve_test_job(&world.authority, &effect)
         .await
         .unwrap();
     assert!(!pool.has_leases());
@@ -310,15 +326,13 @@ async fn overflow_never_actuates_a_cordoned_route() {
         })
         .await
         .unwrap();
-    pool.reserve_overflow(&world.authority, &effect)
+    pool.reserve_test_job(&world.authority, &effect)
         .await
         .unwrap();
     assert!(pool.owns(REMOTE, effect.job, effect.operation));
 }
 
-#[tokio::test]
-async fn overflow_never_actuates_an_undersized_route() {
-    let dir = tempfile::tempdir().unwrap();
+fn budget(dir: &tempfile::TempDir, node: NodeId, cpu: u32) -> Authority {
     let state =
         crate::paths::StateDir::resolve(Some(dir.path().as_os_str()), std::path::Path::new("/"))
             .unwrap();
@@ -327,8 +341,8 @@ async fn overflow_never_actuates_an_undersized_route() {
         &path,
         format!(
             r"
-[runner_resources.{REMOTE}]
-cpu_millis = 500
+[runner_resources.{node}]
+cpu_millis = {cpu}
 memory_mib = 4096
 disk_bytes = 4294967296
 [workload_resources.default]
@@ -338,21 +352,108 @@ memory_mib = 512
         ),
     )
     .unwrap();
-    let authority = Authority::start_traced(
+    Authority::start_traced(
         &state,
         OWN,
         crate::otel::Tracer::off(),
         crate::authority_config::load_runner_limits(&path).unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+async fn decisions(authority: &Authority, job: JobId) -> Vec<PlacementDecision> {
+    authority
+        .read_journal(move |j| {
+            Ok(j.unwrap()
+                .events(job, None, 100)?
+                .into_iter()
+                .filter_map(|e| match e.frame.event {
+                    ManagedEvent::PlacementDecided { decision, .. } => Some(decision),
+                    _ => None,
+                })
+                .collect())
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn overflow_tries_cloud_when_the_writer_excludes_the_steady_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = budget(&dir, REMOTE, 1000);
     let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
     let effect = submit(&authority, "capsule-overflow-v1:budget").await;
-    assert!(
-        !authority
-            .runner_available_for(REMOTE, effect.job)
-            .await
-            .unwrap()
-    );
-    pool.reserve_overflow(&authority, &effect).await.unwrap();
+    let link = FakeLink::new();
+    *link.place_on.lock().unwrap() = Some(OWN);
+    pass_with_pool(&authority, &link, &mut Seen::default(), Some(&pool)).await;
+    assert!(pool.owns(REMOTE, effect.job, effect.operation));
+    assert!(decisions(&authority, effect.job).await.is_empty());
+    assert_eq!(authority.pending().await.unwrap().len(), 1);
+    *link.place_on.lock().unwrap() = Some(REMOTE);
+    pass_with_pool(&authority, &link, &mut Seen::default(), Some(&pool)).await;
+    let recorded = decisions(&authority, effect.job).await;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].chosen, Some(REMOTE));
+    assert_eq!(link.launches().len(), 1);
+}
+
+#[tokio::test]
+async fn impossible_cloud_routes_park_once_with_evidence() {
+    for (pin, node, reachable) in [
+        (None, REMOTE, true),
+        (None, OTHER, false),
+        (Some(REMOTE), REMOTE, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = budget(&dir, node, 500);
+        let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+        let key = if pin.is_some() {
+            format!("managed-branch-v1:{}:b", ChunkId::of(b"branch"))
+        } else {
+            "capsule-overflow-v1:budget".into()
+        };
+        let effect = submit_with_pin(&authority, &key, pin).await;
+        let link = FakeLink::new();
+        *link.place_on.lock().unwrap() = reachable.then_some(OWN);
+        let mut seen = Seen::default();
+        pass_with_pool(&authority, &link, &mut seen, Some(&pool)).await;
+        assert!(seen.probe_again.is_empty() && seen.failed.is_empty());
+        assert!(authority.pending().await.unwrap().is_empty());
+        assert!(!pool.has_leases());
+        let recorded = decisions(&authority, effect.job).await;
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].chosen.is_none());
+        assert!(recorded[0].candidates.iter().any(|c| c.node == REMOTE &&
+            matches!(&c.verdict, Verdict::Excluded { reasons } if matches!(reasons.as_slice(), [Exclusion::RunnerResource { .. } | Exclusion::OutsideResourcePool]))));
+    }
+}
+
+#[tokio::test]
+async fn impossible_replacement_parks_instead_of_waiting_for_a_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut world = World::new();
+    world.authority = budget(&dir, REMOTE, 1000);
+    let effect = submit(&world.authority, "capsule-overflow-v1:recover").await;
+    super::tests::recover_from_remote(&world, effect.job).await;
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    pass_with_pool(
+        &world.authority,
+        &FakeLink::new(),
+        &mut Seen::default(),
+        Some(&pool),
+    )
+    .await;
+    assert!(world.authority.pending().await.unwrap().is_empty());
     assert!(!pool.has_leases());
+    let recorded = decisions(&world.authority, effect.job).await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1].kind, PlacementKind::Failover);
+    assert_eq!(recorded[1].chosen, None);
+    assert_eq!(recorded[1].candidates[0].node, OTHER);
+    assert_eq!(
+        recorded[1].candidates[0].verdict,
+        Verdict::Excluded {
+            reasons: vec![Exclusion::OutsideResourcePool]
+        }
+    );
 }

@@ -18,7 +18,7 @@ use crate::error::NodeError;
 #[derive(Debug)]
 pub(crate) struct RunnerLimits {
     slots: Arc<HashMap<NodeId, NonZeroU16>>,
-    resources: Option<Arc<ResourceLimits>>,
+    pub(crate) resources: Option<Arc<ResourceLimits>>,
 }
 
 impl RunnerLimits {
