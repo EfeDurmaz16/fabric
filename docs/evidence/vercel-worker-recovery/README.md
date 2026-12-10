@@ -63,3 +63,23 @@ Runner durations come from its monotonic clock and are matched by job, attempt a
 Checkpoint fetch accounts for 96% of the observed launch to running interval. It includes CAS network exchange, validation and publication. This sample does not separate those components or establish a latency distribution. The next comparison is an empty spare CAS versus an authorized spare with the same acknowledged checkpoint already verified in its CAS. Keep the current grant and fencing semantics in both arms. A cache hit needs to use the exact checkpoint selected by the authority. Record bytes transferred after the stop and verify that an old attempt still cannot commit a result.
 
 [Runner instrumentation](https://github.com/EfeDurmaz16/fabric/commit/7f439e7a)
+
+## Subsecond recovery campaign
+
+An instrumented SDK relay control measured 3,741 ms from disconnect to journal running and 1,250 ms from the strict stop record to running. The replacement fetched its checkpoint in 766 ms, including 203 ms for the manifest list, 183 ms for the manifest object and 379 ms for the workspace data. Manifest decode and CAS publication took less than 1 ms together. The comparison uses individual live observations.
+
+An experimental worker-initiated WSS link carried the same authenticated Fabric TLS session and was used only for the already-paired spare. The primary workers kept the SDK relay. Nine warm ping samples had medians of 140 ms over WSS and 211 ms over the SDK relay. The live WSS replacement fetched its checkpoint in 439 ms, including 149 ms receiving and verifying 1,749 uncompressed bytes and 3 ms persisting the data objects. The strict 404-backed stop record to running dropped below one second in that sample, at 891 ms. Both native Codex jobs completed with independently checked edits.
+
+A second test prototype combined an exact provider terminal fence, an authorized checkpoint already in the spare's CAS, a reusable exact placement advert and the same reverse WSS link. The new fence requires the authenticated terminal state of the pinned nonpersistent session. The old runner claim remains occupied until Capsule cleanup and an independent provider 404.
+
+| Live boundary | Matched strict control | Combined experimental run |
+| --- | ---: | ---: |
+| Stop request to journal running | 5,947.787 ms | 1,804.810 ms |
+| Disconnect to journal running | 5,011.798 ms | **944.614 ms** |
+| Durable execution gate to journal running | 1,537.517 ms | **188.658 ms** |
+
+These runs used the same revised two-job fixture, pinned image and Codex version. Both jobs succeeded and passed independent code tests. B restored the exact acknowledged checkpoint on the prepaired spare and its old attempt was superseded. No sandbox was opened after the fault. The combined run confirmed independent 404 for the old sandbox 2,167.658 ms after its durable terminal fence. All three test sandboxes and the temporary webhook were removed.
+
+Provider evidence remained variable. A separate valid warm-cache run reached running 448 ms after its exact terminal fence, yet took 9,425 ms from disconnect to running while the provider read remained pending. This campaign demonstrates that the two one-second thresholds can be reached together under the tested conditions. A service-level target requires a repeated distribution across failure modes.
+
+[Transfer timing instrumentation](https://github.com/EfeDurmaz16/fabric/commit/c36142b9) · [Bounded relay batching](https://github.com/EfeDurmaz16/fabric/commit/b15d52ea)
