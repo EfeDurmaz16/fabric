@@ -22,7 +22,7 @@ Linux is gnu, not musl: musl's allocator is measurably slower for a daemon that 
 
 ## What is signed and what is attested
 
-Nothing is signed. There is no Apple Developer ID, so the macOS binaries are not code signed or notarized; on Apple silicon they carry only the ad hoc signature the linker adds, which lets them run but says nothing about who built them. Gatekeeper and the one command that clears a browser's quarantine are in the [README](https://github.com/EfeDurmaz16/fabric#install).
+Nothing is signed. There is no Apple Developer ID, so the macOS binaries are not code signed or notarized; on Apple silicon they carry only the ad hoc signature the linker adds, which lets them run but says nothing about who built them. Gatekeeper and the one command that clears a browser's quarantine are in the [installation guide](start/install.md#download-a-release).
 
 What is attested is provenance. Each archive a tag builds gets a GitHub artifact attestation; pull request builds are not attested, so nothing unpublished verifies as a release. The attestation is a SLSA build provenance statement, signed through Sigstore with a short-lived certificate for this repository's `release.yml` run, and logged in the public Rekor transparency log. It ties the archive's sha256 to the commit, the tag and the workflow that built it. Check one with the GitHub CLI:
 

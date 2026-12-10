@@ -1,6 +1,34 @@
 # Install
 
-Check [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases) for an archive for your platform. The [README](https://github.com/EfeDurmaz16/fabric#install) shows how to verify and install it, including the macOS Gatekeeper step. If an archive is unavailable, build from source below. Homebrew requires the separate tap to be [set up and populated](https://github.com/EfeDurmaz16/fabric/tree/main/packaging/homebrew-tap).
+Download a release archive if one is available for your platform, or build from source.
+
+## Download a release
+
+If [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases) has the version you want, download and verify the archive for your platform:
+
+```sh
+tag=v0.1.0                    # the release to install
+target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
+base=https://github.com/EfeDurmaz16/fabric/releases/download/$tag
+curl --fail --location --remote-name "$base/fabric-$target.tar.gz" \
+  --remote-name "$base/fabric-$target.tar.gz.sha256"
+shasum -a 256 -c "fabric-$target.tar.gz.sha256"
+# Optional: built by this repository's release workflow from that tag.
+gh attestation verify "fabric-$target.tar.gz" -R EfeDurmaz16/fabric \
+  --signer-workflow EfeDurmaz16/fabric/.github/workflows/release.yml --source-ref "refs/tags/$tag"
+tar -xzf "fabric-$target.tar.gz"
+mkdir -p ~/.local/bin && cp "fabric-$target/fabric" ~/.local/bin/
+export PATH="$HOME/.local/bin:$PATH"
+fabric --version
+```
+
+**macOS Gatekeeper.** The binaries are unsigned and lack notarization. If macOS blocks an archive you downloaded using a browser, verify it first and clear quarantine on the extracted binary:
+
+```sh
+xattr -d com.apple.quarantine fabric-aarch64-apple-darwin/fabric
+```
+
+Before a release is published, the release smoke (`scripts/release-smoke.sh`) checks on both macOS targets that an archive fetched with `curl` carries no quarantine attribute, and that the command above removes one, after which the binary runs. It does not launch a quarantined copy, so the Gatekeeper refusal itself is macOS behaviour, not something the smoke tests.
 
 ## Needs
 
