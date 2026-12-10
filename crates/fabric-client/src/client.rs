@@ -802,6 +802,22 @@ impl Client {
         }
     }
 
+    /// Cordon, inspect, evacuate or resume a runner at this authority.
+    pub async fn managed_drain(
+        &self,
+        node: NodeId,
+        action: crate::api::DrainAction,
+        on_event: impl FnMut(Event),
+    ) -> Result<crate::api::DrainReport, ClientError> {
+        match self
+            .call(&Request::ManagedDrain { node, action }, on_event)
+            .await?
+        {
+            Reply::ManagedDrain(reply) => Ok(reply),
+            other => Err(unexpected(Op::ManagedDrain, &other)),
+        }
+    }
+
     /// Previews initial placement using fresh measurements from registered nodes.
     pub async fn managed_placement_plan(
         &self,

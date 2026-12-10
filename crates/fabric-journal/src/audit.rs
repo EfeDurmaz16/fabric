@@ -22,6 +22,9 @@ use rusqlite::{Row, params};
 use crate::project::{get_u64, sql_u64};
 use crate::{CommitError, Journal};
 
+/// The first accepted running event for each attempt and generation.
+pub type RunningObservations = HashMap<(AttemptId, Generation), (EventSeq, u64)>;
+
 /// One attempt row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptRow {
@@ -41,10 +44,26 @@ pub struct AttemptRow {
     pub initial_checkpoint: Option<[u8; 32]>,
     /// The newest checkpoint it left.
     pub last_checkpoint: Option<[u8; 32]>,
+    /// Authority acceptance time of the command that led to the grant.
+    pub requested_ms: Option<u64>,
+    /// Last generation's recorded end, even when inspect selects this attempt alone.
+    pub previous_end_ms: Option<u64>,
     /// Unix milliseconds of the grant.
     pub granted_ms: u64,
     /// Unix milliseconds of its end, once it ended.
     pub ended_ms: Option<u64>,
+}
+
+/// Authority timestamps for a single bridge operation.
+pub struct ProviderTime {
+    /// The provider operation.
+    pub operation: OperationId,
+    /// Generation it was dispatched under.
+    pub generation: u64,
+    /// Unix milliseconds of dispatch.
+    pub dispatched_ms: u64,
+    /// Unix milliseconds of the last recorded change.
+    pub updated_ms: u64,
 }
 
 /// One operation row, accepted or rejected.
@@ -321,8 +340,10 @@ impl Journal {
     pub fn attempt_rows(&self, job: JobId) -> Result<Vec<AttemptRow>, CommitError> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT a.attempt_id, a.task_id, a.generation, a.status, a.granted_by, o.kind,
-                    a.initial_checkpoint, a.last_checkpoint, a.granted_ms, a.ended_ms
+                    a.initial_checkpoint, a.last_checkpoint, a.granted_ms, a.ended_ms,
+                    o.accepted_ms, prev.ended_ms
              FROM attempts a LEFT JOIN operations o ON o.operation_id = a.granted_by
+             LEFT JOIN attempts prev ON prev.job_id = a.job_id AND prev.generation = a.generation - 1
              WHERE a.job_id = ?1 ORDER BY a.generation",
         )?;
         let rows = stmt.query_map([job.to_bytes()], |r| {
@@ -337,6 +358,8 @@ impl Journal {
                 last_checkpoint: r.get(7)?,
                 granted_ms: get_u64(r, 8)?,
                 ended_ms: opt_u64(r, 9)?,
+                requested_ms: opt_u64(r, 10)?,
+                previous_end_ms: opt_u64(r, 11)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -401,6 +424,48 @@ impl Journal {
         &self,
         job: JobId,
     ) -> Result<HashMap<(AttemptId, Generation), EventSeq>, CommitError> {
+        Ok(self
+            .first_running(job)?
+            .into_iter()
+            .map(|(key, (seq, _))| (key, seq))
+            .collect())
+    }
+
+    /// Creation time independent of the operation list's display limit.
+    pub fn created_ms(&self, job: JobId) -> Result<u64, CommitError> {
+        Ok(self.conn.query_row(
+            "SELECT created_ms FROM jobs WHERE job_id = ?1",
+            [job.to_bytes()],
+            |r| get_u64(r, 0),
+        )?)
+    }
+
+    /// Dispatch and last update for bridge operations. Excludes locators and request bodies.
+    pub fn provider_times(
+        &self,
+        job: JobId,
+        attempt: Option<AttemptId>,
+    ) -> Result<Vec<ProviderTime>, CommitError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT operation_id, generation, dispatched_ms, updated_ms FROM provider_operations
+             WHERE job_id = ?1 AND (?2 IS NULL OR attempt_id = ?2) ORDER BY dispatched_ms, operation_id",
+        )?;
+        let rows = stmt.query_map(
+            params![job.to_bytes(), attempt.map(AttemptId::to_bytes)],
+            |r| {
+                Ok(ProviderTime {
+                    operation: OperationId::from_bytes(r.get(0)?),
+                    generation: get_u64(r, 1)?,
+                    dispatched_ms: get_u64(r, 2)?,
+                    updated_ms: get_u64(r, 3)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Sequence and authority time for the first running observation of each grant.
+    pub fn first_running(&self, job: JobId) -> Result<RunningObservations, CommitError> {
         use fabric_core::managed::{AttemptStatus, EventFrame};
         let mut stmt = self.conn.prepare_cached(
             "SELECT seq, body FROM events WHERE job_id = ?1 AND kind = 'attempt_observed' ORDER BY seq",
@@ -422,7 +487,9 @@ impl Journal {
             {
                 let seq =
                     EventSeq::new(get_u64(row, 0)?).ok_or_else(|| corrupt("event seq 0".into()))?;
-                observations.entry((attempt, generation)).or_insert(seq);
+                observations
+                    .entry((attempt, generation))
+                    .or_insert((seq, frame.at_ms));
             }
         }
         Ok(observations)

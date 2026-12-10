@@ -782,6 +782,7 @@ Commands:
   supersede       Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
   recover         Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
   inspect         Everything the journal holds about a job: placements, continuations, notes, provider operations
+  drain           Stop new managed grants to a runner and list the attempts still blocking maintenance
   placement-plan  Preview initial placement among registered nodes without scheduling or provisioning
   import          Capture a directory on this node into a snapshot a job can start from, untouched
   status          One managed job: its revision, state, tasks and attempts
@@ -1209,6 +1210,39 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-inspect
 ```
 
+#### `fabric managed drain`
+
+```text
+Usage: fabric managed drain [OPTIONS] <NODE>
+Stop new managed grants to a runner and list the attempts still blocking maintenance
+
+Arguments:
+  <NODE>  Runner identity at this authority
+
+Options:
+      --attempt <ATTEMPT>  The exact running attempt from the drain report
+      --resume             Admit new work again
+      --status             Read the barrier and blockers without changing them
+      --to <TO>            Ask for a checkpoint and handoff to this node while cordoned
+
+Global Options: See `fabric --help`
+
+Examples:
+  Stop new grants and list blocking attempts
+    fabric managed drain <NODE> --json
+
+  Move one running attempt after checking the target
+    fabric managed drain <NODE> --attempt <ATTEMPT> --to <NODE>
+
+  Read the remaining blockers
+    fabric managed drain <NODE> --status
+
+  Allow new grants again
+    fabric managed drain <NODE> --resume
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-drain
+```
+
 #### `fabric managed placement-plan`
 
 ```text
@@ -1556,6 +1590,7 @@ Arguments:
 
 Options:
       --attempt <ATTEMPT>  Narrow the attempts, generations, evidence, provider operations and last report to this attempt of the job
+      --timings            Show authority timing intervals only, omitting goals, keys and evidence contents
 
 Global Options: See `fabric --help`
 
