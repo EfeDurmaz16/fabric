@@ -812,7 +812,8 @@ impl Node {
                 let Some(state) = journal.job(job)? else {
                     return Ok(None);
                 };
-                let mut inspection = read_inspection(journal, &state)?;
+                let mut inspection =
+                    read_inspection(journal, &state, &journal.first_running(job)?)?;
                 if owner {
                     inspection.checkpoint_consumer = journal
                         .checkpoint_consumer_provenance(job)?
@@ -864,14 +865,14 @@ fn hex(bytes: &[u8]) -> String {
 pub(crate) fn read_inspection(
     journal: &Journal,
     state: &ManagedState,
+    observations: &fabric_journal::RunningObservations,
 ) -> Result<Inspection, AuthorityError> {
     let job = state.job.id;
     let mut managed = ManagedJob::from(state);
-    let observations = journal.running_observations(job)?;
     for attempt in &mut managed.attempts {
         attempt.running_observation_seq = observations
             .get(&(attempt.attempt, attempt.generation))
-            .copied();
+            .map(|&(seq, _)| seq);
     }
     // The last receipt of each task: the newest attempt's receipts first.
     let mut receipts: Vec<(fabric_core::managed::TaskId, TaskReceipt)> = Vec::new();
@@ -1098,6 +1099,7 @@ fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
         }
         Exclusion::Pin { pinned } => detailed(json!({ "pin": { "pinned": pinned.to_string() } })),
         Exclusion::Unavailable => ExclusionWire::Named("unavailable".into()),
+        Exclusion::RunnerDraining => ExclusionWire::Named("runner_draining".into()),
         Exclusion::RunnerCapacity { limit, occupied } => detailed(
             json!({ "runner_capacity": { "limit": limit, "occupied": occupied.to_string() } }),
         ),

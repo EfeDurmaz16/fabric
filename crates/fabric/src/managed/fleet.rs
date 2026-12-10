@@ -1,12 +1,13 @@
 //! Submit a bounded set of independent jobs under stable, positional keys.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use fabric_client::Client;
-use fabric_client::api::{ManagedSource, Request};
+use fabric_client::api::{ManagedSource, RecoveryName, Request};
+use fabric_core::harness::HarnessKind;
 use fabric_core::id::{ChunkId, NodeId, SnapshotId};
 use fabric_core::managed::OperationKey;
 use serde::Deserialize;
@@ -25,6 +26,16 @@ struct Manifest {
     harness: String,
     runners: Option<Vec<String>>,
     goals: Vec<String>,
+    #[serde(default)]
+    capsule: Vec<CapsuleRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapsuleRoute {
+    goal_index: usize,
+    primary: String,
+    replay_safe: bool,
 }
 
 impl Manifest {
@@ -66,12 +77,38 @@ impl Manifest {
         } else {
             vec![None]
         };
+        // Fully validate local policy before admitting even the first goal.
+        // The authority owns the primary to replacement mapping and provider limit.
+        let mut routes = HashMap::new();
+        let mut primaries = HashSet::new();
+        for route in self.capsule {
+            ensure!(
+                harness == HarnessKind::Codex,
+                "Capsule routes require codex"
+            );
+            ensure!(route.replay_safe, "Capsule requires replay_safe = true");
+            ensure!(
+                route.goal_index < self.goals.len(),
+                "unknown Capsule goal index"
+            );
+            let primary = route.primary.parse::<NodeId>()?;
+            ensure!(
+                !pins.contains(&Some(primary)),
+                "keep Capsule primaries out of runners"
+            );
+            ensure!(primaries.insert(primary), "duplicate Capsule primary");
+            ensure!(
+                routes.insert(route.goal_index, primary).is_none(),
+                "duplicate Capsule goal index"
+            );
+        }
         let requests = self
             .goals
             .into_iter()
             .zip(pins.into_iter().cycle())
             .enumerate()
             .map(move |(index, (goal, pin))| {
+                let primary = routes.get(&index).copied();
                 Ok(Request::ManagedSubmit {
                     operation_key: OperationKey::parse(&format!(
                         "managed-fleet-v1:{namespace}:{index}"
@@ -81,7 +118,8 @@ impl Manifest {
                     acceptance: Vec::new(),
                     source: ManagedSource::Snapshot { snapshot: base },
                     policy: PolicyArgs {
-                        pin,
+                        pin: primary.or(pin),
+                        recovery: primary.map(|_| RecoveryName::RestartFromAcknowledged),
                         ..Default::default()
                     }
                     .policy(),
@@ -190,6 +228,85 @@ goals = ["check"]
         );
         assert!(Manifest::parse(&format!("{source}runner = []")).is_err());
         assert!(Manifest::parse(&source.replace("version = 1", "version = 2")).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod capsule_tests {
+    use super::*;
+
+    #[test]
+    fn routes_are_explicit_and_cannot_change_a_replay_key() -> Result<()> {
+        let primary = NodeId::from_bytes([1; 32]);
+        let steady = NodeId::from_bytes([2; 32]);
+        let source = format!(
+            r#"version = 1
+operation_key = "replay"
+base = "{}"
+harness = "codex"
+runners = ["{steady}"]
+goals = ["steady", "burst"]
+"#,
+            "cd".repeat(32)
+        );
+        let route = format!(
+            r#"[[capsule]]
+goal_index = 1
+replay_safe = true
+primary = "{primary}"
+"#
+        );
+        let manifest = format!("{source}{route}");
+        let (_, normal) = Manifest::parse(&source)?.requests()?;
+        let (_, mixed) = Manifest::parse(&manifest)?.requests()?;
+        for (i, (normal, mixed)) in normal.zip(mixed).enumerate() {
+            let Request::ManagedSubmit {
+                operation_key: first,
+                ..
+            } = normal?
+            else {
+                panic!()
+            };
+            let Request::ManagedSubmit {
+                operation_key: replay,
+                policy: Some(policy),
+                ..
+            } = mixed?
+            else {
+                panic!()
+            };
+            assert_eq!(first, replay);
+            assert_eq!(policy.pin, Some(if i == 0 { steady } else { primary }));
+            assert_eq!(
+                policy.recovery,
+                (i == 1).then_some(RecoveryName::RestartFromAcknowledged)
+            );
+        }
+        for bad in [
+            manifest.replace("true", "false"),
+            manifest.replace("replay_safe = true", ""),
+            manifest.replace("codex", "claude"),
+            manifest.replace("goal_index = 1", "goal_index = 2"),
+            manifest.replace(&primary.to_string(), &steady.to_string()),
+            format!(
+                "{manifest}{}",
+                route.replace("goal_index = 1", "goal_index = 0")
+            ),
+            format!(
+                "{manifest}{}",
+                route.replace(
+                    &primary.to_string(),
+                    &NodeId::from_bytes([3; 32]).to_string()
+                )
+            ),
+            format!("{manifest}budget = 1"),
+        ] {
+            assert!(
+                Manifest::parse(&bad).and_then(Manifest::requests).is_err(),
+                "{bad}"
+            );
+        }
         Ok(())
     }
 }

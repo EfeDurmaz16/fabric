@@ -85,6 +85,7 @@ import {
   type Pong,
   type Registered,
   type ReplyTo,
+  type RequestOf,
   Request,
   type RunPlan,
   type SessionId,
@@ -471,6 +472,15 @@ export class FabricClient {
   /** Everything the journal holds about one managed job (M5). */
   managedInspect(job: JobId, options?: CallOptions): Promise<ManagedInspection> {
     return this.call({ op: "managed_inspect", job }, options);
+  }
+
+  /** Control a runner at this authority. An accepted handoff still needs inspection. */
+  managedDrain(
+    node: NodeId,
+    action: RequestOf<"managed_drain">["action"],
+    options?: CallOptions,
+  ): Promise<ReplyTo<"managed_drain">> {
+    return this.call({ op: "managed_drain", node, action }, options);
   }
 
   /** Previews initial placement using fresh measurements from registered nodes. */

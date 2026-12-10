@@ -471,6 +471,21 @@ impl Node {
             policy,
         };
         let body = create_command(&submit, source).map_err(|r| from_refusal(&r, &key, None))?;
+        if let Command::CreateJob {
+            policy,
+            intent,
+            source,
+        } = &body
+        {
+            crate::dispatch::check_fleet_route(
+                key.as_str(),
+                policy,
+                intent,
+                source,
+                self.capsule_pool.as_ref(),
+            )
+            .map_err(|reason| refused(Reason::BadRequest, reason))?;
+        }
         self.managed_submit(Envelope {
             key,
             job: None,

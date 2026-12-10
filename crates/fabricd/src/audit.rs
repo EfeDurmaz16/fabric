@@ -186,7 +186,8 @@ fn inspect_report(
     attempt: Option<AttemptId>,
 ) -> Result<InspectReport, AuthorityError> {
     let job = state.job.id;
-    let mut inspection = crate::facade::read_inspection(journal, state)?;
+    let observations = journal.first_running(job)?;
+    let mut inspection = crate::facade::read_inspection(journal, state, &observations)?;
     let wanted = |a: Option<AttemptId>| attempt.is_none() || a == attempt;
     inspection
         .provider_operations
@@ -220,6 +221,11 @@ fn inspect_report(
             granted_by: row.granted_by,
             initial_checkpoint: row.initial_checkpoint.map(|d| hex(&d)),
             last_checkpoint: row.last_checkpoint.map(|d| hex(&d)),
+            requested_ms: row.requested_ms,
+            previous_end_ms: row.previous_end_ms,
+            first_running_ms: fabric_core::managed::Generation::new(row.generation)
+                .and_then(|generation| observations.get(&(row.attempt, generation)))
+                .map(|&(_, at)| at),
             granted_ms: row.granted_ms,
             ended_ms: row.ended_ms,
         });
@@ -254,6 +260,17 @@ fn inspect_report(
             at_ms: row.at_ms,
         });
     Ok(InspectReport {
+        created_ms: Some(journal.created_ms(job)?),
+        provider_times: journal
+            .provider_times(job, attempt)?
+            .into_iter()
+            .map(|r| fabric_client::api::ProviderTiming {
+                operation: r.operation,
+                generation: r.generation,
+                dispatched_ms: r.dispatched_ms,
+                updated_ms: r.updated_ms,
+            })
+            .collect(),
         schema: INSPECT_SCHEMA,
         attempt,
         inspection,

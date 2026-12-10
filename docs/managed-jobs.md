@@ -901,6 +901,50 @@ Status: proposed with ADRs 0023 to 0027, 2026-11-03; parts P03 to P05 built on 2
 
 Acceptance (roadmap M5): submit without choosing a machine; the same job observed after a reconnect; a planned handoff with child-task outcomes and the fidelity actually achieved.
 
+### Take a managed runner out of rotation
+
+Run these against the local authority that issues the grants. Use canonical
+node IDs and the exact attempt shown by the first command.
+
+```sh
+fabric managed drain "$SOURCE" --json
+fabric managed drain "$SOURCE" --attempt "$ATTEMPT" --to "$TARGET"
+fabric managed inspect "$JOB" --json
+fabric managed drain "$SOURCE" --status --json
+# After maintenance:
+fabric managed drain "$SOURCE" --resume
+```
+
+The first command cordons the runner and lists blockers. You can let every
+job finish naturally and skip the second command. The barrier survives a
+daemon restart in journal schema 7. Back up the journal before upgrading.
+Earlier binaries refuse this schema. Grant admission checks the barrier
+inside the transaction that records the grant. An unpinned job can use
+the next eligible runner. A pinned job waits for its runner to resume.
+
+The optional second command requests one ordinary planned continuation.
+It needs a running primary attempt without a job pin or a local repository
+binding. The target must answer the placement probe, pass policy, have an
+available slot and be outside maintenance. A refusal before acceptance
+leaves the source running. The check reserves no capacity. A target that
+disappears later can leave the job parked, and a failed final capture can
+fail the attempt. Check the new attempt's runner, status and checkpoint
+with `managed inspect` before taking the old machine down. A lost reply
+can be checked with the same read. Reusing an old attempt ID cannot
+move its replacement.
+
+Wait for `drain.cordoned` to be true, `drain.blockers` to be empty and
+`drain.left_out` to be zero. The report shows up to 128 attempts and
+counts any others. Granted, running, unknown and superseded attempts
+all block maintenance because a fenced process may still be running.
+There is no forced deletion or timeout. Check other authorities,
+standalone processes and provider resources separately. Resuming only
+reopens admission and does not undo a requested handoff.
+
+The owner socket advertises `managed_drain`. Rust exposes
+`Client::managed_drain` and TypeScript exposes `client.managedDrain`.
+The remote job facade cannot change maintenance state.
+
 ### Preview runner placement
 
 Run this on the managed job's authority to see which registered runners could start its primary task under the current initial-placement policy.
@@ -2731,3 +2775,59 @@ ID, selection and timestamp return after restart. A changed selection or
 candidate under that key conflicts. This records local approval in journal
 schema v6. Draft delivery and verification of any external target ref
 require a separate operation.
+
+### Opt a fleet goal into a Capsule route
+
+Use the owner socket on an authority configured with
+[paired primary and replacement identities](../examples/trusted-worker-enrollment/capsule-vercel.md).
+This can incur provider and model charges. Review every goal and the base
+snapshot before running `fabric run fleet.toml`.
+
+```toml
+version = 1
+operation_key = "release42-mixed"
+base = "<snapshot ID>"
+harness = "codex"
+runners = ["<steady node ID>"]
+goals = ["Check the parser", "Check the serializer"]
+
+[[capsule]]
+goal_index = 1
+primary = "<approved primary node ID>"
+replay_safe = true
+```
+
+The parser stays on the steady node. The serializer may run on the specified
+Capsule primary and restart on its configured replacement. The authority owns
+the mapping, actuator and lease limits. The manifest cannot select credentials,
+a replacement, or a provider command. Each Capsule entry needs a distinct
+zero based goal index and a distinct primary outside the ordinary runners
+list. Other goals keep their original round robin position or automatic
+placement and default to blocking on loss.
+
+Only declare replay safety when redoing work since the last acknowledged
+checkpoint is safe. Fabric cannot make external effects idempotent for you.
+Use `fabric managed checkpoint JOB` while work runs and check acknowledgement
+before relying on recovery. The authority requires verified primary release
+before starting the replacement. Keep the routes configured through cleanup.
+
+The CLI checks the whole file before submission. The authority checks each
+route at admission, so a bad route can leave earlier jobs admitted. Use the
+same file to retry after correcting the authority configuration. Changing the
+route or removing the entry for an admitted job conflicts with its original
+request. It cannot allocate a new job under the same position.
+
+To verify the path locally, run:
+
+```sh
+cargo test --locked -p fabric --test e2e fleet_capsule -- --nocapture
+```
+
+The test pairs three real daemons on one host. A test actuator launches
+the primary and replacement and a scripted Codex writes the result. The
+test also submits a steady goal, rejects a replacement used as a primary,
+replays both IDs, requests a checkpoint, waits for its acknowledgement,
+writes an extra file and kills the primary daemon. The replacement must
+start at the recorded snapshot with the protected result and without the
+extra file. Each worker receives one lease and drains. The test makes no
+cloud or model calls and does not measure provider startup latency.
