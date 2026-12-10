@@ -2981,6 +2981,12 @@ pub const INSPECT_ROWS: u32 = 1_000;
 /// body of `inspect`. Every list is oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectReport {
+    /// Authority creation time in Unix milliseconds, absent on older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<u64>,
+    /// Observed bridge operation timestamps, omitted without bridge activity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_times: Vec<ProviderTiming>,
     /// [`INSPECT_SCHEMA`].
     pub schema: u32,
     /// The attempt the report is narrowed to, when one was asked for.
@@ -3016,6 +3022,20 @@ pub struct InspectReport {
     pub last_report: Option<ReportRecord>,
 }
 
+/// The authority's observation window for one bridge operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderTiming {
+    /// The provider operation.
+    #[serde(with = "text")]
+    pub operation: OperationId,
+    /// Its attempt generation.
+    pub generation: u64,
+    /// Unix milliseconds at dispatch.
+    pub dispatched_ms: u64,
+    /// Unix milliseconds at the latest recorded update, possibly still in progress.
+    pub updated_ms: u64,
+}
+
 /// An attempt as `inspect` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
@@ -3042,6 +3062,15 @@ pub struct AttemptRecord {
     /// The newest checkpoint it left, 64 lowercase hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checkpoint: Option<String>,
+    /// Unix milliseconds when the granting command was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_ms: Option<u64>,
+    /// Unix milliseconds of the preceding generation's end, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_end_ms: Option<u64>,
+    /// Unix milliseconds of the first accepted running observation, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_running_ms: Option<u64>,
     /// Unix milliseconds of its grant.
     pub granted_ms: u64,
     /// Unix milliseconds of its end.

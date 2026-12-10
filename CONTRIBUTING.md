@@ -316,6 +316,38 @@ on the same host. The journal accumulates jobs, the runners stay warm, and
 mode order can affect timings. The measurements describe this replay with a
 fixed pool size.
 
+## Compare placement policies across ten runners
+
+```sh
+cargo test --locked --release -p fabric-core --test fleet_burst -- --ignored --nocapture --test-threads=1
+```
+
+`FLEET_MODEL` replays FIFO bursts of 100 and 1,000 jobs on a virtual clock.
+Ten Linux runners have two slots each. Every fifth job requires one of the
+two arm64 runners. All jobs arrive at zero. The queue waits when the first
+job has no eligible free slot, even if another job could start. Each runner
+advertises its active slot count as load. One runner per job holds the
+bundle chain. Service takes 100 to 500 simulated ms plus either 0 or 400 ms
+for a cache miss. Each policy gets the same job order and cache locations.
+
+All policies use the eligible set from `fabric_core::managed::place`.
+Fabric takes the first free runner in rank order. Round robin starts after
+the previous selection. Least loaded uses active slots then runner index.
+The simulation models slot reservations in memory. The fixed-runner
+fixture above exercises daemon probes, the journal and actual processes.
+
+The arrays report nearest-rank p50, p95 and p99 from arrival to assignment
+and completion. `drain_ms` is the last completion. `jobs_s` divides the
+burst size by this duration in seconds. `slot_util` is the fraction of slot
+time occupied, including cache misses. `jain` is Jain's fairness index on
+the ten runner completion counts, where 1 means equal counts.
+
+`FLEET_PLACE` measures wall time in nanoseconds for the placement function
+alone on ten prepared probes. It discards 100 warmups and reports the same
+percentiles over 1,000 calls. Record the commit, build profile and host
+when comparing results. Probe collection, journal writes, provider startup
+and data transfer all happen outside this timer.
+
 ## Writing a harness adapter
 
 A harness adapter is the code that knows how to detect, capture, restore

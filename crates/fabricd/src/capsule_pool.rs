@@ -9,13 +9,16 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use fabric_core::id::{JobId, NodeId};
-use fabric_core::managed::{AttemptStatus, JobState, OperationId, OperationStatus, ResourceRef};
+use fabric_core::managed::{
+    AttemptStatus, Command as ManagedCommand, CommandKind, Envelope, JobState, ManagedState,
+    OperationId, OperationKey, OperationStatus, RecoveryPolicy, ResourceRef, StoredResult,
+};
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
-use crate::authority::{Authority, AuthorityError, PendingEffect};
+use crate::authority::{Authority, AuthorityError, PendingEffect, request_digest};
 use crate::error::NodeError;
 use crate::node::lock;
 
@@ -27,6 +30,7 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 struct Config {
     command: Vec<String>,
     ttl_ms: u64,
+    checkpoint_before_expiry_ms: Option<u64>,
     routes: HashMap<String, String>,
     #[serde(default)]
     overflow: Option<OverflowConfig>,
@@ -88,6 +92,73 @@ impl Intent {
     fn expired(self) -> bool {
         crate::clock::now_ms() >= self.requested_at_ms.saturating_add(self.ttl_ms)
     }
+
+    fn in_window(self, now: u64, lead: u64) -> bool {
+        let end = self.requested_at_ms.saturating_add(self.ttl_ms);
+        !self.closed && (end.saturating_sub(lead)..end).contains(&now)
+    }
+
+    // The journal owns deduplication across restarts and the normal capture
+    // verifier owns acknowledgement. This timer never releases a writer.
+    async fn request_checkpoint(self, authority: &Authority, node: NodeId, state: &ManagedState) {
+        let Ok(key) = OperationKey::parse(&format!("capsule.ttl.{}.{}", self.job, self.operation))
+        else {
+            return;
+        };
+        if state.operations.iter().any(|op| op.key == key) {
+            return;
+        }
+        let digest = request_digest(&[key.as_str().as_bytes()]);
+        let result = authority
+            .submit_derived(key.clone(), digest, self.job, move |current| {
+                let attempt = current.live_attempt().ok_or(())?;
+                if self.expired()
+                    || current.job.state != JobState::Active
+                    || current.job.policy.recovery != RecoveryPolicy::RestartFromAcknowledged
+                    || current.job.policy.placement.pin != Some(node)
+                    || attempt.granted_by != self.operation
+                    || attempt.resource != (ResourceRef::Node { node })
+                    || attempt.status != AttemptStatus::Running
+                    || current.operations.iter().any(|op| {
+                        matches!(
+                            op.kind,
+                            CommandKind::Checkpoint
+                                | CommandKind::Continue
+                                | CommandKind::CancelJob
+                                | CommandKind::CancelTask
+                        ) && matches!(
+                            op.status,
+                            OperationStatus::Accepted | OperationStatus::Dispatched
+                        )
+                    })
+                {
+                    return Err(());
+                }
+                Ok(Envelope {
+                    key,
+                    job: Some(self.job),
+                    expected: None,
+                    body: ManagedCommand::Checkpoint {
+                        attempt: attempt.id,
+                    },
+                })
+            })
+            .await;
+        match result {
+            Ok(Ok(answer)) => match answer.result {
+                StoredResult::Accepted(op) => {
+                    tracing::info!(%node, job = %self.job, operation = %op.operation, "requested checkpoint before Capsule lease expiry");
+                }
+                StoredResult::Rejected(error) => {
+                    tracing::warn!(%node, job = %self.job, %error, "Capsule checkpoint refused");
+                }
+            },
+            Ok(Err(())) => (),
+            Err(error) => {
+                tracing::warn!(%node, job = %self.job, %error, "Capsule checkpoint admission failed");
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -115,6 +186,7 @@ impl Lease {
 pub(crate) struct Pool {
     command: Vec<String>,
     ttl_ms: u64,
+    checkpoint_before_expiry_ms: Option<u64>,
     routes: HashMap<NodeId, NodeId>,
     overflow: Option<Overflow>,
     directory: PathBuf,
@@ -152,6 +224,15 @@ impl Pool {
             return Err(invalid(
                 path,
                 "Capsule pool requires an absolute command, routes, and a TTL of 2 to 45 minutes",
+            ));
+        }
+        if config
+            .checkpoint_before_expiry_ms
+            .is_some_and(|lead| lead == 0 || lead >= config.ttl_ms)
+        {
+            return Err(invalid(
+                path,
+                "checkpoint_before_expiry_ms must be positive and shorter than ttl_ms",
             ));
         }
         let mut nodes = HashSet::new();
@@ -197,6 +278,7 @@ impl Pool {
         Ok(Some(Self {
             command: config.command,
             ttl_ms: config.ttl_ms,
+            checkpoint_before_expiry_ms: config.checkpoint_before_expiry_ms,
             routes,
             overflow,
             directory,
@@ -413,6 +495,12 @@ impl Pool {
                     continue;
                 }
             };
+            if let (Some(lead), Some(state)) = (self.checkpoint_before_expiry_ms, state.as_ref())
+                && self.has_primary(node)
+                && intent.in_window(crate::clock::now_ms(), lead)
+            {
+                intent.request_checkpoint(authority, node, state).await;
+            }
             let claimed = state.as_ref().is_some_and(|state| {
                 state.attempts.iter().any(|attempt| {
                     attempt.resource == (ResourceRef::Node { node }) && attempt.status.may_run()
@@ -582,6 +670,102 @@ fn invalid(path: &Path, reason: impl Into<String>) -> NodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn primary_requests_one_checkpoint_across_pool_reload_and_waits_for_ack() {
+        use crate::launch::fixture::{OTHER, REMOTE, World};
+        use fabric_core::managed::{CheckpointAck, JobPolicy, OperationMark, RestartPolicy};
+
+        let world = World::new();
+        let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
+        policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+        policy.placement.pin = Some(REMOTE);
+        let job = world.created_with_policy("burst", policy).await;
+        let attempt = world.granted(job, REMOTE).await;
+        let state = world.state(job).await;
+        let grant = state.attempt(attempt).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("pool.toml");
+        let write = |lead: &str| {
+            fs::write(&config, format!(
+                "command = ['/usr/bin/true']\nttl_ms = 120000\n{lead}\n[routes]\n'{REMOTE}' = '{OTHER}'\n"
+            )).unwrap();
+        };
+        write("checkpoint_before_expiry_ms = 120000");
+        assert!(Pool::load(&config).is_err());
+        write("");
+        let pool = Pool::load(&config).unwrap().unwrap();
+        let start = crate::clock::now_ms() - 70_000;
+        let intent = Intent {
+            job,
+            operation: grant.granted_by,
+            requested_at_ms: start,
+            ttl_ms: 120_000,
+            closed: false,
+        };
+        assert!(!intent.in_window(start + 59_999, 60_000));
+        assert!(intent.in_window(start + 60_000, 60_000));
+        assert!(!intent.in_window(start + 120_000, 60_000));
+        pool.persist(REMOTE, intent).unwrap();
+        let tick = || async {
+            let pool = Pool::load(&config).unwrap().unwrap();
+            pool.reap(&world.authority).await;
+        };
+        tick().await;
+        assert_eq!(world.state(job).await.operations, state.operations);
+        write("checkpoint_before_expiry_ms = 60000");
+        tick().await;
+        assert_eq!(world.state(job).await.operations, state.operations);
+        world.started(job, attempt).await;
+        let running = world.state(job).await;
+        intent
+            .request_checkpoint(&world.authority, OTHER, &running)
+            .await;
+        let old_lease = Intent {
+            operation: OperationId::from_bytes([0; 16]),
+            ..intent
+        };
+        old_lease
+            .request_checkpoint(&world.authority, REMOTE, &running)
+            .await;
+        assert_eq!(world.state(job).await.operations, running.operations);
+        tick().await;
+        tick().await;
+        let requested = world.state(job).await;
+        assert_eq!(requested.operations.len(), state.operations.len() + 1);
+        let operation = requested.operations.last().unwrap();
+        assert_eq!(operation.kind, CommandKind::Checkpoint);
+        world
+            .authority
+            .mark_authority(job, operation.id, OperationMark::Dispatched)
+            .await
+            .unwrap();
+        let snapshot = world.cut(job, attempt, REMOTE).await;
+        let captured = world.state(job).await;
+        assert!(captured.acknowledged().is_empty());
+        assert_eq!(captured.live_attempt().unwrap().id, attempt);
+        world
+            .authority
+            .acknowledge(
+                job,
+                CheckpointAck {
+                    attempt,
+                    generation: grant.generation,
+                    snapshot,
+                    cut: captured.checkpoint(snapshot).unwrap().cut,
+                    manifests: 1,
+                    chunks: 1,
+                    bytes: 1,
+                    fetched_from: REMOTE,
+                },
+            )
+            .await
+            .unwrap();
+        tick().await;
+        let verified = world.state(job).await;
+        assert_eq!(verified.acknowledged()[0].snapshot, snapshot);
+        assert_eq!(verified.operations.len(), requested.operations.len());
+    }
 
     #[tokio::test]
     async fn retry_keeps_the_original_intent_and_reserves_the_slot() {

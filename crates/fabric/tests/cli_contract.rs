@@ -218,6 +218,23 @@ fn is_leaf(path: &[String]) -> bool {
 /// here until it gets one, so every command stays runnable by this file.
 fn sample(id: &str, sandbox: &Sandbox) -> String {
     match id {
+        "manifest" | "MANIFEST" => {
+            let path = sandbox.path("fleet.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    r#"version = 1
+operation_key = "test"
+base = "{}"
+harness = "codex"
+goals = ["demo"]
+"#,
+                    "cd".repeat(32)
+                ),
+            )
+            .unwrap();
+            path.display().to_string()
+        }
         "job" | "JOB" => JOB.to_owned(),
         "node" | "to" | "on" | "peer" | "NODE" | "authority" | "pin_a" | "NODE_A" => node(),
         "pin_b" | "NODE_B" => NodeId::from_bytes([8; 32]).to_string(),

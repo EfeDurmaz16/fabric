@@ -15,6 +15,8 @@
 //! way, and its answer is the JSON the authority wrote, since that JSON
 //! is the contract (docs/facade-protocol.md).
 
+pub(crate) mod fleet;
+
 use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::{Result, anyhow, ensure};
@@ -258,19 +260,25 @@ pub(crate) struct BranchArgs {
 }
 
 #[derive(Debug)]
-pub(crate) struct BranchFailure {
+pub(crate) enum Submitted {
+    Branch(Option<JobId>),
+    Fleet(Vec<String>),
+}
+
+#[derive(Debug)]
+pub(crate) struct AdmissionFailure {
     pub(crate) key: String,
-    pub(crate) submitted_a: Option<JobId>,
+    pub(crate) submitted: Submitted,
     pub(crate) error: anyhow::Error,
 }
 
-impl std::fmt::Display for BranchFailure {
+impl std::fmt::Display for AdmissionFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.error, formatter)
     }
 }
 
-impl std::error::Error for BranchFailure {
+impl std::error::Error for AdmissionFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.error.as_ref())
     }
@@ -306,22 +314,22 @@ pub(crate) async fn branch(
         }
         .policy(),
     };
-    let a = submit_branch(client, &submit(key_a, args.goal_a, args.pin_a, None), run)
+    let a = submit_one(client, &submit(key_a, args.goal_a, args.pin_a, None), run)
         .await
-        .map_err(|error| BranchFailure {
+        .map_err(|error| AdmissionFailure {
             key: pair.to_owned(),
-            submitted_a: None,
+            submitted: Submitted::Branch(None),
             error,
         })?;
-    let b = submit_branch(
+    let b = submit_one(
         client,
         &submit(key_b, args.goal_b, args.pin_b, args.recovery_b),
         run,
     )
     .await
-    .map_err(|error| BranchFailure {
+    .map_err(|error| AdmissionFailure {
         key: pair.to_owned(),
-        submitted_a: Some(a),
+        submitted: Submitted::Branch(Some(a)),
         error,
     })?;
     if run.modes.json {
@@ -337,10 +345,10 @@ pub(crate) async fn branch(
     Ok(ExitCode::SUCCESS)
 }
 
-async fn submit_branch(client: &Client, request: &Request, run: &contract::Run) -> Result<JobId> {
+async fn submit_one(client: &Client, request: &Request, run: &contract::Run) -> Result<JobId> {
     match ask(client, request, run.notes()).await? {
         Reply::ManagedSubmit(operation) => Ok(operation.job.job),
-        _ => Err(anyhow!("authority did not return a branch submission")),
+        _ => Err(anyhow!("authority did not return a managed submission")),
     }
 }
 

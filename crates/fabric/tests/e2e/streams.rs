@@ -64,6 +64,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "main.rs: e2e_a_frozen_owner_exports_its_orphan_and_repairs_the_fork",
     ),
     (
+        "run",
+        "checkpoint_producers.rs: e2e_fleet_replays_admitted_jobs",
+    ),
+    (
         "managed branch",
         "checkpoint_producers.rs: branch_producers checks both result streams against a live authority",
     ),
