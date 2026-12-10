@@ -96,6 +96,39 @@ pub(crate) fn log_transfer_phase(token: Option<GrantToken>, phase: &'static str,
     }
 }
 
+#[derive(Default)]
+struct DataFetchTiming {
+    lookup: Duration,
+    open: Duration,
+    receive_verify: Duration,
+    persist: Duration,
+    stream_end: Duration,
+    requests: u64,
+    chunks: u64,
+    bytes: u64,
+}
+
+impl DataFetchTiming {
+    fn log(&self, token: GrantToken, snapshot: SnapshotId, complete: bool) {
+        tracing::info!(
+            job = %token.job,
+            attempt = %token.attempt,
+            generation = token.generation.get(),
+            %snapshot,
+            lookup_us = self.lookup.as_micros() as u64,
+            open_us = self.open.as_micros() as u64,
+            receive_verify_us = self.receive_verify.as_micros() as u64,
+            persist_us = self.persist.as_micros() as u64,
+            stream_end_us = self.stream_end.as_micros() as u64,
+            requests = self.requests,
+            chunks = self.chunks,
+            bytes = self.bytes,
+            complete,
+            "managed checkpoint data phases"
+        );
+    }
+}
+
 async fn fetch_snapshot_inner(
     store: &Store,
     session: &Session,
@@ -126,8 +159,23 @@ async fn fetch_snapshot_inner(
     for (id, manifest) in manifests.into_iter().rev() {
         // The manifest hashed to its id, so its chunk ids are its own.
         let data_start = Instant::now();
-        fetch_chunks(store, session, Store::data_chunks(&manifest), true, None).await?;
-        log_transfer_phase(trace, "checkpoint_data_fetch", data_start);
+        let mut timing = trace.map(|_| DataFetchTiming::default());
+        let fetched = fetch_chunks(
+            store,
+            session,
+            Store::data_chunks(&manifest),
+            true,
+            None,
+            timing.as_mut(),
+        )
+        .await;
+        if fetched.is_ok() {
+            log_transfer_phase(trace, "checkpoint_data_fetch", data_start);
+        }
+        if let Some((token, timing)) = trace.zip(timing) {
+            timing.log(token, id, fetched.is_ok());
+        }
+        fetched?;
         let publish_start = Instant::now();
         let published = with_store(store, move |store| Ok(store.publish(&manifest)?)).await?;
         log_transfer_phase(trace, "checkpoint_publish", publish_start);
@@ -161,7 +209,7 @@ async fn fetch_manifest(
     // The ids are the peer's word until the joined bytes hash to the
     // snapshot id, so what they hold is bounded by the declared length.
     let fetch_start = Instant::now();
-    fetch_chunks(store, session, ids.clone(), false, Some(len)).await?;
+    fetch_chunks(store, session, ids.clone(), false, Some(len), None).await?;
     log_transfer_phase(trace, "checkpoint_manifest_fetch", fetch_start);
     let decode_start = Instant::now();
     let peer = session.peer();
@@ -201,8 +249,10 @@ async fn fetch_chunks(
     ids: Vec<ChunkId>,
     data: bool,
     limit: Option<u64>,
+    mut timing: Option<&mut DataFetchTiming>,
 ) -> Result<(), NodeError> {
-    let mut missing = with_store(store, move |store| {
+    let lookup_start = timing.as_ref().map(|_| Instant::now());
+    let lookup = with_store(store, move |store| {
         let mut missing = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for id in ids {
@@ -217,7 +267,11 @@ async fn fetch_chunks(
         }
         Ok(missing)
     })
-    .await?;
+    .await;
+    if let Some((timing, start)) = timing.as_deref_mut().zip(lookup_start) {
+        timing.lookup += start.elapsed();
+    }
+    let mut missing = lookup?;
     let mut first = data;
     let mut room = limit;
     while !missing.is_empty() {
@@ -226,7 +280,16 @@ async fn fetch_chunks(
         let mut wanted = batch;
         let mut attempt = 0;
         while !wanted.is_empty() {
-            match fetch_batch(store, session, wanted.clone(), &mut first, &mut room).await {
+            match fetch_batch(
+                store,
+                session,
+                wanted.clone(),
+                &mut first,
+                &mut room,
+                timing.as_deref_mut(),
+            )
+            .await
+            {
                 Ok(()) => wanted.clear(),
                 Err(BatchError::PastLimit) => {
                     return Err(past_declared(session.peer(), limit.unwrap_or_default()));
@@ -272,25 +335,48 @@ async fn fetch_batch(
     ids: Vec<ChunkId>,
     first: &mut bool,
     room: &mut Option<u64>,
+    mut timing: Option<&mut DataFetchTiming>,
 ) -> Result<(), BatchError> {
     let retry = |ids: &[ChunkId], reason: String| BatchError::Retry(ids.to_vec(), reason);
     let batch = ChunkBatch::new(ids.clone()).map_err(|e| retry(&ids, e.to_string()))?;
-    let mut stream = session
-        .want_chunks(batch, CHUNK_IDLE)
-        .await
-        .map_err(|e| retry(&ids, e.to_string()))?;
+    let open_start = timing.as_ref().map(|_| Instant::now());
+    let opened = session.want_chunks(batch, CHUNK_IDLE).await;
+    if let Some((timing, start)) = timing.as_deref_mut().zip(open_start) {
+        timing.open += start.elapsed();
+        timing.requests += 1;
+    }
+    let mut stream = opened.map_err(|e| retry(&ids, e.to_string()))?;
     loop {
-        match stream.next().await {
+        let read_start = timing
+            .as_ref()
+            .map(|_| (Instant::now(), stream.missing().next().is_none()));
+        let next = stream.next().await;
+        if let Some((timing, (start, marker_expected))) = timing.as_deref_mut().zip(read_start) {
+            if marker_expected {
+                timing.stream_end += start.elapsed();
+            } else {
+                timing.receive_verify += start.elapsed();
+            }
+        }
+        match next {
             Ok(Some(chunk)) => {
                 let (id, bytes) = chunk.into_bytes();
                 let len = bytes.len() as u64;
+                if let Some(timing) = timing.as_deref_mut() {
+                    timing.chunks += 1;
+                    timing.bytes += len;
+                }
                 if room.is_some_and(|room| len > room) {
                     return Err(BatchError::PastLimit);
                 }
+                let persist_start = timing.as_ref().map(|_| Instant::now());
                 let stored = with_store(store, move |store| {
                     Ok(store.objects().put(&bytes).map_err(StoreError::from)?)
                 })
                 .await;
+                if let Some((timing, start)) = timing.as_deref_mut().zip(persist_start) {
+                    timing.persist += start.elapsed();
+                }
                 let reason = match stored {
                     Ok(stored) if stored.id == id => None,
                     Ok(stored) => Some(format!("chunk {id} stored as {}", stored.id)),
@@ -452,6 +538,35 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn data_timing_counts_only_verified_objects_received_on_the_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Store::create(&dir.path().join("source"), ChunkParams::DEFAULT).unwrap();
+        let here = Store::create(&dir.path().join("here"), ChunkParams::DEFAULT).unwrap();
+        let sent = b"only this object crosses the link";
+        let id = source.objects().put(sent).unwrap().id;
+        let held = here.objects().put(b"already cached").unwrap().id;
+        let session = ask_liar(source, vec![id]).await;
+        let mut timing = DataFetchTiming::default();
+
+        fetch_chunks(
+            &here,
+            &session,
+            vec![id, id, held],
+            true,
+            None,
+            Some(&mut timing),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            (timing.requests, timing.chunks, timing.bytes),
+            (1, 1, sent.len() as u64)
+        );
+        assert_eq!(here.objects().read(id).unwrap(), sent);
     }
 
     /// M2-19: one mutex covered the node's whole store, so a capture or a
