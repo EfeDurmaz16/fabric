@@ -1386,7 +1386,14 @@ pub fn capabilities() -> Vec<&'static str> {
 impl Request {
     /// The optional fields of requests a node lists as `<op>.<field>` once
     /// it applies them; a node that does not know one ignores it.
-    pub const FIELDS: [&'static str; 2] = ["harness_started.planned", "harness_started.version"];
+    pub const FIELDS: [&'static str; 6] = [
+        "harness_started.planned",
+        "harness_started.version",
+        "managed_submit.policy.platform",
+        "managed_create.policy.platform",
+        "managed_consumer_plan.plan.policy.platform",
+        "managed_consumer_admit.plan.policy.platform",
+    ];
 
     /// The capabilities, beyond its op, a node must list for this request
     /// to mean what it says: with an environment, one for every root this
@@ -1412,6 +1419,20 @@ impl Request {
             if version.is_some() {
                 needs.push(Self::FIELDS[1]);
             }
+        }
+        // Older daemons ignore optional fields. Never let one drop a hard
+        // placement constraint. Facade messages have their own strict parser.
+        let requirement = match self {
+            Request::ManagedSubmit { policy, .. } => Some((policy, Self::FIELDS[2])),
+            Request::ManagedCreate { policy, .. } => Some((policy, Self::FIELDS[3])),
+            Request::ManagedConsumerPlan(p) => Some((&p.plan.policy, Self::FIELDS[4])),
+            Request::ManagedConsumerAdmit(p) => Some((&p.plan.policy, Self::FIELDS[5])),
+            _ => None,
+        };
+        if let Some((Some(policy), capability)) = requirement
+            && policy.platform.is_some()
+        {
+            needs.push(capability);
         }
         needs
     }
@@ -2534,6 +2555,33 @@ pub struct SecretRefWire {
     pub resource_kinds: Vec<String>,
 }
 
+/// Parse the exact OS and architecture reported by a runner. Each component
+/// fits the 64 byte platform field of the node protocol.
+pub fn parse_platform(text: &str) -> Result<fabric_core::snapshot::Platform, &'static str> {
+    let valid = |part: &str| {
+        (1..=64).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let (os, arch) = text
+        .split_once('/')
+        .filter(|(os, arch)| valid(os) && valid(arch))
+        .ok_or("expected os/arch such as linux/x86_64 or macos/aarch64")?;
+    Ok(fabric_core::snapshot::Platform {
+        os: os.into(),
+        arch: arch.into(),
+    })
+}
+
+fn read_platform<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let text = Option::<String>::deserialize(d)?;
+    if let Some(value) = &text {
+        parse_platform(value).map_err(serde::de::Error::custom)?;
+    }
+    Ok(text)
+}
+
 /// A managed job's policy as the client API writes it (M5): every field
 /// optional, each taking its default on the node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2553,6 +2601,13 @@ pub struct ManagedPolicy {
     /// The free disk a node needs to run the job; 2 GiB by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_bytes: Option<u64>,
+    /// Exact runner OS and architecture, such as `linux/x86_64`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_platform"
+    )]
+    pub platform: Option<String>,
     /// The one node the job may run on; written as `null` when none, so
     /// the slot is visible, as docs/facade-protocol.md asks.
     #[serde(default, with = "text::option")]

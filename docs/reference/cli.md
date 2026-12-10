@@ -826,6 +826,8 @@ Options:
           The command's key; the same key and arguments again give the same job
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --repo <PATH>
@@ -859,6 +861,7 @@ Options:
       --operation-key <OPERATION_KEY>  Scope the pair's operation keys. Repeat with the same arguments after interruption
       --pin-a <PIN_A>                  Runner for branch A
       --pin-b <PIN_B>                  Distinct runner for branch B
+      --platform <OS/ARCH>             Require the same OS and architecture on both runners
       --recovery-b <POLICY>            What the authority does when branch B's node goes silent; block by default
 
 Global Options: See `fabric --help`
@@ -901,6 +904,8 @@ Options:
           A stable key shared by the plan and every admission retry
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>
@@ -950,6 +955,8 @@ Options:
           A stable key shared by the plan and every admission retry
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>
@@ -1412,6 +1419,8 @@ Options:
           The command's key; the same key and arguments again give the same answer
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>

@@ -227,6 +227,12 @@ pub(crate) fn policy_from(policy: Option<&ManagedPolicy>) -> Result<JobPolicy, R
     if let Some(bytes) = policy.disk_bytes {
         out.placement.disk_bytes = bytes;
     }
+    out.placement.platform = policy
+        .platform
+        .as_deref()
+        .map(fabric_client::api::parse_platform)
+        .transpose()
+        .map_err(|_| bad("platform"))?;
     out.placement.pin = policy.pin;
     out.check().map_err(|e| domain_refusal(&e))?;
     Ok(out)
@@ -269,6 +275,11 @@ fn source_error_name(error: &fabric_core::managed::SourceError) -> &'static str 
 
 /// The command a `submit` makes, once its source is bound.
 pub(crate) fn create_command(submit: &Submit, source: SourceBinding) -> Result<Command, Refusal> {
+    let policy = policy_from(submit.policy.as_ref())?;
+    if policy.placement.platform.is_some() && matches!(source, SourceBinding::Repository { .. }) {
+        return Err(Refusal::bad_request("bad_policy")
+            .saying("a local repository bypasses placement, use --import with --platform"));
+    }
     Ok(Command::CreateJob {
         intent: Intent {
             goal: submit.goal.clone(),
@@ -276,7 +287,7 @@ pub(crate) fn create_command(submit: &Submit, source: SourceBinding) -> Result<C
             acceptance: submit.acceptance.clone(),
         },
         source,
-        policy: policy_from(submit.policy.as_ref())?,
+        policy,
     })
 }
 
@@ -1233,6 +1244,11 @@ fn policy_json(policy: &JobPolicy) -> Value {
                 .collect(),
         ),
         disk_bytes: Some(policy.placement.disk_bytes),
+        platform: policy
+            .placement
+            .platform
+            .as_ref()
+            .map(|p| format!("{}/{}", p.os, p.arch)),
         pin: policy.placement.pin,
         // Named only when it is not the default, so a block job reads as
         // it did before the field existed.
@@ -1570,6 +1586,26 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn a_platform_cannot_be_ignored_by_a_repository_bound_create() {
+        let submit = Submit {
+            goal: "build".into(),
+            harness: fabric_core::harness::HarnessKind::Codex,
+            acceptance: vec![],
+            source: ManagedSource::Empty,
+            policy: Some(ManagedPolicy {
+                platform: Some("linux/x86_64".into()),
+                ..ManagedPolicy::default()
+            }),
+        };
+        let source = SourceBinding::Repository {
+            path: fabric_core::path::AbsPath::parse("/project").unwrap(),
+        };
+        let refusal = create_command(&submit, source).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::BadRequest);
+        assert_eq!(refusal.reason, "bad_policy");
+    }
 
     #[test]
     fn a_full_runner_is_an_open_wire_exclusion_detail() {

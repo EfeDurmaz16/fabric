@@ -123,7 +123,7 @@ export class UnsupportedFieldError extends FabricError {
 
   constructor(op: Op, capability: string) {
     super(
-      `the node does not take \`${capability}\` in \`${op}\` and would measure with its own value; it runs an older fabric`,
+      `the node does not support \`${capability}\` in \`${op}\`. Upgrade the daemon before retrying`,
     );
     this.op = op;
     this.capability = capability;

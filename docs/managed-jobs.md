@@ -901,6 +901,22 @@ Status: proposed with ADRs 0023 to 0027, 2026-11-03; parts P03 to P05 built on 2
 
 Acceptance (roadmap M5): submit without choosing a machine; the same job observed after a reconnect; a planned handoff with child-task outcomes and the fidelity actually achieved.
 
+### Require a runner platform
+
+A job that builds a Linux binary can require a matching runner without pinning a machine:
+
+```sh
+fabric managed create --import "$PWD" --goal "Build and test the CLI" --harness codex --platform linux/x86_64
+```
+
+Use the exact OS and architecture from the placement report, for example `linux/x86_64` or `macos/aarch64`. These are the runner binary's Rust target names. They do not imply a particular OS release, hardware model, installed toolchain or network access. Omit the flag to accept any platform. A local `--repo` bypasses placement and is refused with this flag. Use `--import` for a portable snapshot. On `managed branch` both children inherit the same requirement. A consumer must repeat its own requirement unchanged on plan and admission.
+
+The authority checks the platform before ranking, including on continuation and recovery. A pin cannot override it. With no match, check `managed placement-plan` for `platform.need` and `platform.have`, or `no_answer` for an unavailable runner. The runner also checks its own platform before taking a new grant. Upgrade runners for this second check. The requirement is an eligibility filter and does not attest a peer's hardware.
+
+On the local socket, send `policy.platform` on `managed_submit` or `plan.policy.platform` on the two consumer requests. Require the corresponding field capability in the welcome, for example `managed_submit.policy.platform`. The bundled Rust and TypeScript clients check this before sending. The [facade](facade-protocol.md) uses strict request parsing instead.
+
+Rust migration for direct facade users: construct `ClientMessage::Submit { token, key, submit: Box::new(submit) }` and use `let submit = *submit;` when taking ownership after matching the variant. Existing exhaustive `ManagedPolicy` literals need `platform: None` to keep accepting any platform. Boxing does not change the JSON shape or require changes to TypeScript callers.
+
 ### Take a managed runner out of rotation
 
 Run these against the local authority that issues the grants. Use canonical

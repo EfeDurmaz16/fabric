@@ -124,6 +124,8 @@ Every message carries `"facade": 1` and `"token"`. A command carries `"key"`; a 
 }
 ```
 
+For an exact runner platform, pass `"policy": {"platform": "linux/x86_64", "pin": null}`. Each part of `os/arch` accepts 1 to 64 characters from `[a-z0-9_]`. Omit `platform` to leave it unrestricted. A malformed platform is refused as `bad_request/bad_policy`. Older authorities reject the unknown field. An incompatible runner receives no grant, even with a pin. See [runner placement](managed-jobs.md#require-a-runner-platform).
+
 `harness` is the client API's harness form: `{ "kind": "claude_code" }`, `{ "kind": "codex" }` or `{ "kind": "acp", "program": ..., "args": [...] }`. `source.kind` is `git` (with `uri` and `commit`), `snapshot` (with `snapshot`) or `empty`; `repository` is refused as `source_local`. Every `policy` field is optional and takes its default (docs/managed-jobs.md, `JobPolicy`); `allowed_fidelity` is the list of allowed names and may not be empty; `pin` is required and nullable when `policy` is present. Answered with `accepted`. The job is placed or parked by the authority after the commit; `inspect` shows which.
 
 ### `inspect`
