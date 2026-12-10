@@ -460,3 +460,47 @@ fn a_failover_excludes_the_unavailable_node_whatever_it_offers() {
     handoff.kind = PlacementKind::PlannedHandoff;
     assert_eq!(place(&handoff).chosen, Some(node(1)));
 }
+
+#[test]
+fn locality_trades_load_for_bytes_without_overriding_eligibility_or_current() {
+    use fabric_core::managed::place::{Locality, place_with_locality};
+    let job = job(PlacementPolicy::DEFAULT);
+    let cold = probe(advert(1, 0, 1 << 40, COLD));
+    let busy = probe(advert(2, 2000, 1 << 40, WARM));
+    let ineligible = probe(advert(3, 0, 0, WARM));
+    let unknown = probe(advert(4, u32::MAX, 1 << 40, WARM));
+    let mut request = input(&job, None, vec![busy, cold, ineligible, unknown]);
+    let plan = |request: &PlacementInput<'_>, bytes| {
+        place_with_locality(
+            request,
+            Some(Locality {
+                cold_bytes: bytes,
+                transfer_mib_per_second: 10_u32.try_into().unwrap(),
+                load_unit_ms: 500_u32.try_into().unwrap(),
+            }),
+        )
+    };
+    assert_eq!(place(&request), place_with_locality(&request, None));
+    assert_eq!(place(&request).chosen, Some(node(2)));
+    let small = plan(&request, 1 << 20);
+    assert_eq!(small.chosen, Some(node(1)));
+    assert!(
+        matches!(&small.candidates[0].verdict, Verdict::Eligible { rank }
+        if rank[0] == (RankReason::Locality { transfer_ms: 100, load_ms: Some(0) }))
+    );
+    assert_eq!(small.candidates[2].node, node(4));
+    assert!(!reasons(&small, 3).is_empty());
+    request.candidates.reverse();
+    assert_eq!(plan(&request, 1 << 20), small);
+    assert_eq!(
+        plan(&request, 10 << 20).chosen,
+        Some(node(2)),
+        "warm wins tie"
+    );
+    assert_eq!(plan(&request, u64::MAX).chosen, Some(node(2)));
+    request.current = Some(CurrentPlacement {
+        node: node(1),
+        healthy: true,
+    });
+    assert_eq!(plan(&request, u64::MAX).chosen, Some(node(1)));
+}

@@ -304,6 +304,40 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Compressed bytes a cold peer would fetch. Stop at a bounded number of
+    /// references before deduplication so placement never walks a whole store.
+    pub(crate) fn cold_bytes(&self, id: SnapshotId) -> Result<Option<u64>, CatalogError> {
+        // CROSS JOIN keeps the short chain on the outside of the join.
+        // Otherwise SQLite can scan unrelated snapshots by chunk id.
+        const MAX_REFS: u32 = 65_536;
+        let mut stmt = self.conn.prepare_cached(
+            "WITH RECURSIVE chain(id, base, depth) AS (
+                SELECT id, bundle_base, 0 FROM snapshots WHERE id = ?1
+                UNION ALL
+                SELECT s.id, s.bundle_base, depth + 1 FROM chain
+                JOIN snapshots s ON s.id = chain.base WHERE depth < ?2
+             ), refs AS MATERIALIZED (
+                SELECT sc.chunk_id FROM chain
+                CROSS JOIN snapshot_chunks sc ON sc.snapshot_id = chain.id LIMIT ?3
+             )
+             SELECT SUM(stored_len) FROM chunks
+             WHERE id IN (SELECT chunk_id FROM refs)
+               AND (SELECT COUNT(*) FROM refs) < ?3
+               AND EXISTS (SELECT 1 FROM chain WHERE base IS NULL)",
+        )?;
+        Ok(stmt.query_row(
+            params![
+                id.to_bytes(),
+                crate::capture::MAX_BUNDLE_CHAIN,
+                MAX_REFS + 1
+            ],
+            |row| {
+                row.get::<_, Option<i64>>(0)
+                    .map(|bytes| bytes.and_then(|n| u64::try_from(n).ok()))
+            },
+        )?)
+    }
+
     /// Returns the chunk ids of one role of a snapshot, in order.
     pub(crate) fn snapshot_chunks(
         &self,

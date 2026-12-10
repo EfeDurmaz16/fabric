@@ -231,6 +231,13 @@ pub enum RankReason {
     },
     /// The final tiebreak by node identity.
     Identity,
+    /// Operator-calibrated time weights. These are estimates, not timestamps.
+    Locality {
+        /// Full compressed payload transfer time, zero on a complete hit.
+        transfer_ms: u64,
+        /// Weighted one-minute load. Unknown load sorts last.
+        load_ms: Option<u64>,
+    },
 }
 
 /// A candidate's verdict.

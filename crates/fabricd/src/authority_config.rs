@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,11 +23,20 @@ struct AuthorityConfig {
     runner_slots: HashMap<String, NonZeroU16>,
     #[serde(default)]
     fair_dispatch: bool,
+    locality: Option<LocalityConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalityConfig {
+    pub(crate) transfer_mib_per_second: NonZeroU32,
+    pub(crate) load_unit_ms: NonZeroU32,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Policy {
     pub(crate) runner_limits: Option<Arc<RunnerLimits>>,
+    pub(crate) locality: Option<LocalityConfig>,
     pub(crate) fair_dispatch: bool,
 }
 
@@ -74,6 +83,7 @@ pub(crate) fn load(path: &Path) -> Result<Policy, NodeError> {
     Ok(Policy {
         runner_limits: (!limits.is_empty()).then(|| Arc::new(limits)),
         fair_dispatch: config.fair_dispatch,
+        locality: config.locality,
     })
 }
 
@@ -123,6 +133,31 @@ mod tests {
         ] {
             fs::write(&path, &invalid).unwrap();
             assert!(load(&path).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn locality_requires_both_positive_calibration_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.toml");
+        assert!(load(&path).unwrap().locality.is_none());
+        fs::write(
+            &path,
+            "[locality]\ntransfer_mib_per_second = 64\nload_unit_ms = 200",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let policy = load(&path).unwrap();
+        assert!(policy.runner_limits.is_none());
+        assert_eq!(policy.locality.unwrap().transfer_mib_per_second.get(), 64);
+        for body in [
+            "load_unit_ms = 1",
+            "transfer_mib_per_second = 0\nload_unit_ms = 1",
+            "transfer_mib_per_second = 1\nload_unit_ms = 0",
+            "load_unit_ms = 2\ntransfer_mib_per_second = 1\nother = 1",
+        ] {
+            fs::write(&path, format!("[locality]\n{body}")).unwrap();
+            assert!(load(&path).is_err());
         }
     }
 

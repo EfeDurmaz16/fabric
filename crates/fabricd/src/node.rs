@@ -14,6 +14,10 @@
 //! caps bound what a paired peer can run here, and dials to one peer are
 //! made one at a time, so this node never displaces a session it is using.
 
+mod standby;
+
+pub use standby::Standby;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::net::SocketAddr;
@@ -107,6 +111,9 @@ pub struct Node {
     client_env: Mutex<Option<ClientEnv>>,
     /// The managed authority, the one writer of the managed journal (ADR 0020).
     pub(crate) authority: crate::authority::Authority,
+    /// Optional placement calibration, read once at startup.
+    pub(crate) locality: Option<crate::authority_config::LocalityConfig>,
+    pub(crate) seed_route: Option<crate::seed::Route>,
     /// Owner-configured Capsule runner leases, when enabled for this authority.
     pub(crate) capsule_pool: Option<crate::capsule_pool::Pool>,
     /// The attempts this node runs for an authority (the launch path).
@@ -140,29 +147,36 @@ impl Node {
         prepare_state_dir(root)?;
         let lock_file = take_lock(root, &cfg.state.lock(), STOPPING_DAEMON_WAIT)?;
 
+        Self::start_locked(cfg, lock_file, None)
+    }
+
+    fn start_locked(
+        cfg: NodeConfig,
+        lock_file: File,
+        existing: Option<NodeIdentity>,
+    ) -> Result<Arc<Self>, NodeError> {
+        let root = cfg.state.root();
         let policy = crate::authority_config::load(&cfg.state.authority_config())?;
+        let seed_route = crate::seed::Route::load(&root.join("seed.toml"))?;
         let capsule_pool = crate::capsule_pool::Pool::load(&root.join("capsule-pool.toml"))?;
         crate::faults::arm()?;
-        let identity = NodeIdentity::load_or_generate(&cfg.state.node_key())?;
+        let standby = existing.is_some();
+        let identity = match existing {
+            Some(identity) => identity,
+            None => NodeIdentity::load_or_generate(&cfg.state.node_key())?,
+        };
         let peers = Peers::open(cfg.state.peers())?;
-        let store = open_store(&cfg.state.store())?;
+        let store = if standby {
+            Store::open(&cfg.state.store())?
+        } else {
+            open_store(&cfg.state.store())?
+        };
         let harness_config = HarnessConfig::load(&cfg.state.harness_config())?;
         let (jobs, broken) = load_jobs(&cfg.state)?;
         let trust: Arc<dyn Trust> = peers.clone();
         let endpoint = Endpoint::bind(&identity, &trust, cfg.listen)?.with_dial_order(cfg.dial);
 
-        let socket = cfg.state.socket();
-        if socket.as_os_str().len() >= MAX_SOCKET_PATH {
-            return Err(NodeError::SocketPathTooLong(socket));
-        }
-        // The lock proves no other daemon serves this directory, so a socket
-        // file left here belongs to a daemon that died.
-        match fs::remove_file(&socket) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(NodeError::io(&socket, e)),
-        }
-        let control = UnixListener::bind(&socket).map_err(|e| NodeError::io(&socket, e))?;
+        let control = bind_control(&cfg.state)?;
 
         let version = VersionText::new(env!("CARGO_PKG_VERSION"))?;
         let client_env = crate::local::read(&cfg.state.client_env()).unwrap_or_else(|e| {
@@ -186,23 +200,7 @@ impl Node {
         )
         .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?
         .with_fair_dispatch(policy.fair_dispatch);
-        // The launch path's runner: its executor's launch records, and the
-        // records of the launches taken, live under the state directory.
-        let runs = cfg.state.root().join("runs");
-        let capturer = Arc::new(crate::capturer::NodeCapturer::new(
-            store.handle(),
-            identity.node_id(),
-            runs.join("harness-states"),
-            Arc::new(crate::runner::AdapterSuspend::new(std::sync::Weak::new())),
-            Arc::new(crate::runner::NodeFactsNow::new(std::sync::Weak::new())),
-        ));
-        let executor = Arc::new(crate::executor::Executor::new(
-            runs.join("records"),
-            crate::secrets::LocalResolver::open(cfg.state.root()),
-            capturer.clone(),
-        ));
-        executor.set_traceparent(trace.on());
-        let runner = Arc::new(crate::runner::Runner::new(executor, runs.join("taken")));
+        let (runner, capturer) = prepare_runner(&cfg.state, &store, identity.node_id(), trace.on());
         let node = Arc::new(Self {
             id: identity.node_id(),
             cfg,
@@ -223,6 +221,8 @@ impl Node {
             waiting_catch_up: Mutex::new(BTreeSet::new()),
             client_env: Mutex::new(client_env),
             authority,
+            locality: policy.locality,
+            seed_route,
             capsule_pool,
             runner,
             verifier: crate::recovery::Verifier::default(),
@@ -572,6 +572,53 @@ impl Node {
         let mut done = self.recovered.subscribe();
         let _ = done.wait_for(|done| *done).await;
     }
+}
+
+/// The caller must already hold the state directory lock.
+fn bind_control(state: &StateDir) -> Result<UnixListener, NodeError> {
+    let socket = state.socket();
+    if socket.as_os_str().len() >= MAX_SOCKET_PATH {
+        return Err(NodeError::SocketPathTooLong(socket));
+    }
+    // The lock proves no other daemon serves this directory, so a socket
+    // file left here belongs to a daemon that died.
+    match fs::remove_file(&socket) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(NodeError::io(&socket, e)),
+    }
+    UnixListener::bind(&socket).map_err(|e| NodeError::io(&socket, e))
+}
+
+/// Prepare execution records before the node exists. The capturer gets
+/// its weak references to the node only after construction.
+fn prepare_runner(
+    state: &StateDir,
+    store: &Store,
+    node: NodeId,
+    tracing: bool,
+) -> (
+    Arc<crate::runner::Runner>,
+    Arc<crate::capturer::NodeCapturer>,
+) {
+    // The launch path's runner: its executor's launch records, and the
+    // records of the launches taken, live under the state directory.
+    let runs = state.root().join("runs");
+    let capturer = Arc::new(crate::capturer::NodeCapturer::new(
+        store.handle(),
+        node,
+        runs.join("harness-states"),
+        Arc::new(crate::runner::AdapterSuspend::new(std::sync::Weak::new())),
+        Arc::new(crate::runner::NodeFactsNow::new(std::sync::Weak::new())),
+    ));
+    let executor = Arc::new(crate::executor::Executor::new(
+        runs.join("records"),
+        crate::secrets::LocalResolver::open(state.root()),
+        capturer.clone(),
+    ));
+    executor.set_traceparent(tracing);
+    let runner = Arc::new(crate::runner::Runner::new(executor, runs.join("taken")));
+    (runner, capturer)
 }
 
 /// Which side opened a session's connection.

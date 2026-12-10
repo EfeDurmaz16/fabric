@@ -4,6 +4,50 @@ Status: proposed with ADR 0019 and ADR 0020, 2026-10-27; implemented on the M2 b
 
 The spans a node exports for these operations, `fabric inspect --json` over the journal's tables and `fabric audit export` of them are in [observability.md](observability.md) (ADR 0031).
 
+## Local authority standby
+
+Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:
+
+```sh
+authority=$(fabric node id | head -n 1)
+fabric serve --standby-for "$authority" --listen 127.0.0.1:7777
+```
+
+Use the incumbent's actual listen address in place of the example. Wait for
+`standby armed` on stderr. In JSON mode the process stays quiet until
+promotion or failure. A standby can arm only while the existing lock is
+busy. If the original daemon has already exited, use normal startup after
+checking the state directory. Stop the standby first for planned downtime:
+an orderly shutdown also releases the lock.
+
+The standby pins the directory, lock, key, store catalog and managed journal
+on local disk. It takes no work while waiting. It can become the writer
+only after obtaining the same exclusive kernel lock. An unresponsive
+incumbent or an inaccessible control socket never grants that right. It
+checks the pinned files and public identity. A read-only connection checks
+the journal owner before any schema migration. The standby opens the
+existing store and waits for managed journal verification and recovery
+before reporting readiness. A failed check stops promotion. Reconnect
+clients and retry interrupted commands with their original operation keys.
+A takeover preserves the journal's recorded state. It does not prove a
+dispatched external effect completed.
+
+This protects against a daemon process exit on an intact host. It assumes
+a trusted local user and an intact local filesystem. It cannot detect an
+in-place rollback of all state. Never arm against a copy or a network
+filesystem. Cross-host failover needs a replicated commit log, a quorum
+to grant a new term, fencing of old terms at workers and external
+mutation boundaries, and durable checkpoint objects accessible to the
+successor. A heartbeat timeout cannot replace those checks.
+
+Run the local process tests with
+`cargo test -p fabric --test e2e managed::standby::`. They pause the
+incumbent, unlink its control socket, kill it, and check that both
+commands committed before and after arming replay once. Separate cases
+reject an idle directory, an unexpected node, a replaced key and a journal
+from another authority. The foreign version 1 journal stays byte-for-byte
+unchanged.
+
 ## Identity
 
 | Name | Form | Made by | Meaning |
@@ -874,6 +918,38 @@ fabric --json managed placement-plan "$JOB_ID" |
 For replay, feed a saved CLI JSON response to the same script on stdin. The script checks the job ID, compares the two targets and prints the authority revision, decision time, and each target's verdict. Observation age is measured at the preview decision time. A null age means the probe supplied no usable timestamp. A null verdict means the target was absent from the preview. A null recommendation yields `no_recommendation`.
 
 The comparison runs offline and prints to stdout. The assignment is operator-supplied. A preview collected later reflects the later pool state and cannot establish what the scheduler would have selected at the original assignment time.
+
+### Trade snapshot transfer time against runner load
+
+The default ranking prefers a complete snapshot over any cold runner.
+To let an idle runner win when very little data needs moving, put both
+positive integer weights in the authority's `authority.toml` and restart
+`fabric serve`. Use observed **compressed** payload throughput and tune
+the load weight on representative jobs. These example values are illustrative.
+
+```toml
+[locality]
+transfer_mib_per_second = 10
+load_unit_ms = 500
+```
+
+After hard filters and the healthy current runner, Fabric minimizes the sum
+of two estimates rounded up to milliseconds. For example, a runner with
+load 2 and a complete snapshot scores 1,000 ms. An idle cold runner scores
+100 ms for 1 MiB and 2,000 ms for 20 MiB. Unknown load ranks last. Ties
+use the usual bundle, workspace, load and identity order. Slot limits still
+apply at grant time. Inspect `locality.transfer_ms` and `locality.load_ms`
+in each eligible candidate's rank in `fabric --json managed placement-plan JOB`
+or inspect the recorded decision. The weights do not measure queue latency.
+
+The authority counts each compressed object once across the manifest, its
+data and required Git bundle bases. Only the existing complete snapshot
+advertisement earns a zero transfer estimate. A partially cached runner
+may transfer less than estimated. No chunk inventories are exchanged.
+Without a locally cataloged chain, above 65,536 chunk references or when
+the estimate fails, Fabric uses its usual ranking. Paired runners need no
+upgrade. Once the authority records this new rank reason, older authority
+binaries cannot decode those events. Upgrade the authority before enabling it.
 
 ### Configure managed runner slots
 
