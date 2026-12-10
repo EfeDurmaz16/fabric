@@ -1,0 +1,2 @@
+{"machines":1,"daemons":4,"scripted":true,"workers_killed":2,"recovered":2,"healthy":8,"stale_inputs_refused":2,"consumer_attempts":1,"kill_to_both_results_ms":20657,"discarded_edit_bytes":22,"lost_work_ms":null}
+{"machines":1,"daemons":4,"scripted":true,"workers_killed":2,"recovered":2,"healthy":8,"stale_inputs_refused":2,"consumer_attempts":1,"kill_to_both_results_ms":22281,"discarded_edit_bytes":22,"lost_work_ms":null}
