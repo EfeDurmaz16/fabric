@@ -255,6 +255,15 @@ impl Node {
                     .await?;
                 Ok(Reply::ManagedCheckpoint(Box::new(operation)))
             }
+            Request::ManagedPreempt {
+                job,
+                attempt,
+                urgent,
+                replay_safe,
+            } => {
+                let operation = self.preempt(job, attempt, urgent, replay_safe).await?;
+                Ok(Reply::ManagedContinue(Box::new(operation)))
+            }
             Request::ManagedContinueWithHarness {
                 operation_key,
                 job,
@@ -471,6 +480,21 @@ impl Node {
             policy,
         };
         let body = create_command(&submit, source).map_err(|r| from_refusal(&r, &key, None))?;
+        if let Command::CreateJob {
+            policy,
+            intent,
+            source,
+        } = &body
+        {
+            crate::dispatch::check_fleet_route(
+                key.as_str(),
+                policy,
+                intent,
+                source,
+                self.capsule_pool.as_ref(),
+            )
+            .map_err(|reason| refused(Reason::BadRequest, reason))?;
+        }
         self.managed_submit(Envelope {
             key,
             job: None,

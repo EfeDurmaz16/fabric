@@ -218,6 +218,23 @@ fn is_leaf(path: &[String]) -> bool {
 /// here until it gets one, so every command stays runnable by this file.
 fn sample(id: &str, sandbox: &Sandbox) -> String {
     match id {
+        "manifest" | "MANIFEST" => {
+            let path = sandbox.path("fleet.toml");
+            std::fs::write(
+                &path,
+                format!(
+                    r#"version = 1
+operation_key = "test"
+base = "{}"
+harness = "codex"
+goals = ["demo"]
+"#,
+                    "cd".repeat(32)
+                ),
+            )
+            .unwrap();
+            path.display().to_string()
+        }
         "job" | "JOB" => JOB.to_owned(),
         "node" | "to" | "on" | "peer" | "NODE" | "authority" | "pin_a" | "NODE_A" => node(),
         "pin_b" | "NODE_B" => NodeId::from_bytes([8; 32]).to_string(),
@@ -236,7 +253,7 @@ fn sample(id: &str, sandbox: &Sandbox) -> String {
         "token_id" | "TOKEN_ID" => "01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned(),
         "parent" | "TASK" => "01JABCDEFGHJKMNPQRSTVWXYZ2".to_owned(),
         "attempt" | "ATTEMPT" => "01JABCDEFGHJKMNPQRSTVWXYZ3".to_owned(),
-        "child_a" | "JOB_A" => "01JABCDEFGHJKMNPQRSTVWXYZ4".to_owned(),
+        "urgent" | "child_a" | "JOB_A" => "01JABCDEFGHJKMNPQRSTVWXYZ4".to_owned(),
         "child_b" | "JOB_B" => "01JABCDEFGHJKMNPQRSTVWXYZ5".to_owned(),
         "input_a" | "INPUT_A" => format!(
             "{}:01JABCDEFGHJKMNPQRSTVWXYZ6:1:{}",

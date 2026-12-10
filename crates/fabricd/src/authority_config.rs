@@ -3,18 +3,129 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
-use std::num::{NonZeroU16, NonZeroU32};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use fabric_core::id::NodeId;
+use fabric_journal::{Journal, ResourceLimits, Workload};
 use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
 
 use crate::error::NodeError;
 
-pub(crate) type RunnerLimits = HashMap<NodeId, NonZeroU16>;
+#[derive(Debug)]
+pub(crate) struct RunnerLimits {
+    slots: Arc<HashMap<NodeId, NonZeroU16>>,
+    pub(crate) resources: Option<Arc<ResourceLimits>>,
+}
+
+impl RunnerLimits {
+    pub(crate) fn slots_for(&self, node: NodeId) -> Option<NonZeroU16> {
+        self.slots.get(&node).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slots_only(slots: HashMap<NodeId, NonZeroU16>) -> Self {
+        Self {
+            slots: Arc::new(slots),
+            resources: None,
+        }
+    }
+
+    pub(crate) fn apply(&self, journal: &mut Journal) {
+        journal.set_runner_limits(Some(self.slots.clone()));
+        journal.set_resource_limits(self.resources.clone());
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Compute {
+    cpu_millis: NonZeroU32,
+    memory_mib: NonZeroU32,
+    #[serde(default)]
+    gpus: u16,
+}
+
+impl From<Compute> for Workload {
+    fn from(v: Compute) -> Self {
+        Self {
+            cpu_millis: v.cpu_millis.get(),
+            memory_mib: v.memory_mib.get(),
+            gpus: v.gpus,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Budget {
+    cpu_millis: NonZeroU32,
+    memory_mib: NonZeroU32,
+    #[serde(default)]
+    gpus: u16,
+    disk_bytes: NonZeroU64,
+}
+
+fn budgets(
+    path: &Path,
+    configured: HashMap<String, Budget>,
+    mut profiles: HashMap<String, Compute>,
+) -> Result<Option<Arc<ResourceLimits>>, NodeError> {
+    if configured.is_empty() && profiles.is_empty() {
+        return Ok(None);
+    }
+    if configured.is_empty() {
+        return Err(invalid(
+            path,
+            "workload_resources requires runner_resources",
+        ));
+    }
+    let default = profiles
+        .remove("default")
+        .ok_or_else(|| invalid(path, "runner_resources requires workload_resources.default"))?;
+    for name in profiles.keys() {
+        if !matches!(
+            name.as_str(),
+            "codex" | "claude-code" | "opencode" | "pi" | "gemini-cli" | "cursor-agent" | "acp"
+        ) {
+            return Err(invalid(
+                path,
+                format!("unknown workload_resources class {name:?}"),
+            ));
+        }
+    }
+    let mut runners = HashMap::new();
+    for (key, budget) in configured {
+        let node = key
+            .parse::<NodeId>()
+            .map_err(|e| invalid(path, format!("invalid runner_resources key {key:?}: {e}")))?;
+        if key != node.to_string() {
+            return Err(invalid(
+                path,
+                "runner_resources requires canonical node IDs",
+            ));
+        }
+        runners.insert(
+            node,
+            (
+                Workload {
+                    cpu_millis: budget.cpu_millis.get(),
+                    memory_mib: budget.memory_mib.get(),
+                    gpus: budget.gpus,
+                },
+                budget.disk_bytes.get(),
+            ),
+        );
+    }
+    Ok(Some(Arc::new(ResourceLimits {
+        runners,
+        default: default.into(),
+        profiles: profiles.into_iter().map(|(k, v)| (k, v.into())).collect(),
+    })))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +135,10 @@ struct AuthorityConfig {
     #[serde(default)]
     fair_dispatch: bool,
     locality: Option<LocalityConfig>,
+    #[serde(default)]
+    runner_resources: HashMap<String, Budget>,
+    #[serde(default)]
+    workload_resources: HashMap<String, Compute>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -64,7 +179,7 @@ pub(crate) fn load(path: &Path) -> Result<Policy, NodeError> {
         .map_err(|e| NodeError::io(path, e))?;
     let config: AuthorityConfig =
         toml::from_str(&text).map_err(|e| invalid(path, e.to_string()))?;
-    let mut limits = RunnerLimits::new();
+    let mut limits = HashMap::new();
     for (key, limit) in config.runner_slots {
         let node = key.parse::<NodeId>().map_err(|e| {
             invalid(
@@ -80,8 +195,14 @@ pub(crate) fn load(path: &Path) -> Result<Policy, NodeError> {
         }
         limits.insert(node, limit);
     }
+    let resources = budgets(path, config.runner_resources, config.workload_resources)?;
     Ok(Policy {
-        runner_limits: (!limits.is_empty()).then(|| Arc::new(limits)),
+        runner_limits: (!limits.is_empty() || resources.is_some()).then(|| {
+            Arc::new(RunnerLimits {
+                slots: Arc::new(limits),
+                resources,
+            })
+        }),
         locality: config.locality,
         fair_dispatch: config.fair_dispatch,
     })
@@ -115,6 +236,7 @@ mod tests {
         let valid = format!("[runner_slots]\n\"{node}\" = 1\n\"{other}\" = 65535\n");
         fs::write(&path, valid).unwrap();
         let slots = load(&path).unwrap().runner_limits.unwrap();
+        let slots = &slots.slots;
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[&node].get(), 1);
         assert_eq!(slots[&other].get(), u16::MAX);
@@ -176,6 +298,13 @@ transfer_mib_per_second = 64
 load_unit_ms = 200
 [runner_slots]
 "{node}" = 2
+[runner_resources.{node}]
+cpu_millis = 2000
+memory_mib = 2048
+disk_bytes = 4096
+[workload_resources.default]
+cpu_millis = 500
+memory_mib = 512
 "#
             ),
         )
@@ -184,9 +313,44 @@ load_unit_ms = 200
         let policy = load(&path).unwrap();
         assert!(policy.fair_dispatch);
         assert_eq!(policy.locality.unwrap().load_unit_ms.get(), 200);
-        assert!(policy.runner_limits.is_some());
+        let limits = policy.runner_limits.unwrap();
+        assert_eq!(limits.slots_for(node).unwrap().get(), 2);
+        assert_eq!(limits.resources.as_ref().unwrap().default.cpu_millis, 500);
         fs::write(&path, "fair_dispatch = 1").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn strict_pool_configuration_requires_complete_positive_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.toml");
+        let node = NodeId::from_bytes([1; 32]);
+        let budget = format!(
+            "[runner_resources.{node}]\ncpu_millis=2000\nmemory_mib=2048\ndisk_bytes=4096\ngpus=1\n"
+        );
+        let profile = "[workload_resources.default]\ncpu_millis=500\nmemory_mib=512\n";
+        let valid = format!(
+            "{budget}{profile}[workload_resources.codex]\ncpu_millis=700\nmemory_mib=512\ngpus=1\n"
+        );
+        fs::write(&path, &valid).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let config = load(&path).unwrap().runner_limits.unwrap();
+        let limits = config.resources.as_ref().unwrap();
+        assert_eq!(limits.runners[&node].1, 4096);
+        assert_eq!(limits.profiles["codex"].gpus, 1);
+        assert_eq!(limits.default.gpus, 0);
+        for bad in [
+            budget,
+            profile.into(),
+            valid.replace("codex", "codez"),
+            valid.replace("2000", "0"),
+            valid.replace("4096", "-1"),
+            valid.replace("gpus=1", "gpus=65536"),
+            valid.replace(&node.to_string(), "bad"),
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(load(&path).is_err());
+        }
     }
 
     #[test]

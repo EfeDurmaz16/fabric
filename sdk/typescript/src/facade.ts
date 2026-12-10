@@ -23,6 +23,7 @@ import {
   JobId,
   type ManagedPolicy,
   type ManagedSource,
+  RunnerPlatform,
   NodeId,
   OperationId,
   OperationKey,
@@ -376,6 +377,12 @@ function readPolicy(value: Json): ManagedPolicy {
   if (disk !== undefined) {
     if (!isInteger(disk)) throw bad("bad_integer", "policy.disk_bytes");
     policy.disk_bytes = disk;
+  }
+  const platform = obj.optional("platform");
+  if (platform !== undefined) {
+    const parsed = RunnerPlatform.safeParse(platform);
+    if (!parsed.success) throw bad("bad_policy", "policy.platform");
+    policy.platform = parsed.data;
   }
   policy.pin = obj.idNullable("pin", NodeId);
   obj.finish();

@@ -4,6 +4,57 @@ Status: proposed with ADR 0019 and ADR 0020, 2026-10-27; implemented on the M2 b
 
 The spans a node exports for these operations, `fabric inspect --json` over the journal's tables and `fabric audit export` of them are in [observability.md](observability.md) (ADR 0031).
 
+## Submit a fleet
+
+Start the authority and pair trusted runners first. Publish a common base with
+`fabric managed import ./project` and put the printed snapshot ID in `fleet.toml`.
+Review the manifest before running it. Each goal authorizes a separate harness
+invocation and may incur model and compute charges.
+
+```toml
+version = 1
+operation_key = "release42"
+base = "<snapshot ID>"
+harness = "codex"
+goals = ["Check the parser", "Check the serializer"]
+```
+
+Run `fabric run fleet.toml --json`. The CLI submits goals in order. The authority
+can run them concurrently as capacity allows. The response contains `base` and
+a `jobs` array of job IDs in goal order. In plain output each line holds one ID.
+Use `fabric managed inspect <JOB>` to follow execution after admission.
+
+Omit `runners` for automatic placement. For fixed placement, supply a nonempty
+array of distinct node IDs. The CLI cycles through the list in order. A busy
+pinned runner keeps its work queued. To prepare 100 test shards for ten paired
+runners, put their IDs in `runners.txt`, one per line, and the snapshot ID in
+`base.txt`. Adapt the shard instruction to the project before submission.
+
+```sh
+python3 - <<'PYTHON' > shards.toml
+import json
+from pathlib import Path
+
+nodes = Path("runners.txt").read_text().splitlines()
+assert len(nodes) == len(set(nodes)) == 10
+print("version = 1")
+print('operation_key = "release42-shards"')
+print("base =", json.dumps(Path("base.txt").read_text().strip()))
+print('harness = "codex"')
+print("runners =", json.dumps(nodes))
+print("goals =", json.dumps([f"Run test shard {i} of 100" for i in range(1, 101)]))
+PYTHON
+fabric run shards.toml --json
+```
+
+The manifest accepts 1 to 1000 nonempty goals and up to 4 MiB of UTF-8 TOML.
+Each position has its own durable operation key derived from `operation_key`
+and the zero based index. After interruption, repeat the identical manifest
+on the same authority. A failure after partial admission reports the IDs
+acknowledged so far in `data.jobs`. A lost response can leave another job
+committed. Replay returns its ID too. Changing an admitted request at the
+same position causes a conflict. Use a fresh key for a new batch.
+
 ## Local authority standby
 
 Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:
@@ -894,6 +945,66 @@ Status: proposed with ADRs 0023 to 0027, 2026-11-03; parts P03 to P05 built on 2
 
 Acceptance (roadmap M5): submit without choosing a machine; the same job observed after a reconnect; a planned handoff with child-task outcomes and the fidelity actually achieved.
 
+### Require a runner platform
+
+A job that builds a Linux binary can require a matching runner without pinning a machine:
+
+```sh
+fabric managed create --import "$PWD" --goal "Build and test the CLI" --harness codex --platform linux/x86_64
+```
+
+Use the exact OS and architecture from the placement report, for example `linux/x86_64` or `macos/aarch64`. These are the runner binary's Rust target names. They do not imply a particular OS release, hardware model, installed toolchain or network access. Omit the flag to accept any platform. A local `--repo` bypasses placement and is refused with this flag. Use `--import` for a portable snapshot. On `managed branch` both children inherit the same requirement. A consumer must repeat its own requirement unchanged on plan and admission.
+
+The authority checks the platform before ranking, including on continuation and recovery. A pin cannot override it. With no match, check `managed placement-plan` for `platform.need` and `platform.have`, or `no_answer` for an unavailable runner. The runner also checks its own platform before taking a new grant. Upgrade runners for this second check. The requirement is an eligibility filter and does not attest a peer's hardware.
+
+On the local socket, send `policy.platform` on `managed_submit` or `plan.policy.platform` on the two consumer requests. Require the corresponding field capability in the welcome, for example `managed_submit.policy.platform`. The bundled Rust and TypeScript clients check this before sending. The [facade](facade-protocol.md) uses strict request parsing instead.
+
+Rust migration for direct facade users: construct `ClientMessage::Submit { token, key, submit: Box::new(submit) }` and use `let submit = *submit;` when taking ownership after matching the variant. Existing exhaustive `ManagedPolicy` literals need `platform: None` to keep accepting any platform. Boxing does not change the JSON shape or require changes to TypeScript callers.
+
+### Take a managed runner out of rotation
+
+Run these against the local authority that issues the grants. Use canonical
+node IDs and the exact attempt shown by the first command.
+
+```sh
+fabric managed drain "$SOURCE" --json
+fabric managed drain "$SOURCE" --attempt "$ATTEMPT" --to "$TARGET"
+fabric managed inspect "$JOB" --json
+fabric managed drain "$SOURCE" --status --json
+# After maintenance:
+fabric managed drain "$SOURCE" --resume
+```
+
+The first command cordons the runner and lists blockers. You can let every
+job finish naturally and skip the second command. The barrier survives a
+daemon restart in journal schema 7. Back up the journal before upgrading.
+Earlier binaries refuse this schema. Grant admission checks the barrier
+inside the transaction that records the grant. An unpinned job can use
+the next eligible runner. A pinned job waits for its runner to resume.
+
+The optional second command requests one ordinary planned continuation.
+It needs a running primary attempt without a job pin or a local repository
+binding. The target must answer the placement probe, pass policy, have an
+available slot and be outside maintenance. A refusal before acceptance
+leaves the source running. The check reserves no capacity. A target that
+disappears later can leave the job parked, and a failed final capture can
+fail the attempt. Check the new attempt's runner, status and checkpoint
+with `managed inspect` before taking the old machine down. A lost reply
+can be checked with the same read. Reusing an old attempt ID cannot
+move its replacement.
+
+Wait for `drain.cordoned` to be true, `drain.blockers` to be empty and
+`drain.left_out` to be zero. The report shows up to 128 attempts and
+counts any others. Granted, running, unknown and superseded attempts
+all block maintenance because a fenced process may still be running.
+There is no forced deletion or timeout. Check other authorities,
+standalone processes and provider resources separately. Resuming only
+reopens admission and does not undo a requested handoff.
+
+The owner socket advertises `managed_drain`. Rust exposes
+`Client::managed_drain` and TypeScript exposes `client.managedDrain`.
+The remote job facade cannot change maintenance state.
+
 ### Preview runner placement
 
 Run this on the managed job's authority to see which registered runners could start its primary task under the current initial-placement policy.
@@ -974,9 +1085,10 @@ Limits count managed attempt grants recorded by this authority, including
 grants whose launch has not started. Active, unknown and superseded attempts
 occupy slots. A recorded exit, ended cut or verified loss frees a slot.
 Supersession fences writes and keeps the original slot charged because the
-runner may still be executing. This version has no reclaim operation for
-a superseded slot. Late reports remain fenced and restarting preserves the
-charge when it recomputes journal usage.
+runner may still be executing. Only a trusted actuator confirming the
+exact superseded grant stopped frees its slot and its resource budget.
+Late reports remain fenced. Restarting preserves both the outstanding
+charges and the confirmed releases.
 Lowering a limit leaves existing grants in place and blocks new grants until
 usage falls below it. The limit covers this authority's managed grants, so
 standalone jobs and grants from other authorities have separate accounting.
@@ -1019,6 +1131,107 @@ Blocked jobs may be bypassed. A placement already granted keeps its slot.
 This controls initial placement opportunities, without guaranteeing equal
 CPU time or completion order. Recovery, continuations, explicit starts
 and standalone jobs keep their existing paths.
+
+### Yield one slot to a queued job
+
+An operator on the authority can give an urgent job a turn on a runner
+configured with exactly one slot in `authority.toml`. Pin the urgent job to
+that runner at creation. Inspect both jobs before requesting the cut.
+
+```sh
+fabric managed inspect "$BATCH" --json
+fabric managed inspect "$URGENT" --json
+fabric managed preempt "$BATCH" --attempt "$ATTEMPT" --urgent "$URGENT" --replay-safe
+```
+
+The attempt ID must name the running primary. The urgent job must still be
+waiting for its first grant and the runner must pass its placement probe.
+The authority checks that the runner is not cordoned, the source holds
+the only claim and both jobs fit the resource budgets in turn. A superseded
+attempt counts until the actuator confirms release. Dispatch rechecks
+these conditions before requesting the hold. Admission checks run
+again at grant time. On a matching runner version, Fabric holds the sole
+harness process, captures its native session and workspace, and reads
+back the manifest and data chunks before terminating the source. Dispatch
+prioritizes the urgent create, then resumes the batch from its cut when
+capacity is free. Competing creates pinned to the runner wait for that
+regrant. Unpinned work and recovery use their usual placement rules.
+Leased Capsule workers are excluded. Check both jobs with `managed inspect`.
+Acceptance only records the request. Repeating the same three IDs returns
+that operation.
+
+A harness that holds a session writer lock or keeps its rollout open
+may refuse capture even while suspended. A failed capture lifts the hold,
+keeps the original process running and leaves the urgent job queued.
+The runner verifies the published state locally. This does not protect
+against losing the runner's disk or the authority connection after
+termination. Upgrade both sides before using this instruction.
+
+Use this only for work you know can resume safely. Fabric cannot undo a
+network request made by a tool or infer whether it can be repeated.
+`--replay-safe` is an explicit operator assertion. This path requires a
+Codex or Claude Code primary, a snapshot or empty workspace, and permission
+to restore the native session. It refuses jobs with child tasks, declared
+secrets, exports or recorded provider operations. It does not transfer
+memory, kill an unresponsive worker or change a runner's slot limit.
+
+### Reserve CPU, memory, GPU and disk together
+
+On an authority that runs mixed workloads, add both tables to the same
+owner-controlled `authority.toml`, then restart the daemon:
+
+```toml
+[runner_resources.fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq]
+cpu_millis = 4000
+memory_mib = 8192
+gpus = 1
+disk_bytes = 17179869184
+
+[workload_resources.default]
+cpu_millis = 500
+memory_mib = 1024
+
+[workload_resources.codex]
+cpu_millis = 1500
+memory_mib = 3072
+gpus = 1
+```
+
+This example reserves the only GPU for one Codex attempt while a smaller
+job can still use the remaining CPU, RAM and disk. Each attempt reserves
+its job's `--disk-bytes` value (default 2 GiB). Profiles are keyed by the
+initial harness class: `codex`, `claude-code`, `opencode`, `pi`, `gemini-cli`,
+`cursor-agent` or `acp` for all ACP programs. The required default covers
+every unspecified class. CPU and memory are positive 32-bit integers.
+Disk budgets are positive integers in bytes. GPU counts are whole units
+from 0 to 65535 and default to zero. Choose charges that cover the entire
+job, including any later harness switch. A switch retains the original
+job class.
+
+A nonempty resource configuration makes the runner list **exclusive**.
+Include the authority if it should run jobs. Any `runner_slots` limits
+still apply. Within the original placement order the first eligible
+runner with room in every dimension wins. A pin never falls back.
+Temporary contention leaves the operation pending. An impossible ranked
+request parks with no grant. Inspect the placement for
+`outside_resource_pool` or `runner_resource` with the limiting dimension,
+limit, occupied value and need. These values are decimal strings.
+Placement previews do not reserve or inspect this budget. Keep the
+journal on a compatible reader after recording new exclusions.
+
+For a job that explicitly permits Capsule overflow, a reachable steady
+runner may still fall outside the resource pool. The writer leaves the
+operation accepted while dispatch tries a compatible cloud route. Include
+both primary and replacement identities in the resource configuration.
+A busy or cordoned route can wait. A route that cannot fit even when empty
+records its exclusion without requesting a worker when no alternative fits.
+
+Admission uses the same transaction and charged attempt states as slots.
+On restart it recomputes even existing charges under the current profiles.
+Changing the config can thus change reservations for work still running.
+These are accounting units for grants from one authority. Configure OS
+limits and device access on the runner separately. No hardware discovery,
+GPU assignment or process isolation is implied.
 
 ### What M2 to M4 already provide
 
@@ -2779,3 +2992,59 @@ ID, selection and timestamp return after restart. A changed selection or
 candidate under that key conflicts. This records local approval in journal
 schema v6. Draft delivery and verification of any external target ref
 require a separate operation.
+
+### Opt a fleet goal into a Capsule route
+
+Use the owner socket on an authority configured with
+[paired primary and replacement identities](../examples/trusted-worker-enrollment/capsule-vercel.md).
+This can incur provider and model charges. Review every goal and the base
+snapshot before running `fabric run fleet.toml`.
+
+```toml
+version = 1
+operation_key = "release42-mixed"
+base = "<snapshot ID>"
+harness = "codex"
+runners = ["<steady node ID>"]
+goals = ["Check the parser", "Check the serializer"]
+
+[[capsule]]
+goal_index = 1
+primary = "<approved primary node ID>"
+replay_safe = true
+```
+
+The parser stays on the steady node. The serializer may run on the specified
+Capsule primary and restart on its configured replacement. The authority owns
+the mapping, actuator and lease limits. The manifest cannot select credentials,
+a replacement, or a provider command. Each Capsule entry needs a distinct
+zero based goal index and a distinct primary outside the ordinary runners
+list. Other goals keep their original round robin position or automatic
+placement and default to blocking on loss.
+
+Only declare replay safety when redoing work since the last acknowledged
+checkpoint is safe. Fabric cannot make external effects idempotent for you.
+Use `fabric managed checkpoint JOB` while work runs and check acknowledgement
+before relying on recovery. The authority requires verified primary release
+before starting the replacement. Keep the routes configured through cleanup.
+
+The CLI checks the whole file before submission. The authority checks each
+route at admission, so a bad route can leave earlier jobs admitted. Use the
+same file to retry after correcting the authority configuration. Changing the
+route or removing the entry for an admitted job conflicts with its original
+request. It cannot allocate a new job under the same position.
+
+To verify the path locally, run:
+
+```sh
+cargo test --locked -p fabric --test e2e fleet_capsule -- --nocapture
+```
+
+The test pairs three real daemons on one host. A test actuator launches
+the primary and replacement and a scripted Codex writes the result. The
+test also submits a steady goal, rejects a replacement used as a primary,
+replays both IDs, requests a checkpoint, waits for its acknowledgement,
+writes an extra file and kills the primary daemon. The replacement must
+start at the recorded snapshot with the protected result and without the
+extra file. Each worker receives one lease and drains. The test makes no
+cloud or model calls and does not measure provider startup latency.

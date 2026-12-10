@@ -81,7 +81,9 @@ fabric inspect <JOB> --attempt <ATTEMPT> --json
 | `schema` | `1`. |
 | `attempt` | The attempt asked for, when `--attempt` was given. It narrows `attempts`, `generations`, `evidence`, `provider_operations` and `last_report` to that attempt. |
 | `job`, `parked`, `placements`, `continuations`, `notes`, `provider_operations`, `blockers`, `residuals` | As `fabric managed inspect` shows them: the job with its tasks, their classes and last receipts, every placement decision with its candidates, every continuation with the fidelity achieved. |
-| `attempts[]` | `attempt`, `task`, `generation`, `status`, `node`, `granted_by` (the operation), `initial_checkpoint` and `last_checkpoint` (64 hex), `granted_ms`, `ended_ms`. |
+| `created_ms` | The authority clock at job creation, independent of the operation window. |
+| `provider_times[]` | When present, bridge operation IDs, generations and dispatch and update times, narrowed by `--attempt`. |
+| `attempts[]` | `attempt`, `task`, `generation`, `status`, `node`, `granted_by` (the operation), `initial_checkpoint` and `last_checkpoint` (64 hex), `requested_ms`, `granted_ms`, `first_running_ms`, `ended_ms`, `previous_end_ms` when recorded. |
 | `generations[]` | `generation`, `attempt`, `granted_by`, `granted_by_kind` (`create_job`, `start_attempt` or `continue`), `supersedes`. |
 | `operations[]` | The newest 1000 operations: `operation`, `operation_key`, `kind`, `status`, `revision` (absent for a rejected one), `refusal` (its code), `accepted_ms`, `updated_ms`. |
 | `operations_omitted` | How many older operations the reply leaves out; absent when none. |
@@ -90,6 +92,27 @@ fabric inspect <JOB> --attempt <ATTEMPT> --json
 | `last_report` | The newest event a report recorded: `seq`, `kind`, `attempt`, `at_ms`. |
 
 A job that checkpoints for weeks holds tens of thousands of rows, more than one reply frame holds, so `inspect` carries the newest of each and counts the rest; `fabric audit export` pages every row. `inspect` is local to the node's owner, so it shows operation keys and evidence refs as the journal holds them. A job the authority does not hold is refused as `unknown_job`; an attempt not in the job is `bad_request`.
+
+### Timing a managed job
+
+```sh
+fabric inspect <JOB> --timings
+fabric inspect <JOB> --attempt <ATTEMPT> --timings --json
+```
+
+The timing view works without a collector. It prints only IDs, generations and measurements, omitting the goal, command, keys, paths, notes, locators and evidence text. The JSON object `timings` contains `schema` (1), `job`, `created_ms`, `attempts` and `provider_operations`. Each attempt includes its ID, generation and the authority's Unix millisecond timestamps for request, grant, first accepted running observation and end.
+
+| Interval | Authority observations |
+| --- | --- |
+| `queue_ms` | Job creation to the first grant. Includes any time parked. |
+| `previous_end_to_grant_ms` | Previous generation's end to this grant, including any operator delay. Available even with an attempt filter. |
+| `request_to_grant_ms` | Acceptance of the granting command to the grant. |
+| `grant_to_running_ms` | Grant to the first running report. This can include startup, restore and message delivery. |
+| `running_to_end_ms` | First running report to recorded end. Includes pauses and lost contact. |
+| `recover_to_running_ms` | Acceptance of a recover command to the replacement's first running report. Excludes failure detection. |
+| `dispatch_to_update_ms` | For journaled bridge operations, dispatch to the latest update. An update can be intermediate. |
+
+Intervals overlap. Do not sum them or attribute the whole startup interval to transfer. No inference, VM provisioning or CPU time is inferred. A managed pool actuator outside the bridge does not generate bridge rows. Missing, inapplicable or backwards intervals print `?` (JSON `null`), including fields unavailable from older daemons. Equal timestamps yield zero. Clock adjustments can affect these wall clock measurements. A job awaiting its first grant has an empty attempt list.
 
 ## Audit export
 

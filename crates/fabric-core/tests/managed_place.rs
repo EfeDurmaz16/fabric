@@ -242,6 +242,47 @@ fn no_eligible_node_parks_the_submit_with_every_exclusion() {
 }
 
 #[test]
+fn every_placement_requires_fresh_matching_platform_evidence() {
+    let job = job(PlacementPolicy {
+        platform: Some(macos()),
+        ..PlacementPolicy::DEFAULT
+    });
+    let mut wrong_os = advert(1, 0, 1 << 40, WARM);
+    wrong_os.platform.os = "linux".into();
+    let mut missing = advert(2, 0, 1 << 40, WARM);
+    missing.platform.arch.clear();
+    let mut stale = advert(3, 0, 1 << 40, WARM);
+    stale.measured_at_ms -= u64::from(fabric_core::managed::placement::PROBE_BOUND_MS) + 1;
+    let mut ask = input(
+        &job,
+        None,
+        vec![probe(wrong_os), probe(missing), probe(stale)],
+    );
+    for kind in [
+        PlacementKind::Initial,
+        PlacementKind::PlannedHandoff,
+        PlacementKind::Failover,
+    ] {
+        ask.kind = kind;
+        let decision = place(&ask);
+        assert_eq!(decision.chosen, None);
+        for n in [1, 2] {
+            assert!(matches!(
+                reasons(&decision, n).as_slice(),
+                [Exclusion::Platform { .. }]
+            ));
+        }
+        assert!(matches!(
+            reasons(&decision, 3).as_slice(),
+            [Exclusion::Stale { .. }]
+        ));
+        ask.candidates.push(probe(advert(4, 500, 1 << 40, COLD)));
+        assert_eq!(place(&ask).chosen, Some(node(4)));
+        ask.candidates.pop();
+    }
+}
+
+#[test]
 fn a_pin_to_an_ineligible_node_parks_naming_the_pin() {
     let job = job(PlacementPolicy {
         pin: Some(node(8)),

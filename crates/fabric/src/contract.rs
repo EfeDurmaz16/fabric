@@ -73,7 +73,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Managed jobs",
-        &["managed", "facade", "gateway", "inspect", "audit"],
+        &["run", "managed", "facade", "gateway", "inspect", "audit"],
     ),
 ];
 
@@ -387,6 +387,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "managed preempt",
+        &[(
+            "Yield to a queued job after checking replay safety",
+            "fabric managed preempt <JOB> --attempt <ATTEMPT> --urgent <JOB> --replay-safe",
+        )],
+    ),
+    (
         "managed supersede",
         &[(
             "Take the grant from the job's unknown attempt",
@@ -412,6 +419,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "fabric managed recover <JOB> --attempt <ATTEMPT> --from <SNAPSHOT>",
             ),
         ],
+    ),
+    (
+        "run",
+        &[(
+            "Submit every goal from a fleet manifest",
+            "fabric run <MANIFEST>",
+        )],
     ),
     (
         "managed branch",
@@ -464,6 +478,27 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             (
                 "Export everything as one JSON document",
                 "fabric audit export --json",
+            ),
+        ],
+    ),
+    (
+        "managed drain",
+        &[
+            (
+                "Stop new grants and list blocking attempts",
+                "fabric managed drain <NODE> --json",
+            ),
+            (
+                "Move one running attempt after checking the target",
+                "fabric managed drain <NODE> --attempt <ATTEMPT> --to <NODE>",
+            ),
+            (
+                "Read the remaining blockers",
+                "fabric managed drain <NODE> --status",
+            ),
+            (
+                "Allow new grants again",
+                "fabric managed drain <NODE> --resume",
             ),
         ],
     ),
@@ -1460,9 +1495,14 @@ impl Run {
 
     /// The failure an error that ended the command is.
     pub(crate) fn failure(&self, error: &anyhow::Error) -> Failure {
-        if let Some(branch) = error.downcast_ref::<crate::managed::BranchFailure>() {
-            let mut failure = self.failure(&branch.error);
-            if branch.submitted_a.is_none() && failure.reason != "unknown_outcome" {
+        if let Some(batch) = error.downcast_ref::<crate::managed::AdmissionFailure>() {
+            use crate::managed::Submitted;
+            let mut failure = self.failure(&batch.error);
+            let empty = match &batch.submitted {
+                Submitted::Branch(job) => job.is_none(),
+                Submitted::Fleet(jobs) => jobs.is_empty(),
+            };
+            if empty && failure.reason != "unknown_outcome" {
                 return failure;
             }
             let mut data = match failure.data.take() {
@@ -1470,20 +1510,33 @@ impl Run {
                 Some(other) => Map::from_iter([("detail".to_owned(), other)]),
                 None => Map::new(),
             };
-            data.insert("operation_key".to_owned(), json!(branch.key));
+            data.insert("operation_key".to_owned(), json!(batch.key));
             failure
                 .rows
-                .push(("Operation key".to_owned(), branch.key.clone()));
-            if let Some(job) = branch.submitted_a {
-                data.insert("submitted_a".to_owned(), json!(job.to_string()));
-                failure.rows.push(("Branch A".to_owned(), job.to_string()));
+                .push(("Operation key".to_owned(), batch.key.clone()));
+            match &batch.submitted {
+                Submitted::Branch(job) => {
+                    if let Some(job) = job {
+                        data.insert("submitted_a".to_owned(), json!(job.to_string()));
+                        failure.rows.push(("Branch A".to_owned(), job.to_string()));
+                    }
+                    if failure.reason == "unknown_outcome" {
+                        failure
+                            .headline
+                            .push_str(". Repeat the pair with the same key and arguments");
+                    }
+                }
+                Submitted::Fleet(jobs) => {
+                    data.insert("jobs".to_owned(), json!(jobs));
+                    failure
+                        .rows
+                        .push(("Acknowledged jobs".to_owned(), jobs.join(" ")));
+                    failure
+                        .headline
+                        .push_str(". Retry with the same fleet manifest");
+                }
             }
             failure.data = Some(Value::Object(data));
-            if failure.reason == "unknown_outcome" {
-                failure
-                    .headline
-                    .push_str(". Repeat the pair with the same key and arguments");
-            }
             return failure;
         }
         if let Some(keyed) = error.downcast_ref::<Keyed>() {

@@ -64,8 +64,16 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "main.rs: e2e_a_frozen_owner_exports_its_orphan_and_repairs_the_fork",
     ),
     (
+        "run",
+        "checkpoint_producers.rs: e2e_fleet_replays_admitted_jobs",
+    ),
+    (
         "managed branch",
         "checkpoint_producers.rs: branch_producers checks both result streams against a live authority",
+    ),
+    (
+        "managed drain",
+        "continuity.rs: e2e_a_drain_refuses_a_busy_destination_then_relocates_the_exact_attempt",
     ),
     (
         "managed placement-plan",
@@ -96,6 +104,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
     (
         "managed review-preview",
         "checkpoint_review.rs: e2e_owner_git_preview_preserves_all_three_index_stages",
+    ),
+    (
+        "managed preempt",
+        "continuity/preempt.rs: the owner yields one slot and replays the same command",
     ),
     // A supersede and a recover need an attempt the authority lost.
     (

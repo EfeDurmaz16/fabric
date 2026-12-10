@@ -6,6 +6,7 @@ What was run to prove a claim, kept in the repository: gate logs, A/B performanc
 
 | Entry | What it holds |
 |---|---|
+| [fleet-dual-loss](../evidence/fleet-dual-loss/README.md) | One manifest, two lost workers and one refused launch |
 | [m2-baseline](../evidence/m2-baseline/defects.md) | M2 defect register |
 | [m2-core](../evidence/m2-core/gates.md) | M2 core: gates |
 | [m2-deferred-integration](../evidence/m2-deferred-integration/README.md) | Integration of the M2 deferred work |
@@ -33,3 +34,4 @@ What was run to prove a claim, kept in the repository: gate logs, A/B performanc
 | [pr12](../evidence/pr12/README.md) | PR 12: spans of a managed job through two fabricd processes |
 | [two-mac-gate-pending.md](../evidence/two-mac-gate-pending.md) | Checks that need the second Mac |
 | [usable-from-main](../evidence/usable-from-main/walk.md) | Walk of `main` on one Mac, 2026-11-03 |
+| [warm-handoff](../evidence/warm-handoff/README.md) | Warm managed handoff on one Mac |

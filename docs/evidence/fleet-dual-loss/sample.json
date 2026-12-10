@@ -1,0 +1,25 @@
+{
+  "host_count": 1,
+  "steady_slots": 8,
+  "primary_workers": 2,
+  "replacement_workers": 2,
+  "goals": 100,
+  "verified_outputs": 100,
+  "staged_pairs": 50,
+  "unprotected_bytes_lost": 8,
+  "verified_bytes": 800,
+  "worker_kills": 2,
+  "superseded": 2,
+  "lease_releases": 4,
+  "actuator_refusals": 1,
+  "submission_to_kill_ms": 6196,
+  "kills_to_all_steady_progress_ms": 22,
+  "kills_to_four_releases_observed_ms": 34332,
+  "submission_to_verification_ms": 43525,
+  "simulated": [
+    "codex",
+    "provider",
+    "one actuator refusal"
+  ],
+  "provider_cost": null
+}

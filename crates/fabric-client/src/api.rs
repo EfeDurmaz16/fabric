@@ -152,6 +152,8 @@ pub enum Op {
     ManagedContinue,
     /// [`Request::ManagedInspect`].
     ManagedInspect,
+    /// [`Request::ManagedDrain`].
+    ManagedDrain,
     /// [`Request::ManagedPlacementPlan`].
     ManagedPlacementPlan,
     /// [`Request::ManagedSubmit`].
@@ -190,7 +192,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 46] = [
+    pub const ALL: [Op; 47] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -220,6 +222,7 @@ impl Op {
         Op::ManagedCheckpoint,
         Op::ManagedContinue,
         Op::ManagedInspect,
+        Op::ManagedDrain,
         Op::ManagedPlacementPlan,
         Op::ManagedSubmit,
         Op::ManagedConsumerPlan,
@@ -272,6 +275,7 @@ impl Op {
             Op::ManagedCheckpoint => "managed_checkpoint",
             Op::ManagedContinue => "managed_continue",
             Op::ManagedInspect => "managed_inspect",
+            Op::ManagedDrain => "managed_drain",
             Op::ManagedPlacementPlan => "managed_placement_plan",
             Op::ManagedSubmit => "managed_submit",
             Op::ManagedConsumerPlan => "managed_consumer_plan",
@@ -1079,6 +1083,20 @@ pub enum Request {
         )]
         pin: Option<NodeId>,
     },
+    /// Owner-only, replay-safe yield of one exact attempt to a queued job.
+    ManagedPreempt {
+        /// The job that will yield its slot.
+        #[serde(with = "text")]
+        job: JobId,
+        /// Only this running generation may be interrupted.
+        #[serde(with = "text")]
+        attempt: AttemptId,
+        /// A queued create pinned to the same one-slot runner.
+        #[serde(with = "text")]
+        urgent: JobId,
+        /// The operator has checked for side effects outside Fabric.
+        replay_safe: bool,
+    },
     /// A planned handoff between Claude Code and Codex.
     ManagedContinueWithHarness {
         /// The caller's name for this command.
@@ -1176,6 +1194,14 @@ pub enum Request {
         /// The job.
         #[serde(with = "text")]
         job: JobId,
+    },
+    /// Change or read the local authority's admission barrier on a runner.
+    ManagedDrain {
+        /// The runner under maintenance.
+        #[serde(with = "text")]
+        node: NodeId,
+        /// The operator's explicit action.
+        action: DrainAction,
     },
     /// Previews initial placement for an existing managed job without recording a decision.
     ManagedPlacementPlan {
@@ -1374,7 +1400,14 @@ pub fn capabilities() -> Vec<&'static str> {
 impl Request {
     /// The optional fields of requests a node lists as `<op>.<field>` once
     /// it applies them; a node that does not know one ignores it.
-    pub const FIELDS: [&'static str; 2] = ["harness_started.planned", "harness_started.version"];
+    pub const FIELDS: [&'static str; 6] = [
+        "harness_started.planned",
+        "harness_started.version",
+        "managed_submit.policy.platform",
+        "managed_create.policy.platform",
+        "managed_consumer_plan.plan.policy.platform",
+        "managed_consumer_admit.plan.policy.platform",
+    ];
 
     /// The capabilities, beyond its op, a node must list for this request
     /// to mean what it says: with an environment, one for every root this
@@ -1400,6 +1433,20 @@ impl Request {
             if version.is_some() {
                 needs.push(Self::FIELDS[1]);
             }
+        }
+        // Older daemons ignore optional fields. Never let one drop a hard
+        // placement constraint. Facade messages have their own strict parser.
+        let requirement = match self {
+            Request::ManagedSubmit { policy, .. } => Some((policy, Self::FIELDS[2])),
+            Request::ManagedCreate { policy, .. } => Some((policy, Self::FIELDS[3])),
+            Request::ManagedConsumerPlan(p) => Some((&p.plan.policy, Self::FIELDS[4])),
+            Request::ManagedConsumerAdmit(p) => Some((&p.plan.policy, Self::FIELDS[5])),
+            _ => None,
+        };
+        if let Some((Some(policy), capability)) = requirement
+            && policy.platform.is_some()
+        {
+            needs.push(capability);
         }
         needs
     }
@@ -1441,10 +1488,12 @@ impl Request {
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
             | Request::ManagedContinue { .. }
+            | Request::ManagedPreempt { .. }
             | Request::ManagedContinueWithHarness { .. }
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }
+            | Request::ManagedDrain { .. }
             | Request::ManagedPlacementPlan { .. }
             | Request::ManagedImport { .. }
             | Request::FacadeMint { .. }
@@ -1489,12 +1538,13 @@ impl Request {
             Request::JobExport { .. } => Op::JobExport,
             Request::ManagedNote { .. } => Op::ManagedNote,
             Request::ManagedCheckpoint { .. } => Op::ManagedCheckpoint,
-            Request::ManagedContinue { .. } | Request::ManagedContinueWithHarness { .. } => {
-                Op::ManagedContinue
-            }
+            Request::ManagedPreempt { .. }
+            | Request::ManagedContinue { .. }
+            | Request::ManagedContinueWithHarness { .. } => Op::ManagedContinue,
             Request::ManagedSupersede { .. } => Op::ManagedSupersede,
             Request::ManagedRecover { .. } => Op::ManagedRecover,
             Request::ManagedInspect { .. } => Op::ManagedInspect,
+            Request::ManagedDrain { .. } => Op::ManagedDrain,
             Request::ManagedPlacementPlan { .. } => Op::ManagedPlacementPlan,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
@@ -1891,6 +1941,8 @@ pub enum Reply {
     ManagedRecover(Box<ManagedOperation>),
     /// For [`Request::ManagedInspect`].
     ManagedInspect(Box<Inspection>),
+    /// For [`Request::ManagedDrain`].
+    ManagedDrain(DrainReport),
     /// For [`Request::ManagedPlacementPlan`].
     ManagedPlacementPlan(Box<PlacementPlan>),
     /// For [`Request::ManagedSubmit`].
@@ -1959,6 +2011,7 @@ impl Reply {
             Reply::ManagedSupersede(_) => Op::ManagedSupersede,
             Reply::ManagedRecover(_) => Op::ManagedRecover,
             Reply::ManagedInspect(_) => Op::ManagedInspect,
+            Reply::ManagedDrain(_) => Op::ManagedDrain,
             Reply::ManagedPlacementPlan(_) => Op::ManagedPlacementPlan,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
@@ -2187,6 +2240,61 @@ pub struct GcKept {
     /// record of the job gc could not read) or `unidentified` (a recorded
     /// pid whose start time could not be read).
     pub reason: String,
+}
+
+/// An owner-local runner maintenance action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrainAction {
+    /// Stop new grants without changing existing attempts.
+    Cordon,
+    /// Read the current barrier and blockers without writing.
+    Status,
+    /// Allow new grants again.
+    Resume,
+    /// Request an exact attempt's planned continuation while cordoned.
+    Evacuate {
+        /// The source attempt the operator saw.
+        #[serde(with = "text")]
+        attempt: AttemptId,
+        /// A paired runner or the authority.
+        #[serde(with = "text")]
+        to: NodeId,
+    },
+}
+
+/// A managed attempt that may still occupy a runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainBlocker {
+    /// The managed job.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// The attempt that may still be on the runner.
+    #[serde(with = "text")]
+    pub attempt: AttemptId,
+    /// Its state or why an automatic handoff was skipped.
+    pub reason: String,
+}
+
+/// A single authority's view, never proof a host is empty globally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainReport {
+    /// The runner.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// Whether new grants are blocked.
+    pub cordoned: bool,
+    /// The first blocking attempts.
+    pub blockers: Vec<DrainBlocker>,
+    /// Further blockers that did not fit.
+    pub left_out: u32,
+    /// A continuation was accepted for this job, not necessarily completed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub requested: Option<JobId>,
 }
 
 /// A managed job as the client API shows it (ADR 0019).
@@ -2462,6 +2570,33 @@ pub struct SecretRefWire {
     pub resource_kinds: Vec<String>,
 }
 
+/// Parse the exact OS and architecture reported by a runner. Each component
+/// fits the 64 byte platform field of the node protocol.
+pub fn parse_platform(text: &str) -> Result<fabric_core::snapshot::Platform, &'static str> {
+    let valid = |part: &str| {
+        (1..=64).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let (os, arch) = text
+        .split_once('/')
+        .filter(|(os, arch)| valid(os) && valid(arch))
+        .ok_or("expected os/arch such as linux/x86_64 or macos/aarch64")?;
+    Ok(fabric_core::snapshot::Platform {
+        os: os.into(),
+        arch: arch.into(),
+    })
+}
+
+fn read_platform<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let text = Option::<String>::deserialize(d)?;
+    if let Some(value) = &text {
+        parse_platform(value).map_err(serde::de::Error::custom)?;
+    }
+    Ok(text)
+}
+
 /// A managed job's policy as the client API writes it (M5): every field
 /// optional, each taking its default on the node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2481,6 +2616,13 @@ pub struct ManagedPolicy {
     /// The free disk a node needs to run the job; 2 GiB by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_bytes: Option<u64>,
+    /// Exact runner OS and architecture, such as `linux/x86_64`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_platform"
+    )]
+    pub platform: Option<String>,
     /// The one node the job may run on; written as `null` when none, so
     /// the slot is visible, as docs/facade-protocol.md asks.
     #[serde(default, with = "text::option")]
@@ -2909,6 +3051,12 @@ pub const INSPECT_ROWS: u32 = 1_000;
 /// body of `inspect`. Every list is oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectReport {
+    /// Authority creation time in Unix milliseconds, absent on older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<u64>,
+    /// Observed bridge operation timestamps, omitted without bridge activity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_times: Vec<ProviderTiming>,
     /// [`INSPECT_SCHEMA`].
     pub schema: u32,
     /// The attempt the report is narrowed to, when one was asked for.
@@ -2944,6 +3092,20 @@ pub struct InspectReport {
     pub last_report: Option<ReportRecord>,
 }
 
+/// The authority's observation window for one bridge operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderTiming {
+    /// The provider operation.
+    #[serde(with = "text")]
+    pub operation: OperationId,
+    /// Its attempt generation.
+    pub generation: u64,
+    /// Unix milliseconds at dispatch.
+    pub dispatched_ms: u64,
+    /// Unix milliseconds at the latest recorded update, possibly still in progress.
+    pub updated_ms: u64,
+}
+
 /// An attempt as `inspect` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
@@ -2970,6 +3132,15 @@ pub struct AttemptRecord {
     /// The newest checkpoint it left, 64 lowercase hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checkpoint: Option<String>,
+    /// Unix milliseconds when the granting command was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_ms: Option<u64>,
+    /// Unix milliseconds of the preceding generation's end, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_end_ms: Option<u64>,
+    /// Unix milliseconds of the first accepted running observation, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_running_ms: Option<u64>,
     /// Unix milliseconds of its grant.
     pub granted_ms: u64,
     /// Unix milliseconds of its end.

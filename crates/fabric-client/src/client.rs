@@ -76,7 +76,7 @@ pub enum ClientError {
     /// The node does not list a field the request carries, so it would
     /// ignore the field and answer as if it were absent.
     #[error(
-        "the node does not take `{capability}` in `{op}` and would measure with its own value; it runs an older fabric"
+        "the node does not support `{capability}` in `{op}`. Upgrade the daemon before retrying"
     )]
     UnsupportedField {
         /// The op.
@@ -799,6 +799,22 @@ impl Client {
         {
             Reply::ManagedInspect(reply) => Ok(*reply),
             other => Err(unexpected(Op::ManagedInspect, &other)),
+        }
+    }
+
+    /// Cordon, inspect, evacuate or resume a runner at this authority.
+    pub async fn managed_drain(
+        &self,
+        node: NodeId,
+        action: crate::api::DrainAction,
+        on_event: impl FnMut(Event),
+    ) -> Result<crate::api::DrainReport, ClientError> {
+        match self
+            .call(&Request::ManagedDrain { node, action }, on_event)
+            .await?
+        {
+            Reply::ManagedDrain(reply) => Ok(reply),
+            other => Err(unexpected(Op::ManagedDrain, &other)),
         }
     }
 

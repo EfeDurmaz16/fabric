@@ -15,6 +15,8 @@
 //! way, and its answer is the JSON the authority wrote, since that JSON
 //! is the contract (docs/facade-protocol.md).
 
+pub(crate) mod fleet;
+
 use std::{path::PathBuf, process::ExitCode};
 
 use anyhow::{Result, anyhow, ensure};
@@ -115,12 +117,19 @@ pub(crate) struct PolicyArgs {
     /// The free disk a node needs to run the job, in bytes.
     #[arg(long)]
     disk_bytes: Option<u64>,
+    #[arg(long, value_parser = platform_arg, value_name = "OS/ARCH",
+        help = "Require a runner platform such as linux/x86_64 or macos/aarch64")]
+    platform: Option<String>,
     /// The one node the job may run on.
     #[arg(long)]
     pin: Option<NodeId>,
     /// What the authority does when the job's node goes silent; block by default.
     #[arg(long, value_parser = recovery_arg, value_name = "POLICY")]
     recovery: Option<RecoveryName>,
+}
+
+fn platform_arg(text: &str) -> Result<String, &'static str> {
+    fabric_client::api::parse_platform(text).map(|_| text.to_owned())
 }
 
 fn recovery_arg(text: &str) -> Result<RecoveryName, String> {
@@ -140,6 +149,7 @@ impl PolicyArgs {
             || !self.secrets.is_empty()
             || !self.export.is_empty()
             || self.disk_bytes.is_some()
+            || self.platform.is_some()
             || self.pin.is_some()
             || self.recovery.is_some();
         given.then(|| ManagedPolicy {
@@ -158,6 +168,7 @@ impl PolicyArgs {
             }),
             export_allowlist: (!self.export.is_empty()).then(|| self.export.clone()),
             disk_bytes: self.disk_bytes,
+            platform: self.platform.clone(),
             pin: self.pin,
             recovery: self.recovery,
         })
@@ -252,25 +263,34 @@ pub(crate) struct BranchArgs {
     /// Harness to run on both nodes.
     #[arg(long, default_value = "claude", value_parser = harness_arg)]
     harness: HarnessKind,
+    /// Require the same OS and architecture on both runners.
+    #[arg(long, value_parser = platform_arg, value_name = "OS/ARCH")]
+    platform: Option<String>,
     /// Required free disk on each runner, in bytes.
     #[arg(long)]
     disk_bytes: Option<u64>,
 }
 
 #[derive(Debug)]
-pub(crate) struct BranchFailure {
+pub(crate) enum Submitted {
+    Branch(Option<JobId>),
+    Fleet(Vec<String>),
+}
+
+#[derive(Debug)]
+pub(crate) struct AdmissionFailure {
     pub(crate) key: String,
-    pub(crate) submitted_a: Option<JobId>,
+    pub(crate) submitted: Submitted,
     pub(crate) error: anyhow::Error,
 }
 
-impl std::fmt::Display for BranchFailure {
+impl std::fmt::Display for AdmissionFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.error, formatter)
     }
 }
 
-impl std::error::Error for BranchFailure {
+impl std::error::Error for AdmissionFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.error.as_ref())
     }
@@ -301,27 +321,28 @@ pub(crate) async fn branch(
         policy: PolicyArgs {
             pin: Some(pin),
             disk_bytes: args.disk_bytes,
+            platform: args.platform.clone(),
             recovery,
             ..Default::default()
         }
         .policy(),
     };
-    let a = submit_branch(client, &submit(key_a, args.goal_a, args.pin_a, None), run)
+    let a = submit_one(client, &submit(key_a, args.goal_a, args.pin_a, None), run)
         .await
-        .map_err(|error| BranchFailure {
+        .map_err(|error| AdmissionFailure {
             key: pair.to_owned(),
-            submitted_a: None,
+            submitted: Submitted::Branch(None),
             error,
         })?;
-    let b = submit_branch(
+    let b = submit_one(
         client,
         &submit(key_b, args.goal_b, args.pin_b, args.recovery_b),
         run,
     )
     .await
-    .map_err(|error| BranchFailure {
+    .map_err(|error| AdmissionFailure {
         key: pair.to_owned(),
-        submitted_a: Some(a),
+        submitted: Submitted::Branch(Some(a)),
         error,
     })?;
     if run.modes.json {
@@ -337,10 +358,10 @@ pub(crate) async fn branch(
     Ok(ExitCode::SUCCESS)
 }
 
-async fn submit_branch(client: &Client, request: &Request, run: &contract::Run) -> Result<JobId> {
+async fn submit_one(client: &Client, request: &Request, run: &contract::Run) -> Result<JobId> {
     match ask(client, request, run.notes()).await? {
         Reply::ManagedSubmit(operation) => Ok(operation.job.job),
-        _ => Err(anyhow!("authority did not return a branch submission")),
+        _ => Err(anyhow!("authority did not return a managed submission")),
     }
 }
 
@@ -513,6 +534,20 @@ pub(crate) enum ManagedCommand {
         #[arg(long, value_parser = operation_key_arg, value_name = "KEY")]
         operation_key: Option<OperationKey>,
     },
+    /// Yield one runner slot to a queued job and continue from the cut after it exits.
+    Preempt {
+        /// The running job.
+        job: JobId,
+        /// The exact attempt to interrupt.
+        #[arg(long)]
+        attempt: AttemptId,
+        /// The urgent job pinned to this runner.
+        #[arg(long)]
+        urgent: JobId,
+        /// Confirm the job has no unsafe external effects when resumed.
+        #[arg(long, required = true)]
+        replay_safe: bool,
+    },
     /// Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on.
     Supersede {
         /// The job.
@@ -558,6 +593,23 @@ pub(crate) enum ManagedCommand {
     Inspect {
         /// The job.
         job: JobId,
+    },
+    /// Stop new managed grants to a runner and list the attempts still blocking maintenance.
+    Drain {
+        /// Runner identity at this authority.
+        node: NodeId,
+        /// Read the barrier and blockers without changing them.
+        #[arg(long, conflicts_with_all = ["resume", "to"])]
+        status: bool,
+        /// Admit new work again.
+        #[arg(long, conflicts_with = "to")]
+        resume: bool,
+        /// Ask for a checkpoint and handoff to this node while cordoned.
+        #[arg(long, requires = "attempt")]
+        to: Option<NodeId>,
+        /// The exact running attempt from the drain report.
+        #[arg(long, requires = "to")]
+        attempt: Option<AttemptId>,
     },
     /// Preview initial placement among registered nodes without scheduling or provisioning.
     PlacementPlan {
@@ -1015,6 +1067,17 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
                 },
             }
         }
+        ManagedCommand::Preempt {
+            job,
+            attempt,
+            urgent,
+            replay_safe,
+        } => Request::ManagedPreempt {
+            job,
+            attempt,
+            urgent,
+            replay_safe,
+        },
         ManagedCommand::Supersede {
             job,
             attempt,
@@ -1044,6 +1107,25 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
             reason,
         },
         ManagedCommand::Inspect { job } => Request::ManagedInspect { job },
+        ManagedCommand::Drain {
+            node,
+            status,
+            resume,
+            to,
+            attempt,
+        } => {
+            use fabric_client::api::DrainAction;
+            let action = if status {
+                DrainAction::Status
+            } else if resume {
+                DrainAction::Resume
+            } else if let (Some(to), Some(attempt)) = (to, attempt) {
+                DrainAction::Evacuate { to, attempt }
+            } else {
+                DrainAction::Cordon
+            };
+            Request::ManagedDrain { node, action }
+        }
         ManagedCommand::PlacementPlan { job } => Request::ManagedPlacementPlan { job },
         ManagedCommand::Import { dir, export } => Request::ManagedImport {
             path: system_path(&dir)?,
@@ -1138,13 +1220,13 @@ fn facade_request(command: FacadeCommand, notes: Notes) -> Result<(Request, Opti
                 ClientMessage::Submit {
                     token,
                     key: key_for(operation_key, notes, &mut minted)?,
-                    submit: Submit {
+                    submit: Box::new(Submit {
                         goal,
                         harness,
                         acceptance: policy.acceptance.clone(),
                         source,
                         policy: policy.policy(),
-                    },
+                    }),
                 },
             )
         }
@@ -1369,6 +1451,8 @@ mod tests {
             "API_TOKEN",
             "--disk-bytes",
             "1024",
+            "--platform",
+            "linux/x86_64",
             "--operation-key",
             "k1",
         ]);
@@ -1390,6 +1474,7 @@ mod tests {
         );
         assert_eq!(policy.secrets.unwrap()[0].name, "API_TOKEN");
         assert_eq!(policy.disk_bytes, Some(1024));
+        assert_eq!(policy.platform.as_deref(), Some("linux/x86_64"));
         assert_eq!(policy.pin, None);
 
         let empty = parsed(&[

@@ -191,7 +191,12 @@ fn two_daemons_talk_through_the_relay_and_lose_each_other_while_it_is_paused() -
 }
 
 /// The kinds of every event of `job`, read from `from` through `authority`.
-fn event_kinds(from: &Node, authority: &str, token: &str, job: &str) -> Fallible<Vec<Value>> {
+pub(super) fn event_kinds(
+    from: &Node,
+    authority: &str,
+    token: &str,
+    job: &str,
+) -> Fallible<Vec<Value>> {
     let events = answer(&from.ok(&[
         "facade",
         "watch",
@@ -548,7 +553,7 @@ async fn assert_refused_and_recorded(p: &Partition, placed: &Placed) -> Fallible
 
 /// The process group of the runner's harness for `attempt`, from the
 /// executor's launch record on the runner's node.
-fn harness_group(runner: &Node, attempt: AttemptId) -> Fallible<i32> {
+pub(super) fn harness_group(runner: &Node, attempt: AttemptId) -> Fallible<i32> {
     let dir = runner
         .state()
         .join("runs")
@@ -600,6 +605,22 @@ async fn relay_paused_runner_alive() -> Fallible {
     let after = recovered_onto_the_authority(&p, &placed).await?;
     let took = paused.elapsed();
     eprintln!("recovered {took:?} after the pause");
+    let timing: serde_json::Value = serde_json::from_str(&p.authority.ok(&[
+        "inspect",
+        &placed.job_text(),
+        "--timings",
+        "--json",
+    ])?)?;
+    let replacement = &timing["timings"]["attempts"][1];
+    assert_eq!(
+        replacement["recover_to_running_ms"],
+        replacement["first_running_ms"]
+            .as_u64()
+            .ok_or("no running observation")?
+            - replacement["requested_ms"]
+                .as_u64()
+                .ok_or("no recovery request")?
+    );
     // The silence that made it unknown, then as long again, both counted
     // from the last heartbeat before the pause, at most one interval
     // earlier: never counted from the grant.

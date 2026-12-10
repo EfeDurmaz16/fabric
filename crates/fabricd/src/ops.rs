@@ -177,6 +177,9 @@ impl Node {
                 )
                 .await?,
             ),
+            Request::ManagedDrain { node, action } => {
+                Reply::ManagedDrain(self.managed_drain(node, action).await?)
+            }
             Request::ManagedPlacementPlan { job } => {
                 Reply::ManagedPlacementPlan(Box::new(self.placement_plan(job).await?))
             }
@@ -194,6 +197,7 @@ impl Node {
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
             | Request::ManagedContinue { .. }
+            | Request::ManagedPreempt { .. }
             | Request::ManagedContinueWithHarness { .. }
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }

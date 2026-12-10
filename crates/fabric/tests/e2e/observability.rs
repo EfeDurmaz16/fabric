@@ -285,6 +285,47 @@ async fn e2e_spans_of_two_daemons_share_a_trace_and_the_audit_export_holds_no_se
     assert_eq!(attempts.len(), 1, "{one}");
     assert_eq!(attempts[0]["attempt"], from.to_string().as_str(), "{one}");
 
+    // Reconstruct the observed timeline from the owner socket alone.
+    let timing_text = a.ok(&["inspect", &job_text, "--timings", "--json"])?;
+    let timing_document: Value = serde_json::from_str(&timing_text)?;
+    let timings = &timing_document["timings"];
+    let timed = timings["attempts"].as_array().ok_or("no timed attempts")?;
+    assert_eq!(timed.len(), 2);
+    let at = |v: &Value| v.as_u64().ok_or("expected authority clock");
+    assert_eq!(
+        timed[0]["queue_ms"],
+        at(&timed[0]["granted_ms"])? - at(&timings["created_ms"])?
+    );
+    assert_eq!(
+        timed[0]["grant_to_running_ms"],
+        at(&timed[0]["first_running_ms"])? - at(&timed[0]["granted_ms"])?
+    );
+    assert_eq!(
+        timed[0]["running_to_end_ms"],
+        at(&timed[0]["ended_ms"])? - at(&timed[0]["first_running_ms"])?
+    );
+    assert_eq!(
+        timed[1]["previous_end_to_grant_ms"],
+        at(&timed[1]["granted_ms"])? - at(&timed[0]["ended_ms"])?
+    );
+    assert!(timed[1]["queue_ms"].is_null());
+    assert!(timed[1]["recover_to_running_ms"].is_null());
+    assert!(timed[1]["running_to_end_ms"].is_null());
+    let filtered: Value = serde_json::from_str(&a.ok(&[
+        "inspect",
+        &job_text,
+        "--attempt",
+        &second.to_string(),
+        "--timings",
+        "--json",
+    ])?)?;
+    assert_eq!(
+        filtered["timings"]["attempts"],
+        serde_json::json!([timed[1]])
+    );
+    let human = a.ok(&["inspect", &job_text, "--timings"])?;
+    assert!(human.contains("generation 1") && human.contains("generation 2"));
+
     // audit export: JSON lines, the same rows as the --json document.
     let lines = a.ok(&["audit", "export"])?;
     let records: Vec<Value> = lines
@@ -334,7 +375,12 @@ async fn e2e_spans_of_two_daemons_share_a_trace_and_the_audit_export_holds_no_se
     let spans = spans(&bodies)?;
     let exported = serde_json::to_string(&*bodies.lock().map_err(|_| "poisoned")?)?;
     let audited = lines;
-    for (what, text) in [("spans", &exported), ("audit export", &audited)] {
+    for (what, text) in [
+        ("spans", &exported),
+        ("audit export", &audited),
+        ("timings", &timing_text),
+        ("human timings", &human),
+    ] {
         for needle in [
             VALUE,
             GOAL,
