@@ -28,3 +28,15 @@ One CLI command submits a pinned manifest to one authority and ten TCP/TLS runne
 * Each grant occupies one slot until success, including launch. The ten entries in `occupied_ms_by_runner` follow manifest order. Occupied and idle slot milliseconds sum to ten times elapsed milliseconds. Reserved slots can include sleeping processes.
 * `test_process_tree` uses the change in POSIX child resource usage over the **whole test executable**, including setup, pairing, validation, replay and teardown. It includes CPU charged for children reaped by the test and its descendants as accounted by the OS. The ratio of user plus system seconds to monotonic wall seconds gives average cores used over this wider window. CPU inside the journal window alone is unknown.
 * `distinct_input_bytes` counts the source file once. `verified_output_bytes` sums result file lengths including newlines. Neither measures encrypted traffic, retries or deduplication. Wire bytes, per-window CPU, billable seconds, cost and lost work stay null. The stale observation count covers only journal histories read through terminal events.
+
+## Optional TCP payload measurement
+
+Run `python3 scripts/bench-fleet.py --tcp` with the environment above. This adds one local `fabric-relay` per runner. The authority dials the relay address, and each runner trusts the authority without a separate dial address. TLS still terminates at the two daemons. The relays count bytes forwarded without inspecting plaintext. No packet capture or elevated network privilege is needed.
+
+The experiment subtracts a baseline after pairing and ping from a final reading after all outputs have been checked, before replay. Each relay samples every 200 ms. Readings are taken concurrently and require two matching observations 250 ms apart, with a five second timeout. The windows can include background traffic and differ slightly between runners. The test requires traffic to increase both ways on every relay and rejects any forwarded UDP, drops or held TCP polls.
+
+* In `tcp_payload_bytes`, setup and cumulative arrays follow manifest order. Each pair lists bytes toward the runner first and toward the authority second. Directional totals are differences, counting each forwarded byte once despite the extra relay hop.
+* These socket bytes include encrypted control traffic, probes, workspace transfers and TLS overhead together. The relay cannot attribute them to particular messages. They exclude Unix socket traffic, IP and TCP headers, acknowledgments and retransmissions. Physical `wire_bytes` remains unknown.
+* Relays change timing and add CPU work. Keep these samples separate from direct timing runs. Direct runs leave `tcp_payload_bytes` null.
+
+[Two relay runs and one direct control](tcp.jsonl) at `e2d1ec13` on the same Mac. Each verified 100 outputs. The relays forwarded 1,355,052 and 1,684,648 payload bytes after setup. The verified input and output sizes stayed fixed. These observations show variable traffic for identical logical inputs. Identifying which protocol messages account for that variation needs separate instrumentation.
