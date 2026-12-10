@@ -1291,6 +1291,24 @@ async fn group_members(group: u32) -> Vec<u32> {
 }
 
 async fn group_members_with(group: u32, ps: &str) -> Vec<u32> {
+    // BSD ps can select a process group directly, including processes
+    // without a terminal. Keep the full scan for empty groups, failures,
+    // test doubles and the separate portable hold/release proofs.
+    #[cfg(target_os = "macos")]
+    if ps == PS
+        && let Ok(output) = tokio::process::Command::new("/bin/ps")
+            .args(["-x", "-g", &group.to_string(), "-o", "pid=,pgid=,stat="])
+            .kill_on_drop(true)
+            .output()
+            .await
+        && output.status.success()
+        && output.stderr.is_empty()
+    {
+        let members = parse_group_states(group, &output.stdout);
+        if !members.is_empty() {
+            return members.into_iter().map(|(pid, _)| pid).collect();
+        }
+    }
     group_states(group, ps)
         .await
         .unwrap_or_default()
@@ -1308,7 +1326,11 @@ async fn group_states(group: u32, ps: &str) -> std::io::Result<Vec<(u32, String)
     if !output.status.success() {
         return Err(std::io::Error::other("ps could not inspect the group"));
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
+    Ok(parse_group_states(group, &output.stdout))
+}
+
+fn parse_group_states(group: u32, bytes: &[u8]) -> Vec<(u32, String)> {
+    String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -1317,7 +1339,7 @@ async fn group_states(group: u32, ps: &str) -> std::io::Result<Vec<(u32, String)
             let stat = fields.next().unwrap_or_default();
             (group_of == group && !stat.starts_with('Z')).then(|| (pid, stat.to_owned()))
         })
-        .collect())
+        .collect()
 }
 
 /// Escaped children in `groups` that are not in `registered`, and
@@ -1346,11 +1368,24 @@ async fn group_blockers(groups: &[u32], registered: &[u32], root: &AbsPath) -> V
 /// Processes that hold a file under `root` open for writing, as `lsof`
 /// reports them; empty when `lsof` is not there or finds none.
 async fn writers_under(root: &AbsPath) -> Vec<(u32, RelPath)> {
-    let Ok(output) = tokio::process::Command::new(LSOF)
-        .args(["-w", "-F", "pan", "+D", root.as_str()])
+    let args = ["-w", "-F", "pan", "+D", root.as_str()];
+    // Darwin's -X enumerates descriptors and file ports only. The writer
+    // parser consumes only write and update access modes, never the blank
+    // access mode of cwd, text or memory mappings. Do not apply this to
+    // the rollout guard: it must detect *any* holder, including mappings.
+    #[cfg(target_os = "macos")]
+    if let Ok(output) = tokio::process::Command::new("/usr/sbin/lsof")
+        .arg("-X")
+        .args(args)
+        .kill_on_drop(true)
         .output()
         .await
-    else {
+        && matches!(output.status.code(), Some(0 | 1))
+        && output.stderr.is_empty()
+    {
+        return parse_writers(root, &output.stdout);
+    }
+    let Ok(output) = tokio::process::Command::new(LSOF).args(args).output().await else {
         return Vec::new();
     };
     parse_writers(root, &output.stdout)
@@ -1832,6 +1867,71 @@ mod tests {
         b.executor.stop(b.attempt, budget(1_000)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!alive(*pid));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_group_query_finds_the_leader_and_both_children() {
+        let b = bench(Ok(SnapshotId::of(b"x"))).await;
+        let spawned = b
+            .executor
+            .spawn(
+                b.attempt,
+                task(1),
+                TaskClass::Test,
+                sh("sleep 30 & sleep 30 & wait"),
+            )
+            .await
+            .unwrap();
+        let mut full = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let members = group_states(spawned.group, PS).await.unwrap();
+                if members.len() == 3 {
+                    break members.into_iter().map(|(pid, _)| pid).collect::<Vec<_>>();
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut selected = group_members(spawned.group).await;
+        b.executor.stop(b.attempt, budget(1_000)).await.unwrap();
+        full.sort_unstable();
+        selected.sort_unstable();
+        assert!(full.contains(&spawned.pid));
+        assert_eq!(selected, full);
+        assert!(group_members(spawned.group).await.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn darwin_descriptor_scan_matches_full_writer_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPath::parse(dir.path().to_str().unwrap()).unwrap();
+        let write = dir.path().join("write");
+        let update = dir.path().join("update");
+        let _writer = std::fs::File::create(write).unwrap();
+        let _both = std::fs::File::create_new(update).unwrap();
+        let read = dir.path().join("read");
+        std::fs::write(&read, b"input").unwrap();
+        let _reader = std::fs::File::open(read).unwrap();
+        let full = tokio::process::Command::new("/usr/sbin/lsof")
+            .args(["-w", "-F", "pan", "+D", root.as_str()])
+            .output()
+            .await
+            .unwrap();
+        let ours = |writers: Vec<(u32, RelPath)>| {
+            let mut paths: Vec<_> = writers
+                .into_iter()
+                .filter(|(pid, _)| *pid == std::process::id())
+                .map(|(_, path)| path.as_str().to_owned())
+                .collect();
+            paths.sort();
+            paths
+        };
+        let expected = ours(parse_writers(&root, &full.stdout));
+        assert_eq!(expected, ["update", "write"]);
+        assert_eq!(ours(writers_under(&root).await), expected);
     }
 
     #[tokio::test]
