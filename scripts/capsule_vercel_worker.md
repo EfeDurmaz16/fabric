@@ -21,3 +21,5 @@ Store the webhook signing secret in a file with mode `0600`. The receiver verifi
 ## Route to a connected spare
 
 In `capsule-pool.toml`, list an existing route's replacement node ID in `prewarmed_replacements` before the `[routes]` table. Provision and pair that worker separately before the failure. The authority checks the old lease release and the spare's capacity, then grants from the acknowledged checkpoint. Ordinary jobs cannot select the reserved spare. If the spare is offline the route waits for it. The operator owns spare provisioning, replacement and cleanup.
+
+See the [live two-job recovery timings](../docs/evidence/vercel-worker-recovery/README.md) for cold and prewarmed worker measurements.
