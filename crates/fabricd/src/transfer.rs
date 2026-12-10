@@ -238,12 +238,11 @@ async fn fetch_batch(
     loop {
         match stream.next().await {
             Ok(Some(chunk)) => {
-                let id = chunk.id();
-                let len = chunk.bytes().len() as u64;
+                let (id, bytes) = chunk.into_bytes();
+                let len = bytes.len() as u64;
                 if room.is_some_and(|room| len > room) {
                     return Err(BatchError::PastLimit);
                 }
-                let bytes = chunk.bytes().to_vec();
                 let stored = with_store(store, move |store| {
                     Ok(store.objects().put(&bytes).map_err(StoreError::from)?)
                 })
@@ -271,6 +270,9 @@ async fn fetch_batch(
         }
     }
 }
+
+#[cfg(test)]
+mod peer_bench;
 
 #[cfg(test)]
 mod tests {

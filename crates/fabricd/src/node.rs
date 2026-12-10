@@ -83,6 +83,9 @@ pub struct Node {
     pub(crate) peers: Arc<Peers>,
     /// The store; each task works on a handle of its own (`with_store`).
     pub(crate) store: Store,
+    /// Compressed object payload served by this node, including manifests.
+    #[cfg(test)]
+    pub(crate) served_bytes: std::sync::atomic::AtomicU64,
     pub(crate) jobs: tokio::sync::Mutex<BTreeMap<JobId, Arc<tokio::sync::Mutex<Job>>>>,
     pub(crate) broken: Mutex<BTreeMap<JobId, String>>,
     endpoint: Endpoint,
@@ -211,6 +214,8 @@ impl Node {
             version,
             peers,
             store,
+            #[cfg(test)]
+            served_bytes: std::sync::atomic::AtomicU64::new(0),
             jobs: tokio::sync::Mutex::new(jobs),
             broken: Mutex::new(broken),
             endpoint,

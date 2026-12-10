@@ -51,3 +51,27 @@ timeout). The `elapsed_ms` field covers the seed attempt only. A hit
 means B completed the missing snapshot via A. It does not measure bytes
 saved. Reproduce a hit, miss and unlisted input on one machine with
 `cargo test -p fabric --test e2e seed_serves_one_approved_base`.
+
+## Measure a peer transfer
+
+Run the opt-in benchmark on loopback with no cloud account or model.
+
+```sh
+cargo test --locked --release -p fabricd --lib paired_snapshot_transfer -- --ignored --nocapture
+```
+
+Two paired nodes acquire one TCP/TLS session. Each of 20 trials fetches
+a 5 MiB plain directory into a fresh store, then changes 1 MiB and fetches
+the second snapshot into that store. Both restores write all 5 MiB to a
+new directory with full verification and process crash durability. The
+test checks that the second transfer skips the unchanged 4 MiB file.
+
+The first line times session acquisition separately. Each row gives the
+compressed object bytes served, including the manifest but excluding RPC
+and TLS overhead, and nearest rank p50 and p95 in microseconds. Fetch
+includes publishing on the receiver. Total measures fetch through restore
+for each trial. Its p95 need not equal the sum of the two stage p95s.
+
+Cold and warm describe the destination store only. These measurements
+exclude source capture, VM startup, job ownership changes, agent launch
+and model time. A loopback result cannot predict a remote job's resume time.
