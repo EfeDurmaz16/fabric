@@ -34,6 +34,8 @@ counted-tools = ["fabric-harness/counted-tools"]
 fixtures = []
 
 [dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 fabric-client = { path = "../fabric-client" }
@@ -69,9 +71,6 @@ rustix = { version = "1.1", features = ["fs", "process", "pty", "termios"] }
 # The provider read-surface test seeds a stopped daemon's managed journal
 # with provider operations, which only the bridge path writes.
 fabric-journal = { path = "../fabric-journal" }
-# The time budget reads its limits from budget.toml; fabricd and fabric-env
-# already build this crate.
-toml = { version = "1.1", default-features = false, features = ["std", "parse"] }
 # The signal test runs a control socket that never answers, under a deadline.
 tokio = { version = "1.54", features = ["net", "time"] }
 
