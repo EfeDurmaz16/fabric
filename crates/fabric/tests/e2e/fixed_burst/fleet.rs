@@ -1,6 +1,6 @@
 //! One CLI submission, one authority and ten local runner daemons.
 //! The external processes are scripted. No model or cloud API is called.
-use super::{Sample, collect, percentiles};
+use super::{Sample, collect};
 use crate::partition::{isolated_home, workspace};
 use crate::world::{Env, Fallible, Node, Wire, pair};
 use fabric_client::Client;
@@ -110,6 +110,7 @@ async fn one_command_ten_runners() -> Fallible {
     assert_eq!(jobs.len(), JOBS);
     assert_eq!(jobs.iter().collect::<BTreeSet<_>>().len(), JOBS);
     let mut samples = Vec::new();
+    let mut output_bytes = 0;
     let authority_id = authority.id.parse()?;
     tokio::time::timeout(Duration::from_mins(5), async {
         for (i, job) in jobs.into_iter().enumerate() {
@@ -118,7 +119,9 @@ async fn one_command_ten_runners() -> Fallible {
                 .map_err(|e| e.to_string())?;
             assert_eq!(sample.runner, i % workers.len());
             let output = workspace(&workers[sample.runner], job).join("result.txt");
-            assert_eq!(fs::read_to_string(output)?.trim(), goals[i]);
+            let result = fs::read_to_string(output)?;
+            assert_eq!(result.trim(), goals[i]);
+            output_bytes += result.len();
             samples.push(sample);
         }
         Ok::<_, Box<dyn std::error::Error>>(())
@@ -128,14 +131,30 @@ async fn one_command_ten_runners() -> Fallible {
         response,
         serde_json::from_str::<Value>(&authority.ok(&args)?)?
     );
-    report_fleet(&samples)
+    report_fleet(
+        &samples,
+        fs::metadata(source.join("input.txt"))?.len(),
+        output_bytes,
+    )
+}
+
+// Nearest rank rounds fractional ranks up to the next observation.
+fn latency(mut values: Vec<u64>) -> [u64; 3] {
+    values.sort_unstable();
+    [50, 95, 99].map(|p| values[(p * values.len()).div_ceil(100) - 1])
+}
+
+#[test]
+fn fleet_latency_uses_nearest_rank() {
+    assert_eq!(latency((1..=100).rev().collect()), [50, 95, 99]);
+    assert_eq!(latency(vec![3, 1, 2]), [2, 3, 3]);
 }
 
 #[expect(
     clippy::print_stdout,
     reason = "opt-in fleet benchmark emits one machine-readable report"
 )]
-fn report_fleet(samples: &[Sample]) -> Fallible {
+fn report_fleet(samples: &[Sample], input_bytes: u64, output_bytes: usize) -> Fallible {
     let first = samples
         .iter()
         .map(|s| s.accepted.at_ms)
@@ -171,15 +190,45 @@ fn report_fleet(samples: &[Sample]) -> Fallible {
         .checked_sub(first)
         .filter(|&n| n > 0)
         .ok_or("invalid elapsed time")?;
+    let mut reserved = [0_u64; NAMES.len()];
+    for s in samples {
+        reserved[s.runner] += s.succeeded.at_ms - s.granted.at_ms;
+    }
+    assert!(reserved.iter().all(|&ms| ms <= elapsed));
+    let slot_ms = elapsed * u64::try_from(NAMES.len())?;
+    let occupied_ms = reserved.iter().sum::<u64>();
+    let [q50, q95, q99] = latency(
+        samples
+            .iter()
+            .map(|s| s.granted.at_ms - s.accepted.at_ms)
+            .collect(),
+    );
+    let [l50, l95, l99] = latency(
+        samples
+            .iter()
+            .map(|s| s.running.at_ms - s.granted.at_ms)
+            .collect(),
+    );
+    let [c50, c95, c99] = latency(
+        samples
+            .iter()
+            .map(|s| s.succeeded.at_ms - s.accepted.at_ms)
+            .collect(),
+    );
     println!(
         "FLEET_REPORT {}",
         json!({
             "mode":"loopback_scripted_pinned","machines":1,"runners":NAMES.len(),
             "verified_outputs":samples.len(),"peak_reserved_runners":peak,"elapsed_ms":elapsed,
             "jobs_per_second":1000.0*f64::from(u32::try_from(samples.len())?)/f64::from(u32::try_from(elapsed)?),
-            "queue_ms_p50_p95":percentiles(samples.iter().map(|s|s.granted.at_ms-s.accepted.at_ms).collect()),
-            "launch_ms_p50_p95":percentiles(samples.iter().map(|s|s.running.at_ms-s.granted.at_ms).collect()),
-            "completion_ms_p50_p95":percentiles(samples.iter().map(|s|s.succeeded.at_ms-s.accepted.at_ms).collect()),
+            "queue_ms_p50_p95":[q50,q95],"queue_ms_p99":q99,
+            "launch_ms_p50_p95":[l50,l95],"launch_ms_p99":l99,
+            "completion_ms_p50_p95":[c50,c95],"completion_ms_p99":c99,
+            "occupied_slot_ms":occupied_ms,"idle_slot_ms":slot_ms-occupied_ms,
+            "occupied_ms_by_runner":reserved,
+            "distinct_input_bytes":input_bytes,"verified_output_bytes":output_bytes,
+            "stale_observations_refused":samples.iter().map(|s|s.stale_observations_refused).sum::<usize>(),
+            "billable_seconds":null,
             "cpu_seconds":null,"wire_bytes":null,"provider_cost":null,"lost_work_ms":null
         })
     );
