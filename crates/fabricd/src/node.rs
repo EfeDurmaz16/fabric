@@ -94,6 +94,8 @@ pub struct Node {
     pub(crate) broken: Mutex<BTreeMap<JobId, String>>,
     endpoint: Endpoint,
     sessions: Mutex<HashMap<NodeId, Arc<Session>>>,
+    /// Every first live session may add capacity to the managed queue.
+    pub(crate) arrivals: tokio::sync::Notify,
     /// The caps every session with one peer shares, so a peer that connects again gets no fresh ones.
     serve_limits: ServeLimits,
     /// The live session per peer and direction; a newer one closes the older.
@@ -216,6 +218,7 @@ impl Node {
             broken: Mutex::new(broken),
             endpoint,
             sessions: Mutex::new(HashMap::new()),
+            arrivals: tokio::sync::Notify::new(),
             serve_limits: ServeLimits::new(),
             opened: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashMap::new()),
@@ -377,7 +380,12 @@ impl Node {
     fn register(self: &Arc<Self>, session: Arc<Session>, side: Side) {
         let peer = session.peer();
         let displaced = lock(&self.opened).insert((peer, side), Arc::clone(&session));
-        lock(&self.sessions).insert(peer, Arc::clone(&session));
+        if lock(&self.sessions)
+            .insert(peer, Arc::clone(&session))
+            .is_none()
+        {
+            self.arrivals.notify_waiters();
+        }
         if let Some(old) = displaced {
             tracing::info!(%peer, ?side, "a newer session replaced a live one; closing the older");
             old.close();

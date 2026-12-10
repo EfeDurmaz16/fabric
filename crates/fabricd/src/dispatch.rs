@@ -74,6 +74,8 @@ pub(crate) struct Seen {
     respawn: HashSet<(JobId, OperationId)>,
     /// Whether a launch failed at the link and is worth another try.
     retry: bool,
+    /// Initial creates refused at capacity in the last pass, in dispatch order.
+    capacity_waiters: Vec<(JobId, OperationId)>,
     /// Earliest fresh probe for each create waiting on a configured pin.
     probe_again: HashMap<(JobId, OperationId), Instant>,
 }
@@ -90,6 +92,9 @@ pub(crate) async fn run(node: Arc<Node>) {
     let mut seen = Seen::default();
     loop {
         commits.borrow_and_update();
+        // Sessions registered before this point are visible in the regular
+        // probe. A connection racing that probe must still wake a waiter.
+        let arrival = node.arrivals.notified();
         let pool = node.capsule_pool.as_ref();
         if let Some(pool) = pool {
             pool.reap(&node.authority).await;
@@ -97,15 +102,96 @@ pub(crate) async fn run(node: Arc<Node>) {
         pass_with_pool(&node.authority, &link, &mut seen, pool).await;
         let retry = std::mem::take(&mut seen.retry) || pool.is_some_and(Pool::has_leases);
         let wake = retry.then(|| Instant::now() + RETRY);
-        if let Some(next) = seen.probe_again.values().copied().chain(wake).min() {
-            tokio::select! {
-                changed = commits.changed() => if changed.is_err() { return },
-                () = tokio::time::sleep_until(next) => {}
-            }
-        } else if commits.changed().await.is_err() {
-            return;
+        let next = seen.probe_again.values().copied().chain(wake).min();
+        tokio::select! {
+            biased;
+            changed = commits.changed() => if changed.is_err() { return },
+            () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {}
+            () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}
         }
     }
+}
+
+/// A paired runner can join after all eligible slots filled, even while
+/// the journal stays quiet. Revisit only those creates. A negative probe
+/// cannot park one, and a successful grant wakes ordinary launch dispatch.
+/// A commit or retry timer preempts this scan. The writer serializes any
+/// observation already sent and rechecks the grant in its transaction.
+async fn backfill<'a>(
+    node: &'a Arc<Node>,
+    mut arrival: tokio::sync::futures::Notified<'a>,
+    waiting: &[(JobId, OperationId)],
+) {
+    loop {
+        arrival.await;
+        arrival = node.arrivals.notified();
+        for &(job, operation) in waiting {
+            match take_waiter(node, job, operation).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) if error.runner_capacity() => {}
+                Err(error) => {
+                    tracing::warn!(%job, %operation, %error, "could not backfill a queued create");
+                }
+            }
+        }
+        // Coalesce reconnect storms. No polling while the queue is quiet.
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+async fn take_waiter(
+    node: &Arc<Node>,
+    job: JobId,
+    operation: OperationId,
+) -> Result<bool, AuthorityError> {
+    let Some(state) = node.authority.job(job).await? else {
+        return Ok(false);
+    };
+    if state.job.policy.placement.pin.is_some()
+        || !state.attempts.is_empty()
+        || !state.operation(operation).is_some_and(|op| {
+            op.kind == CommandKind::CreateJob && op.status == OperationStatus::Accepted
+        })
+    {
+        return Ok(false);
+    }
+    let Some(ask) = PlacementAsk::initial(&state.job) else {
+        return Ok(false);
+    };
+    let decision = node.backfill_job(&state.job, &ask).await;
+    admit_backfill(&node.authority, job, operation, ask.task, decision).await
+}
+
+async fn admit_backfill(
+    authority: &Authority,
+    job: JobId,
+    operation: OperationId,
+    task: TaskId,
+    decision: PlacementDecision,
+) -> Result<bool, AuthorityError> {
+    if decision.chosen.is_none() {
+        return Ok(false);
+    }
+    // A connected-only round can miss the original runner. If admission
+    // filters every new peer, leave the create untouched for a later arrival.
+    let placed = match authority
+        .observe_requiring_grant(
+            job,
+            Observation::Placed {
+                operation,
+                task,
+                decision,
+            },
+        )
+        .await
+    {
+        Ok(placed) => placed,
+        Err(error) if error.no_runner_grant() => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    tracing::info!(%job, %operation, chosen = ?recorded_choice(&placed).map(|id| id.to_string()), "backfilled waiting create");
+    Ok(true)
 }
 
 /// One pass over the journal: grants are launched first, so an
@@ -127,6 +213,7 @@ async fn pass_with_pool(
     resend(authority, link, seen).await;
     match authority.pending().await {
         Ok(effects) => {
+            seen.capacity_waiters.clear();
             if !seen.probe_again.is_empty() {
                 let pending: HashSet<_> = effects
                     .iter()
@@ -183,6 +270,11 @@ async fn pass_with_pool(
                                     full_pins.insert(*node);
                                 }
                                 // The operation remains accepted. A later commit wakes dispatch.
+
+                                // An idle peer may arrive before any other journal write.
+                                if effect.kind == CommandKind::CreateJob {
+                                    seen.capacity_waiters.push(key);
+                                }
                                 tracing::info!(job = %effect.job, operation = %effect.operation,
                                     "managed placement deferred at runner capacity");
                                 continue;
@@ -1414,6 +1506,97 @@ mod tests {
             .map(|effect| effect.job)
             .collect();
         assert_eq!(pending, expected);
+    }
+
+    #[tokio::test]
+    async fn backfill_cannot_park_a_waiter_when_the_full_runner_disconnects() {
+        use fabric_journal::{ResourceLimits, Workload};
+
+        let world = World::new();
+        let busy = world.created("busy").await;
+        let job = world.created("waiter").await;
+        let compute = Workload {
+            cpu_millis: 1000,
+            memory_mib: 512,
+            gpus: 0,
+        };
+        let small = Workload {
+            cpu_millis: 500,
+            ..compute
+        };
+        world
+            .authority
+            .write_journal(false, move |journal| {
+                journal.set_resource_limits(Some(Arc::new(ResourceLimits {
+                    runners: HashMap::from([
+                        (REMOTE, (compute, u64::MAX)),
+                        (OWN, (small, u64::MAX)),
+                        (OTHER, (compute, u64::MAX)),
+                    ]),
+                    default: compute,
+                    profiles: HashMap::new(),
+                })));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        world.granted(busy, REMOTE).await;
+        let before = world.state(job).await;
+        let operation = before.operations[0].id;
+        let task = before.job.primary;
+        let decision = |node| {
+            let mut round = World::decision(PlacementKind::Initial, node);
+            round.candidates.push(Candidate {
+                node,
+                verdict: Verdict::Eligible { rank: Vec::new() },
+            });
+            if node != REMOTE {
+                round.candidates.push(Candidate {
+                    node: REMOTE,
+                    verdict: Verdict::Excluded {
+                        reasons: vec![Exclusion::NoAnswer { within_ms: 5000 }],
+                    },
+                });
+            }
+            round
+        };
+        // First probe sees a suitable but full runner. It then disconnects.
+        let full = world
+            .authority
+            .observe_authority(
+                job,
+                Observation::Placed {
+                    operation,
+                    task,
+                    decision: decision(REMOTE),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(full.runner_capacity());
+
+        // A new peer passes the advert filters, but its CPU budget is too small.
+        assert!(
+            !admit_backfill(&world.authority, job, operation, task, decision(OWN))
+                .await
+                .unwrap()
+        );
+        let waiting = world.state(job).await;
+        assert_eq!(waiting.job.revision, before.job.revision);
+        assert_eq!(waiting.operations[0].status, OperationStatus::Accepted);
+        assert!(waiting.attempts.is_empty());
+
+        assert!(
+            admit_backfill(&world.authority, job, operation, task, decision(OTHER))
+                .await
+                .unwrap()
+        );
+        let placed = world.state(job).await;
+        assert_eq!(placed.attempts.len(), 1);
+        assert_eq!(
+            placed.attempts[0].resource,
+            ResourceRef::Node { node: OTHER }
+        );
     }
 
     #[tokio::test]

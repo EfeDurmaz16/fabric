@@ -1098,9 +1098,16 @@ standalone jobs and grants from other authorities have separate accounting.
 The writer checks slot usage inside the grant transaction. An unpinned
 placement uses the first otherwise eligible candidate with a free slot. A
 pinned placement waits for its target. If all eligible runners are full,
-the operation waits for a later authority commit without writing a
-placement or grant. An explicit journal `StartAttempt` can retry with the
-same key. With at least one runner limit configured, a continuation with a
+the operation waits without writing a placement or grant. A later
+authority commit wakes dispatch. An unpinned initial create can also
+start when a newly connected, paired runner offers capacity. The
+authority probes already connected candidates in response to the
+arrival and applies the normal eligibility, slot and resource checks.
+Only a grant commits the arrival placement. If the original runner is
+offline and the new peer is undersized, the create keeps waiting.
+This does not move a grant or retry a provider operation. A worker that
+never connects cannot trigger this scan. An explicit journal
+`StartAttempt` can retry with the same key. With at least one runner limit configured, a continuation with a
 completed cut and no replacement grant can resume placement when the journal
 reopens. A retried placement probes again and follows ordinary parking when
 it finds no eligible runner.

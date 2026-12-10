@@ -780,28 +780,12 @@ async fn race_pinned_submissions(resources: bool) -> Fallible {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_capacity_routes_concurrent_unpinned_jobs_to_two_runners() -> Fallible {
     use fabric_client::Client;
-    use fabric_client::api::{ManagedPolicy, ManagedSource, SecretRefWire};
-    use fabric_client::facade::Submit;
-    use fabric_core::harness::HarnessKind;
     use fabric_core::managed::OperationKey;
 
     let env = Env::new()?;
     let (authority, runners) = capped_runners(&env, &["runner-a", "runner-b"])?;
     let client = Client::new(authority.state().join("fabric.sock"));
-    let request = Submit {
-        goal: "hold one managed slot until the fixture releases it".into(),
-        harness: HarnessKind::Codex,
-        acceptance: Vec::new(),
-        source: ManagedSource::Empty,
-        policy: Some(ManagedPolicy {
-            secrets: Some(vec![SecretRefWire {
-                name: "CAPACITY_POOL".into(),
-                attempt: "any".into(),
-                resource_kinds: vec!["node".into()],
-            }]),
-            ..ManagedPolicy::default()
-        }),
-    };
+    let request = pool_request();
     let a = OperationKey::parse("pool-a")?;
     let b = OperationKey::parse("pool-b")?;
     let c = OperationKey::parse("pool-c")?;
@@ -1112,6 +1096,181 @@ async fn e2e_locality_ranks_snapshot_transfer_in_journal_and_preview() -> Fallib
         local["verdict"]["eligible"]["rank"][0]["locality"]["transfer_ms"], "0",
         "{preview}"
     );
+    Ok(())
+}
+
+fn pool_request() -> fabric_client::facade::Submit {
+    use fabric_client::api::{ManagedPolicy, ManagedSource, SecretRefWire};
+    use fabric_client::facade::Submit;
+    use fabric_core::harness::HarnessKind;
+    Submit {
+        goal: "hold one managed slot until the fixture releases it".into(),
+        harness: HarnessKind::Codex,
+        acceptance: Vec::new(),
+        source: ManagedSource::Empty,
+        policy: Some(ManagedPolicy {
+            secrets: Some(vec![SecretRefWire {
+                name: "CAPACITY_POOL".into(),
+                attempt: "any".into(),
+                resource_kinds: vec!["node".into()],
+            }]),
+            ..ManagedPolicy::default()
+        }),
+    }
+}
+
+async fn wait_for_attempt(
+    client: &fabric_client::Client,
+    job: fabric_core::id::JobId,
+    node: &Node,
+    status: &str,
+) -> Fallible {
+    let started = Instant::now();
+    loop {
+        let state = client.inspect(job, None).await?;
+        if let Some(attempt) = state.attempts.first() {
+            assert_eq!(state.attempts.len(), 1);
+            assert_eq!(state.inspection.placements.len(), 1);
+            assert_eq!(attempt.node.to_string(), node.id);
+            if attempt.status == status {
+                return Ok(());
+            }
+        }
+        if started.elapsed() > PLACED_WITHIN {
+            return Err(format!("expected {job} {status} on {}: {state:?}", node.id).into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_idle_peer_takes_waiting_work_without_a_journal_commit() -> Fallible {
+    use fabric_client::Client;
+
+    let env = Env::new()?;
+    let (authority, runners) = capped_runners(&env, &["busy"])?;
+    let busy = &runners[0];
+    let client = Client::new(authority.state().join("fabric.sock"));
+    let first = submit_queued(&client, "running", pool_request()).await?;
+    wait_for_attempt(&client, first, busy, "running").await?;
+    let mut pinned = pool_request();
+    pinned.policy.as_mut().ok_or("missing policy")?.pin = Some(busy.id.parse()?);
+    let fixed = submit_queued(&client, "pinned", pinned).await?;
+    let flexible = submit_queued(&client, "flexible", pool_request()).await?;
+    let idle = join_after_wait(&env, &authority, flexible).await?;
+    wait_for_attempt(&client, flexible, &idle, "running").await?;
+    wait_for_attempt(&client, first, busy, "running").await?;
+    assert!(client.inspect(fixed, None).await?.attempts.is_empty());
+    set_fake_codex_exit(&env, flexible, "0")?;
+    wait_for_attempt(&client, flexible, &idle, "succeeded").await?;
+    assert!(client.inspect(fixed, None).await?.attempts.is_empty());
+    set_fake_codex_exit(&env, first, "0")?;
+    wait_for_attempt(&client, first, busy, "succeeded").await?;
+    wait_for_attempt(&client, fixed, busy, "running").await?;
+    set_fake_codex_exit(&env, fixed, "0")?;
+    wait_for_attempt(&client, fixed, busy, "succeeded").await
+}
+
+async fn submit_queued(
+    client: &fabric_client::Client,
+    key: &str,
+    request: fabric_client::facade::Submit,
+) -> Fallible<fabric_core::id::JobId> {
+    use fabric_core::managed::OperationKey;
+    Ok(client
+        .managed_submit(OperationKey::parse(key)?, request, |_| {})
+        .await?
+        .job
+        .job)
+}
+
+async fn join_after_wait(
+    env: &std::sync::Arc<Env>,
+    authority: &Node,
+    flexible: fabric_core::id::JobId,
+) -> Fallible<Node> {
+    let started = Instant::now();
+    loop {
+        if authority.log().lines().any(|line| {
+            line.contains("managed placement deferred at runner capacity")
+                && line.contains(&flexible.to_string())
+        }) {
+            break;
+        }
+        if started.elapsed() > PLACED_WITHIN {
+            return Err(format!("no capacity wait for flexible job: {}", authority.log()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // No submit, exit or other journal change releases the queue here.
+    // This worker has no dialable address on the authority.
+    let mut idle = Node::new(env, "idle", Wire::TcpTls)?;
+    idle.daemon_env("FAKE_CODEX_TEST_EXIT_FILE", OsString::from("1"));
+    idle.daemon_env("FABRIC_SECRET_CAPACITY_POOL", OsString::from("fixture"));
+    idle.start(None)?;
+    pair(&idle, authority)?;
+    idle.ok(&["node", "ping", &authority.id])?;
+    Ok(idle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "opt-in comparison with a second build, two gated turns per run"]
+async fn late_runner_makespan() -> Fallible {
+    use fabric_client::Client;
+    let anchor = std::env::var_os("FABRIC_AB_ANCHOR").ok_or("set FABRIC_AB_ANCHOR")?;
+    for side in ["anchor", "candidate", "candidate", "anchor"] {
+        let env = if side == "anchor" {
+            Env::with_fabric(std::path::PathBuf::from(&anchor), Vec::new())?
+        } else {
+            Env::new()?
+        };
+        let (authority, runners) = capped_runners(&env, &["busy"])?;
+        let busy = &runners[0];
+        let client = Client::new(authority.state().join("fabric.sock"));
+        let first = submit_queued(&client, "first", pool_request()).await?;
+        wait_for_attempt(&client, first, busy, "running").await?;
+        let flexible = submit_queued(&client, "second", pool_request()).await?;
+        let idle = join_after_wait(&env, &authority, flexible).await?;
+        let start = Instant::now();
+        let delay = Duration::from_secs(2);
+        let release = async {
+            tokio::time::sleep(delay).await;
+            set_fake_codex_exit(&env, first, "0")?;
+            wait_for_attempt(&client, first, busy, "succeeded").await
+        };
+        let follow = async {
+            let selected = loop {
+                let state = client.inspect(flexible, None).await?;
+                if let [attempt] = state.attempts.as_slice()
+                    && attempt.status == "running"
+                {
+                    break if attempt.node.to_string() == idle.id {
+                        &idle
+                    } else {
+                        busy
+                    };
+                }
+                if start.elapsed() > PLACED_WITHIN {
+                    return Err("queued job did not start".into());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            let wait = start.elapsed();
+            tokio::time::sleep(delay).await;
+            set_fake_codex_exit(&env, flexible, "0")?;
+            wait_for_attempt(&client, flexible, selected, "succeeded").await?;
+            Ok::<_, Box<dyn std::error::Error>>((wait, selected.id == idle.id))
+        };
+        let ((), (wait, used_idle)) = tokio::try_join!(release, follow)?;
+        println!(
+            "BACKFILL {}",
+            serde_json::json!({
+                "build":side, "used_idle":used_idle, "time_to_running_ms":wait.as_millis(),
+                "remaining_makespan_ms":start.elapsed().as_millis(), "fixture_service_ms":delay.as_millis()
+            })
+        );
+    }
     Ok(())
 }
 

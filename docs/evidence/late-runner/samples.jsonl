@@ -1,0 +1,4 @@
+{"build":"anchor","used_idle":true,"time_to_running_ms":2337,"remaining_makespan_ms":4650,"fixture_service_ms":2000}
+{"build":"candidate","used_idle":true,"time_to_running_ms":106,"remaining_makespan_ms":2472,"fixture_service_ms":2000}
+{"build":"candidate","used_idle":true,"time_to_running_ms":111,"remaining_makespan_ms":2274,"fixture_service_ms":2000}
+{"build":"anchor","used_idle":false,"time_to_running_ms":2190,"remaining_makespan_ms":4356,"fixture_service_ms":2000}

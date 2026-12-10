@@ -366,10 +366,29 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
+        self.place_with_peers(job, ask, ProbePeers::DialIfNeeded)
+            .await
+    }
+
+    /// A session arrival can offer an idle runner to a queued job. Never dial
+    /// during this probe: a dial can itself signal another arrival.
+    pub(crate) async fn backfill_job(
+        self: &Arc<Self>,
+        job: &ManagedJob,
+        ask: &PlacementAsk,
+    ) -> PlacementDecision {
+        self.place_with_peers(job, ask, ProbePeers::ExistingSessions)
+            .await
+    }
+
+    async fn place_with_peers(
+        self: &Arc<Self>,
+        job: &ManagedJob,
+        ask: &PlacementAsk,
+        peers: ProbePeers,
+    ) -> PlacementDecision {
         let locality = self.locality_estimate(ask).await;
-        let round = self
-            .placement_probes(job, ask, ProbePeers::DialIfNeeded)
-            .await;
+        let round = self.placement_probes(job, ask, peers).await;
         let mut decision = ask.decide(job, round.probes, round.decided_at_ms, locality);
         if !round.pin_exclusions.is_empty() {
             decision.candidates.extend(round.pin_exclusions);
