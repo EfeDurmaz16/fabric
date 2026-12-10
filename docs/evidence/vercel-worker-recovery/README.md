@@ -33,6 +33,6 @@ Fabric now waits asynchronously for actuator exit while holding its stdin separa
 | Original two-job fixture | 0.517 ms | 1.695 s | 3.810 s |
 | Two-job fixture with explicit shell instructions | 0.515 ms | 1.737 s | 4.195 s |
 
-Both trials verified the exact acknowledged checkpoint on the connected spare. The first timed out waiting for the independent code check. The second confirmed the changed file with a separate code test. The repeat used the same worker image and a different local Rust toolchain. The subsecond target for verified stop to running remains open. The late-result authority regression asserts that a success report from the old attempt receives `Superseded`.
+Both trials verified the exact acknowledged checkpoint on the connected spare. The first timed out waiting for the independent code check. The second verified both files with independent code tests. B's replacement succeeded. A was canceled by the harness after its terminal event missed the deadline. The repeat used the same worker image and a different local Rust toolchain. The subsecond target for verified stop to running remains open. The late-result authority regression asserts that a success report from the old attempt receives `Superseded`.
 
 [Actuator exit change](https://github.com/EfeDurmaz16/fabric/commit/15d581c3f508ee76e5b07e2853222f58a27031ec)
