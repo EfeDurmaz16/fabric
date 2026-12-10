@@ -51,7 +51,10 @@ use fabric_core::managed::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-pub use audit::{AttemptRow, AuditKey, AuditRow, EventRow, EvidenceRow, OperationRow, ProviderRow};
+pub use audit::{
+    AttemptRow, AuditKey, AuditRow, EventRow, EvidenceRow, OperationRow, ProviderRow, ProviderTime,
+    RunningObservations,
+};
 pub use checkpoint_consumer::{
     CheckpointConsumerPlan, CheckpointConsumerProvenance, CheckpointConsumerState,
     CheckpointSelection,

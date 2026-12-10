@@ -1537,6 +1537,7 @@ Arguments:
 
 Options:
       --attempt <ATTEMPT>  Narrow the attempts, generations, evidence, provider operations and last report to this attempt of the job
+      --timings            Show authority timing intervals only, omitting goals, keys and evidence contents
 
 Global Options: See `fabric --help`
 
