@@ -256,6 +256,11 @@ async fn place_create(
     let cloud = pool
         .zip(state.job.policy.placement.pin)
         .filter(|(pool, pin)| pool.has_primary(*pin) && capsule_branch(&state));
+    if let Some((_, pin)) = cloud
+        && authority.runner_draining(pin).await?
+    {
+        return Ok(PlacementProgress::PendingWorker);
+    }
     if let Some((pool, pin)) = cloud
         && pool.ensure(pin, effect.job, effect.operation)
     {
@@ -329,7 +334,7 @@ async fn place_failover(
             pool.replacement(primary, lost).map(|node| (pool, node))
         });
     if let Some((pool, replacement)) = replacement {
-        if !pool.released(lost, effect.job) {
+        if authority.runner_draining(replacement).await? || !pool.released(lost, effect.job) {
             return Ok(PlacementProgress::PendingWorker);
         }
         job.policy.placement.pin = Some(replacement);
