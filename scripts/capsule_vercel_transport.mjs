@@ -5,6 +5,8 @@ import net from 'node:net';
 const MAX_FRAME = 8192;
 const MAX_LINE = Math.ceil(MAX_FRAME / 3) * 4 + 1;
 const MAX_SOCKETS = 16;
+// Below the SDK's 512 KiB stdin POST limit after base64 framing.
+const MAX_STDIN_FRAMES = 32;
 
 export async function openBridge({ localPort, guestPort, guestScript }) {
   let sandbox;
@@ -14,6 +16,7 @@ export async function openBridge({ localPort, guestPort, guestScript }) {
       socket.destroy();
       return;
     }
+    socket.setNoDelay(true);
     sockets.add(socket);
     const controller = new AbortController();
     socket.on('error', () => socket.destroy());
@@ -52,9 +55,15 @@ async function forward(sandbox, guestPort, guestScript, socket, signal) {
     socket.on('data', chunk => {
       socket.pause();
       input = input.then(async () => {
-        for (let offset = 0; offset < chunk.length; offset += MAX_FRAME) {
-          const data = chunk.subarray(offset, offset + MAX_FRAME).toString('base64');
-          await command.writeStdin('D' + data + '\n', { abortSignal: signal });
+        let offset = 0;
+        while (offset < chunk.length) {
+          const frames = [];
+          const end = Math.min(offset + MAX_STDIN_FRAMES * MAX_FRAME, chunk.length);
+          for (; offset < end; offset += MAX_FRAME) {
+            const data = chunk.subarray(offset, offset + MAX_FRAME).toString('base64');
+            frames.push('D' + data + '\n');
+          }
+          await command.writeStdin(frames.join(''), { abortSignal: signal });
         }
         socket.resume();
       });
