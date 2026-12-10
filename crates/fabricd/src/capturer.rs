@@ -7,7 +7,7 @@
 //! allowlist, nothing wider, so a path a secret pattern matches stays
 //! here unless the job named it. A harness state goes into the snapshot
 //! only as its adapter captured it, redacted, the way `job suspend`
-//! captures it, and only from a harness that has stopped; with no session
+//! captures it, and only from a stopped or provably held harness. With no session
 //! to capture, or a harness still running, the snapshot holds the
 //! workspace alone, and no native-session continuation is offered from it.
 //! The cut that follows a harness checkpoint holds the same harness state,
@@ -214,6 +214,47 @@ impl Capturer for NodeCapturer {
             let snapshot = self.snapshot(&what, Some(out.clone())).await?;
             lock(&self.states_for_cut).insert(attempt, out);
             Ok(snapshot)
+        })
+    }
+
+    fn held_native(&self, attempt: AttemptId) -> BoxFuture<'_, Result<SnapshotId, String>> {
+        Box::pin(async move {
+            let what = self.attempt(attempt)?;
+            let session = what.session.as_ref().ok_or("no native session")?;
+            let out = self.states.join(attempt.to_string());
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let adapter = Arc::clone(&lock(&self.suspend));
+            // Keep native writer locks and open-file checks in force even
+            // when the process group has been suspended.
+            adapter.suspend(&what, session, &out).await?;
+            let native =
+                fabric_harness::manifest::StateManifest::read(&out).map_err(|e| e.to_string())?;
+            if native.session() != session
+                || native.kind() != &what.harness
+                || native.files().is_empty()
+            {
+                return Err("native session does not match the running attempt".into());
+            }
+            let id = self.snapshot(&what, Some(out.clone())).await?;
+            with_store(&self.store, move |store| {
+                let manifest = store.manifest(id)?;
+                if manifest.harness_state.entries.is_empty() {
+                    return Err(crate::error::NodeError::Task(
+                        "checkpoint omitted native state".into(),
+                    ));
+                }
+                for chunk in Store::data_chunks(&manifest) {
+                    store
+                        .objects()
+                        .read(chunk)
+                        .map_err(fabric_store::store::StoreError::from)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            lock(&self.departing).insert(attempt, out);
+            Ok(id)
         })
     }
 

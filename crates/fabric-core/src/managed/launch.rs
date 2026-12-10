@@ -358,6 +358,8 @@ pub enum AfterCut {
         /// The explicit harness switch this cut is for.
         operation: OperationId,
     },
+    /// Yield only after verifying a native session and workspace under a live hold.
+    PrepareNative,
 }
 
 /// The node's answer to an instruction, at once: whether it took it. The

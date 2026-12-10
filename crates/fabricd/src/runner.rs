@@ -769,6 +769,9 @@ impl Runner {
                             Work::Checkpoint(AfterCut::PreparePortable { operation }) => {
                                 self.portable_cut(&reporter, budget, operation).await?
                             }
+                            Work::Checkpoint(AfterCut::PrepareNative) => {
+                                self.native_cut(&reporter, budget, request.task).await?
+                            }
                             Work::Checkpoint(then) => self.checkpoint(&reporter, budget, then).await?,
                             Work::Stop(_reason) => {
                                 // Step 10.
@@ -806,6 +809,69 @@ impl Runner {
         self.forget(attempt).await;
     }
 
+    async fn native_cut(
+        &self,
+        reporter: &Reporter<'_>,
+        budget: DrainBudget,
+        task: fabric_core::managed::TaskId,
+    ) -> Result<bool, Ended> {
+        let token = reporter.token;
+        let deadline = tokio::time::Instant::now() + budget.duration();
+        let prepared =
+            tokio::time::timeout_at(deadline, self.executor.hold_cut(token.attempt, true)).await;
+        // The guard owns its post-signal verification deadline. Do not
+        // report a capture rollback once termination was requested.
+        let reason = match prepared {
+            Ok(Ok((mut hold, cut))) => match hold.stop(deadline).await {
+                Ok(crate::executor::ReleaseProof::Stopped) => {
+                    let answer = reporter
+                        .send(Observation::Checkpointed {
+                            attempt: token.attempt,
+                            generation: token.generation,
+                            snapshot: cut.snapshot,
+                            cut,
+                        })
+                        .await?;
+                    if matches!(answer, ReportAnswer::Recorded { .. }) {
+                        if let Err(error) = self.executor.confirm_departure(token.attempt).await {
+                            tracing::warn!(%error, "could not confirm departure after yield");
+                        }
+                    } else {
+                        reporter
+                            .send(Observation::Exited {
+                                attempt: token.attempt,
+                                generation: token.generation,
+                                outcome: ExitOutcome::Failed { code: None },
+                            })
+                            .await?;
+                    }
+                    return Ok(true);
+                }
+                Ok(crate::executor::ReleaseProof::Unknown) => {
+                    tracing::warn!(attempt = %token.attempt, "native source termination was not verified");
+                    return Ok(false);
+                }
+                Err(reason) => reason,
+            },
+            Ok(Err(reason)) => reason,
+            Err(_) => "native capture deadline elapsed".into(),
+        };
+        // The process guard has lifted the hold. Also unfreeze spawning.
+        let _ = self.executor.resume(token.attempt).await;
+        tracing::warn!(attempt = %token.attempt, %reason, "native preemption refused");
+        reporter
+            .send(Observation::HandoffBlocked {
+                attempt: token.attempt,
+                generation: token.generation,
+                blockers: vec![fabric_core::managed::HandoffBlocker::CheckpointFailed {
+                    task,
+                    reason: "could not verify a native cut before release".into(),
+                }],
+            })
+            .await?;
+        Ok(false)
+    }
+
     async fn portable_cut(
         &self,
         reporter: &Reporter<'_>,
@@ -817,7 +883,7 @@ impl Runner {
         let prepared = tokio::time::timeout_at(deadline, async {
             let (hold, cut) = self
                 .executor
-                .hold_portable(token.attempt)
+                .hold_cut(token.attempt, false)
                 .await
                 .map_err(Ok)?;
             loop {
@@ -952,7 +1018,7 @@ impl Runner {
                     .await
                     .unwrap_or_default(),
             ),
-            AfterCut::Resume | AfterCut::PreparePortable { .. } => None,
+            AfterCut::Resume | AfterCut::PreparePortable { .. } | AfterCut::PrepareNative => None,
         };
         let answer = reporter
             .send(Observation::Checkpointed {

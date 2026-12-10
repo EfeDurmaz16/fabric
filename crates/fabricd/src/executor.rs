@@ -109,7 +109,7 @@ pub struct Quiescence {
     pub blockers: Vec<HandoffBlocker>,
 }
 
-/// A source process group held for a workspace-only cut. Until a stop is
+/// A source process group held for a verified cut. Until a stop is
 /// verified, dropping it lifts the process hold.
 pub(crate) struct PortableHold {
     group: Pid,
@@ -229,6 +229,12 @@ pub trait Capturer: Send + Sync {
         task: TaskId,
         run: HarnessRun,
     ) -> BoxFuture<'_, Result<SnapshotId, String>>;
+    /// Publish and verify a native checkpoint while the harness is held.
+    /// A capturer that only supports workspace snapshots must refuse.
+    fn held_native(&self, _attempt: AttemptId) -> BoxFuture<'_, Result<SnapshotId, String>> {
+        Box::pin(async { Err("native capture under a process hold is unavailable".into()) })
+    }
+
     /// Captures the attempt's workspace into a snapshot.
     fn capture(&self, attempt: AttemptId) -> BoxFuture<'_, Result<SnapshotId, String>>;
     /// Tells the harness's adapter that the cut holding its state is
@@ -841,7 +847,9 @@ impl Executor {
         blockers.extend(group_blockers(&registered, &registered, &root).await);
         let harness_run = match then {
             AfterCut::End => HarnessRun::Stopped,
-            AfterCut::Resume | AfterCut::PreparePortable { .. } => HarnessRun::Running,
+            AfterCut::Resume | AfterCut::PreparePortable { .. } | AfterCut::PrepareNative => {
+                HarnessRun::Running
+            }
         };
         let blocked = !blockers.is_empty();
         for at in harnesses {
@@ -923,11 +931,12 @@ impl Executor {
         }
     }
 
-    /// Freezes spawning and the sole harness before taking a portable cut.
+    /// Freezes spawning and the sole harness before taking a cut.
     /// An attempt with other tasks or an unverified process group is refused.
-    pub(crate) async fn hold_portable(
+    pub(crate) async fn hold_cut(
         &self,
         attempt: AttemptId,
+        native: bool,
     ) -> Result<(PortableHold, CheckpointCut), String> {
         let run = self.run(attempt).await.map_err(|error| error.to_string())?;
         let (pid, group, task, root, started) = {
@@ -988,7 +997,11 @@ impl Executor {
             return Err("a process outside the held harness can still write the workspace".into());
         }
         self.captures.fetch_add(1, Ordering::Relaxed);
-        let snapshot = self.capturer.capture(attempt).await?;
+        let snapshot = if native {
+            self.capturer.held_native(attempt).await?
+        } else {
+            self.capturer.capture(attempt).await?
+        };
         let receipt = TaskReceipt {
             task,
             class: TaskClass::Harness,

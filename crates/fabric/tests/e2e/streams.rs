@@ -105,6 +105,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "managed review-preview",
         "checkpoint_review.rs: e2e_owner_git_preview_preserves_all_three_index_stages",
     ),
+    (
+        "managed preempt",
+        "continuity/preempt.rs: the owner yields one slot and replays the same command",
+    ),
     // A supersede and a recover need an attempt the authority lost.
     (
         "managed supersede",

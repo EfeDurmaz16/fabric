@@ -298,6 +298,15 @@ impl Node {
 /// an actor's never share a journal row (ADR 0027: two principals never
 /// share one key).
 pub(crate) fn refuse_facade_key(key: &OperationKey) -> Result<(), NodeError> {
+    if key
+        .as_str()
+        .starts_with(crate::authority::preemption::PREFIX)
+    {
+        return Err(refused(
+            Reason::BadRequest,
+            "operation key reserved for managed preemption",
+        ));
+    }
     if key.as_str().starts_with(crate::facade::FACADE_KEY_PREFIX) {
         return Err(refused(
             Reason::BadRequest,

@@ -22,6 +22,10 @@ pub(crate) struct RunnerLimits {
 }
 
 impl RunnerLimits {
+    pub(crate) fn slots_for(&self, node: NodeId) -> Option<NonZeroU16> {
+        self.slots.get(&node).copied()
+    }
+
     #[cfg(test)]
     pub(crate) fn slots_only(slots: HashMap<NodeId, NonZeroU16>) -> Self {
         Self {

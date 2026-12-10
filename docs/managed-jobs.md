@@ -1077,6 +1077,49 @@ count. Current clients accept the new reason and older journal history
 still replays. Older Rust journal readers cannot replay new history
 containing `runner_capacity`, so retain it on a compatible Fabric version.
 
+### Yield one slot to a queued job
+
+An operator on the authority can give an urgent job a turn on a runner
+configured with exactly one slot in `authority.toml`. Pin the urgent job to
+that runner at creation. Inspect both jobs before requesting the cut.
+
+```sh
+fabric managed inspect "$BATCH" --json
+fabric managed inspect "$URGENT" --json
+fabric managed preempt "$BATCH" --attempt "$ATTEMPT" --urgent "$URGENT" --replay-safe
+```
+
+The attempt ID must name the running primary. The urgent job must still be
+waiting for its first grant and the runner must pass its placement probe.
+The authority checks that the runner is not cordoned, the source holds
+the only claim and both jobs fit the resource budgets in turn. A superseded
+attempt counts until the actuator confirms release. Dispatch rechecks
+these conditions before requesting the hold. Admission checks run
+again at grant time. On a matching runner version, Fabric holds the sole
+harness process, captures its native session and workspace, and reads
+back the manifest and data chunks before terminating the source. Dispatch
+prioritizes the urgent create, then resumes the batch from its cut when
+capacity is free. Competing creates pinned to the runner wait for that
+regrant. Unpinned work and recovery use their usual placement rules.
+Leased Capsule workers are excluded. Check both jobs with `managed inspect`.
+Acceptance only records the request. Repeating the same three IDs returns
+that operation.
+
+A harness that holds a session writer lock or keeps its rollout open
+may refuse capture even while suspended. A failed capture lifts the hold,
+keeps the original process running and leaves the urgent job queued.
+The runner verifies the published state locally. This does not protect
+against losing the runner's disk or the authority connection after
+termination. Upgrade both sides before using this instruction.
+
+Use this only for work you know can resume safely. Fabric cannot undo a
+network request made by a tool or infer whether it can be repeated.
+`--replay-safe` is an explicit operator assertion. This path requires a
+Codex or Claude Code primary, a snapshot or empty workspace, and permission
+to restore the native session. It refuses jobs with child tasks, declared
+secrets, exports or recorded provider operations. It does not transfer
+memory, kill an unresponsive worker or change a runner's slot limit.
+
 ### Reserve CPU, memory, GPU and disk together
 
 On an authority that runs mixed workloads, add both tables to the same

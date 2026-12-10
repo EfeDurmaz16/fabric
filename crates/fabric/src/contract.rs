@@ -387,6 +387,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "managed preempt",
+        &[(
+            "Yield to a queued job after checking replay safety",
+            "fabric managed preempt <JOB> --attempt <ATTEMPT> --urgent <JOB> --replay-safe",
+        )],
+    ),
+    (
         "managed supersede",
         &[(
             "Take the grant from the job's unknown attempt",

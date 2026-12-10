@@ -1083,6 +1083,20 @@ pub enum Request {
         )]
         pin: Option<NodeId>,
     },
+    /// Owner-only, replay-safe yield of one exact attempt to a queued job.
+    ManagedPreempt {
+        /// The job that will yield its slot.
+        #[serde(with = "text")]
+        job: JobId,
+        /// Only this running generation may be interrupted.
+        #[serde(with = "text")]
+        attempt: AttemptId,
+        /// A queued create pinned to the same one-slot runner.
+        #[serde(with = "text")]
+        urgent: JobId,
+        /// The operator has checked for side effects outside Fabric.
+        replay_safe: bool,
+    },
     /// A planned handoff between Claude Code and Codex.
     ManagedContinueWithHarness {
         /// The caller's name for this command.
@@ -1474,6 +1488,7 @@ impl Request {
             | Request::ManagedRegister { .. }
             | Request::ManagedCheckpoint { .. }
             | Request::ManagedContinue { .. }
+            | Request::ManagedPreempt { .. }
             | Request::ManagedContinueWithHarness { .. }
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
@@ -1523,9 +1538,9 @@ impl Request {
             Request::JobExport { .. } => Op::JobExport,
             Request::ManagedNote { .. } => Op::ManagedNote,
             Request::ManagedCheckpoint { .. } => Op::ManagedCheckpoint,
-            Request::ManagedContinue { .. } | Request::ManagedContinueWithHarness { .. } => {
-                Op::ManagedContinue
-            }
+            Request::ManagedPreempt { .. }
+            | Request::ManagedContinue { .. }
+            | Request::ManagedContinueWithHarness { .. } => Op::ManagedContinue,
             Request::ManagedSupersede { .. } => Op::ManagedSupersede,
             Request::ManagedRecover { .. } => Op::ManagedRecover,
             Request::ManagedInspect { .. } => Op::ManagedInspect,
