@@ -110,6 +110,7 @@ pub struct Node {
     client_env: Mutex<Option<ClientEnv>>,
     /// The managed authority, the one writer of the managed journal (ADR 0020).
     pub(crate) authority: crate::authority::Authority,
+    pub(crate) seed_route: Option<crate::seed::Route>,
     /// Owner-configured Capsule runner leases, when enabled for this authority.
     pub(crate) capsule_pool: Option<crate::capsule_pool::Pool>,
     /// The attempts this node runs for an authority (the launch path).
@@ -145,6 +146,7 @@ impl Node {
 
         let runner_limits =
             crate::authority_config::load_runner_limits(&cfg.state.authority_config())?;
+        let seed_route = crate::seed::Route::load(&root.join("seed.toml"))?;
         let capsule_pool = crate::capsule_pool::Pool::load(&root.join("capsule-pool.toml"))?;
         crate::faults::arm()?;
         let identity = NodeIdentity::load_or_generate(&cfg.state.node_key())?;
@@ -228,6 +230,7 @@ impl Node {
             waiting_catch_up: Mutex::new(BTreeSet::new()),
             client_env: Mutex::new(client_env),
             authority,
+            seed_route,
             capsule_pool,
             runner,
             verifier: crate::recovery::Verifier::default(),
