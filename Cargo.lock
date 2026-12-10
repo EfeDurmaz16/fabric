@@ -362,6 +362,7 @@ dependencies = [
  "hyper-util",
  "nix",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

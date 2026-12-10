@@ -73,6 +73,7 @@ async fn submit_with_pin(authority: &Authority, key: &str, pin: Option<NodeId>) 
         job: created.job,
         operation: created.operation,
         kind: CommandKind::CreateJob,
+        create_pin: None,
     }
 }
 

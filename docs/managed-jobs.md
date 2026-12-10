@@ -4,6 +4,101 @@ Status: proposed with ADR 0019 and ADR 0020, 2026-10-27; implemented on the M2 b
 
 The spans a node exports for these operations, `fabric inspect --json` over the journal's tables and `fabric audit export` of them are in [observability.md](observability.md) (ADR 0031).
 
+## Submit a fleet
+
+Start the authority and pair trusted runners first. Publish a common base with
+`fabric managed import ./project` and put the printed snapshot ID in `fleet.toml`.
+Review the manifest before running it. Each goal authorizes a separate harness
+invocation and may incur model and compute charges.
+
+```toml
+version = 1
+operation_key = "release42"
+base = "<snapshot ID>"
+harness = "codex"
+goals = ["Check the parser", "Check the serializer"]
+```
+
+Run `fabric run fleet.toml --json`. The CLI submits goals in order. The authority
+can run them concurrently as capacity allows. The response contains `base` and
+a `jobs` array of job IDs in goal order. In plain output each line holds one ID.
+Use `fabric managed inspect <JOB>` to follow execution after admission.
+
+Omit `runners` for automatic placement. For fixed placement, supply a nonempty
+array of distinct node IDs. The CLI cycles through the list in order. A busy
+pinned runner keeps its work queued. To prepare 100 test shards for ten paired
+runners, put their IDs in `runners.txt`, one per line, and the snapshot ID in
+`base.txt`. Adapt the shard instruction to the project before submission.
+
+```sh
+python3 - <<'PYTHON' > shards.toml
+import json
+from pathlib import Path
+
+nodes = Path("runners.txt").read_text().splitlines()
+assert len(nodes) == len(set(nodes)) == 10
+print("version = 1")
+print('operation_key = "release42-shards"')
+print("base =", json.dumps(Path("base.txt").read_text().strip()))
+print('harness = "codex"')
+print("runners =", json.dumps(nodes))
+print("goals =", json.dumps([f"Run test shard {i} of 100" for i in range(1, 101)]))
+PYTHON
+fabric run shards.toml --json
+```
+
+The manifest accepts 1 to 1000 nonempty goals and up to 4 MiB of UTF-8 TOML.
+Each position has its own durable operation key derived from `operation_key`
+and the zero based index. After interruption, repeat the identical manifest
+on the same authority. A failure after partial admission reports the IDs
+acknowledged so far in `data.jobs`. A lost response can leave another job
+committed. Replay returns its ID too. Changing an admitted request at the
+same position causes a conflict. Use a fresh key for a new batch.
+
+## Local authority standby
+
+Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:
+
+```sh
+authority=$(fabric node id | head -n 1)
+fabric serve --standby-for "$authority" --listen 127.0.0.1:7777
+```
+
+Use the incumbent's actual listen address in place of the example. Wait for
+`standby armed` on stderr. In JSON mode the process stays quiet until
+promotion or failure. A standby can arm only while the existing lock is
+busy. If the original daemon has already exited, use normal startup after
+checking the state directory. Stop the standby first for planned downtime:
+an orderly shutdown also releases the lock.
+
+The standby pins the directory, lock, key, store catalog and managed journal
+on local disk. It takes no work while waiting. It can become the writer
+only after obtaining the same exclusive kernel lock. An unresponsive
+incumbent or an inaccessible control socket never grants that right. It
+checks the pinned files and public identity. A read-only connection checks
+the journal owner before any schema migration. The standby opens the
+existing store and waits for managed journal verification and recovery
+before reporting readiness. A failed check stops promotion. Reconnect
+clients and retry interrupted commands with their original operation keys.
+A takeover preserves the journal's recorded state. It does not prove a
+dispatched external effect completed.
+
+This protects against a daemon process exit on an intact host. It assumes
+a trusted local user and an intact local filesystem. It cannot detect an
+in-place rollback of all state. Never arm against a copy or a network
+filesystem. Cross-host failover needs a replicated commit log, a quorum
+to grant a new term, fencing of old terms at workers and external
+mutation boundaries, and durable checkpoint objects accessible to the
+successor. A heartbeat timeout cannot replace those checks.
+
+Run the local process tests with
+`cargo test -p fabric --test e2e managed::standby::`. They pause the
+incumbent, unlink its control socket, kill it, and check that both
+commands committed before and after arming replay once. Separate cases
+reject an idle directory, an unexpected node, a replaced key and a journal
+from another authority. The foreign version 1 journal stays byte-for-byte
+unchanged.
+
 ## Identity
 
 | Name | Form | Made by | Meaning |
@@ -850,6 +945,22 @@ Status: proposed with ADRs 0023 to 0027, 2026-11-03; parts P03 to P05 built on 2
 
 Acceptance (roadmap M5): submit without choosing a machine; the same job observed after a reconnect; a planned handoff with child-task outcomes and the fidelity actually achieved.
 
+### Require a runner platform
+
+A job that builds a Linux binary can require a matching runner without pinning a machine:
+
+```sh
+fabric managed create --import "$PWD" --goal "Build and test the CLI" --harness codex --platform linux/x86_64
+```
+
+Use the exact OS and architecture from the placement report, for example `linux/x86_64` or `macos/aarch64`. These are the runner binary's Rust target names. They do not imply a particular OS release, hardware model, installed toolchain or network access. Omit the flag to accept any platform. A local `--repo` bypasses placement and is refused with this flag. Use `--import` for a portable snapshot. On `managed branch` both children inherit the same requirement. A consumer must repeat its own requirement unchanged on plan and admission.
+
+The authority checks the platform before ranking, including on continuation and recovery. A pin cannot override it. With no match, check `managed placement-plan` for `platform.need` and `platform.have`, or `no_answer` for an unavailable runner. The runner also checks its own platform before taking a new grant. Upgrade runners for this second check. The requirement is an eligibility filter and does not attest a peer's hardware.
+
+On the local socket, send `policy.platform` on `managed_submit` or `plan.policy.platform` on the two consumer requests. Require the corresponding field capability in the welcome, for example `managed_submit.policy.platform`. The bundled Rust and TypeScript clients check this before sending. The [facade](facade-protocol.md) uses strict request parsing instead.
+
+Rust migration for direct facade users: construct `ClientMessage::Submit { token, key, submit: Box::new(submit) }` and use `let submit = *submit;` when taking ownership after matching the variant. Existing exhaustive `ManagedPolicy` literals need `platform: None` to keep accepting any platform. Boxing does not change the JSON shape or require changes to TypeScript callers.
+
 ### Take a managed runner out of rotation
 
 Run these against the local authority that issues the grants. Use canonical
@@ -972,6 +1083,49 @@ The recorded placement reports excluded full runners with a
 count. Current clients accept the new reason and older journal history
 still replays. Older Rust journal readers cannot replay new history
 containing `runner_capacity`, so retain it on a compatible Fabric version.
+
+### Yield one slot to a queued job
+
+An operator on the authority can give an urgent job a turn on a runner
+configured with exactly one slot in `authority.toml`. Pin the urgent job to
+that runner at creation. Inspect both jobs before requesting the cut.
+
+```sh
+fabric managed inspect "$BATCH" --json
+fabric managed inspect "$URGENT" --json
+fabric managed preempt "$BATCH" --attempt "$ATTEMPT" --urgent "$URGENT" --replay-safe
+```
+
+The attempt ID must name the running primary. The urgent job must still be
+waiting for its first grant and the runner must pass its placement probe.
+The authority checks that the runner is not cordoned, the source holds
+the only claim and both jobs fit the resource budgets in turn. A superseded
+attempt counts until the actuator confirms release. Dispatch rechecks
+these conditions before requesting the hold. Admission checks run
+again at grant time. On a matching runner version, Fabric holds the sole
+harness process, captures its native session and workspace, and reads
+back the manifest and data chunks before terminating the source. Dispatch
+prioritizes the urgent create, then resumes the batch from its cut when
+capacity is free. Competing creates pinned to the runner wait for that
+regrant. Unpinned work and recovery use their usual placement rules.
+Leased Capsule workers are excluded. Check both jobs with `managed inspect`.
+Acceptance only records the request. Repeating the same three IDs returns
+that operation.
+
+A harness that holds a session writer lock or keeps its rollout open
+may refuse capture even while suspended. A failed capture lifts the hold,
+keeps the original process running and leaves the urgent job queued.
+The runner verifies the published state locally. This does not protect
+against losing the runner's disk or the authority connection after
+termination. Upgrade both sides before using this instruction.
+
+Use this only for work you know can resume safely. Fabric cannot undo a
+network request made by a tool or infer whether it can be repeated.
+`--replay-safe` is an explicit operator assertion. This path requires a
+Codex or Claude Code primary, a snapshot or empty workspace, and permission
+to restore the native session. It refuses jobs with child tasks, declared
+secrets, exports or recorded provider operations. It does not transfer
+memory, kill an unresponsive worker or change a runner's slot limit.
 
 ### Reserve CPU, memory, GPU and disk together
 
@@ -2790,3 +2944,59 @@ ID, selection and timestamp return after restart. A changed selection or
 candidate under that key conflicts. This records local approval in journal
 schema v6. Draft delivery and verification of any external target ref
 require a separate operation.
+
+### Opt a fleet goal into a Capsule route
+
+Use the owner socket on an authority configured with
+[paired primary and replacement identities](../examples/trusted-worker-enrollment/capsule-vercel.md).
+This can incur provider and model charges. Review every goal and the base
+snapshot before running `fabric run fleet.toml`.
+
+```toml
+version = 1
+operation_key = "release42-mixed"
+base = "<snapshot ID>"
+harness = "codex"
+runners = ["<steady node ID>"]
+goals = ["Check the parser", "Check the serializer"]
+
+[[capsule]]
+goal_index = 1
+primary = "<approved primary node ID>"
+replay_safe = true
+```
+
+The parser stays on the steady node. The serializer may run on the specified
+Capsule primary and restart on its configured replacement. The authority owns
+the mapping, actuator and lease limits. The manifest cannot select credentials,
+a replacement, or a provider command. Each Capsule entry needs a distinct
+zero based goal index and a distinct primary outside the ordinary runners
+list. Other goals keep their original round robin position or automatic
+placement and default to blocking on loss.
+
+Only declare replay safety when redoing work since the last acknowledged
+checkpoint is safe. Fabric cannot make external effects idempotent for you.
+Use `fabric managed checkpoint JOB` while work runs and check acknowledgement
+before relying on recovery. The authority requires verified primary release
+before starting the replacement. Keep the routes configured through cleanup.
+
+The CLI checks the whole file before submission. The authority checks each
+route at admission, so a bad route can leave earlier jobs admitted. Use the
+same file to retry after correcting the authority configuration. Changing the
+route or removing the entry for an admitted job conflicts with its original
+request. It cannot allocate a new job under the same position.
+
+To verify the path locally, run:
+
+```sh
+cargo test --locked -p fabric --test e2e fleet_capsule -- --nocapture
+```
+
+The test pairs three real daemons on one host. A test actuator launches
+the primary and replacement and a scripted Codex writes the result. The
+test also submits a steady goal, rejects a replacement used as a primary,
+replays both IDs, requests a checkpoint, waits for its acknowledgement,
+writes an extra file and kills the primary daemon. The replacement must
+start at the recorded snapshot with the protected result and without the
+extra file. Each worker receives one lease and drains. The test makes no
+cloud or model calls and does not measure provider startup latency.

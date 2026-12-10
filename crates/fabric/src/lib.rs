@@ -55,7 +55,7 @@ use fabric_harness::{
 };
 use fabric_net::endpoint::DialOrder;
 use fabricd::harnesses::{HarnessConfig, HarnessEnv, acp_adapter, parse_harness};
-use fabricd::node::{Node, NodeConfig};
+use fabricd::node::{Node, NodeConfig, Standby};
 use fabricd::otel::OtlpEndpoint;
 use fabricd::paths::{STATE_DIR_ENV, StateDir};
 use fabricd::tool_env::ToolEnv;
@@ -90,6 +90,11 @@ pub(crate) struct Cli {
 enum Command {
     /// Restore two independent workspace copies from one local checkpoint (offline).
     CheckpointFork(checkpoint_fork::Args),
+    /// Submit the goals in a fleet manifest to the managed queue.
+    Run {
+        /// Version 1 TOML manifest with a snapshot, harness, operation key and goals.
+        manifest: PathBuf,
+    },
     /// Run the node daemon in the foreground.
     Serve(ServeArgs),
     /// Serve the scoped job facade over HTTPS for one authority.
@@ -134,6 +139,9 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct ServeArgs {
+    /// Wait for this active local authority to release its state lock, then serve its journal.
+    #[arg(long, value_name = "NODE")]
+    standby_for: Option<NodeId>,
     /// Where both transports listen.
     #[arg(long, default_value = "0.0.0.0:7777", value_name = "ADDR")]
     listen: SocketAddr,
@@ -601,7 +609,8 @@ fn runtime_for(command: &Command) -> std::io::Result<tokio::runtime::Runtime> {
     }
     if matches!(
         command,
-        Command::Node(_)
+        Command::Run { .. }
+            | Command::Node(_)
             | Command::Job(
                 JobCommand::New { .. }
                     | JobCommand::Suspend { .. }
@@ -638,8 +647,11 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     let state = state_dir(&home)?;
     let client = client(&state);
     match cli.command {
+        Command::Run { manifest } => managed::fleet::submit(&client, &manifest, run).await,
         Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
-        Command::Serve(args) => serve(state, home, args, run).await,
+        // Keep the server state machines off the stack of ordinary CLI calls.
+        // Only the selected server command pays for its pinned allocation.
+        Command::Serve(args) => Box::pin(serve(state, home, args, run)).await,
         Command::Gateway(args) => gateway::serve(client, args).await,
         Command::CodexRunner(args) => {
             if run.modes.json {
@@ -648,7 +660,7 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
                 )
                 .into());
             }
-            codex_runner::run(args, &home).await
+            Box::pin(codex_runner::run(args, &home)).await
         }
         Command::CodexHandoff(args) => {
             if run.modes.json {
@@ -696,7 +708,7 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
             answer(run, &reply, None)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Job(command) => job(&state, &home, command, run).await,
+        Command::Job(command) => job(&client, &state, &home, command, run).await,
         Command::Managed(managed::ManagedCommand::Branch(args)) => {
             managed::branch(&client, args, run).await
         }
@@ -732,14 +744,23 @@ async fn serve(
         Some(endpoint) => Some(endpoint),
         None => otlp_from_env(run)?,
     };
-    let node = Node::start(NodeConfig {
+    let cfg = NodeConfig {
         state,
         home,
         listen: args.listen,
         dial,
         env: ToolEnv::current(),
         otlp,
-    })?;
+    };
+    let node = if let Some(expected) = args.standby_for {
+        let standby = Standby::arm(cfg, expected)?;
+        run.notes().print(&[format!(
+            "standby armed for {expected}; waiting for the local daemon lock"
+        )])?;
+        standby.wait().await?
+    } else {
+        Node::start(cfg)?
+    };
     // The node runs until stopped, so its identity is context, on
     // standard error; under `--json` it is the one document.
     let listen = node.local_addr()?;
@@ -787,14 +808,14 @@ fn otlp_from_env(run: &contract::Run) -> Result<Option<OtlpEndpoint>> {
 }
 
 async fn job(
+    client: &Client,
     state: &StateDir,
     home: &Path,
     command: JobCommand,
     run: &contract::Run,
 ) -> Result<ExitCode> {
-    let client = client(state);
     if let JobCommand::Import { psf } = &command {
-        return psf::import(&client, home, psf, run).await;
+        return psf::import(client, home, psf, run).await;
     }
     let (request, mode, yes) = job_request(command)?;
     let job = request_job(&request);
@@ -804,7 +825,7 @@ async fn job(
     } else {
         mode.notes()
     };
-    let reply = ask_watching(&client, &request, notes, |event| {
+    let reply = ask_watching(client, &request, notes, |event| {
         ahead.watch(home, event);
     })
     .await?;
@@ -827,7 +848,7 @@ async fn job(
         yes,
         ask: &ask,
     };
-    launch(state, home, &client, &plan, (mode, ahead), &approval).await
+    launch(state, home, client, &plan, (mode, ahead), &approval).await
 }
 
 /// The resume guard's `--version`, started as soon as the node names the

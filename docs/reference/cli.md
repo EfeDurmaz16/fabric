@@ -26,6 +26,7 @@ Work on jobs:
   codex-runner     Submit and process detached Codex handoffs on a trusted SSH runner
 
 Managed jobs:
+  run              Submit the goals in a fleet manifest to the managed queue
   managed          Make, cancel and read managed jobs, and the M5 operations on them (experimental)
   facade           Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
   gateway          Serve the scoped job facade over HTTPS for one authority
@@ -63,6 +64,7 @@ Run the node daemon in the foreground
 Options:
       --listen <ADDR>        Where both transports listen [default: 0.0.0.0:7777]
       --otlp-endpoint <URL>  Export one OpenTelemetry span per operation as OTLP/HTTP JSON to this collector, `http://host:port` (spans go to /v1/traces). Without it, `OTEL_EXPORTER_OTLP_ENDPOINT` is read; without both, nothing is exported
+      --standby-for <NODE>   Wait for this active local authority to release its state lock, then serve its journal
       --wire <WIRE>          Which wires this node dials: QUIC then TCP+TLS, or only one of them [default: auto] [possible values: auto, quic, tcp-tls]
 
 Global Options: See `fabric --help`
@@ -742,6 +744,24 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-codex-runner-status
 ```
 
+### `fabric run`
+
+```text
+Usage: fabric run <MANIFEST>
+Submit the goals in a fleet manifest to the managed queue
+
+Arguments:
+  <MANIFEST>  Version 1 TOML manifest with a snapshot, harness, operation key and goals
+
+Global Options: See `fabric --help`
+
+Examples:
+  Submit every goal from a fleet manifest
+    fabric run <MANIFEST>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-run
+```
+
 ### `fabric managed`
 
 ```text
@@ -760,6 +780,7 @@ Commands:
   register        Register a build or test task with the program it runs under a task of a job
   checkpoint      Take a checkpoint cut of the job's live attempt; the attempt goes on
   continue        Continue the job on a newly placed attempt: a quiescence, a cut, a placement
+  preempt         Yield one runner slot to a queued job and continue from the cut after it exits
   supersede       Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
   recover         Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
   inspect         Everything the journal holds about a job: placements, continuations, notes, provider operations
@@ -807,6 +828,8 @@ Options:
           The command's key; the same key and arguments again give the same job
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --repo <PATH>
@@ -840,6 +863,7 @@ Options:
       --operation-key <OPERATION_KEY>  Scope the pair's operation keys. Repeat with the same arguments after interruption
       --pin-a <PIN_A>                  Runner for branch A
       --pin-b <PIN_B>                  Distinct runner for branch B
+      --platform <OS/ARCH>             Require the same OS and architecture on both runners
       --recovery-b <POLICY>            What the authority does when branch B's node goes silent; block by default
 
 Global Options: See `fabric --help`
@@ -882,6 +906,8 @@ Options:
           A stable key shared by the plan and every admission retry
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>
@@ -931,6 +957,8 @@ Options:
           A stable key shared by the plan and every admission retry
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>
@@ -1119,6 +1147,29 @@ Examples:
     fabric managed continue <JOB> --pin <NODE>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-continue
+```
+
+#### `fabric managed preempt`
+
+```text
+Usage: fabric managed preempt --attempt <ATTEMPT> --urgent <URGENT> --replay-safe <JOB>
+Yield one runner slot to a queued job and continue from the cut after it exits
+
+Arguments:
+  <JOB>  The running job
+
+Options:
+      --attempt <ATTEMPT>  The exact attempt to interrupt
+      --replay-safe        Confirm the job has no unsafe external effects when resumed
+      --urgent <URGENT>    The urgent job pinned to this runner
+
+Global Options: See `fabric --help`
+
+Examples:
+  Yield to a queued job after checking replay safety
+    fabric managed preempt <JOB> --attempt <ATTEMPT> --urgent <JOB> --replay-safe
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-preempt
 ```
 
 #### `fabric managed supersede`
@@ -1393,6 +1444,8 @@ Options:
           The command's key; the same key and arguments again give the same answer
       --pin <PIN>
           The one node the job may run on
+      --platform <OS/ARCH>
+          Require a runner platform such as linux/x86_64 or macos/aarch64
       --recovery <POLICY>
           What the authority does when the job's node goes silent; block by default
       --secret <SECRETS>
@@ -1571,6 +1624,7 @@ Arguments:
 
 Options:
       --attempt <ATTEMPT>  Narrow the attempts, generations, evidence, provider operations and last report to this attempt of the job
+      --timings            Show authority timing intervals only, omitting goals, keys and evidence contents
 
 Global Options: See `fabric --help`
 

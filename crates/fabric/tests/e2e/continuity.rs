@@ -14,6 +14,8 @@ use fabric_core::id::{JobId, NodeId, SnapshotId};
 
 use crate::world::{Env, Fallible, Node, Wire, pair, wait_for};
 
+mod warm;
+
 /// How long a step of the handoff may take to show.
 const WITHIN: Duration = Duration::from_secs(40);
 
@@ -936,6 +938,8 @@ async fn e2e_a_continue_on_a_node_with_another_layout_starts_a_new_session_with_
     );
     Ok(())
 }
+
+mod preempt;
 
 /// A cordon is independent of placement probes and of the job's checkpoint.
 /// This uses a real socket and both real daemons, with a scripted Codex turn.

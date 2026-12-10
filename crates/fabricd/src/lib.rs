@@ -51,6 +51,7 @@ mod recovery;
 mod report;
 mod runner;
 pub mod secrets;
+mod seed;
 mod service;
 pub mod sources;
 mod stamp;

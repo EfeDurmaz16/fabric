@@ -222,11 +222,19 @@ async fn pass_with_pool(
                 seen.probe_again
                     .retain(|effect, _| pending.contains(effect));
             }
+            // Once SQLite rejects a pinned create at capacity, a later create
+            // for that same pin cannot use a fallback. Do not ask every peer
+            // again in this pass. Releasing capacity commits to the journal
+            // and wakes a new pass, even if it happens during this one.
+            let mut full_pins = HashSet::new();
             for effect in effects {
                 let outcome = match effect.kind {
                     CommandKind::CreateJob | CommandKind::Recover => {
                         let key = (effect.job, effect.operation);
-                        if seen.failed.contains(&key)
+                        if effect
+                            .create_pin
+                            .is_some_and(|pin| full_pins.contains(&pin))
+                            || seen.failed.contains(&key)
                             || seen
                                 .probe_again
                                 .get(&key)
@@ -252,6 +260,17 @@ async fn pass_with_pool(
                                 continue;
                             }
                             if error.runner_capacity() {
+                                // Never coalesce a pool actuator: it also owns lease upkeep.
+                                if let AuthorityError::Commit(
+                                    fabric_journal::CommitError::RunnerCapacity { node, .. },
+                                ) = error
+                                    && effect.create_pin == Some(*node)
+                                    && !pool.is_some_and(|pool| pool.contains(*node))
+                                {
+                                    full_pins.insert(*node);
+                                }
+                                // The operation remains accepted. A later commit wakes dispatch.
+
                                 // An idle peer may arrive before any other journal write.
                                 if effect.kind == CommandKind::CreateJob {
                                     seen.capacity_waiters.push(key);
@@ -311,21 +330,85 @@ fn needs_capsule_worker(decision: &PlacementDecision, node: NodeId) -> bool {
             })
 }
 
-/// Cloud provisioning requires the second branch of an owner-local
-/// submission with explicit checkpoint recovery. The facade namespaces
-/// its operation keys; ordinary and historical branch jobs default to Block.
+/// Recognize only the exact owner CLI key, never a facade namespace.
+fn fleet_key(key: &str) -> bool {
+    let Some((digest, index)) = key
+        .strip_prefix("managed-fleet-v1:")
+        .and_then(|s| s.split_once(':'))
+    else {
+        return false;
+    };
+    digest
+        .parse::<ChunkId>()
+        .is_ok_and(|id| id.to_string() == digest)
+        && index
+            .parse::<usize>()
+            .is_ok_and(|n| n < 1000 && n.to_string() == index)
+}
+
+/// Recheck at dispatch too. An operator can remove a route between
+/// admission and a restart. Never fall back to an ordinary unleased peer.
+pub(crate) fn check_fleet_route(
+    key: &str,
+    policy: &fabric_core::managed::JobPolicy,
+    intent: &fabric_core::managed::Intent,
+    source: &fabric_core::managed::SourceBinding,
+    pool: Option<&Pool>,
+) -> Result<(), &'static str> {
+    if policy.recovery != RecoveryPolicy::RestartFromAcknowledged || !fleet_key(key) {
+        return Ok(());
+    }
+    if policy
+        .placement
+        .pin
+        .is_some_and(|node| pool.is_some_and(|p| p.has_primary(node)))
+        && intent.harness == fabric_core::harness::HarnessKind::Codex
+        && matches!(source, fabric_core::managed::SourceBinding::Snapshot { .. })
+        && policy.secrets.is_empty()
+        && policy.export_allowlist.is_empty()
+    {
+        return Ok(());
+    }
+    Err(
+        "fleet recovery requires a configured Capsule primary and a Codex snapshot without secrets or export exceptions",
+    )
+}
+
+fn check_pending_route(state: &ManagedState, pool: Option<&Pool>) -> Result<(), AuthorityError> {
+    let job = &state.job;
+    if job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged
+        && let Some(op) = state
+            .operations
+            .iter()
+            .find(|op| op.kind == CommandKind::CreateJob)
+    {
+        check_fleet_route(op.key.as_str(), &job.policy, &job.intent, &job.source, pool)
+            .map_err(|reason| AuthorityError::Unavailable(reason.into()))?;
+    }
+    Ok(())
+}
+
+/// Ordinary fleet entries default to Block. Only an explicitly replayable
+/// entry can lease a configured primary and its single replacement.
 fn capsule_branch(state: &ManagedState) -> bool {
     state.job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged
         && state.job.policy.secrets.is_empty()
         && state.job.policy.export_allowlist.is_empty()
         && state.operations.iter().any(|operation| {
             operation.kind == CommandKind::CreateJob
-                && operation
+                && (operation
                     .key
                     .as_str()
                     .strip_prefix("managed-branch-v1:")
                     .and_then(|key| key.strip_suffix(":b"))
                     .is_some_and(|digest| digest.parse::<ChunkId>().is_ok())
+                    || (fleet_key(operation.key.as_str())
+                        && state.job.policy.placement.pin.is_some()
+                        && matches!(
+                            state.job.source,
+                            fabric_core::managed::SourceBinding::Snapshot { .. }
+                        )
+                        && state.job.intent.harness == fabric_core::harness::HarnessKind::Codex))
         })
 }
 
@@ -398,6 +481,7 @@ async fn place_create(
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
     };
+    check_pending_route(&state, pool)?;
     let Some(mut ask) = PlacementAsk::initial(&state.job) else {
         return Ok(PlacementProgress::Settled);
     };
@@ -509,6 +593,7 @@ async fn place_failover(
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
     };
+    check_pending_route(&state, pool)?;
     let Some(EffectRequest::Recover { task, from, lost }) =
         state.request(effect.operation).cloned()
     else {
@@ -822,7 +907,7 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
             return;
         }
     };
-    for state in jobs {
+    for state in &jobs {
         for op in &state.operations {
             if op.kind != CommandKind::Continue
                 || op.status != OperationStatus::Dispatched
@@ -834,10 +919,12 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
             let Some((task, _)) = state.request(op.id).and_then(EffectRequest::continuation) else {
                 continue;
             };
-            if live_of(&state, task).is_some() {
+            if live_of(state, task).is_some()
+                || crate::authority::preemption::waiting(state, op, &jobs)
+            {
                 continue;
             }
-            if let Err(e) = place_handoff(authority, link, &state, op.id, task).await {
+            if let Err(e) = place_handoff(authority, link, state, op.id, task).await {
                 if e.runner_capacity() {
                     continue;
                 }
@@ -874,7 +961,15 @@ fn instruction_for(
             (
                 a.id,
                 Instruction::Checkpoint {
-                    then: AfterCut::End,
+                    then: if state.operation(operation).is_some_and(|op| {
+                        op.key
+                            .as_str()
+                            .starts_with(crate::authority::preemption::PREFIX)
+                    }) {
+                        AfterCut::PrepareNative
+                    } else {
+                        AfterCut::End
+                    },
                 },
             )
         }),
@@ -935,8 +1030,12 @@ async fn dispatch_effect(
     let Some(request) = state.request(effect.operation).cloned() else {
         return Ok(());
     };
-    let Some((attempt, instruction)) = instruction_for(&state, effect.operation, &request) else {
-        if let Some((task, _)) = request.continuation() {
+    let obsolete = effect.kind == CommandKind::Continue
+        && crate::authority::preemption::stale(authority, &state, effect).await?;
+    let Some((attempt, instruction)) =
+        instruction_for(&state, effect.operation, &request).filter(|_| !obsolete)
+    else {
+        if !obsolete && let Some((task, _)) = request.continuation() {
             seen.placed.insert((effect.job, effect.operation));
             return place_handoff(authority, link, &state, effect.operation, task).await;
         }
@@ -1428,6 +1527,71 @@ mod tests {
             placed.attempts[0].resource,
             ResourceRef::Node { node: OTHER }
         );
+    }
+
+    #[tokio::test]
+    async fn full_pin_probes_once_per_pass_without_suppressing_flexible_work() {
+        let world = World::new();
+        let held = world.created("held").await;
+        world.granted(held, REMOTE).await;
+        world
+            .authority
+            .with_journal(false, |journal| {
+                journal.set_runner_limits(Some(Arc::new(HashMap::from([(
+                    REMOTE,
+                    std::num::NonZeroU16::MIN,
+                )]))));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for key in ["first", "second", "third"] {
+            world.created_on(key, Some(REMOTE)).await;
+        }
+        world.created("flexible").await;
+        let link = FakeLink::new();
+        *link.place_on.lock().unwrap() = Some(REMOTE);
+        let mut seen = Seen::default();
+        for _ in 0..2 {
+            pass(&world.authority, &link, &mut seen).await;
+            let mut probes = std::mem::take(&mut *link.placed_pins.lock().unwrap());
+            probes.sort_unstable();
+            assert_eq!(probes, [None, Some(REMOTE)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_local_replayable_fleet_snapshots_can_request_leases() {
+        use fabric_core::managed::{OperationKey, SourceBinding};
+        let world = World::new();
+        let digest = ChunkId::of(b"fleet");
+        let key = format!("managed-fleet-v1:{digest}:999");
+        let mut state = world.state(world.created(&key).await).await;
+        state.job.intent.harness = fabric_core::harness::HarnessKind::Codex;
+        state.job.source = SourceBinding::Snapshot {
+            snapshot: SnapshotId::from_bytes([1; 32]),
+        };
+        state.job.policy.placement.pin = Some(REMOTE);
+        assert!(!capsule_branch(&state));
+        state.job.policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+        assert!(capsule_branch(&state));
+        assert!(check_pending_route(&state, None).is_err());
+        for bad in [
+            format!("facade:owner:{key}"),
+            format!("managed-fleet-v1:{digest}:1000"),
+            format!("managed-fleet-v1:{digest}:01"),
+            format!("{key}:1"),
+            "managed-fleet-v1:bad:0".into(),
+        ] {
+            state.operations[0].key = OperationKey::parse(&bad).unwrap();
+            assert!(!capsule_branch(&state));
+        }
+        state.operations[0].key = OperationKey::parse(&key).unwrap();
+        state.job.policy.placement.pin = None;
+        assert!(!capsule_branch(&state));
+        state.job.policy.placement.pin = Some(REMOTE);
+        state.job.source = SourceBinding::Empty;
+        assert!(!capsule_branch(&state));
     }
 
     #[tokio::test]

@@ -227,6 +227,43 @@ fn e2e_a_placement_plan_explains_why_a_job_stays_parked_without_writing() -> Fal
 }
 
 #[test]
+fn e2e_platform_is_a_hard_requirement_even_for_the_pinned_runner() -> Fallible {
+    let env = Env::new()?;
+    let (a, b, token) = world(&env, &[])?;
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let mismatch = format!("{os}/other_arch");
+    let job = submit(
+        &b,
+        &a,
+        &token,
+        "wrong-arch",
+        &["--platform", &mismatch, "--pin", &b.id],
+    )?;
+    let inspection = placed(&b, &a, &token, &job)?;
+    assert_eq!(inspection["parked"], true, "{inspection}");
+    assert_eq!(inspection["job"]["attempts"], serde_json::json!([]));
+    let placement = &inspection["placements"][0];
+    let runner = candidate(placement, &b.id)?;
+    assert_eq!(exclusions(runner), ["platform"]);
+    assert_eq!(
+        runner["verdict"]["excluded"]["reasons"][0]["platform"],
+        serde_json::json!({"need": {"os": os, "arch": "other_arch"}, "have": {"os": os, "arch": arch}})
+    );
+    let matching = format!("{os}/{arch}");
+    let job = submit(
+        &b,
+        &a,
+        &token,
+        "correct-arch",
+        &["--platform", &matching, "--pin", &b.id],
+    )?;
+    let inspection = placed(&b, &a, &token, &job)?;
+    assert_eq!(inspection["placements"][0]["chosen"], b.id);
+    Ok(())
+}
+
+#[test]
 fn e2e_a_submit_names_no_machine_and_the_decision_is_recorded() -> Fallible {
     let env = Env::new()?;
     let (a, b, token) = world(&env, &[("FABRIC_SECRET_DEPLOY_KEY", "only-b-has-it")])?;
@@ -1126,4 +1163,5 @@ async fn late_runner_makespan() -> Fallible {
     Ok(())
 }
 
+mod fleet_capsule;
 mod overflow;

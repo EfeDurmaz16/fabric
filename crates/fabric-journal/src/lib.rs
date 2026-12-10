@@ -52,7 +52,10 @@ use fabric_core::managed::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-pub use audit::{AttemptRow, AuditKey, AuditRow, EventRow, EvidenceRow, OperationRow, ProviderRow};
+pub use audit::{
+    AttemptRow, AuditKey, AuditRow, EventRow, EvidenceRow, OperationRow, ProviderRow, ProviderTime,
+    RunningObservations,
+};
 pub use checkpoint_consumer::{
     CheckpointConsumerPlan, CheckpointConsumerProvenance, CheckpointConsumerState,
     CheckpointSelection,
@@ -796,7 +799,30 @@ impl Journal {
 
     /// The node this journal's authority runs on.
     pub fn authority(&self) -> Result<NodeId, CommitError> {
-        let text: String = self.conn.query_row(
+        Self::read_owner(&self.conn)
+    }
+
+    /// Read the owner of an existing journal before allowing a standby to
+    /// migrate or recover it. Observe committed WAL pages without invoking
+    /// the normal writable connection setup or creating a missing database.
+    pub fn read_authority(path: &Path) -> Result<NodeId, CommitError> {
+        use rusqlite::OpenFlags;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let application: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        if application != APPLICATION_ID {
+            return Err(CommitError::Corrupt {
+                job: None,
+                reason: "unexpected journal application id".into(),
+            });
+        }
+        Self::read_owner(&conn)
+    }
+
+    fn read_owner(conn: &Connection) -> Result<NodeId, CommitError> {
+        let text: String = conn.query_row(
             "SELECT value FROM meta WHERE key = 'authority_node'",
             [],
             |r| r.get(0),

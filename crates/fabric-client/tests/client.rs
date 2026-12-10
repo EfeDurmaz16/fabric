@@ -76,6 +76,62 @@ fn status_request() -> Fallible<Request> {
 }
 
 #[tokio::test]
+async fn a_daemon_that_would_drop_the_runner_platform_never_receives_the_job() {
+    let (_dir, socket, served) = node(Script::Hello(welcome(&["managed_submit"]))).unwrap();
+    let request: Request = serde_json::from_str(include_str!(
+        "../../../protocol/fixtures/request/managed_submit_platform.json"
+    ))
+    .unwrap();
+    let result = Client::new(&socket).call(&request, |_| {}).await;
+    assert!(
+        matches!(
+            result,
+            Err(ClientError::UnsupportedField {
+                capability: "managed_submit.policy.platform",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(served.await.unwrap().unwrap().is_none());
+}
+
+#[test]
+fn facade_rejects_missing_platform_components_and_preserves_the_requirement() {
+    use fabric_client::facade::ClientMessage;
+    let mut local: Value = serde_json::from_str(include_str!(
+        "../../../protocol/fixtures/request/managed_submit_platform.json"
+    ))
+    .unwrap();
+    let mut message = json!({
+        "type": "submit", "facade": 1, "token": "1".repeat(64), "key": "platform-test",
+        "intent": {"goal": "test", "harness": {"kind": "codex"}, "acceptance": []},
+        "source": {"kind": "empty"}, "policy": {"pin": null, "platform": "linux/x86_64"}
+    });
+    assert_eq!(
+        ClientMessage::from_json(&message).unwrap().to_json()["policy"]["platform"],
+        "linux/x86_64"
+    );
+    for invalid in [
+        "linux",
+        "/arm",
+        "linux/",
+        "linux/ARM",
+        "linux/x86/64",
+        "macos/arm 64",
+        &format!("linux/{}", "x".repeat(65)),
+    ] {
+        local["policy"]["platform"] = json!(invalid);
+        assert!(
+            serde_json::from_value::<Request>(local.clone()).is_err(),
+            "{invalid}"
+        );
+        message["policy"]["platform"] = json!(invalid);
+        assert!(ClientMessage::from_json(&message).is_err(), "{invalid}");
+    }
+}
+
+#[tokio::test]
 async fn events_reach_the_caller_in_order_and_unknown_kinds_are_skipped() {
     let (_dir, socket, served) = node(Script::Serve {
         welcome: welcome(&["job_suspend"]),

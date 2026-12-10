@@ -97,8 +97,11 @@ pub(crate) trait Host: Send + Sync {
     /// Whether this node can start `harness`.
     fn has_harness(&self, harness: &HarnessKind) -> BoxFuture<'_, bool>;
     /// Prepares the attempt's root (the launch path, step 2).
-    fn prepare<'a>(&'a self, request: &'a LaunchRequest)
-    -> BoxFuture<'a, Result<Prepared, String>>;
+    fn prepare<'a>(
+        &'a self,
+        from: Option<NodeId>,
+        request: &'a LaunchRequest,
+    ) -> BoxFuture<'a, Result<Prepared, String>>;
     /// Starts the harness task, held.
     fn launch_harness(
         &self,
@@ -365,6 +368,15 @@ impl Runner {
         {
             return refused(LaunchRefusal::Superseded { current });
         }
+        // The machine behind a node ID can change between probe and launch.
+        // Refuse before writing the taken marker or preparing the workspace.
+        if let Some(need) = &request.policy.placement.platform
+            && (need.os != std::env::consts::OS || need.arch != std::env::consts::ARCH)
+        {
+            return refused(LaunchRefusal::Inconsistent {
+                reason: "runner platform changed since placement".into(),
+            });
+        }
         if !host.has_harness(&request.intent.harness).await {
             return refused(LaunchRefusal::HarnessMissing {
                 harness: request.intent.harness.clone(),
@@ -540,7 +552,7 @@ impl Runner {
         };
         let outcome = async {
             // Step 2: the root.
-            let prepared = match host.prepare(&request).await {
+            let prepared = match host.prepare(from, &request).await {
                 Ok(prepared) => prepared,
                 Err(reason) => {
                     reporter.fail_to_start(request.task, reason).await?;
@@ -757,6 +769,9 @@ impl Runner {
                             Work::Checkpoint(AfterCut::PreparePortable { operation }) => {
                                 self.portable_cut(&reporter, budget, operation).await?
                             }
+                            Work::Checkpoint(AfterCut::PrepareNative) => {
+                                self.native_cut(&reporter, budget, request.task).await?
+                            }
                             Work::Checkpoint(then) => self.checkpoint(&reporter, budget, then).await?,
                             Work::Stop(_reason) => {
                                 // Step 10.
@@ -794,6 +809,69 @@ impl Runner {
         self.forget(attempt).await;
     }
 
+    async fn native_cut(
+        &self,
+        reporter: &Reporter<'_>,
+        budget: DrainBudget,
+        task: fabric_core::managed::TaskId,
+    ) -> Result<bool, Ended> {
+        let token = reporter.token;
+        let deadline = tokio::time::Instant::now() + budget.duration();
+        let prepared =
+            tokio::time::timeout_at(deadline, self.executor.hold_cut(token.attempt, true)).await;
+        // The guard owns its post-signal verification deadline. Do not
+        // report a capture rollback once termination was requested.
+        let reason = match prepared {
+            Ok(Ok((mut hold, cut))) => match hold.stop(deadline).await {
+                Ok(crate::executor::ReleaseProof::Stopped) => {
+                    let answer = reporter
+                        .send(Observation::Checkpointed {
+                            attempt: token.attempt,
+                            generation: token.generation,
+                            snapshot: cut.snapshot,
+                            cut,
+                        })
+                        .await?;
+                    if matches!(answer, ReportAnswer::Recorded { .. }) {
+                        if let Err(error) = self.executor.confirm_departure(token.attempt).await {
+                            tracing::warn!(%error, "could not confirm departure after yield");
+                        }
+                    } else {
+                        reporter
+                            .send(Observation::Exited {
+                                attempt: token.attempt,
+                                generation: token.generation,
+                                outcome: ExitOutcome::Failed { code: None },
+                            })
+                            .await?;
+                    }
+                    return Ok(true);
+                }
+                Ok(crate::executor::ReleaseProof::Unknown) => {
+                    tracing::warn!(attempt = %token.attempt, "native source termination was not verified");
+                    return Ok(false);
+                }
+                Err(reason) => reason,
+            },
+            Ok(Err(reason)) => reason,
+            Err(_) => "native capture deadline elapsed".into(),
+        };
+        // The process guard has lifted the hold. Also unfreeze spawning.
+        let _ = self.executor.resume(token.attempt).await;
+        tracing::warn!(attempt = %token.attempt, %reason, "native preemption refused");
+        reporter
+            .send(Observation::HandoffBlocked {
+                attempt: token.attempt,
+                generation: token.generation,
+                blockers: vec![fabric_core::managed::HandoffBlocker::CheckpointFailed {
+                    task,
+                    reason: "could not verify a native cut before release".into(),
+                }],
+            })
+            .await?;
+        Ok(false)
+    }
+
     async fn portable_cut(
         &self,
         reporter: &Reporter<'_>,
@@ -805,7 +883,7 @@ impl Runner {
         let prepared = tokio::time::timeout_at(deadline, async {
             let (hold, cut) = self
                 .executor
-                .hold_portable(token.attempt)
+                .hold_cut(token.attempt, false)
                 .await
                 .map_err(Ok)?;
             loop {
@@ -940,7 +1018,7 @@ impl Runner {
                     .await
                     .unwrap_or_default(),
             ),
-            AfterCut::Resume | AfterCut::PreparePortable { .. } => None,
+            AfterCut::Resume | AfterCut::PreparePortable { .. } | AfterCut::PrepareNative => None,
         };
         let answer = reporter
             .send(Observation::Checkpointed {
@@ -1461,6 +1539,7 @@ impl Host for NodeHost {
 
     fn prepare<'a>(
         &'a self,
+        from: Option<NodeId>,
         request: &'a LaunchRequest,
     ) -> BoxFuture<'a, Result<Prepared, String>> {
         Box::pin(async move {
@@ -1477,8 +1556,7 @@ impl Host for NodeHost {
                         && let Some(peer) = request.snapshot_at
                         && peer != node.id
                     {
-                        let session = node.session(peer).await.map_err(|e| e.to_string())?;
-                        crate::transfer::fetch_snapshot(&node.store, &session, snapshot)
+                        node.fetch_launch_base(from, peer, snapshot, request)
                             .await
                             .map_err(|e| e.to_string())?;
                     }
@@ -1948,6 +2026,7 @@ mod tests {
         }
         fn prepare<'a>(
             &'a self,
+            _from: Option<NodeId>,
             request: &'a LaunchRequest,
         ) -> BoxFuture<'a, Result<Prepared, String>> {
             Box::pin(async move {
@@ -2110,6 +2189,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn seed_requires_the_authenticated_authority_and_first_base() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seed.toml");
+        let authority = NodeId::from_bytes([1; 32]);
+        let seed = NodeId::from_bytes([2; 32]);
+        let base = SnapshotId::of(b"approved");
+        let private = SnapshotId::of(b"private");
+        std::fs::write(
+            &path,
+            format!("authority='{authority}'\nseed='{seed}'\nsnapshots=['{base}']"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let route = crate::seed::Route::load(&path).unwrap().unwrap();
+        let mut req = request(1);
+        req.source = SourceBinding::Snapshot { snapshot: base };
+        req.initial_checkpoint = Some(base);
+        req.snapshot_at = Some(authority);
+        assert!(route.permits(Some(authority), authority, base, &req));
+        assert!(!route.permits(None, authority, base, &req));
+        assert!(!route.permits(Some(seed), authority, base, &req));
+        assert!(!route.permits(Some(authority), seed, base, &req));
+        req.source = SourceBinding::Snapshot { snapshot: private };
+        assert!(!route.permits(Some(authority), authority, base, &req));
+        assert!(!route.permits(Some(authority), authority, private, &req));
+        req.source = SourceBinding::Snapshot { snapshot: base };
+        req.token.generation = Generation::FIRST.next().unwrap();
+        assert!(!route.permits(Some(authority), authority, base, &req));
+    }
+
     fn test_task(n: u8, argv: &[&str]) -> TaskLaunch {
         TaskLaunch {
             task: TaskId::from_bytes([n; 16]),
@@ -2204,6 +2316,25 @@ mod tests {
             Observation::Exited { outcome, .. } => Some(*outcome),
             _ => None,
         })
+    }
+
+    #[tokio::test]
+    async fn a_runner_rechecks_the_platform_before_taking_a_grant() {
+        let b = bench(Script::default());
+        let mut launch = request(1);
+        launch.policy.placement.platform = Some(fabric_core::snapshot::Platform {
+            os: std::env::consts::OS.into(),
+            arch: "other_arch".into(),
+        });
+        assert_eq!(
+            b.runner.launch(None, launch).await,
+            refused(LaunchRefusal::Inconsistent {
+                reason: "runner platform changed since placement".into(),
+            })
+        );
+        assert_eq!(b.runner.counters().launches, 0);
+        assert!(!b.runner.taken_path(token(1).attempt).exists());
+        assert!(b.host.harness_pids.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

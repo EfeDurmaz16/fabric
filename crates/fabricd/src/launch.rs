@@ -437,6 +437,16 @@ pub(crate) mod fixture {
 
         /// A job from an empty source, its create waiting for its placement.
         pub(crate) async fn created(&self, key_text: &str) -> JobId {
+            self.created_on(key_text, None).await
+        }
+
+        pub(crate) async fn created_on(&self, key_text: &str, pin: Option<NodeId>) -> JobId {
+            let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
+            policy.placement.pin = pin;
+            self.created_with_policy(key_text, policy).await
+        }
+
+        pub(crate) async fn created_with_policy(&self, key_text: &str, policy: JobPolicy) -> JobId {
             let answer = self
                 .authority
                 .submit(Envelope {
@@ -453,7 +463,7 @@ pub(crate) mod fixture {
                             acceptance: Vec::new(),
                         },
                         source: SourceBinding::Empty,
-                        policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
+                        policy,
                     },
                 })
                 .await

@@ -55,6 +55,7 @@ use crate::clock::{mono_ms, now_ms};
 use crate::paths::StateDir;
 
 mod drain;
+pub(crate) mod preemption;
 mod presence;
 
 pub(crate) use presence::Overdue;
@@ -230,6 +231,8 @@ pub(crate) struct PendingEffect {
     pub operation: OperationId,
     /// Its kind.
     pub kind: CommandKind,
+    /// Hard target for initial placement only. Recovery may use a replacement.
+    pub create_pin: Option<NodeId>,
 }
 
 /// Work the facade or a read runs inside the authority's thread; it
@@ -584,6 +587,18 @@ impl Authority {
         request: [u8; 32],
         job: JobId,
         derive: impl FnOnce(&ManagedState) -> Result<Envelope<Command>, E> + Send + 'static,
+    ) -> Result<Result<Answer, E>, AuthorityError> {
+        self.submit_checked(key, request, job, move |state, _| derive(state))
+            .await
+    }
+
+    /// Like `submit_derived`, with related reads on the same single writer turn.
+    async fn submit_checked<E: Send + 'static>(
+        &self,
+        key: OperationKey,
+        request: [u8; 32],
+        job: JobId,
+        derive: impl FnOnce(&ManagedState, &Journal) -> Result<Envelope<Command>, E> + Send + 'static,
     ) -> Result<Result<Answer, E>, AuthorityError> {
         let span = self
             .trace
@@ -1194,9 +1209,11 @@ fn serve(
 /// The accepted effects of `jobs`: grants that may still be dispatched
 /// and M5 commands still `accepted`.
 fn pending(jobs: &[ManagedState]) -> Vec<PendingEffect> {
+    let mut priority = preemption::Priority::default();
     let mut out = Vec::new();
     for state in jobs {
         for op in &state.operations {
+            priority.observe(state, op);
             let waits = match op.kind {
                 CommandKind::StartAttempt => state.grant_may_dispatch(op.id),
                 _ => op.status == OperationStatus::Accepted,
@@ -1206,10 +1223,14 @@ fn pending(jobs: &[ManagedState]) -> Vec<PendingEffect> {
                     job: state.job.id,
                     operation: op.id,
                     kind: op.kind,
+                    create_pin: (op.kind == CommandKind::CreateJob)
+                        .then_some(state.job.policy.placement.pin)
+                        .flatten(),
                 });
             }
         }
     }
+    priority.apply(jobs, &mut out);
     out
 }
 
@@ -1613,7 +1634,7 @@ fn derived<E>(
     key: &OperationKey,
     request: &[u8; 32],
     job: JobId,
-    derive: impl FnOnce(&ManagedState) -> Result<Envelope<Command>, E>,
+    derive: impl FnOnce(&ManagedState, &Journal) -> Result<Envelope<Command>, E>,
 ) -> Result<Result<Answer, E>, AuthorityError> {
     let unknown = || -> AuthorityError {
         if place.standalone(job) {
@@ -1643,7 +1664,7 @@ fn derived<E>(
     let Some(state) = journal.job(job)? else {
         return Err(unknown());
     };
-    let envelope = match derive(&state) {
+    let envelope = match derive(&state, journal) {
         Ok(envelope) => envelope,
         Err(e) => return Ok(Err(e)),
     };
