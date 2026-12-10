@@ -523,6 +523,18 @@ fn e2e_the_cli_inspects_provider_operations_blockers_and_residuals() -> Fallible
     drop(journal);
 
     node.start(None)?;
+    let timed = node.ok(&["inspect", &job.to_string(), "--timings", "--json"])?;
+    assert!(
+        !timed.contains("sb-1") && !timed.contains("fixture") && !timed.contains("start-seeded")
+    );
+    let doc: serde_json::Value = serde_json::from_str(&timed)?;
+    let ops = doc["timings"]["provider_operations"]
+        .as_array()
+        .ok_or("no bridge rows")?;
+    assert_eq!(ops.len(), 6);
+    assert_eq!(ops[0]["dispatch_to_update_ms"], 0);
+    assert_eq!(ops[0]["dispatched_ms"], at);
+    assert!(doc["timings"]["attempts"][0]["grant_to_running_ms"].is_null());
     let shown = node.ok(&["managed", "inspect", &job.to_string()])?;
     for (n, status) in [
         (1, "unknown"),

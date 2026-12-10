@@ -15,6 +15,8 @@ use serde_json::json;
 
 use crate::contract;
 
+mod timings;
+
 // The arguments of `fabric inspect`. A plain comment: the command defers
 // its arguments, so a doc comment here would replace its summary.
 #[derive(Debug, Args)]
@@ -25,6 +27,9 @@ pub(crate) struct InspectArgs {
     /// and last report to this attempt of the job.
     #[arg(long, value_name = "ATTEMPT")]
     attempt: Option<AttemptId>,
+    /// Show authority timing intervals only, omitting goals, keys and evidence contents.
+    #[arg(long)]
+    timings: bool,
 }
 
 /// `fabric audit`.
@@ -146,7 +151,14 @@ pub(crate) async fn inspect(
         attempt: args.attempt,
     };
     let reply = crate::ask(client, &request, run.notes()).await?;
-    crate::answer(run, &reply, None)?;
+    if args.timings {
+        let Reply::Inspect(report) = reply else {
+            anyhow::bail!("the node answered inspect with another reply");
+        };
+        timings::print(run, &report)?;
+    } else {
+        crate::answer(run, &reply, None)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
