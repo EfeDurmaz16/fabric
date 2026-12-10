@@ -769,3 +769,5 @@ async fn e2e_a_checkpoint_cuts_a_live_attempt_and_it_goes_on() -> Fallible {
     attempt_status(&node, &client, job, "cancelled").await?;
     Ok(())
 }
+
+mod standby;
