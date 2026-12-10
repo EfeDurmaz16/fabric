@@ -152,6 +152,8 @@ pub enum Op {
     ManagedContinue,
     /// [`Request::ManagedInspect`].
     ManagedInspect,
+    /// [`Request::ManagedDrain`].
+    ManagedDrain,
     /// [`Request::ManagedPlacementPlan`].
     ManagedPlacementPlan,
     /// [`Request::ManagedSubmit`].
@@ -190,7 +192,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 46] = [
+    pub const ALL: [Op; 47] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -220,6 +222,7 @@ impl Op {
         Op::ManagedCheckpoint,
         Op::ManagedContinue,
         Op::ManagedInspect,
+        Op::ManagedDrain,
         Op::ManagedPlacementPlan,
         Op::ManagedSubmit,
         Op::ManagedConsumerPlan,
@@ -272,6 +275,7 @@ impl Op {
             Op::ManagedCheckpoint => "managed_checkpoint",
             Op::ManagedContinue => "managed_continue",
             Op::ManagedInspect => "managed_inspect",
+            Op::ManagedDrain => "managed_drain",
             Op::ManagedPlacementPlan => "managed_placement_plan",
             Op::ManagedSubmit => "managed_submit",
             Op::ManagedConsumerPlan => "managed_consumer_plan",
@@ -1177,6 +1181,14 @@ pub enum Request {
         #[serde(with = "text")]
         job: JobId,
     },
+    /// Change or read the local authority's admission barrier on a runner.
+    ManagedDrain {
+        /// The runner under maintenance.
+        #[serde(with = "text")]
+        node: NodeId,
+        /// The operator's explicit action.
+        action: DrainAction,
+    },
     /// Previews initial placement for an existing managed job without recording a decision.
     ManagedPlacementPlan {
         /// The job.
@@ -1445,6 +1457,7 @@ impl Request {
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }
+            | Request::ManagedDrain { .. }
             | Request::ManagedPlacementPlan { .. }
             | Request::ManagedImport { .. }
             | Request::FacadeMint { .. }
@@ -1495,6 +1508,7 @@ impl Request {
             Request::ManagedSupersede { .. } => Op::ManagedSupersede,
             Request::ManagedRecover { .. } => Op::ManagedRecover,
             Request::ManagedInspect { .. } => Op::ManagedInspect,
+            Request::ManagedDrain { .. } => Op::ManagedDrain,
             Request::ManagedPlacementPlan { .. } => Op::ManagedPlacementPlan,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
@@ -1891,6 +1905,8 @@ pub enum Reply {
     ManagedRecover(Box<ManagedOperation>),
     /// For [`Request::ManagedInspect`].
     ManagedInspect(Box<Inspection>),
+    /// For [`Request::ManagedDrain`].
+    ManagedDrain(DrainReport),
     /// For [`Request::ManagedPlacementPlan`].
     ManagedPlacementPlan(Box<PlacementPlan>),
     /// For [`Request::ManagedSubmit`].
@@ -1959,6 +1975,7 @@ impl Reply {
             Reply::ManagedSupersede(_) => Op::ManagedSupersede,
             Reply::ManagedRecover(_) => Op::ManagedRecover,
             Reply::ManagedInspect(_) => Op::ManagedInspect,
+            Reply::ManagedDrain(_) => Op::ManagedDrain,
             Reply::ManagedPlacementPlan(_) => Op::ManagedPlacementPlan,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
@@ -2187,6 +2204,61 @@ pub struct GcKept {
     /// record of the job gc could not read) or `unidentified` (a recorded
     /// pid whose start time could not be read).
     pub reason: String,
+}
+
+/// An owner-local runner maintenance action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrainAction {
+    /// Stop new grants without changing existing attempts.
+    Cordon,
+    /// Read the current barrier and blockers without writing.
+    Status,
+    /// Allow new grants again.
+    Resume,
+    /// Request an exact attempt's planned continuation while cordoned.
+    Evacuate {
+        /// The source attempt the operator saw.
+        #[serde(with = "text")]
+        attempt: AttemptId,
+        /// A paired runner or the authority.
+        #[serde(with = "text")]
+        to: NodeId,
+    },
+}
+
+/// A managed attempt that may still occupy a runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainBlocker {
+    /// The managed job.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// The attempt that may still be on the runner.
+    #[serde(with = "text")]
+    pub attempt: AttemptId,
+    /// Its state or why an automatic handoff was skipped.
+    pub reason: String,
+}
+
+/// A single authority's view, never proof a host is empty globally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainReport {
+    /// The runner.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// Whether new grants are blocked.
+    pub cordoned: bool,
+    /// The first blocking attempts.
+    pub blockers: Vec<DrainBlocker>,
+    /// Further blockers that did not fit.
+    pub left_out: u32,
+    /// A continuation was accepted for this job, not necessarily completed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub requested: Option<JobId>,
 }
 
 /// A managed job as the client API shows it (ADR 0019).
@@ -2909,6 +2981,12 @@ pub const INSPECT_ROWS: u32 = 1_000;
 /// body of `inspect`. Every list is oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectReport {
+    /// Authority creation time in Unix milliseconds, absent on older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<u64>,
+    /// Observed bridge operation timestamps, omitted without bridge activity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_times: Vec<ProviderTiming>,
     /// [`INSPECT_SCHEMA`].
     pub schema: u32,
     /// The attempt the report is narrowed to, when one was asked for.
@@ -2944,6 +3022,20 @@ pub struct InspectReport {
     pub last_report: Option<ReportRecord>,
 }
 
+/// The authority's observation window for one bridge operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderTiming {
+    /// The provider operation.
+    #[serde(with = "text")]
+    pub operation: OperationId,
+    /// Its attempt generation.
+    pub generation: u64,
+    /// Unix milliseconds at dispatch.
+    pub dispatched_ms: u64,
+    /// Unix milliseconds at the latest recorded update, possibly still in progress.
+    pub updated_ms: u64,
+}
+
 /// An attempt as `inspect` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptRecord {
@@ -2970,6 +3062,15 @@ pub struct AttemptRecord {
     /// The newest checkpoint it left, 64 lowercase hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checkpoint: Option<String>,
+    /// Unix milliseconds when the granting command was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_ms: Option<u64>,
+    /// Unix milliseconds of the preceding generation's end, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_end_ms: Option<u64>,
+    /// Unix milliseconds of the first accepted running observation, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_running_ms: Option<u64>,
     /// Unix milliseconds of its grant.
     pub granted_ms: u64,
     /// Unix milliseconds of its end.

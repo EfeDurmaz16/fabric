@@ -39,7 +39,7 @@ fn input(pair: AcceptedCheckpointPair, generation: u64, result: SnapshotId) -> S
     format!("{}:{}:{generation}:{result}", token.job, token.attempt)
 }
 
-fn review(
+pub(super) fn review(
     node: &Node,
     pair: AcceptedCheckpointPair,
     target: SnapshotId,
