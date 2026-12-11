@@ -36,6 +36,10 @@ Keep `verified_provider_stop = true`. Set `model_gate = true` for a strict
 control arm that routes model requests through the gate while still requiring
 provider stop. Enable `prestop_model_fence = true` only for a dedicated
 isolated test pool with an already paired spare and a replayable Codex job.
+Set `FABRIC_CAPSULE_MODEL_GATE_RELAY_WAKE=1` to let the managed actuator
+request the idle fence when its SDK relay closes. The authority verifies
+that the exact primary Fabric session is disconnected and that the lease
+has a matching restricted-egress attestation before it considers the fence.
 
 Run the gateway next to the authority, using the owner-only
 `model-gate.sock`. Only its HTTPS model routes belong on the public ingress.
