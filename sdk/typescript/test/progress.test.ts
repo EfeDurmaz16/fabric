@@ -76,3 +76,11 @@ test("revocation never looks like completion", async () => {
   } };
   await expect(followProgress(jobs, job).next()).rejects.toMatchObject({ reason: "watch_closed" });
 });
+
+test("a frame that breaks the wire contract is a protocol violation", async () => {
+  const created = followProgress(source([frame(2, { kind: "job_created" })]), job);
+  await expect(created.next()).rejects.toMatchObject({ name: "ProtocolViolation", reason: "missing_field" });
+  const granted = followProgress(source([...initial.slice(0, 2), frame(3, { kind: "attempt_granted", task, attempt: a.attempt })]), job);
+  await granted.next();
+  await expect(granted.next()).rejects.toMatchObject({ name: "ProtocolViolation", reason: "missing_field" });
+});

@@ -549,7 +549,7 @@ const Events = z.object({
   closed: z.string().nullable(),
 });
 
-function violation(error: z.ZodError): ProtocolViolation {
+export function violation(error: z.ZodError): ProtocolViolation {
   const codes = error.issues.map((issue) => issue.code);
   const reason = codes.includes("invalid_type") && error.issues.some((issue) => issue.message.includes("undefined"))
     ? "missing_field"

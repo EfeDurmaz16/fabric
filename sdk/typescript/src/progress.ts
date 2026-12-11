@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ProtocolViolation, type FacadeEvent } from "./facade.ts";
+import { ProtocolViolation, violation, type FacadeEvent } from "./facade.ts";
 import type { FabricJobs } from "./jobs.ts";
 import { AttemptId, Counter, JobId, TaskId } from "./schema.ts";
 
@@ -21,6 +21,13 @@ export type Progress = {
   cursor: ProgressCursor;
 };
 
+/** An event body is not checked by `watch`: a field this module reads is checked here. */
+function field<S extends z.ZodType>(schema: S, value: unknown): z.output<S> {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw violation(parsed.error);
+  return parsed.data;
+}
+
 function milestone(state: ProgressCursor, { event }: FacadeEvent): Progress["kind"] | null {
   if (event.kind === "job_cancelled") return "cancelled";
   if (event.kind === "task_finished" && event.task === state.primary) {
@@ -28,7 +35,7 @@ function milestone(state: ProgressCursor, { event }: FacadeEvent): Progress["kin
     if (outcome === "succeeded" || outcome === "failed" || outcome === "cancelled") return outcome;
   }
   if (event.kind === "attempt_granted" && event.task === state.primary) {
-    const next = grant.parse(event);
+    const next = field(grant, event);
     if (state.current && BigInt(next.generation) <= BigInt(state.current.generation)) return null;
     state.current = next;
     return "assigned";
@@ -69,7 +76,7 @@ export async function* followProgress(
       let kind: Progress["kind"] | null;
       if (!state) {
         if (frame.event.kind !== "job_created") continue;
-        state = { job, after: frame.seq, primary: TaskId.parse(frame.event.primary),
+        state = { job, after: frame.seq, primary: field(TaskId, frame.event.primary),
           submittedAtMs: frame.at_ms, current: null, sawTest: false };
         kind = "submitted";
       } else {
