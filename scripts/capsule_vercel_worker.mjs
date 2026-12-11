@@ -1,9 +1,13 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import {
+  boundedStopRead, reserveStopWatch, stopReadRequestInit, stopWatchCadence, waitForStopObservation,
+} from './capsule_vercel_stop_cadence.mjs';
 import { privateStopInbox, watchStop } from './capsule_vercel_stop_webhook.mjs';
 import { openBridge } from './capsule_vercel_transport.mjs';
 
@@ -15,6 +19,8 @@ const RELAY = ROOT + '/relay.mjs';
 const PORT = 7777;
 const GATEWAY = 'ai-gateway.vercel.sh';
 const VERIFIED_PROVIDER_STOP_EXIT = 42;
+// A strict stop observation can include a Capsule GET and a separate SDK GET.
+const STOP_OBSERVATION_TIMEOUT_MS = 1200;
 const NO_PRIVS = ['--no-new-privs', '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all'];
 const NODE_ID = /^fab1[a-z2-7]{52}$/;
 const sha = buffer => createHash('sha256').update(buffer).digest('hex');
@@ -271,10 +277,14 @@ async function main(args, token) {
   const { Sandbox } = await import(pathToFileURL(localPath(config.sandboxSdkEntry)));
   await freezeRequest(spec);
 
+  const fastStop = process.env.FABRIC_CAPSULE_VERIFIED_STOP === '1';
+  const cadenceEnabled = fastStop && process.env.FABRIC_CAPSULE_STOP_CADENCE === '1';
+  const observeSignal = cadenceEnabled ? new AsyncLocalStorage() : null;
   const credentials = { teamId: config.account, projectId: config.project, token };
   const pool = vercelWorkerPool({
     binding: { account: config.account, project: config.project }, token, owner: 'fabric:' + config.authority,
     statePath: path.join(spec.stateDirectory, 'capsule.sqlite'),
+    ...(observeSignal ? { fetch: (input, init) => fetch(input, stopReadRequestInit(input, init, observeSignal.getStore())) } : {}),
   });
   const eventPath = path.join(spec.stateDirectory, sha(operation) + '.json');
   const update = async (event, fields = {}) => {
@@ -286,7 +296,6 @@ async function main(args, token) {
   };
 
   let providerName = null;
-  const fastStop = process.env.FABRIC_CAPSULE_VERIFIED_STOP === '1';
   let previousEvent;
   let verifiedProviderStop = false;
   try {
@@ -343,7 +352,21 @@ async function main(args, token) {
 
   requireValue(!['released', 'provider_lost'].includes(previousEvent),
     'This lease already has a terminal observation');
-  const bridge = await openBridge({ localPort: spec.worker.localPort, guestPort: PORT, guestScript: RELAY });
+  let watch;
+  let watchRequested = false;
+  let relayPending = false;
+  let wakeRelay;
+  let lastReadStarted;
+  let lastReadEnded;
+  let consecutiveReadDeadlines = 0;
+  const bridge = await openBridge({
+    localPort: spec.worker.localPort, guestPort: PORT, guestScript: RELAY,
+    onRelayLoss: cadenceEnabled ? () => {
+      if (watchRequested || relayPending) return;
+      relayPending = true;
+      wakeRelay?.('relay');
+    } : undefined,
+  });
   let released = false;
   const shutdown = new Promise(resolve => {
     process.stdin.once('end', () => {
@@ -389,31 +412,102 @@ async function main(args, token) {
       await drainOnExit();
       return;
     }
+    const activeSession = cadenceEnabled || (fastStop && spec.stopInbox) ? sandbox.currentSession().sessionId : null;
     if (fastStop && spec.stopInbox) {
       stopHint = watchStop(spec.stopInbox, {
         account: config.account, project: config.project, name: providerName,
-        session: sandbox.currentSession().sessionId,
+        session: activeSession,
       });
     }
+
+    async function armWatch(reason) {
+      if (!cadenceEnabled || watchRequested) return;
+      watchRequested = true;
+      const started = performance.now();
+      const admitted = await reserveStopWatch(spec.stateDirectory, config.account);
+      if (admitted) watch = stopWatchCadence(started, { readTimeoutMs: STOP_OBSERVATION_TIMEOUT_MS });
+      process.stdout.write(JSON.stringify({
+        event: 'stop_cadence_begin', node, job, operation, reason, admitted, atMs: Date.now(),
+      }) + '\n');
+    }
+
+    async function observeWorker(signal) {
+      const readLease = () => pool.observe(operation);
+      const current = await (signal ? observeSignal.run(signal, readLease) : readLease()).catch(() => null);
+      if (signal?.aborted || current?.status !== 'pending') return { current, provider: null };
+      const provider = await Sandbox.get({ ...credentials, name: providerName, resume: false, signal }).catch(() => null);
+      return { current, provider };
+    }
+
+    function exactSession({ current, provider }) {
+      return current?.id === providerName && provider?.name === providerName && !provider.persistent
+        && (!cadenceEnabled || (current.expiresAtMs === spec.expiresAtMs
+          && provider.currentSession().sessionId === activeSession));
+    }
+
     bridge.attach(sandbox);
     await update('ready', { providerName, localPort: spec.worker.localPort, provisionMs, setupMs, phases });
     while (!released && Date.now() < spec.expiresAtMs) {
-      const stopSignal = new AbortController();
-      let wokeByWebhook;
-      try {
-        wokeByWebhook = await Promise.race([
-          shutdown, sleep(3000, false, { signal: stopSignal.signal }), stopHint?.promise,
-        ].filter(Boolean));
-      } finally {
-        stopSignal.abort();
+      const { promise: relay, resolve: resolveRelay } = Promise.withResolvers();
+      wakeRelay = resolveRelay;
+      if (relayPending) wakeRelay('relay');
+      const now = performance.now();
+      const watchDelay = watch?.nextDelay(now);
+      if (watchDelay === null) {
+        process.stdout.write(JSON.stringify({
+          event: 'stop_cadence_end', node, job, operation, reason: watch.exhausted(now), atMs: Date.now(),
+        }) + '\n');
+        watch = undefined;
       }
-      if (wokeByWebhook) {
+      let reason;
+      try {
+        reason = await waitForStopObservation(watchDelay ?? 3000, {
+          shutdown, relay, webhook: stopHint?.promise,
+        });
+      } finally {
+        wakeRelay = undefined;
+      }
+      if (reason === 'relay') relayPending = false;
+      if (reason === 'webhook') {
         stopHint.close();
         stopHint = undefined;
         await update('stop_webhook_wake', { providerName });
       }
       if (released || Date.now() >= spec.expiresAtMs) break;
-      const current = await pool.observe(operation).catch(() => null);
+      if (reason === 'relay' || reason === 'webhook') await armWatch(reason);
+
+      const startedAtMs = Date.now();
+      if (released || startedAtMs >= spec.expiresAtMs) break;
+      const started = performance.now();
+      const permit = watch?.claim(started);
+      const bound = permit && await boundedStopRead(observeWorker, Math.min(permit.timeoutMs, spec.expiresAtMs - startedAtMs));
+      let observation = permit ? bound.value ?? {} : await observeWorker();
+      if (permit) {
+        const { current, provider } = observation;
+        const ended = performance.now();
+        process.stdout.write(JSON.stringify({
+          event: 'stop_cadence_read', node, job, operation, ordinal: permit.ordinal, reason, startedAtMs,
+          completedAtMs: Date.now(), elapsedMs: ended - started,
+          idleSincePreviousReadMs: lastReadEnded === undefined ? undefined : started - lastReadEnded,
+          startGapMs: lastReadStarted === undefined ? undefined : started - lastReadStarted,
+          outcome: bound.timedOut ? 'deadline' : bound.error ? 'error' : current?.status ?? 'unavailable',
+          providerStatus: exactSession(observation) ? provider.status : undefined,
+        }) + '\n');
+        lastReadStarted = started;
+        lastReadEnded = ended;
+        if (released || Date.now() >= spec.expiresAtMs) break;
+        consecutiveReadDeadlines = bound.timedOut ? consecutiveReadDeadlines + 1 : 0;
+        if (consecutiveReadDeadlines === 2) {
+          watch = undefined;
+          process.stdout.write(JSON.stringify({
+            event: 'stop_cadence_end', node, job, operation, reason: 'consecutive_read_deadlines', atMs: Date.now(),
+          }) + '\n');
+          observation = await observeWorker();
+          if (released || Date.now() >= spec.expiresAtMs) break;
+        }
+      }
+      const { current, provider } = observation;
+      const exact = exactSession(observation);
       if (current?.status === 'absent') {
         if (fastStop) {
           await release({ providerStopped: true });
@@ -424,15 +518,14 @@ async function main(args, token) {
         throw new Error('Vercel worker disappeared');
       }
       if (current?.status === 'pending') {
-        const sandbox = await Sandbox.get({ ...credentials, name: providerName, resume: false }).catch(() => null);
-        if (fastStop && current.id === providerName && sandbox?.name === providerName
-          && !sandbox.persistent && ['stopped', 'failed'].includes(sandbox.status)) {
+        if (fastStop && exact && ['stopped', 'failed'].includes(provider.status)) {
           await release({ providerStopped: true });
           process.exitCode = VERIFIED_PROVIDER_STOP_EXIT;
           return;
         }
-        if (!fastStop && sandbox && ['stopping', 'stopped', 'failed'].includes(sandbox.status)) {
-          await update('provider_lost', { providerName, providerStatus: sandbox.status });
+        if (exact && provider.status === 'stopping') await armWatch('provider_stopping');
+        if (!fastStop && provider && ['stopping', 'stopped', 'failed'].includes(provider.status)) {
+          await update('provider_lost', { providerName, providerStatus: provider.status });
           throw new Error('Vercel worker is no longer running');
         }
       }

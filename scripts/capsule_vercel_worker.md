@@ -18,6 +18,12 @@ node scripts/capsule_vercel_stop_webhook.mjs INBOX PORT TEAM_ID PROJECT_ID SECRE
 
 Store the webhook signing secret in a file with mode `0600`. The receiver verifies the signature and scopes the hint to the exact team, project, sandbox name, and sandbox session. The worker still verifies the Capsule lease and independent Vercel absence before it reports a provider stop. Polling remains available if the event fails to arrive. Rotate old inbox entries after their leases are gone.
 
+## Optional stop verification cadence
+
+With `verified_provider_stop = true`, set `FABRIC_CAPSULE_STOP_CADENCE=1` in the authority's environment to enable an opt-in stop verification watch. An established relay closing, a matching signed webhook, or a provider read that shows the exact session stopping can wake the watch. A watch admits at most 22 observations under its local per-account budget. An observation can make two provider requests and has at most 1,200 ms across them, subject to the remaining watch and lease times. After two consecutive observation deadlines it makes one immediate ordinary verification read, then returns to the original polling interval if the worker is still pending. Healthy workers and exhausted watches retain that interval.
+
+The watch does not certify a stop on relay closure, webhook delivery, or a pending provider state. The actuator still requires Capsule's owned lease release and a fresh independent provider 404 before reporting exit 42. A stop observation can only speed up when these existing checks run. The process emits `stop_cadence_begin`, `stop_cadence_read` and `stop_cadence_end` measurements without credentials.
+
 ## Route to a connected spare
 
 In `capsule-pool.toml`, list an existing route's replacement node ID in `prewarmed_replacements` before the `[routes]` table. Provision and pair that worker separately before the failure. The authority checks the old lease release and the spare's capacity, then grants from the acknowledged checkpoint. Ordinary jobs cannot select the reserved spare. If the spare is offline the route waits for it. The operator owns spare provisioning, replacement and cleanup.
