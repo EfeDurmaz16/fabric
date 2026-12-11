@@ -35,7 +35,7 @@ mod crash_tests;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -311,6 +311,7 @@ pub struct Journal {
     path: PathBuf,
     /// The authority's opt-in limits. Occupancy is derived from attempts.
     runner_limits: Option<Arc<HashMap<NodeId, NonZeroU16>>>,
+    adaptive_load_milli: Option<Arc<HashMap<NodeId, NonZeroU32>>>,
     resources: Option<Arc<ResourceLimits>>,
     /// The last refusal recorded per attempt and covered path while this
     /// journal is open, so a runner that keeps writing under a grant it
@@ -796,6 +797,7 @@ impl Journal {
             path: path.to_owned(),
             refused: HashMap::new(),
             runner_limits: None,
+            adaptive_load_milli: None,
             resources: None,
         })
     }
@@ -1021,6 +1023,46 @@ impl Journal {
             }
         }
         Ok(result)
+    }
+
+    /// Restrict ranked placements on busy runners to a single slot. A
+    /// threshold can only tighten an existing limit in a budgeted pool.
+    #[doc(hidden)]
+    pub fn set_adaptive_load_milli(
+        &mut self,
+        thresholds: Option<Arc<HashMap<NodeId, NonZeroU32>>>,
+    ) {
+        self.adaptive_load_milli = thresholds;
+    }
+
+    fn placement_limits(
+        &self,
+        observation: &Observation,
+    ) -> Option<Arc<HashMap<NodeId, NonZeroU16>>> {
+        use fabric_core::managed::placement::RankReason;
+
+        let mut slots = self.runner_limits.clone()?;
+        let (Some(thresholds), Some(resources), Observation::Placed { decision, .. }) =
+            (&self.adaptive_load_milli, &self.resources, observation)
+        else {
+            return Some(slots);
+        };
+        // Only narrow this probe round. The transaction still checks live
+        // occupancy and all resource reservations before granting a slot.
+        for candidate in &decision.candidates {
+            let node = candidate.node;
+            if let Verdict::Eligible { rank } = &candidate.verdict
+                && let Some(threshold) = thresholds.get(&node)
+                && resources.runners.contains_key(&node)
+                && slots.contains_key(&node)
+                && !rank.iter().any(|reason| {
+                    matches!(reason, RankReason::Load { milli } if *milli < threshold.get())
+                })
+            {
+                Arc::make_mut(&mut slots).insert(node, NonZeroU16::MIN);
+            }
+        }
+        Some(slots)
     }
 
     /// Configures private, authority-scoped limits before serving commands.
@@ -1262,7 +1304,7 @@ impl Journal {
         } else {
             None
         };
-        let limits = self.runner_limits.clone();
+        let limits = self.placement_limits(observation);
         let resources = self.resources.clone();
         let transition = self.change(job, at_ms, |tx, state| {
             if let Some(operation) = blocker {

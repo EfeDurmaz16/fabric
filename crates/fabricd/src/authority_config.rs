@@ -18,6 +18,7 @@ use crate::error::NodeError;
 #[derive(Debug)]
 pub(crate) struct RunnerLimits {
     slots: Arc<HashMap<NodeId, NonZeroU16>>,
+    adaptive: Option<Arc<HashMap<NodeId, NonZeroU32>>>,
     pub(crate) resources: Option<Arc<ResourceLimits>>,
 }
 
@@ -31,11 +32,18 @@ impl RunnerLimits {
         Self {
             slots: Arc::new(slots),
             resources: None,
+            adaptive: None,
         }
+    }
+
+    /// Whether any runner has a load threshold.
+    pub(crate) fn adaptive(&self) -> bool {
+        self.adaptive.is_some()
     }
 
     pub(crate) fn apply(&self, journal: &mut Journal) {
         journal.set_runner_limits(Some(self.slots.clone()));
+        journal.set_adaptive_load_milli(self.adaptive.clone());
         journal.set_resource_limits(self.resources.clone());
     }
 }
@@ -133,6 +141,8 @@ struct AuthorityConfig {
     #[serde(default)]
     runner_slots: HashMap<String, NonZeroU16>,
     #[serde(default)]
+    adaptive_load_milli: HashMap<String, NonZeroU32>,
+    #[serde(default)]
     fair_dispatch: bool,
     locality: Option<LocalityConfig>,
     #[serde(default)]
@@ -196,10 +206,34 @@ pub(crate) fn load(path: &Path) -> Result<Policy, NodeError> {
         limits.insert(node, limit);
     }
     let resources = budgets(path, config.runner_resources, config.workload_resources)?;
+    let mut adaptive = HashMap::new();
+    for (key, threshold) in config.adaptive_load_milli {
+        let node = key.parse::<NodeId>().map_err(|e| {
+            invalid(
+                path,
+                format!("invalid adaptive_load_milli key {key:?}: {e}"),
+            )
+        })?;
+        if key != node.to_string()
+            || limits.get(&node).is_none_or(|slots| slots.get() <= 1)
+            || !resources
+                .as_ref()
+                .is_some_and(|r| r.runners.contains_key(&node))
+        {
+            return Err(invalid(
+                path,
+                format!(
+                    "adaptive_load_milli requires canonical node {node}, runner_slots > 1 and runner_resources for that node"
+                ),
+            ));
+        }
+        adaptive.insert(node, threshold);
+    }
     Ok(Policy {
         runner_limits: (!limits.is_empty() || resources.is_some()).then(|| {
             Arc::new(RunnerLimits {
                 slots: Arc::new(limits),
+                adaptive: (!adaptive.is_empty()).then(|| Arc::new(adaptive)),
                 resources,
             })
         }),
@@ -318,6 +352,37 @@ memory_mib = 512
         assert_eq!(limits.resources.as_ref().unwrap().default.cpu_millis, 500);
         fs::write(&path, "fair_dispatch = 1").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn adaptive_load_requires_a_hard_limit_and_budget_for_the_same_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.toml");
+        let node = NodeId::from_bytes([1; 32]);
+        let other = NodeId::from_bytes([2; 32]);
+        let slots = format!("[runner_slots]\n{node}=2\n");
+        let budget = format!(
+            "[runner_resources.{node}]\ncpu_millis=2000\nmemory_mib=2048\ndisk_bytes=4096\n[workload_resources.default]\ncpu_millis=500\nmemory_mib=512\n"
+        );
+        let adaptive = format!("[adaptive_load_milli]\n{node}=1500\n");
+        let valid = format!("{slots}{budget}{adaptive}");
+        fs::write(&path, &valid).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let limits = load(&path).unwrap().runner_limits.unwrap();
+        assert_eq!(limits.adaptive.as_ref().unwrap()[&node].get(), 1500);
+        for bad in [
+            format!("{slots}{adaptive}"),
+            format!("{budget}{adaptive}"),
+            valid.replace("1500", "0"),
+            valid.replace(&slots, &slots.replace("=2", "=1")),
+            valid.replace(
+                &budget,
+                &budget.replace(&node.to_string(), &other.to_string()),
+            ),
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(load(&path).is_err());
+        }
     }
 
     #[test]

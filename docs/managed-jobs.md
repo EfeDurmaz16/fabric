@@ -1118,6 +1118,33 @@ count. Current clients accept the new reason and older journal history
 still replays. Older Rust journal readers cannot replay new history
 containing `runner_capacity`, so retain it on a compatible Fabric version.
 
+### Reduce concurrency under load
+
+For a dedicated runner in a single trust domain, first configure
+`runner_slots` above one and a matching `runner_resources` budget with a
+default workload profile. Add a threshold to the authority configuration
+and restart the authority.
+
+```toml
+[adaptive_load_milli]
+"fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba" = 1500
+```
+
+At a one minute host load average of 1.5 or higher, this runner gets
+one slot for the current placement round. Missing or unknown load also
+selects one slot. Existing attempts keep running. On a later placement
+with lower load the configured slot count applies again. A placement
+refused for a slot is probed again about every ten seconds, because a
+cooler host writes nothing that would wake the queue. Each grant
+still has to fit the CPU, memory, GPU and disk reservations. Remove the
+threshold and restart for the fixed slot control.
+
+Load is a delayed host signal and can include unrelated work. This
+experimental policy only affects placements with a probe round. Direct
+`StartAttempt` requests use the fixed limits. Reservations do not enforce
+process memory limits or isolate tenants. Use separate runner pools and
+authorities for separate trust domains.
+
 ### Share a busy runner across submitters
 
 Set `fair_dispatch = true` at the top of `authority.toml`, before any
