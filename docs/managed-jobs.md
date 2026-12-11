@@ -1133,7 +1133,9 @@ and restart the authority.
 At a one minute host load average of 1.5 or higher, this runner gets
 one slot for the current placement round. Missing or unknown load also
 selects one slot. Existing attempts keep running. On a later placement
-with lower load the configured slot count applies again. Each grant
+with lower load the configured slot count applies again. A placement
+refused for a slot is probed again about every ten seconds, because a
+cooler host writes nothing that would wake the queue. Each grant
 still has to fit the CPU, memory, GPU and disk reservations. Remove the
 threshold and restart for the fixed slot control.
 
