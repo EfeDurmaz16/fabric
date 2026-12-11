@@ -61,6 +61,9 @@ class UsageTest(unittest.TestCase):
             reconcile(self.docs * 2, self.export)
         with self.assertRaises(ValueError):
             reconcile(self.docs, dict(schema=1, rows=self.rows * 2))
+        self.attempts[1]["attempt"] = "a"
+        with self.assertRaises(ValueError):
+            reconcile(self.docs)
 
     def test_cli_bill_check(self):
         with tempfile.TemporaryDirectory() as work:
