@@ -22,8 +22,11 @@ homepage = "https://github.com/EfeDurmaz16/fabric"
 lto = "fat"
 codegen-units = 1
 
-# Limit resident code size as optional control paths grow. Keep the CLI,
-# transports and storage engines at their usual release optimization.
+# The CLI and daemon share one executable. Optimize both crates for
+# resident code size while keeping transport and storage at full speed.
+[profile.release.package.fabric]
+opt-level = "s"
+
 [profile.release.package.fabricd]
 opt-level = "s"
 
