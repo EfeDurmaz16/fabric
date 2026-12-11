@@ -114,6 +114,19 @@ The timing view works without a collector. It prints only IDs, generations and m
 
 Intervals overlap. Do not sum them or attribute the whole startup interval to transfer. No inference, VM provisioning or CPU time is inferred. A managed pool actuator outside the bridge does not generate bridge rows. Missing, inapplicable or backwards intervals print `?` (JSON `null`), including fields unavailable from older daemons. Equal timestamps yield zero. Clock adjustments can affect these wall clock measurements. A job awaiting its first grant has an empty attempt list.
 
+### Breaking down recovery latency
+
+Set `FABRIC_LOG=debug` in the environment of the authority and each runner before starting them. Search their standard error logs for the `fabric_recovery_perf` target. The phase events include identifiers, counts and elapsed times. Codex events expose milestone names only. Standard error can also contain unrelated debug logs, so extract the relevant events before sharing a trace.
+
+| Event | What it measures |
+| --- | --- |
+| `recovery authority writer turn`, `recovery journal transaction` | Time to enter the writer queue, time spent waiting in it, and time in the writer, plus the SQLite transaction begin, work before commit, and commit. |
+| `managed launch RPC session ready`, `managed launch RPC phase`, `managed runner launch admitted` | Session acquisition, request write, reply wait, remote admission and service queues, and the runner's durable record of the grant it took. |
+| `managed checkpoint data phases` | Object lookup, stream open and close, remote frame receive and decode, decompression, digest verification, object persistence, and its file sync subset. Read alongside the runner's restore phases. |
+| `managed recovery progress` | Time from local harness release to the first Codex turn, agent message or tool events seen in its JSON output after restore. A separate event measures checkpoint creation through acknowledgement. |
+
+Group events by job and attempt, and use generation to distinguish the replacement from the old attempt. Match caller and runner RPC records by their peer pair and request ID, which is local to a session. Each duration uses the monotonic clock in its own process. Treat the runner timings as parts of the caller's wait, and the transaction timings as parts of the writer's work. Matching timestamps from two machines cannot establish one way latency. A Codex milestone measures when Fabric observed the event, with no breakdown of model or network time.
+
 ## Audit export
 
 ```sh

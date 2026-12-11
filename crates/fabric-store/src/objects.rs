@@ -19,6 +19,7 @@ use fastcdc::v2020::{AVERAGE_MAX, AVERAGE_MIN, FastCDC, MAXIMUM_MAX, MINIMUM_MIN
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
+pub use crate::durable::ObjectWriteTiming;
 use crate::durable::{self, Published};
 
 /// Why an object could not be written or read.
@@ -295,6 +296,23 @@ impl ObjectStore {
     ///
     /// Bytes above `MAX_OBJECT_LEN` are refused: `read` would report such an object as corrupt.
     pub fn put(&self, bytes: &[u8]) -> Result<StoredChunk, ObjectError> {
+        self.put_inner(bytes, None)
+    }
+
+    /// Writes an object like `put` and records file fsyncs it attempts.
+    pub fn put_timed(
+        &self,
+        bytes: &[u8],
+        timing: &mut ObjectWriteTiming,
+    ) -> Result<StoredChunk, ObjectError> {
+        self.put_inner(bytes, Some(timing))
+    }
+
+    fn put_inner(
+        &self,
+        bytes: &[u8],
+        timing: Option<&mut ObjectWriteTiming>,
+    ) -> Result<StoredChunk, ObjectError> {
         if bytes.len() > MAX_OBJECT_LEN as usize {
             return Err(ObjectError::TooLarge { len: bytes.len() });
         }
@@ -309,7 +327,7 @@ impl ObjectStore {
         }
         let compressed =
             zstd::bulk::compress(bytes, self.params.zstd_level).map_err(|e| io_err(&path, e))?;
-        let published = durable::publish_noclobber(&self.tmp_dir, &path, &compressed)
+        let published = durable::publish_noclobber(&self.tmp_dir, &path, &compressed, timing)
             .map_err(|e| io_err(&path, e))?;
         {
             // Marked and made fresh at once, so a flush that takes the

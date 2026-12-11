@@ -131,6 +131,52 @@ impl AuthorityError {
 
 type Reply<T> = oneshot::Sender<Result<T, AuthorityError>>;
 
+/// The times around obtaining bounded queue capacity and handing off a call.
+#[derive(Clone, Copy)]
+struct WriterQueueStamp {
+    requested: std::time::Instant,
+    enqueued: std::time::Instant,
+}
+
+impl WriterQueueStamp {
+    fn start(self) -> WriterService {
+        WriterService {
+            stamp: self,
+            writer_started: std::time::Instant::now(),
+        }
+    }
+}
+
+struct WriterService {
+    stamp: WriterQueueStamp,
+    writer_started: std::time::Instant,
+}
+
+impl WriterService {
+    fn finish(
+        self,
+        phase: &'static str,
+        job: JobId,
+        attempt: Option<AttemptId>,
+        operation: Option<OperationId>,
+        ok: bool,
+    ) {
+        let writer_ns = self.writer_started.elapsed().as_nanos();
+        tracing::debug!(
+            target: "fabric_recovery_perf",
+            %job,
+            attempt = attempt.as_ref().map(tracing::field::display),
+            operation = operation.as_ref().map(tracing::field::display),
+            phase,
+            admission_ns = self.stamp.enqueued.duration_since(self.stamp.requested).as_nanos(),
+            queue_ns = self.writer_started.duration_since(self.stamp.enqueued).as_nanos(),
+            writer_ns,
+            ok,
+            "recovery authority writer turn"
+        );
+    }
+}
+
 /// What the fence said for a covered write: the verdict, or why it could
 /// not be run.
 type Fenced = Result<Result<(), FenceVerdict>, AuthorityError>;
@@ -167,13 +213,20 @@ enum Call {
         NewIds,
         Reply<Answer>,
     ),
-    Observe(JobId, Observation, bool, Reply<Transition>),
+    Observe(
+        JobId,
+        Observation,
+        bool,
+        Option<WriterQueueStamp>,
+        Reply<Transition>,
+    ),
     Mark(JobId, OperationId, OperationMark, Reply<Transition>),
     /// An executor's report behind the fence (ADR 0028).
     Report(
         GrantToken,
         Option<NodeId>,
         Observation,
+        Option<WriterQueueStamp>,
         Reply<Result<Transition, FenceVerdict>>,
     ),
     /// A covered write other than a journal operation: the fence, then the
@@ -189,7 +242,14 @@ enum Call {
     /// One tick of the authority's clock: overdue attempts become
     /// unavailable, and the recovery policy runs for each.
     Tick(u64, Reply<Vec<Overdue>>),
-    ProviderStopped(JobId, AttemptId, OperationId, NodeId, Reply<()>),
+    ProviderStopped(
+        JobId,
+        AttemptId,
+        OperationId,
+        NodeId,
+        Option<WriterQueueStamp>,
+        Reply<()>,
+    ),
     Job(JobId, Reply<Option<ManagedState>>),
     List(Reply<Vec<ManagedState>>),
     Pending(bool, Reply<Vec<PendingEffect>>),
@@ -540,6 +600,36 @@ impl Authority {
             .map_err(|_| AuthorityError::Unavailable("its thread ended".into()))?
     }
 
+    async fn recovery_call<T>(
+        &self,
+        selected: bool,
+        make: impl FnOnce(Option<WriterQueueStamp>, Reply<T>) -> Call,
+    ) -> Result<T, AuthorityError> {
+        if !selected || !tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG) {
+            return self.call(|reply| make(None, reply)).await;
+        }
+        let (calls, _) = self
+            .running()
+            .map_err(|e| AuthorityError::Unavailable(format!("its thread did not start: {e}")))?;
+        let (reply, answer) = oneshot::channel();
+        let requested = std::time::Instant::now();
+        let slot = calls
+            .reserve()
+            .await
+            .map_err(|_| AuthorityError::Unavailable("its thread ended".into()))?;
+        let enqueued = std::time::Instant::now();
+        slot.send(make(
+            Some(WriterQueueStamp {
+                requested,
+                enqueued,
+            }),
+            reply,
+        ));
+        answer
+            .await
+            .map_err(|_| AuthorityError::Unavailable("its thread ended".into()))?
+    }
+
     pub(crate) async fn prepare_consumer(
         &self,
         key: OperationKey,
@@ -682,7 +772,10 @@ impl Authority {
             .on()
             .then(|| crate::otel::hooks::observation_begin(job, &observation));
         let recorded = self
-            .call(|reply| Call::Observe(job, observation, require_grant, reply))
+            .recovery_call(
+                matches!(observation, Observation::Placed { .. }),
+                |timing, reply| Call::Observe(job, observation, require_grant, timing, reply),
+            )
             .await;
         if let Some(mut span) = span {
             crate::otel::hooks::observation_end(&mut span, recorded.as_ref());
@@ -725,7 +818,10 @@ impl Authority {
             .on()
             .then(|| crate::otel::hooks::observation_begin(token.job, &observation));
         let recorded = self
-            .call(|reply| Call::Report(token, from, observation, reply))
+            .recovery_call(
+                matches!(observation, Observation::Started { .. }),
+                |timing, reply| Call::Report(token, from, observation, timing, reply),
+            )
             .await;
         if let Some(mut span) = span {
             crate::otel::hooks::report_end(&mut span, from, recorded.as_ref().map(Result::as_ref));
@@ -831,8 +927,10 @@ impl Authority {
         operation: OperationId,
         node: NodeId,
     ) -> Result<(), AuthorityError> {
-        self.call(|reply| Call::ProviderStopped(job, attempt, operation, node, reply))
-            .await
+        self.recovery_call(true, |timing, reply| {
+            Call::ProviderStopped(job, attempt, operation, node, timing, reply)
+        })
+        .await
     }
 
     /// Ticks every `HEARTBEAT_INTERVAL_MS` until the authority is gone.
@@ -1131,7 +1229,8 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
-            Call::Observe(job, observation, require_grant, reply) => {
+            Call::Observe(job, observation, require_grant, timing, reply) => {
+                let timing = timing.map(WriterQueueStamp::start);
                 let answer = open(&mut holder, job).and_then(|j| {
                     Ok(if require_grant {
                         j.observe_requiring_grant(job, &observation, now_ms())?
@@ -1149,6 +1248,17 @@ fn serve(
                 }) {
                     bump();
                 }
+                if let Some(timing) = timing
+                    && let Observation::Placed { operation, .. } = observation
+                {
+                    let attempt = answer.as_ref().ok().and_then(|transition| {
+                        transition.events.iter().find_map(|event| match event {
+                            ManagedEvent::AttemptGranted { attempt, .. } => Some(*attempt),
+                            _ => None,
+                        })
+                    });
+                    timing.finish("placement", job, attempt, Some(operation), answer.is_ok());
+                }
                 let _ = reply.send(answer);
             }
             Call::Mark(job, operation, mark, reply) => {
@@ -1157,7 +1267,8 @@ fn serve(
                 bump();
                 let _ = reply.send(answer);
             }
-            Call::Report(token, from, observation, reply) => {
+            Call::Report(token, from, observation, timing, reply) => {
+                let timing = timing.map(WriterQueueStamp::start);
                 let from = from.unwrap_or(place.node);
                 let answer = match &mut holder {
                     Holder::Absent => Ok(Err(FenceVerdict::UnknownJob)),
@@ -1170,6 +1281,15 @@ fn serve(
                     note(place, &mut presence, token.job, &t.events, mono_ms());
                 }
                 bump();
+                if let Some(timing) = timing {
+                    timing.finish(
+                        "started_report",
+                        token.job,
+                        Some(token.attempt),
+                        None,
+                        answer.as_ref().is_ok_and(Result::is_ok),
+                    );
+                }
                 let _ = reply.send(answer);
             }
             Call::Fenced(token, path, from, write) => {
@@ -1212,7 +1332,8 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
-            Call::ProviderStopped(job, attempt, operation, node, reply) => {
+            Call::ProviderStopped(job, attempt, operation, node, timing, reply) => {
+                let timing = timing.map(WriterQueueStamp::start);
                 let (now, wall) = (mono_ms(), now_ms());
                 let mut wrote = false;
                 let answer = open(&mut holder, job).and_then(|journal| {
@@ -1250,6 +1371,15 @@ fn serve(
                 });
                 if wrote {
                     bump();
+                }
+                if let Some(timing) = timing {
+                    timing.finish(
+                        "provider_stop",
+                        job,
+                        Some(attempt),
+                        Some(operation),
+                        answer.is_ok(),
+                    );
                 }
                 let _ = reply.send(answer);
             }

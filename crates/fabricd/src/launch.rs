@@ -12,7 +12,7 @@
 //! `AlreadyLaunched` and launches nothing twice.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fabric_core::BoxFuture;
 use fabric_core::id::NodeId;
@@ -295,7 +295,20 @@ impl Link for NodeLink {
                     .await
                     .map_err(|f| local_fault(node.id, &f));
             }
+            let waiting = tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG)
+                .then(Instant::now);
             node.call(target, |session| {
+                if let Some(started) = waiting {
+                    tracing::debug!(
+                        target: "fabric_recovery_perf",
+                        job = %request.token.job,
+                        attempt = %request.token.attempt,
+                        generation = request.token.generation.get(),
+                        peer = %target,
+                        elapsed_since_dispatch_us = started.elapsed().as_micros(),
+                        "managed launch RPC session ready"
+                    );
+                }
                 let request = request.clone();
                 async move { session.launch(request, LAUNCH_DEADLINE).await }
             })

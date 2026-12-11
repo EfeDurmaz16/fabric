@@ -53,8 +53,59 @@ fn log_recovery_phase(token: GrantToken, phase: &'static str, start: Instant) {
         attempt = %token.attempt,
         generation = token.generation.get(),
         phase,
-        elapsed_us = start.elapsed().as_micros() as u64,
+        elapsed_us = start.elapsed().as_micros(),
         "managed runner phase"
+    );
+}
+
+fn codex_progress_phase(line: &str) -> Option<&'static str> {
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    let kind = event["type"].as_str()?;
+    let item = &event["item"];
+    match (kind, item["type"].as_str()) {
+        ("turn.started", _) => Some("codex_turn_started"),
+        ("item.completed", Some("agent_message"))
+            if item["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty()) =>
+        {
+            Some("codex_first_agent_message")
+        }
+        (
+            "item.started",
+            Some("command_execution" | "mcp_tool_call" | "web_search" | "file_change"),
+        ) => Some("codex_first_tool_started"),
+        (
+            "item.completed",
+            Some("command_execution" | "mcp_tool_call" | "web_search" | "file_change"),
+        ) => Some("codex_first_tool_completed"),
+        _ => None,
+    }
+}
+
+fn record_codex_progress(
+    trace: Option<&(GrantToken, Arc<OnceLock<Instant>>)>,
+    milestones: &mut std::collections::BTreeSet<&'static str>,
+    line: &str,
+) {
+    if let Some((token, release_at)) = trace
+        && let Some(&start) = release_at.get()
+        && let Some(phase) = codex_progress_phase(line)
+        && milestones.insert(phase)
+    {
+        log_progress_phase(*token, phase, start);
+    }
+}
+
+fn log_progress_phase(token: GrantToken, phase: &'static str, start: Instant) {
+    tracing::debug!(target: "fabric_recovery_perf",
+        job = %token.job,
+        attempt = %token.attempt,
+        generation = token.generation.get(),
+        phase,
+        elapsed_us = start.elapsed().as_micros(),
+        observed_at_ms = crate::clock::now_ms(),
+        "managed recovery progress"
     );
 }
 
@@ -75,6 +126,8 @@ pub(crate) struct Prepared {
 pub(crate) struct HarnessPlan {
     /// The attempt.
     pub attempt: AttemptId,
+    /// Correlation for opt-in recovery milestone tracing.
+    trace_recovery: Option<GrantToken>,
     /// The harness.
     pub harness: HarnessKind,
     /// The root it runs in.
@@ -333,6 +386,34 @@ impl Runner {
         self.taken.join(format!("{attempt}.json"))
     }
 
+    fn launch_step(measured: &mut Option<Instant>) -> u128 {
+        measured.as_mut().map_or(0, |previous| {
+            let now = Instant::now();
+            let elapsed = now.duration_since(*previous);
+            *previous = now;
+            elapsed.as_micros()
+        })
+    }
+
+    fn write_taken(
+        &self,
+        token: GrantToken,
+        from: Option<NodeId>,
+    ) -> Result<(), local::LocalError> {
+        std::fs::create_dir_all(&self.taken).map_err(|source| local::LocalError::Io {
+            path: self.taken.clone(),
+            source,
+        })?;
+        local::write(
+            &self.taken_path(token.attempt),
+            &Taken {
+                token,
+                from,
+                ended: None,
+            },
+        )
+    }
+
     /// Takes a grant: checks it, writes the launch record, answers, and
     /// runs the attempt in a task of its own. `from` is the authority
     /// (`None`: this node).
@@ -361,7 +442,10 @@ impl Runner {
                 });
             }
         }
+        let mut measured = tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG)
+            .then(Instant::now);
         let mut attempts = self.attempts.lock().await;
+        let lock_wait_us = Self::launch_step(&mut measured);
         if attempts.contains_key(&token.attempt) {
             return refused(LaunchRefusal::AlreadyLaunched);
         }
@@ -388,11 +472,13 @@ impl Runner {
                 reason: "runner platform changed since placement".into(),
             });
         }
+        let existing_grant_checks_us = Self::launch_step(&mut measured);
         if !host.has_harness(&request.intent.harness).await {
             return refused(LaunchRefusal::HarnessMissing {
                 harness: request.intent.harness.clone(),
             });
         }
+        let harness_probe_us = Self::launch_step(&mut measured);
         if let Some(name) = self
             .executor
             .unresolved(&request.policy.secrets)
@@ -401,26 +487,13 @@ impl Runner {
         {
             return refused(LaunchRefusal::SecretUnresolved { name });
         }
-        if let Err(e) = std::fs::create_dir_all(&self.taken)
-            .map_err(|source| local::LocalError::Io {
-                path: self.taken.clone(),
-                source,
-            })
-            .and_then(|()| {
-                local::write(
-                    &self.taken_path(token.attempt),
-                    &Taken {
-                        token,
-                        from,
-                        ended: None,
-                    },
-                )
-            })
-        {
+        let secret_check_us = Self::launch_step(&mut measured);
+        if let Err(e) = self.write_taken(token, from) {
             return refused(LaunchRefusal::Internal {
                 reason: e.to_string(),
             });
         }
+        let taken_write_us = Self::launch_step(&mut measured);
         let (work, rx) = mpsc::unbounded_channel();
         let ctl = Arc::new(Ctl {
             token,
@@ -431,6 +504,18 @@ impl Runner {
         });
         attempts.insert(token.attempt, Arc::clone(&ctl));
         drop(attempts);
+        tracing::debug!(
+            target: "fabric_recovery_perf",
+            job = %token.job,
+            attempt = %token.attempt,
+            generation = token.generation.get(),
+            lock_wait_us,
+            existing_grant_checks_us,
+            harness_probe_us,
+            secret_check_us,
+            taken_write_us,
+            "managed runner launch admitted"
+        );
         self.launches.fetch_add(1, Ordering::Relaxed);
         let runner = Arc::clone(self);
         tokio::spawn(async move {
@@ -667,6 +752,9 @@ impl Runner {
             };
             let plan = HarnessPlan {
                 attempt,
+                trace_recovery: (restoring
+                    && tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG))
+                .then_some(token),
                 harness: request.intent.harness.clone(),
                 root: prepared.root.clone(),
                 resume: if achieved == Some(Fidelity::NativeSession) {
@@ -994,6 +1082,9 @@ impl Runner {
     ) -> Result<bool, Ended> {
         let token = reporter.token;
         let attempt = token.attempt;
+        let checkpoint_started =
+            tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG)
+                .then(Instant::now);
         let quiescence = match self.executor.quiesce(attempt, budget, then).await {
             Ok(quiescence) => quiescence,
             Err(e) => {
@@ -1057,6 +1148,9 @@ impl Runner {
             })
             .await?;
         if matches!(answer, ReportAnswer::Recorded { .. }) {
+            if let Some(start) = checkpoint_started {
+                log_progress_phase(token, "checkpoint_report_recorded", start);
+            }
             // Only a recorded cut is a departure: a refused one is never
             // continued from, so its state must not count at a restore here.
             if let Err(e) = self.executor.confirm_departure(attempt).await {
@@ -1355,17 +1449,25 @@ impl NodeHost {
 }
 
 /// A harness its adapter started, which this node reaps.
-struct AdapterHarness(fabric_harness::Running);
+struct AdapterHarness {
+    running: fabric_harness::Running,
+    release_at: Option<Arc<OnceLock<Instant>>>,
+}
 
 impl HarnessProcess for AdapterHarness {
     fn pid(&self) -> u32 {
-        self.0.pid().get()
+        self.running.pid().get()
     }
     fn release(&mut self) -> Result<(), String> {
-        self.0.release().map_err(|e| e.to_string())
+        if let Some(release_at) = &self.release_at {
+            // Publish the local start before opening the gate so the first
+            // harness event can never race the release timer.
+            let _ = release_at.set(Instant::now());
+        }
+        self.running.release().map_err(|e| e.to_string())
     }
     fn wait(self: Box<Self>) -> BoxFuture<'static, Option<i32>> {
-        let mut running = self.0;
+        let mut running = self.running;
         Box::pin(async move {
             running
                 .child_mut()
@@ -1709,13 +1811,20 @@ impl Host for NodeHost {
                 };
             let capturer = Arc::clone(&self.capturer);
             let attempt = plan.attempt;
+            let trace = plan
+                .trace_recovery
+                .filter(|_| plan.harness == HarnessKind::Codex);
+            let release_at = trace.map(|_| Arc::new(OnceLock::new()));
             if let Some(stdout) = running.child_mut().stdout.take() {
+                let trace = trace.zip(release_at.clone());
                 tokio::spawn(async move {
                     use tokio::io::AsyncBufReadExt;
                     let mut lines = tokio::io::BufReader::new(stdout).lines();
                     let mut report = fabric_harness::TurnReport::default();
                     let mut named = false;
+                    let mut milestones = std::collections::BTreeSet::new();
                     while let Ok(Some(line)) = lines.next_line().await {
+                        record_codex_progress(trace.as_ref(), &mut milestones, &line);
                         if let Some(read) = read_line {
                             read(&mut report, &line);
                             if !named && let Some(session) = report.session.clone() {
@@ -1742,7 +1851,10 @@ impl Host for NodeHost {
                     }
                 });
             }
-            Ok(Box::new(AdapterHarness(running)) as Box<dyn HarnessProcess>)
+            Ok(Box::new(AdapterHarness {
+                running,
+                release_at,
+            }) as Box<dyn HarnessProcess>)
         })
     }
 
@@ -1966,6 +2078,39 @@ impl crate::capturer::Facts for NodeFactsNow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn codex_recovery_milestones_exclude_metadata_reasoning_and_empty_messages() {
+        use super::codex_progress_phase;
+
+        let phases = [
+            (r#"{"type":"turn.started"}"#, "codex_turn_started"),
+            (
+                r#"{"type":"item.started","item":{"type":"command_execution"}}"#,
+                "codex_first_tool_started",
+            ),
+            (
+                r#"{"type":"item.completed","item":{"type":"mcp_tool_call"}}"#,
+                "codex_first_tool_completed",
+            ),
+            (
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}"#,
+                "codex_first_agent_message",
+            ),
+        ];
+        for (line, phase) in phases {
+            assert_eq!(codex_progress_phase(line), Some(phase));
+        }
+        for line in [
+            "invalid",
+            r#"{"type":"thread.started"}"#,
+            r#"{"type":"item.completed","item":{"type":"reasoning"}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":" "}}"#,
+            r#"{"type":"turn.completed"}"#,
+        ] {
+            assert_eq!(codex_progress_phase(line), None);
+        }
+    }
+
     use std::num::NonZeroU32;
     use std::os::unix::process::CommandExt;
     use std::sync::Mutex as StdMutex;
