@@ -22,6 +22,11 @@ homepage = "https://github.com/EfeDurmaz16/fabric"
 lto = "fat"
 codegen-units = 1
 
+# Limit resident code size as optional control paths grow. Keep the CLI,
+# transports and storage engines at their usual release optimization.
+[profile.release.package.fabricd]
+opt-level = "s"
+
 # The profile cargo-dist builds release archives with: the release profile
 # above, unchanged.
 [profile.dist]
