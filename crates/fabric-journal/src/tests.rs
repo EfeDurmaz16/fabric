@@ -2008,10 +2008,9 @@ fn a_drain_after_probes_excludes_only_that_runner_and_all_drained_waits() {
 fn model_gate_survives_restart_and_fences_only_an_idle_exact_grant() {
     let mut f = Fixture::new();
     let mut command = create();
-    let Command::CreateJob { policy, .. } = &mut command else {
-        unreachable!()
-    };
-    policy.recovery = fabric_core::managed::RecoveryPolicy::RestartFromAcknowledged;
+    if let Command::CreateJob { policy, .. } = &mut command {
+        policy.recovery = fabric_core::managed::RecoveryPolicy::RestartFromAcknowledged;
+    }
     let job = accepted(&f.submit("create", None, command)).job;
     let task = f.journal.job(job).unwrap().unwrap().job.primary;
     let operation = accepted(&f.submit("start", Some(job), start(task))).operation;
