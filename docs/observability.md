@@ -114,6 +114,53 @@ The timing view works without a collector. It prints only IDs, generations and m
 
 Intervals overlap. Do not sum them or attribute the whole startup interval to transfer. No inference, VM provisioning or CPU time is inferred. A managed pool actuator outside the bridge does not generate bridge rows. Missing, inapplicable or backwards intervals print `?` (JSON `null`), including fields unavailable from older daemons. Equal timestamps yield zero. Clock adjustments can affect these wall clock measurements. A job awaiting its first grant has an empty attempt list.
 
+## Reconcile attempt usage
+
+Save one unfiltered timing document per job, including retries. The offline
+report needs Python 3.9+ and makes no network calls.
+
+```sh
+fabric inspect "$JOB" --timings --json > job.json
+python3 scripts/fleet_usage.py job.json
+python3 scripts/fleet_usage.py job.json --usage usage.json --check-bill
+```
+
+Pass more timing files as additional positional arguments for a fleet. The
+first report shows grant to end and running to end for each attempt. These
+authority observations overlap across jobs and are not billable durations.
+
+For the second report, normalize your provider export and runner counters
+into one row per attempt. Example `usage.json` with illustrative values
+(replace the three identifiers with values from the timing document):
+
+```json
+{
+  "schema": 1,
+  "provider_bill_microusd": 90,
+  "rows": [{
+    "job": "job-id", "attempt": "attempt-id", "generation": 1,
+    "cpu_ms": 120, "provisioned_memory_mib_ms": 1024000, "idle_ms": 10,
+    "transfer_in_bytes": 2048, "transfer_out_bytes": 500,
+    "input_tokens": 20, "output_tokens": 4,
+    "provider_microusd": 90, "model_microusd": 15, "cleanup": "confirmed"
+  }]
+}
+```
+
+Use deltas for the attempt, including failed attempts. CPU is active time
+summed over cores. Memory is allocated MiB integrated over milliseconds.
+Idle time requires an independent idle meter. Cleanup can be `pending`,
+`failed` or `confirmed`. Leave missing counters and shared host charges
+unassigned. Missing values yield `null` for the affected total. Only supply
+zero for a measured zero. Duplicate and unmatched rows are errors.
+
+Costs use millionths of a US dollar. Supply the provider bill for the same
+scope, excluding model charges. The signed difference is bill minus assigned
+provider charges. `--check-bill` exits 1 for a missing or unequal provider
+total, even if individual counters are available. Matching this bill does
+not check model charges. Invalid input exits 2. This tool does not fetch
+provider invoices or infer spend from tokens or elapsed time.
+
 ## Audit export
 
 ```sh
