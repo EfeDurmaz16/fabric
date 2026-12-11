@@ -40,6 +40,7 @@ mod ledger_file;
 mod local;
 mod managed;
 mod managed_ops;
+mod model_gate;
 pub mod node;
 mod ops;
 pub mod otel;

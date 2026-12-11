@@ -152,6 +152,20 @@ fn deliver<T: Send + 'static>(reply: oneshot::Sender<T>, value: T) -> Deliver {
     })
 }
 
+#[derive(Clone, Copy)]
+enum LossProof {
+    ProviderStop,
+    IdleModelGate,
+}
+
+#[derive(Clone, Copy)]
+struct LossEvidence {
+    job: JobId,
+    attempt: AttemptId,
+    operation: OperationId,
+    node: NodeId,
+}
+
 enum Call {
     Submit(Envelope<Command>, Reply<Answer>),
     PrepareConsumer(
@@ -189,7 +203,7 @@ enum Call {
     /// One tick of the authority's clock: overdue attempts become
     /// unavailable, and the recovery policy runs for each.
     Tick(u64, Reply<Vec<Overdue>>),
-    ProviderStopped(JobId, AttemptId, OperationId, NodeId, Reply<()>),
+    RecoverAfterProof(LossEvidence, LossProof, Reply<bool>),
     Job(JobId, Reply<Option<ManagedState>>),
     List(Reply<Vec<ManagedState>>),
     Pending(bool, Reply<Vec<PendingEffect>>),
@@ -831,8 +845,53 @@ impl Authority {
         operation: OperationId,
         node: NodeId,
     ) -> Result<(), AuthorityError> {
-        self.call(|reply| Call::ProviderStopped(job, attempt, operation, node, reply))
-            .await
+        self.call(|reply| {
+            Call::RecoverAfterProof(
+                LossEvidence {
+                    job,
+                    attempt,
+                    operation,
+                    node,
+                },
+                LossProof::ProviderStop,
+                reply,
+            )
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn model_fence(
+        &self,
+        job: JobId,
+        attempt: AttemptId,
+        operation: OperationId,
+        node: NodeId,
+    ) -> Result<bool, AuthorityError> {
+        self.call(|reply| {
+            Call::RecoverAfterProof(
+                LossEvidence {
+                    job,
+                    attempt,
+                    operation,
+                    node,
+                },
+                LossProof::IdleModelGate,
+                reply,
+            )
+        })
+        .await
+    }
+
+    pub(crate) async fn runner_model_fenced(
+        &self,
+        attempt: AttemptId,
+    ) -> Result<bool, AuthorityError> {
+        self.read_journal(move |journal| match journal {
+            Some(journal) => Ok(journal.runner_model_fenced(attempt)?),
+            None => Ok(false),
+        })
+        .await
     }
 
     /// Ticks every `HEARTBEAT_INTERVAL_MS` until the authority is gone.
@@ -1212,43 +1271,13 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
-            Call::ProviderStopped(job, attempt, operation, node, reply) => {
-                let (now, wall) = (mono_ms(), now_ms());
-                let mut wrote = false;
-                let answer = open(&mut holder, job).and_then(|journal| {
-                    let Some(state) = journal.job(job)? else {
-                        return Ok(());
-                    };
-                    let Some(active) = state.attempt(attempt) else {
-                        return Ok(());
-                    };
-                    let generation = active.generation;
-                    if journal
-                        .record_provider_stop(job, attempt, operation, node, wall)?
-                        .is_none()
-                    {
-                        return Ok(());
-                    }
-                    wrote = true;
-                    presence.track_unavailable(job, attempt, generation, node, now);
-                    presence.mark_unavailable(attempt, now);
-                    tracing::info!(%job, %attempt, %node, "confirmed provider stop");
-                    recover(
-                        place,
-                        journal,
-                        &mut presence,
-                        &Overdue {
-                            job,
-                            attempt,
-                            generation,
-                            last_heartbeat_ms: None,
-                        },
-                        now,
-                        wall,
-                        &mut wrote,
-                    )
+            Call::RecoverAfterProof(evidence, proof, reply) => {
+                let answer = open(&mut holder, evidence.job).and_then(|journal| {
+                    recover_after_proof(place, journal, &mut presence, evidence, proof)
                 });
-                if wrote {
+                // The proof may already be durable if later recovery work
+                // failed. Wake dispatch on that path as well.
+                if !matches!(answer, Ok(false)) {
                     bump();
                 }
                 let _ = reply.send(answer);
@@ -1433,7 +1462,9 @@ fn presence_of(
         AttemptStatus::Unknown if attempt.unavailable_since_ms.is_some() => {
             // Buffered heartbeats and reports cannot revive a VM after a
             // verified provider stop. On a read error keep it fenced.
-            if !matches!(journal.runner_stop_confirmed(token.attempt), Ok(false)) {
+            if !matches!(journal.runner_stop_confirmed(token.attempt), Ok(false))
+                || !matches!(journal.runner_model_fenced(token.attempt), Ok(false))
+            {
                 return false;
             }
             let back = Observation::ResourceReachable {
@@ -1552,6 +1583,67 @@ fn recover_key(
 fn unreachable_key() -> OperationKey {
     // "recover" is within the key grammar; this arm never runs.
     OperationKey::parse("r").unwrap_or_else(|_| std::process::abort())
+}
+
+/// Records a typed loss proof, then immediately evaluates the existing
+/// recovery policy against the acknowledged checkpoint.
+fn recover_after_proof(
+    place: &Place,
+    journal: &mut Journal,
+    presence: &mut Presence,
+    evidence: LossEvidence,
+    proof: LossProof,
+) -> Result<bool, AuthorityError> {
+    let LossEvidence {
+        job,
+        attempt,
+        operation,
+        node,
+    } = evidence;
+    let (now, wall) = (mono_ms(), now_ms());
+    let Some(state) = journal.job(job)? else {
+        return Ok(false);
+    };
+    let Some(active) = state.attempt(attempt) else {
+        return Ok(false);
+    };
+    let generation = active.generation;
+    let transition = match proof {
+        LossProof::ProviderStop => {
+            journal.record_provider_stop(job, attempt, operation, node, wall)?
+        }
+        LossProof::IdleModelGate => {
+            journal.record_idle_model_fence(job, attempt, operation, node, wall)?
+        }
+    };
+    if transition.is_none() {
+        return Ok(false);
+    }
+    presence.track_unavailable(job, attempt, generation, node, now);
+    presence.mark_unavailable(attempt, now);
+    match proof {
+        LossProof::ProviderStop => {
+            tracing::info!(%job, %attempt, %node, "confirmed provider stop");
+        }
+        LossProof::IdleModelGate => {
+            tracing::info!(%job, %attempt, %node, "durable model request fence");
+        }
+    }
+    recover(
+        place,
+        journal,
+        presence,
+        &Overdue {
+            job,
+            attempt,
+            generation,
+            last_heartbeat_ms: None,
+        },
+        now,
+        wall,
+        &mut false,
+    )?;
+    Ok(true)
 }
 
 /// Runs the recovery policy for one attempt that has been unavailable for

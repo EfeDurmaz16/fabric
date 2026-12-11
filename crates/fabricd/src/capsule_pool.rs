@@ -35,6 +35,10 @@ struct Config {
     checkpoint_before_expiry_ms: Option<u64>,
     #[serde(default)]
     verified_provider_stop: bool,
+    #[serde(default)]
+    prestop_model_fence: bool,
+    #[serde(default)]
+    model_gate: bool,
     routes: HashMap<String, String>,
     #[serde(default)]
     prewarmed_replacements: Vec<String>,
@@ -200,6 +204,8 @@ pub(crate) struct Pool {
     ttl_ms: u64,
     checkpoint_before_expiry_ms: Option<u64>,
     verified_provider_stop: bool,
+    prestop_model_fence: bool,
+    model_gate: bool,
     routes: HashMap<NodeId, NodeId>,
     prewarmed_replacements: HashSet<NodeId>,
     overflow: Option<Overflow>,
@@ -272,6 +278,14 @@ impl Pool {
                 ));
             }
         }
+        if config.prestop_model_fence
+            && (!config.verified_provider_stop || prewarmed_replacements.is_empty())
+        {
+            return Err(invalid(
+                path,
+                "prestop_model_fence requires verified_provider_stop and a prewarmed replacement",
+            ));
+        }
         let overflow = config
             .overflow
             .map(|cfg| cfg.validate(path, &routes))
@@ -292,6 +306,8 @@ impl Pool {
             ttl_ms: config.ttl_ms,
             checkpoint_before_expiry_ms: config.checkpoint_before_expiry_ms,
             verified_provider_stop: config.verified_provider_stop,
+            prestop_model_fence: config.prestop_model_fence,
+            model_gate: config.model_gate || config.prestop_model_fence,
             routes,
             prewarmed_replacements,
             overflow,
@@ -438,6 +454,49 @@ impl Pool {
 
     pub(crate) fn is_prewarmed(&self, node: NodeId) -> bool {
         self.prewarmed_replacements.contains(&node)
+    }
+
+    pub(crate) fn model_gate_enabled(&self) -> bool {
+        self.model_gate
+    }
+
+    pub(crate) fn prestop_model_fence(&self) -> bool {
+        self.prestop_model_fence
+    }
+
+    pub(crate) fn model_gate_owner(
+        &self,
+        node: NodeId,
+        job: JobId,
+        operation: OperationId,
+    ) -> bool {
+        self.model_gate_primary(node) && self.owns(node, job, operation)
+    }
+
+    /// The trusted actuator attests that this exact guest can reach only
+    /// its scoped model gateway. This is separate from provider release.
+    pub(crate) fn model_fence_allowed(
+        &self,
+        node: NodeId,
+        job: JobId,
+        operation: OperationId,
+    ) -> bool {
+        self.prestop_model_fence
+            && self.model_gate_owner(node, job, operation)
+            && model_egress_attested(
+                &self
+                    .directory
+                    .join(format!("{node}.{operation}.model-gateway-only")),
+                job,
+            )
+    }
+
+    fn model_gate_primary(&self, node: NodeId) -> bool {
+        self.model_gate
+            && self
+                .routes
+                .get(&node)
+                .is_some_and(|spare| self.is_prewarmed(*spare))
     }
 
     pub(crate) fn has_leases(&self) -> bool {
@@ -706,9 +765,14 @@ impl Pool {
                     "0"
                 },
             )
+            .env_remove(crate::model_gate::SOCKET_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        if self.model_gate_primary(node) && !drain {
+            let root = self.directory.parent().unwrap_or(Path::new("."));
+            command.env(crate::model_gate::SOCKET_ENV, crate::model_gate::path(root));
+        }
         match command.spawn() {
             Ok(mut child) => {
                 lease.stdin = child.stdin.take();
@@ -783,6 +847,28 @@ fn load_leases(
     Ok(leases)
 }
 
+fn model_egress_attested(path: &Path, job: JobId) -> bool {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(fd) = rustix::fs::open(path, flags, Mode::empty()) else {
+        return false;
+    };
+    let file = File::from(fd);
+    let expected = format!("{job}\n");
+    if !file.metadata().is_ok_and(|meta| {
+        meta.is_file()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o7777 == 0o600
+            && meta.len() == expected.len() as u64
+    }) {
+        return false;
+    }
+    let mut content = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut content)
+        .is_ok()
+        && content == expected.as_bytes()
+}
+
 fn canonical_node(path: &Path, raw: &str) -> Result<NodeId, NodeError> {
     raw.parse::<NodeId>()
         .ok()
@@ -816,6 +902,28 @@ fn invalid(path: &Path, reason: impl Into<String>) -> NodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_gateway_attestation_requires_the_exact_private_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("attestation");
+        let link = dir.path().join("link");
+        let job = JobId::from_bytes([1; 16]);
+        let other = JobId::from_bytes([2; 16]);
+        assert!(!model_egress_attested(&file, job));
+        fs::write(&file, format!("{job}\n")).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!model_egress_attested(&file, job));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(model_egress_attested(&file, job));
+        assert!(!model_egress_attested(&file, other));
+        symlink(&file, &link).unwrap();
+        assert!(!model_egress_attested(&link, job));
+        fs::write(&file, format!("{job}\nextra")).unwrap();
+        assert!(!model_egress_attested(&file, job));
+    }
 
     #[tokio::test]
     async fn provider_stop_exit_code_requires_owner_opt_in() {

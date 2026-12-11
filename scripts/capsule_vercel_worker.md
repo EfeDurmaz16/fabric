@@ -29,3 +29,29 @@ The watch does not certify a stop on relay closure, webhook delivery, or a pendi
 In `capsule-pool.toml`, list an existing route's replacement node ID in `prewarmed_replacements` before the `[routes]` table. Provision and pair that worker separately before the failure. The authority checks the old lease release and the spare's capacity, then grants from the acknowledged checkpoint. Ordinary jobs cannot select the reserved spare. If the spare is offline the route waits for it. The operator owns spare provisioning, replacement and cleanup.
 
 See the [live two-job recovery timings](../docs/evidence/vercel-worker-recovery/README.md) for cold and prewarmed worker measurements.
+
+## Experimental model admission before stop
+
+Keep `verified_provider_stop = true`. Set `model_gate = true` for a strict
+control arm that routes model requests through the gate while still requiring
+provider stop. Enable `prestop_model_fence = true` only for a dedicated
+isolated test pool with an already paired spare and a replayable Codex job.
+Set `FABRIC_CAPSULE_MODEL_GATE_RELAY_WAKE=1` to let the managed actuator
+request the idle fence when its SDK relay closes. The authority verifies
+that the exact primary Fabric session is disconnected and that the lease
+has a matching restricted-egress attestation before it considers the fence.
+
+Run the gateway next to the authority, using the owner-only
+`model-gate.sock`. Only its HTTPS model routes belong on the public ingress.
+Worker configuration uses `codex.gatewayOrigin` for that origin and a
+different `workers.<node>.codexGatewayBearerFile` for each VM. Use a pinned
+image with Codex preinstalled. The worker starts with deny-all egress and is
+then allowed to use only the configured model gateway and its Fabric relay
+when that relay is required. The gateway receives worker capabilities and
+holds the upstream credential on the authority host.
+
+An idle fence closes model admission and rejects old Fabric writes in the
+same journal commit. A reserved request with an uncertain outcome blocks
+the early path. Provider release remains independent of that decision and
+continues to control the charge for the old VM. A completed model call that
+is replayed from an earlier checkpoint can still incur a second charge.

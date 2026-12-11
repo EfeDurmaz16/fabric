@@ -53,7 +53,7 @@ fn log_recovery_phase(token: GrantToken, phase: &'static str, start: Instant) {
         attempt = %token.attempt,
         generation = token.generation.get(),
         phase,
-        elapsed_us = start.elapsed().as_micros() as u64,
+        elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
         "managed runner phase"
     );
 }

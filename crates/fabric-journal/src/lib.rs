@@ -22,6 +22,7 @@ mod audit;
 mod checkpoint_consumer;
 mod crashpoint;
 mod facade;
+mod model_gate;
 mod project;
 mod provider;
 mod resources;
@@ -1329,7 +1330,19 @@ impl Journal {
         ack: &CheckpointAck,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
-        self.change(job, at_ms, |_, state| Ok(acknowledge(state, ack)?))
+        self.change(job, at_ms, |tx, state| {
+            if model_gate::model_fenced(tx, ack.attempt)?
+                && state
+                    .checkpoint(ack.snapshot)
+                    .is_none_or(|cut| cut.ack.is_none())
+            {
+                return Err(DomainError::NotLive {
+                    attempt: ack.attempt,
+                }
+                .into());
+            }
+            Ok(acknowledge(state, ack)?)
+        })
     }
 
     /// Records why an automatic restart of `attempt` did not happen (ADR

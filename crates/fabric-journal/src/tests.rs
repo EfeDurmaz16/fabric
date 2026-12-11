@@ -2003,3 +2003,97 @@ fn a_drain_after_probes_excludes_only_that_runner_and_all_drained_waits() {
     );
     f.journal.verify().unwrap();
 }
+
+#[test]
+fn model_gate_survives_restart_and_fences_only_an_idle_exact_grant() {
+    let mut f = Fixture::new();
+    let mut command = create();
+    if let Command::CreateJob { policy, .. } = &mut command {
+        policy.recovery = fabric_core::managed::RecoveryPolicy::RestartFromAcknowledged;
+    }
+    let job = accepted(&f.submit("create", None, command)).job;
+    let task = f.journal.job(job).unwrap().unwrap().job.primary;
+    let operation = accepted(&f.submit("start", Some(job), start(task))).operation;
+    f.journal
+        .mark_authority(job, operation, OperationMark::Dispatched, 2_000)
+        .unwrap();
+    let state = f.journal.job(job).unwrap().unwrap();
+    let active = state.live_attempt().unwrap();
+    let attempt = active.id;
+    let token = GrantToken {
+        job,
+        attempt,
+        generation: active.generation,
+    };
+    let started = Observation::Started {
+        attempt,
+        generation: token.generation,
+    };
+    f.journal
+        .observe(&token, Some(NODE), &started, 2_001)
+        .unwrap()
+        .unwrap();
+    let digest = [3; 32];
+    assert!(
+        f.journal
+            .register_model_gate(job, attempt, operation, NODE, digest)
+            .unwrap()
+    );
+    assert!(
+        !f.journal
+            .register_model_gate(job, attempt, operation, NODE, [9; 32])
+            .unwrap()
+    );
+    assert!(
+        f.journal
+            .record_idle_model_fence(job, attempt, operation, NODE, 2_002)
+            .unwrap()
+            .is_none()
+    );
+    let (snapshot, cut) = captured(&mut f, &token, 22);
+    f.journal
+        .acknowledge(job, &ack(&token, snapshot, cut), 2_200)
+        .unwrap();
+    let (late_snapshot, late_cut) = captured(&mut f, &token, 23);
+    let first = [4; 16];
+    assert!(f.journal.admit_model_request(digest, first).unwrap());
+    assert!(!f.journal.admit_model_request(digest, first).unwrap());
+    f.reopen();
+    assert!(
+        f.journal
+            .record_idle_model_fence(job, attempt, operation, NODE, 2_300)
+            .unwrap()
+            .is_none()
+    );
+    assert!(f.journal.complete_model_request(digest, first).unwrap());
+    assert!(!f.journal.admit_model_request(digest, first).unwrap());
+    let foreign = NodeId::from_bytes([33; 32]);
+    assert!(
+        f.journal
+            .record_idle_model_fence(job, attempt, operation, foreign, 2_301)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.journal
+            .record_idle_model_fence(job, attempt, operation, NODE, 2_302)
+            .unwrap()
+            .is_some()
+    );
+    f.reopen();
+    assert!(f.journal.runner_model_fenced(attempt).unwrap());
+    assert!(!f.journal.runner_stop_confirmed(attempt).unwrap());
+    assert!(!f.journal.admit_model_request(digest, [5; 16]).unwrap());
+    assert!(
+        f.journal
+            .observe(&token, Some(NODE), &started, 2_303)
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        f.journal
+            .acknowledge(job, &ack(&token, late_snapshot, late_cut), 2_304)
+            .is_err()
+    );
+    f.journal.verify().unwrap();
+}

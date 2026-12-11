@@ -10,7 +10,7 @@
 pub const APPLICATION_ID: i32 = 0x4642_524A;
 
 /// The schema version this crate writes and reads.
-pub const SCHEMA_VERSION: u32 = 8;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// The pragmas every connection runs before anything else.
 pub(crate) const CONNECTION_PRAGMAS: &str = "
@@ -401,6 +401,22 @@ CREATE VIEW runner_claims AS
      ));
 ";
 
+/// Unsettled model requests survive restart. This gate never releases a VM.
+const V9: &str = "
+CREATE TABLE runner_model_gates (
+  attempt_id BLOB PRIMARY KEY REFERENCES attempts(attempt_id),
+  digest     BLOB NOT NULL UNIQUE CHECK (length(digest) = 32),
+  fenced_ms  INTEGER
+) STRICT;
+CREATE TABLE runner_model_requests (
+  attempt_id BLOB NOT NULL REFERENCES runner_model_gates(attempt_id),
+  request_id BLOB NOT NULL CHECK (length(request_id) = 16),
+  settled    INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)),
+  PRIMARY KEY (attempt_id, request_id)
+) STRICT;
+CREATE INDEX runner_unsettled_models ON runner_model_requests (attempt_id) WHERE settled = 0;
+";
+
 /// A query that prepares only on the version 2 table ADR 0022 completed:
 /// a draft version 2 journal, made by an unreleased build, lacks these.
 pub(crate) const V2_COMPLETE: &str = "SELECT profile, effect_class, purpose, cleans, target_key,
@@ -414,7 +430,7 @@ pub(crate) const V3_COMPLETE: &str = "SELECT program FROM tasks LIMIT 0";
 /// `MIGRATIONS[n - 1]` takes a journal from version `n` to `n + 1`; a new
 /// journal is `V1` and then every migration. Each new version adds one
 /// here and a fixture under `tests/fixtures/v<n>.sqlite`.
-pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6, V7, V8];
+pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6, V7, V8, V9];
 
 #[cfg(test)]
 mod tests {
