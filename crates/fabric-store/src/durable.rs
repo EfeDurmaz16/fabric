@@ -19,7 +19,16 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Optional totals for object file writes. Directory flushes happen later, at publish.
+#[derive(Debug, Default)]
+pub struct ObjectWriteTiming {
+    /// Time spent inside the object file's fsync call.
+    pub file_fsync: Duration,
+    /// Number of fsync calls attempted, including a failed call.
+    pub file_fsyncs: u64,
+}
 
 /// Flushes a directory so that renames and links inside it are durable.
 pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
@@ -118,6 +127,7 @@ pub(crate) fn publish_noclobber(
     tmp_dir: &Path,
     final_path: &Path,
     bytes: &[u8],
+    timing: Option<&mut ObjectWriteTiming>,
 ) -> io::Result<Published> {
     let tmp = temp_path(tmp_dir);
     let mut file = File::create(&tmp)?;
@@ -125,7 +135,13 @@ pub(crate) fn publish_noclobber(
         file.write_all(bytes)?;
         // Plain fsync(2): std's sync_all is F_FULLFSYNC on macOS, which is the
         // per-file drive flush the module doc rules out.
-        rustix::fs::fsync(&file)?;
+        let start = timing.as_ref().map(|_| Instant::now());
+        let synced = rustix::fs::fsync(&file);
+        if let Some((timing, start)) = timing.zip(start) {
+            timing.file_fsync += start.elapsed();
+            timing.file_fsyncs += 1;
+        }
+        synced?;
         drop(file);
         match fs::hard_link(&tmp, final_path) {
             Ok(()) => Ok(Published::New),
@@ -149,11 +165,11 @@ mod tests {
         fs::create_dir(&tmp).unwrap();
         let final_path = dir.path().join("obj");
         assert_eq!(
-            publish_noclobber(&tmp, &final_path, b"first").unwrap(),
+            publish_noclobber(&tmp, &final_path, b"first", None).unwrap(),
             Published::New
         );
         assert_eq!(
-            publish_noclobber(&tmp, &final_path, b"second").unwrap(),
+            publish_noclobber(&tmp, &final_path, b"second", None).unwrap(),
             Published::Existed
         );
         assert_eq!(fs::read(&final_path).unwrap(), b"first");

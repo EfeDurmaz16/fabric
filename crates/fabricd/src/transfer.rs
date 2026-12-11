@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use fabric_core::id::{ChunkId, SnapshotId};
 use fabric_core::managed::GrantToken;
 use fabric_core::snapshot::SnapshotManifest;
-use fabric_net::rpc::Session;
+use fabric_net::rpc::{ChunkReceiveTiming, Session};
 use fabric_net::wire::{ChunkBatch, MAX_CHUNK_BATCH};
-use fabric_store::objects::ObjectError;
+use fabric_store::objects::{ObjectError, ObjectWriteTiming};
 use fabric_store::store::{Store, StoreError};
 
 use crate::error::NodeError;
@@ -90,7 +90,7 @@ pub(crate) fn log_transfer_phase(token: Option<GrantToken>, phase: &'static str,
             attempt = %token.attempt,
             generation = token.generation.get(),
             phase,
-            elapsed_us = start.elapsed().as_micros() as u64,
+            elapsed_us = start.elapsed().as_micros(),
             "managed runner phase"
         );
     }
@@ -101,7 +101,9 @@ struct DataFetchTiming {
     lookup: Duration,
     open: Duration,
     receive_verify: Duration,
+    receive: ChunkReceiveTiming,
     persist: Duration,
+    write: ObjectWriteTiming,
     stream_end: Duration,
     requests: u64,
     chunks: u64,
@@ -110,16 +112,23 @@ struct DataFetchTiming {
 
 impl DataFetchTiming {
     fn log(&self, token: GrantToken, snapshot: SnapshotId, complete: bool) {
-        tracing::info!(
+        tracing::debug!(
+            target: "fabric_recovery_perf",
             job = %token.job,
             attempt = %token.attempt,
             generation = token.generation.get(),
             %snapshot,
-            lookup_us = self.lookup.as_micros() as u64,
-            open_us = self.open.as_micros() as u64,
-            receive_verify_us = self.receive_verify.as_micros() as u64,
-            persist_us = self.persist.as_micros() as u64,
-            stream_end_us = self.stream_end.as_micros() as u64,
+            lookup_us = self.lookup.as_micros(),
+            open_us = self.open.as_micros(),
+            receive_verify_us = self.receive_verify.as_micros(),
+            receive_wire_wait_us = self.receive.wire_wait.as_micros(),
+            receive_wire_decode_us = self.receive.wire_decode.as_micros(),
+            receive_zstd_decode_us = self.receive.zstd_decode.as_micros(),
+            receive_digest_us = self.receive.digest.as_micros(),
+            persist_us = self.persist.as_micros(),
+            persist_file_fsync_us = self.write.file_fsync.as_micros(),
+            persist_file_fsyncs = self.write.file_fsyncs,
+            stream_end_us = self.stream_end.as_micros(),
             requests = self.requests,
             chunks = self.chunks,
             bytes = self.bytes,
@@ -159,7 +168,9 @@ async fn fetch_snapshot_inner(
     for (id, manifest) in manifests.into_iter().rev() {
         // The manifest hashed to its id, so its chunk ids are its own.
         let data_start = Instant::now();
-        let mut timing = trace.map(|_| DataFetchTiming::default());
+        let mut timing = trace
+            .filter(|_| tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG))
+            .map(|_| DataFetchTiming::default());
         let fetched = fetch_chunks(
             store,
             session,
@@ -350,7 +361,10 @@ async fn fetch_batch(
         let read_start = timing
             .as_ref()
             .map(|_| (Instant::now(), stream.missing().next().is_none()));
-        let next = stream.next().await;
+        let next = match (timing.as_deref_mut(), read_start) {
+            (Some(timing), Some((_, false))) => stream.next_timed(&mut timing.receive).await,
+            _ => stream.next().await,
+        };
         if let Some((timing, (start, marker_expected))) = timing.as_deref_mut().zip(read_start) {
             if marker_expected {
                 timing.stream_end += start.elapsed();
@@ -370,10 +384,24 @@ async fn fetch_batch(
                     return Err(BatchError::PastLimit);
                 }
                 let persist_start = timing.as_ref().map(|_| Instant::now());
-                let stored = with_store(store, move |store| {
-                    Ok(store.objects().put(&bytes).map_err(StoreError::from)?)
-                })
-                .await;
+                let stored = if let Some(timing) = timing.as_deref_mut() {
+                    let result = with_store(store, move |store| {
+                        let mut write = ObjectWriteTiming::default();
+                        let stored = store.objects().put_timed(&bytes, &mut write);
+                        Ok((stored, write))
+                    })
+                    .await;
+                    result.and_then(|(stored, write)| {
+                        timing.write.file_fsync += write.file_fsync;
+                        timing.write.file_fsyncs += write.file_fsyncs;
+                        stored.map_err(StoreError::from).map_err(NodeError::from)
+                    })
+                } else {
+                    with_store(store, move |store| {
+                        Ok(store.objects().put(&bytes).map_err(StoreError::from)?)
+                    })
+                    .await
+                };
                 if let Some((timing, start)) = timing.as_deref_mut().zip(persist_start) {
                     timing.persist += start.elapsed();
                 }
@@ -566,6 +594,7 @@ mod tests {
             (timing.requests, timing.chunks, timing.bytes),
             (1, 1, sent.len() as u64)
         );
+        assert_eq!(timing.write.file_fsyncs, 1);
         assert_eq!(here.objects().read(id).unwrap(), sent);
     }
 

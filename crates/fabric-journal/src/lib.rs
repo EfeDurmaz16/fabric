@@ -37,6 +37,7 @@ use std::io;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::Command;
@@ -50,7 +51,7 @@ use fabric_core::managed::{
     TaskReceipt, TaskState, Transition, WorkRevision, acknowledge, apply_observation,
     continue_start, fence, mark_operation, record_recovery_block, replay, request_digest,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub use audit::{
     AttemptRow, AuditKey, AuditRow, EventRow, EvidenceRow, OperationRow, ProviderRow, ProviderTime,
@@ -71,6 +72,73 @@ pub use review_approval::{CheckpointReviewApproval, ReviewApprovalRequest};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
 use project::{NewOperation, get_u64, load_state, sql_u64, write_transition};
+
+/// Correlation for timed commits on the recovery path.
+struct RecoveryTransaction {
+    phase: &'static str,
+    job: JobId,
+    attempt: Option<AttemptId>,
+    operation: Option<OperationId>,
+}
+
+struct TransactionTiming {
+    context: RecoveryTransaction,
+    begin_ns: u128,
+    sql_started: Instant,
+}
+
+fn begin_recovery_transaction(
+    connection: &mut Connection,
+    context: Option<RecoveryTransaction>,
+) -> rusqlite::Result<(Transaction<'_>, Option<TransactionTiming>)> {
+    let timing = context.and_then(|context| {
+        tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG)
+            .then(|| (context, Instant::now()))
+    });
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    Ok((
+        tx,
+        timing.map(|(context, begin)| {
+            let sql_started = Instant::now();
+            TransactionTiming {
+                context,
+                begin_ns: sql_started.duration_since(begin).as_nanos(),
+                sql_started,
+            }
+        }),
+    ))
+}
+
+fn commit_recovery_transaction(
+    tx: Transaction<'_>,
+    timing: Option<TransactionTiming>,
+) -> rusqlite::Result<()> {
+    let Some(timing) = timing else {
+        return tx.commit();
+    };
+    let commit_started = Instant::now();
+    let result = tx.commit();
+    let commit_ns = commit_started.elapsed().as_nanos();
+    let RecoveryTransaction {
+        phase,
+        job,
+        attempt,
+        operation,
+    } = timing.context;
+    tracing::debug!(
+        target: "fabric_recovery_perf",
+        %job,
+        attempt = attempt.as_ref().map(tracing::field::display),
+        operation = operation.as_ref().map(tracing::field::display),
+        phase,
+        begin_ns = timing.begin_ns,
+        precommit_ns = commit_started.duration_since(timing.sql_started).as_nanos(),
+        commit_ns,
+        committed = result.is_ok(),
+        "recovery journal transaction"
+    );
+    result
+}
 
 /// Durable queue positions for one accepted create, in authority event order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -943,9 +1011,15 @@ impl Journal {
         node: NodeId,
         at_ms: u64,
     ) -> Result<Option<Transition>, CommitError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (tx, timing) = begin_recovery_transaction(
+            &mut self.conn,
+            Some(RecoveryTransaction {
+                phase: "provider_stop",
+                job,
+                attempt: Some(attempt),
+                operation: Some(operation),
+            }),
+        )?;
         let Some(state) = load_state(&tx, job)? else {
             return Ok(None);
         };
@@ -982,7 +1056,7 @@ impl Journal {
         if !transition.events.is_empty() {
             write_transition(&tx, Some(state), &transition, None, at_ms)?;
         }
-        tx.commit()?;
+        commit_recovery_transaction(tx, timing)?;
         Ok(Some(transition))
     }
 
@@ -1062,9 +1136,16 @@ impl Journal {
         ids: NewIds,
     ) -> Result<Answer, CommitError> {
         let digest = request_digest(envelope).map_err(|e| CommitError::Encode(e.to_string()))?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let timing = match &envelope.body {
+            Command::Recover { attempt, .. } => Some(RecoveryTransaction {
+                phase: "recover_submit",
+                job: ids.job,
+                attempt: Some(*attempt),
+                operation: Some(ids.operation),
+            }),
+            _ => None,
+        };
+        let (tx, timing) = begin_recovery_transaction(&mut self.conn, timing)?;
         provider::refuse_provider_key(&tx, &envelope.key)?;
         checkpoint_consumer::refuse_reserved_key(&tx, &envelope.key)?;
         review_approval::refuse_approval_key(&tx, &envelope.key)?;
@@ -1138,7 +1219,7 @@ impl Journal {
             }
         };
         crashpoint::reached("submit.before_commit");
-        tx.commit()?;
+        commit_recovery_transaction(tx, timing)?;
         crashpoint::reached("submit.after_commit");
         Ok(Answer {
             result,
@@ -1165,7 +1246,7 @@ impl Journal {
             token,
             from,
             CoveredPath::JournalOperation,
-            true,
+            Some(observation),
             at_ms,
             |state| apply_observation(state, observation),
         )
@@ -1184,7 +1265,7 @@ impl Journal {
             token,
             from,
             CoveredPath::JournalOperation,
-            false,
+            None,
             at_ms,
             |state| mark_operation(state, operation, mark),
         )
@@ -1203,7 +1284,7 @@ impl Journal {
         at_ms: u64,
     ) -> Result<Result<(), FenceVerdict>, CommitError> {
         Ok(self
-            .fenced_change(token, from, path, false, at_ms, |state| {
+            .fenced_change(token, from, path, None, at_ms, |state| {
                 Ok(Transition {
                     revision: state.job.revision,
                     events: Vec::new(),
@@ -1263,7 +1344,16 @@ impl Journal {
         };
         let limits = self.runner_limits.clone();
         let resources = self.resources.clone();
-        let transition = self.change(job, at_ms, |tx, state| {
+        let timing = match observation {
+            Observation::Placed { operation, .. } if placing => Some(RecoveryTransaction {
+                phase: "placement",
+                job,
+                attempt: None,
+                operation: Some(*operation),
+            }),
+            _ => None,
+        };
+        let transition = self.change(job, at_ms, timing, |tx, state| {
             if let Some(operation) = blocker {
                 return Err(DomainError::ReplacementBlocked { operation }.into());
             }
@@ -1311,7 +1401,7 @@ impl Journal {
         mark: OperationMark,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
-        let transition = self.change(job, at_ms, |_, state| {
+        let transition = self.change(job, at_ms, None, |_, state| {
             Ok(mark_operation(state, operation, mark)?)
         })?;
         if mark == OperationMark::Dispatched {
@@ -1329,7 +1419,7 @@ impl Journal {
         ack: &CheckpointAck,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
-        self.change(job, at_ms, |_, state| Ok(acknowledge(state, ack)?))
+        self.change(job, at_ms, None, |_, state| Ok(acknowledge(state, ack)?))
     }
 
     /// Records why an automatic restart of `attempt` did not happen (ADR
@@ -1341,7 +1431,7 @@ impl Journal {
         reason: RecoveryBlock,
         at_ms: u64,
     ) -> Result<Transition, CommitError> {
-        self.change(job, at_ms, |_, state| {
+        self.change(job, at_ms, None, |_, state| {
             Ok(record_recovery_block(state, attempt, reason)?)
         })
     }
@@ -1365,13 +1455,18 @@ impl Journal {
         token: &GrantToken,
         from: Option<NodeId>,
         path: CoveredPath,
-        report: bool,
+        report: Option<&Observation>,
         at_ms: u64,
         rule: impl FnOnce(&ManagedState) -> Result<Transition, DomainError>,
     ) -> Result<Result<Transition, FenceVerdict>, CommitError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let timing =
+            matches!(report, Some(Observation::Started { .. })).then_some(RecoveryTransaction {
+                phase: "started_report",
+                job: token.job,
+                attempt: Some(token.attempt),
+                operation: None,
+            });
+        let (tx, timing) = begin_recovery_transaction(&mut self.conn, timing)?;
         let state = load_state(&tx, token.job)?;
         let verdict = fence(state.as_ref(), token, from);
         if !verdict.allows() {
@@ -1391,7 +1486,7 @@ impl Journal {
                 return Ok(Err(verdict));
             }
             let event = match verdict {
-                FenceVerdict::Stale { current } if report => {
+                FenceVerdict::Stale { current } if report.is_some() => {
                     ManagedEvent::StaleObservationRefused {
                         attempt: token.attempt,
                         generation: token.generation,
@@ -1410,7 +1505,7 @@ impl Journal {
                 events: vec![event],
             };
             write_transition(&tx, Some(state), &refused, None, at_ms)?;
-            tx.commit()?;
+            commit_recovery_transaction(tx, timing)?;
             self.refused.insert((token.attempt, path), verdict.clone());
             return Ok(Err(verdict));
         }
@@ -1424,7 +1519,7 @@ impl Journal {
             resources.check(&tx, Some(&state), &transition)?;
         }
         write_transition(&tx, Some(state), &transition, None, at_ms)?;
-        tx.commit()?;
+        commit_recovery_transaction(tx, timing)?;
         Ok(Ok(transition))
     }
 
@@ -1432,18 +1527,17 @@ impl Journal {
         &mut self,
         job: JobId,
         at_ms: u64,
+        timing: Option<RecoveryTransaction>,
         rule: impl FnOnce(&rusqlite::Transaction<'_>, &ManagedState) -> Result<Transition, CommitError>,
     ) -> Result<Transition, CommitError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (tx, timing) = begin_recovery_transaction(&mut self.conn, timing)?;
         let state = load_state(&tx, job)?.ok_or(DomainError::UnknownJob { job })?;
         let transition = rule(&tx, &state)?;
         if transition.events.is_empty() {
             return Ok(transition);
         }
         write_transition(&tx, Some(state), &transition, None, at_ms)?;
-        tx.commit()?;
+        commit_recovery_transaction(tx, timing)?;
         Ok(transition)
     }
 

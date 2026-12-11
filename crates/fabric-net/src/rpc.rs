@@ -26,7 +26,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
@@ -523,13 +523,59 @@ fn kind_of(body: &ResponseBody) -> &'static str {
     }
 }
 
+// Request IDs correlate the wire reply with its call within a session.
+// The grant identity also correlates the runner's admission on another host.
+#[derive(Clone, Copy)]
+struct LaunchRpcTrace {
+    peer: NodeId,
+    request_id: RequestId,
+    token: GrantToken,
+}
+
+impl LaunchRpcTrace {
+    fn for_request(peer: NodeId, request: &Request) -> Option<Self> {
+        let RequestBody::Launch(launch) = &request.body else {
+            return None;
+        };
+        tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG).then_some(Self {
+            peer,
+            request_id: request.id,
+            token: launch.token,
+        })
+    }
+
+    fn phase(self, side: &'static str, phase: &'static str, elapsed: Duration) {
+        tracing::debug!(
+            target: "fabric_recovery_perf",
+            peer = %self.peer,
+            job = %self.token.job,
+            attempt = %self.token.attempt,
+            generation = self.token.generation.get(),
+            request_id = self.request_id.0,
+            side,
+            phase,
+            elapsed_us = elapsed.as_micros(),
+            "managed launch RPC phase"
+        );
+    }
+}
+
 async fn send_request(
     connection: &dyn Connection,
     request: &Request,
 ) -> Result<Box<dyn AsyncRead + Send + Unpin>, RpcError> {
+    let trace = LaunchRpcTrace::for_request(connection.peer(), request);
+    let open_started = trace.map(|_| std::time::Instant::now());
     let (mut send, recv) = connection.open().await?.split();
+    if let Some((trace, started)) = trace.zip(open_started) {
+        trace.phase("caller", "open_stream", started.elapsed());
+    }
+    let write_started = trace.map(|_| std::time::Instant::now());
     write_frame(&mut send, &encode(request)?, MAX_CONTROL_FRAME).await?;
     send.shutdown().await.map_err(FrameError::Io)?;
+    if let Some((trace, started)) = trace.zip(write_started) {
+        trace.phase("caller", "request_write", started.elapsed());
+    }
     Ok(recv)
 }
 
@@ -538,8 +584,27 @@ async fn read_response(
     id: RequestId,
     max: usize,
 ) -> Result<ResponseBody, RpcError> {
-    let bytes = read_frame(recv, max).await?;
-    let response: Response = decode(&bytes)?;
+    read_response_inner(recv, id, max, None).await
+}
+
+async fn read_response_inner(
+    recv: &mut (dyn AsyncRead + Send + Unpin),
+    id: RequestId,
+    max: usize,
+    mut timing: Option<&mut ChunkReceiveTiming>,
+) -> Result<ResponseBody, RpcError> {
+    let start = timing.as_ref().map(|_| Instant::now());
+    let frame = read_frame(recv, max).await;
+    if let Some((timing, start)) = timing.as_deref_mut().zip(start) {
+        timing.wire_wait += start.elapsed();
+    }
+    let bytes = frame?;
+    let start = timing.as_ref().map(|_| Instant::now());
+    let decoded = decode(&bytes);
+    if let Some((timing, start)) = timing.zip(start) {
+        timing.wire_decode += start.elapsed();
+    }
+    let response: Response = decoded?;
     check_id(id, response.id)?;
     Ok(response.body)
 }
@@ -722,7 +787,13 @@ impl Session {
         };
         let exchange = async {
             let mut recv = send_request(self.connection.as_ref(), &request).await?;
-            match read_response(recv.as_mut(), id, answer_max).await? {
+            let trace = LaunchRpcTrace::for_request(self.peer(), &request);
+            let started = trace.map(|_| std::time::Instant::now());
+            let answer = read_response(recv.as_mut(), id, answer_max).await;
+            if let Some((trace, started)) = trace.zip(started) {
+                trace.phase("caller", "wait_for_reply", started.elapsed());
+            }
+            match answer? {
                 ResponseBody::Fault(Fault::Deadline) => Err(RpcError::Deadline(deadline)),
                 ResponseBody::Fault(fault) => Err(RpcError::Fault(fault)),
                 body => Ok(body),
@@ -1127,7 +1198,11 @@ impl VerifiedChunk {
     /// decompressed, and a frame that declares none is decompressed into at
     /// most `MAX_CHUNK_LEN`, so a small frame cannot make this node
     /// allocate more than one chunk.
-    fn check(id: ChunkId, stored: Vec<u8>) -> Option<Self> {
+    fn check(
+        id: ChunkId,
+        stored: Vec<u8>,
+        mut timing: Option<&mut ChunkReceiveTiming>,
+    ) -> Option<Self> {
         // The bulk frame leaves room for the envelope, so a stored chunk
         // could be a little longer than any the store writes; it is not
         // kept, so the store never holds one past its own bound.
@@ -1141,9 +1216,19 @@ impl VerifiedChunk {
             Ok(None) => MAX_CHUNK_LEN,
             Err(_) => return None,
         };
-        let bytes = zstd::bulk::decompress(&stored, capacity).ok()?;
+        let start = timing.as_ref().map(|_| Instant::now());
+        let decompressed = zstd::bulk::decompress(&stored, capacity);
+        if let Some((timing, start)) = timing.as_deref_mut().zip(start) {
+            timing.zstd_decode += start.elapsed();
+        }
+        let bytes = decompressed.ok()?;
         crate::tap::record(&bytes);
-        (ChunkId::of(&bytes) == id).then_some(Self { id, stored, bytes })
+        let start = timing.as_ref().map(|_| Instant::now());
+        let computed = ChunkId::of(&bytes);
+        if let Some((timing, start)) = timing.zip(start) {
+            timing.digest += start.elapsed();
+        }
+        (computed == id).then_some(Self { id, stored, bytes })
     }
 
     /// The chunk's id: blake3 of its bytes.
@@ -1177,6 +1262,19 @@ enum Progress {
     Open,
     Done,
     Broken,
+}
+
+/// Optional totals for the receive and verification steps of bulk chunks.
+#[derive(Debug, Default)]
+pub struct ChunkReceiveTiming {
+    /// Time in frame reads, including framing, peer work and local wakeups.
+    pub wire_wait: Duration,
+    /// Time spent decoding the response envelope.
+    pub wire_decode: Duration,
+    /// Time spent decompressing stored chunk bytes.
+    pub zstd_decode: Duration,
+    /// Time spent hashing decompressed bytes to verify their chunk ID.
+    pub digest: Duration,
 }
 
 /// The chunks of one `WantChunks` request as they arrive.
@@ -1223,6 +1321,21 @@ impl ChunkStream {
     /// Cancelling the call ends the stream, as an error does: it may have
     /// stopped inside a frame, so the next call returns `Interrupted`.
     pub async fn next(&mut self) -> Result<Option<VerifiedChunk>, RpcError> {
+        self.next_inner(None).await
+    }
+
+    /// Like `next`, with elapsed times added to the supplied totals.
+    pub async fn next_timed(
+        &mut self,
+        timing: &mut ChunkReceiveTiming,
+    ) -> Result<Option<VerifiedChunk>, RpcError> {
+        self.next_inner(Some(timing)).await
+    }
+
+    async fn next_inner(
+        &mut self,
+        timing: Option<&mut ChunkReceiveTiming>,
+    ) -> Result<Option<VerifiedChunk>, RpcError> {
         match self.progress {
             Progress::Open => {}
             Progress::Done => return Ok(None),
@@ -1230,7 +1343,7 @@ impl ChunkStream {
         }
         // Broken until a whole frame is read, so a cancelled call leaves it broken.
         self.progress = Progress::Broken;
-        let next = self.read_one().await;
+        let next = self.read_one(timing).await;
         self.progress = match &next {
             Ok(Some(_)) => Progress::Open,
             Ok(None) => Progress::Done,
@@ -1239,8 +1352,18 @@ impl ChunkStream {
         next
     }
 
-    async fn read_one(&mut self) -> Result<Option<VerifiedChunk>, RpcError> {
-        let body = match read_response(&mut self.recv, self.id, MAX_BULK_FRAME).await {
+    async fn read_one(
+        &mut self,
+        mut timing: Option<&mut ChunkReceiveTiming>,
+    ) -> Result<Option<VerifiedChunk>, RpcError> {
+        let body = match read_response_inner(
+            &mut self.recv,
+            self.id,
+            MAX_BULK_FRAME,
+            timing.as_deref_mut(),
+        )
+        .await
+        {
             Err(RpcError::Frame(FrameError::Io(err))) if err.kind() == io::ErrorKind::TimedOut => {
                 return Err(RpcError::Deadline(self.idle));
             }
@@ -1251,7 +1374,7 @@ impl ChunkStream {
                 if !self.wanted.remove(&id) {
                     return Err(RpcError::UnrequestedChunk { id });
                 }
-                let Some(chunk) = VerifiedChunk::check(id, zstd) else {
+                let Some(chunk) = VerifiedChunk::check(id, zstd, timing) else {
                     self.wanted.insert(id);
                     return Err(RpcError::ChunkMismatch { id });
                 };
@@ -1361,6 +1484,9 @@ async fn handle(
 ) -> Result<(), RpcError> {
     let (send, mut recv) = stream.split();
     let mut send = StallWriter::new(send, REPLY_STALL_TIMEOUT);
+    // We only know the request kind after decoding it.
+    let reading = tracing::enabled!(target: "fabric_recovery_perf", tracing::Level::DEBUG)
+        .then(std::time::Instant::now);
     // `held` keeps the request's bytes counted until the request is done.
     let (request, held) = timeout(
         REQUEST_READ_TIMEOUT,
@@ -1368,6 +1494,10 @@ async fn handle(
     )
     .await
     .map_err(|_| RpcError::Deadline(REQUEST_READ_TIMEOUT))??;
+    let trace = LaunchRpcTrace::for_request(peer, &request);
+    if let Some((trace, started)) = trace.zip(reading) {
+        trace.phase("runner", "request_read", started.elapsed());
+    }
     let budget = Duration::from_millis(u64::from(request.budget_ms));
     let id = request.id;
     let body = match request.body {
@@ -1426,7 +1556,7 @@ async fn handle(
         | RequestBody::Instruct { .. }
         | RequestBody::Report(_)
         | RequestBody::Heartbeat(_)) => {
-            answer_launch_path(peer, body, service, limits, held, budget).await
+            answer_launch_path(peer, body, service, limits, held, budget, trace).await
         }
         RequestBody::Facade(message) => {
             let body = answer_facade(peer, message, service, limits, held, budget).await;
@@ -1451,8 +1581,22 @@ async fn handle(
             return Ok(());
         }
     };
-    reply(&mut send, id, body, MAX_CONTROL_FRAME).await?;
+    reply_control(&mut send, id, body, trace).await
+}
+
+/// Writes and half-closes the reply, keeping timing on the runner's clock.
+async fn reply_control(
+    send: &mut (dyn AsyncWrite + Send + Unpin),
+    id: RequestId,
+    body: ResponseBody,
+    trace: Option<LaunchRpcTrace>,
+) -> Result<(), RpcError> {
+    let started = trace.map(|_| std::time::Instant::now());
+    reply(send, id, body, MAX_CONTROL_FRAME).await?;
     send.shutdown().await.map_err(FrameError::Io)?;
+    if let Some((trace, started)) = trace.zip(started) {
+        trace.phase("runner", "reply_write", started.elapsed());
+    }
     Ok(())
 }
 
@@ -1539,21 +1683,34 @@ async fn answer_launch_path(
     limits: &Limits,
     held: OwnedSemaphorePermit,
     budget: Duration,
+    trace: Option<LaunchRpcTrace>,
 ) -> ResponseBody {
     let job_work = Arc::clone(&limits.job_work);
     let work = async move {
+        let waiting = trace.map(|_| std::time::Instant::now());
         let Ok(permit) = job_work.acquire_owned().await else {
             return Err(Fault::Internal(FaultText::truncated(
                 "the session takes no more job requests",
             )));
         };
+        if let Some((trace, started)) = trace.zip(waiting) {
+            trace.phase("runner", "admission_queue", started.elapsed());
+        }
+        let queued = trace.map(|_| std::time::Instant::now());
         tokio::spawn(async move {
             let _held = (permit, held);
             match body {
-                RequestBody::Launch(request) => service
-                    .launch(peer, *request)
-                    .await
-                    .map(ResponseBody::Launch),
+                RequestBody::Launch(request) => {
+                    if let Some((trace, started)) = trace.zip(queued) {
+                        trace.phase("runner", "service_task_queue", started.elapsed());
+                    }
+                    let started = trace.map(|_| std::time::Instant::now());
+                    let answer = service.launch(peer, *request).await;
+                    if let Some((trace, started)) = trace.zip(started) {
+                        trace.phase("runner", "service_call", started.elapsed());
+                    }
+                    answer.map(ResponseBody::Launch)
+                }
                 RequestBody::Instruct { token, instruction } => service
                     .instruct(peer, token, instruction)
                     .await
@@ -1720,13 +1877,13 @@ mod tests {
         let bytes = b"chunk".to_vec();
         let id = ChunkId::of(&bytes);
         let mut stored = zstd::bulk::compress(&bytes, 3).unwrap();
-        assert!(VerifiedChunk::check(id, stored.clone()).is_some());
+        assert!(VerifiedChunk::check(id, stored.clone(), None).is_some());
         let pad = MAX_STORED_CHUNK + 1 - stored.len() - 8;
         stored.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
         stored.extend_from_slice(&u32::try_from(pad).unwrap().to_le_bytes());
         stored.resize(MAX_STORED_CHUNK + 1, 0);
         assert_eq!(zstd::bulk::decompress(&stored, 64).unwrap(), bytes);
-        assert!(VerifiedChunk::check(id, stored).is_none());
+        assert!(VerifiedChunk::check(id, stored, None).is_none());
     }
 
     fn frame(body: ResponseBody) -> Vec<u8> {
