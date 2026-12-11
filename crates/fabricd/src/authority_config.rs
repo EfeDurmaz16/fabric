@@ -36,6 +36,11 @@ impl RunnerLimits {
         }
     }
 
+    /// Whether any runner has a load threshold.
+    pub(crate) fn adaptive(&self) -> bool {
+        self.adaptive.is_some()
+    }
+
     pub(crate) fn apply(&self, journal: &mut Journal) {
         journal.set_runner_limits(Some(self.slots.clone()));
         journal.set_adaptive_load_milli(self.adaptive.clone());

@@ -457,3 +457,55 @@ async fn impossible_replacement_parks_instead_of_waiting_for_a_lease() {
         }
     );
 }
+
+#[tokio::test]
+async fn a_refusal_under_a_load_threshold_is_probed_again_without_a_commit() {
+    for adaptive in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::paths::StateDir::resolve(
+            Some(dir.path().as_os_str()),
+            std::path::Path::new("/"),
+        )
+        .unwrap();
+        let path = state.authority_config();
+        let (slots, threshold) = if adaptive {
+            (2, format!("[adaptive_load_milli]\n\"{REMOTE}\" = 1500\n"))
+        } else {
+            (1, String::new())
+        };
+        fs::write(
+            &path,
+            format!(
+                "[runner_slots]\n\"{REMOTE}\" = {slots}\n[runner_resources.{REMOTE}]\ncpu_millis = 4000\nmemory_mib = 4096\ndisk_bytes = 4294967296\n[workload_resources.default]\ncpu_millis = 1000\nmemory_mib = 512\n{threshold}"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(
+            &path,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
+        let authority = Authority::start_traced(
+            &state,
+            OWN,
+            crate::otel::Tracer::off(),
+            crate::authority_config::load(&path).unwrap().runner_limits,
+        )
+        .unwrap();
+        // The fake probe carries no load, which a threshold reads as busy.
+        let link = FakeLink::new();
+        *link.place_on.lock().unwrap() = Some(REMOTE);
+        let running = submit(&authority, "running").await;
+        let waiting = submit(&authority, "waiting").await;
+        let mut seen = Seen::default();
+        pass(&authority, &link, &mut seen).await;
+        let attempts = |job| {
+            let authority = &authority;
+            async move { authority.job(job).await.unwrap().unwrap().attempts.len() }
+        };
+        assert_eq!(attempts(running.job).await, 1);
+        assert_eq!(attempts(waiting.job).await, 0);
+        // A cooler host commits nothing, so only a timer can ask again.
+        assert_eq!(next_wake(&mut seen, false).is_some(), adaptive);
+    }
+}
