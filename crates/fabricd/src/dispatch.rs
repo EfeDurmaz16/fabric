@@ -52,6 +52,9 @@ use crate::placement::PlacementAsk;
 /// How long the loop waits before it tries a launch again whose node
 /// could not be reached, when no commit wakes it first.
 const RETRY: Duration = Duration::from_secs(2);
+/// How soon a placement refused under a load threshold is probed again.
+/// The one minute average moves slowly and a cooler host commits nothing.
+const LOAD_RETRY: Duration = Duration::from_secs(10);
 
 /// What this process did already, so it does each at most once until
 /// the journal moves; a restart starts with none.
@@ -78,6 +81,9 @@ pub(crate) struct Seen {
     retry: bool,
     /// Initial creates refused at capacity in the last pass, in dispatch order.
     capacity_waiters: Vec<(JobId, OperationId)>,
+    /// Whether a load threshold may have narrowed a runner that refused a
+    /// placement in the last pass.
+    cooling: bool,
     /// Earliest fresh probe for each create waiting on a configured pin.
     probe_again: HashMap<(JobId, OperationId), Instant>,
 }
@@ -106,9 +112,7 @@ pub(crate) async fn run(node: Arc<Node>) {
             }
         }
         pass_with_pool(&node.authority, &link, &mut seen, pool).await;
-        let retry = std::mem::take(&mut seen.retry) || pool.is_some_and(Pool::has_leases);
-        let wake = retry.then(|| Instant::now() + RETRY);
-        let next = seen.probe_again.values().copied().chain(wake).min();
+        let next = next_wake(&mut seen, pool.is_some_and(Pool::has_leases));
         tokio::select! {
             biased;
             () = async { if let Some(pool) = pool { pool.wait_for_exit().await; } }, if pool.is_some() => {}
@@ -117,6 +121,19 @@ pub(crate) async fn run(node: Arc<Node>) {
             () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}
         }
     }
+}
+
+/// The earliest timer the last pass asked for, if any.
+fn next_wake(seen: &mut Seen, leases: bool) -> Option<Instant> {
+    let retry = std::mem::take(&mut seen.retry) || leases;
+    let wake = retry.then(|| Instant::now() + RETRY);
+    let cooler = std::mem::take(&mut seen.cooling).then(|| Instant::now() + LOAD_RETRY);
+    seen.probe_again
+        .values()
+        .copied()
+        .chain(wake)
+        .chain(cooler)
+        .min()
 }
 
 /// A paired runner can join after all eligible slots filled, even while
@@ -268,6 +285,7 @@ async fn pass_with_pool(
                                 continue;
                             }
                             if error.runner_capacity() {
+                                seen.cooling |= authority.narrowed_by_load(error);
                                 // Never coalesce a pool actuator: it also owns lease upkeep.
                                 if let AuthorityError::Commit(
                                     fabric_journal::CommitError::RunnerCapacity { node, .. },
@@ -988,6 +1006,7 @@ async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut 
             }
             if let Err(e) = place_handoff(authority, link, state, op.id, task).await {
                 if e.runner_capacity() {
+                    seen.cooling |= authority.narrowed_by_load(&e);
                     continue;
                 }
                 tracing::warn!(job = %state.job.id, operation = %op.id, error = %e, "a continue was not placed");

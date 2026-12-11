@@ -653,6 +653,18 @@ impl Authority {
         answer
     }
 
+    /// Whether a load threshold may have caused this slot refusal, so a
+    /// cooler probe could pass with no commit in between.
+    pub(crate) fn narrowed_by_load(&self, error: &AuthorityError) -> bool {
+        matches!(
+            error,
+            AuthorityError::Commit(CommitError::RunnerCapacity { .. })
+        ) && self
+            .runner_limits
+            .as_ref()
+            .is_some_and(|limits| limits.adaptive())
+    }
+
     /// This policy is immutable for the lifetime of the writer.
     pub(crate) fn empty_exclusion(
         &self,

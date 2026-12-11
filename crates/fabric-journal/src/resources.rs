@@ -511,6 +511,101 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_load_defers_a_second_grant_until_a_cool_probe_with_spare_memory() {
+        second_grant_under_load(true);
+    }
+
+    #[test]
+    fn fixed_slots_ignore_load_with_spare_memory() {
+        second_grant_under_load(false);
+    }
+
+    fn second_grant_under_load(adaptive: bool) {
+        use crate::tests::second_capacity_job;
+        use fabric_core::managed::placement::RankReason;
+        use std::num::NonZeroU32;
+
+        let mut f = Fixture::new();
+        let first = accepted(&f.submit("active", None, create())).job;
+        let task = f.journal.job(first).unwrap().unwrap().job.primary;
+        f.submit("start", Some(first), start(task));
+        let (job, task) = second_capacity_job(&mut f, "waiting");
+        let before = f.journal.job(job).unwrap().unwrap();
+        let place = |load: Option<u32>| Observation::Placed {
+            operation: before.operations[0].id,
+            task,
+            decision: PlacementDecision {
+                kind: PlacementKind::Initial,
+                decided_at_ms: 2000,
+                chosen: Some(NODE),
+                candidates: vec![Candidate {
+                    node: NODE,
+                    verdict: Verdict::Eligible {
+                        rank: load
+                            .into_iter()
+                            .map(|milli| RankReason::Load { milli })
+                            .collect(),
+                    },
+                }],
+            },
+        };
+        let budget = |memory_mib| {
+            let mut limits = policy();
+            limits.runners.insert(
+                NODE,
+                (
+                    Workload {
+                        cpu_millis: 2000,
+                        memory_mib,
+                        gpus: 2,
+                    },
+                    u64::MAX,
+                ),
+            );
+            Some(Arc::new(limits))
+        };
+        f.journal.set_runner_limits(Some(Arc::new(HashMap::from([(
+            NODE,
+            NonZeroU16::new(2).unwrap(),
+        )]))));
+        f.journal.set_resource_limits(budget(512));
+        if !adaptive {
+            f.journal
+                .observe_authority(job, &place(Some(2500)), 2000)
+                .unwrap();
+            assert_eq!(f.journal.placements(job).unwrap()[0].1.chosen, Some(NODE));
+            f.journal.verify().unwrap();
+            return;
+        }
+        f.journal
+            .set_adaptive_load_milli(Some(Arc::new(HashMap::from([(
+                NODE,
+                NonZeroU32::new(1500).unwrap(),
+            )]))));
+        for load in [None, Some(u32::MAX), Some(1500), Some(2500)] {
+            assert!(matches!(
+                f.journal.observe_authority(job, &place(load), 2000),
+                Err(CommitError::RunnerCapacity {
+                    node: NODE,
+                    limit: NonZeroU16::MIN
+                })
+            ));
+        }
+        let cool = place(Some(1499));
+        f.journal.set_resource_limits(budget(511));
+        assert!(matches!(
+            f.journal.observe_authority(job, &cool, 2000),
+            Err(CommitError::RunnerResources { reason, .. })
+                if matches!(*reason, Exclusion::RunnerResource { dimension: ResourceDimension::MemoryMib, .. })
+        ));
+        assert_eq!(f.journal.job(job).unwrap().unwrap(), before);
+        f.journal.set_resource_limits(budget(512));
+        f.journal.observe_authority(job, &cool, 2000).unwrap();
+        assert_eq!(f.journal.placements(job).unwrap()[0].1.chosen, Some(NODE));
+        f.journal.verify().unwrap();
+    }
+
+    #[test]
     fn an_existing_grant_is_repriced_and_the_next_fitting_runner_must_have_a_slot() {
         use crate::tests::second_capacity_job;
         let mut f = Fixture::new();
