@@ -64,6 +64,11 @@ function milestone(state: ProgressCursor, { event }: FacadeEvent): Progress["kin
   return null;
 }
 
+function cancels(this: ProgressCursor, { event }: FacadeEvent): boolean {
+  return event.kind === "job_cancelled"
+    || (event.kind === "task_finished" && event.task === this.primary && event.outcome === "cancelled");
+}
+
 /**
  * Follow one primary task. A slow reader holds one watch page, with no background fetch.
  * Ends after `succeeded` or `failed`: the live attempt exited, or the task finished.
@@ -79,7 +84,7 @@ export async function* followProgress(
   let after = state?.after ?? null;
   while (!options.signal?.aborted) {
     const page = await jobs.watch(job, { after, waitMs: 1000 });
-    for (const frame of page.events) {
+    for (const [index, frame] of page.events.entries()) {
       if (options.signal?.aborted) return;
       let kind: Progress["kind"] | null;
       if (!state) {
@@ -91,6 +96,8 @@ export async function* followProgress(
         kind = milestone(state, frame);
       }
       if (!kind) continue;
+      // A cancel that raced the exit is written in the same batch, right after it.
+      if ((kind === "succeeded" || kind === "failed") && page.events.slice(index + 1).some(cancels, state)) continue;
       state.after = frame.seq;
       const elapsed = frame.at_ms - state.submittedAtMs;
       yield { kind, elapsedMs: elapsed < 0 ? null : elapsed, cursor: structuredClone(state) };

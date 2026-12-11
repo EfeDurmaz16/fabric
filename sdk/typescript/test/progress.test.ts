@@ -121,3 +121,11 @@ test("an attempt that exits ends the stream, and the cursor follows a continue",
   expect(second).toEqual(["assigned", "failed"]);
   expect(resumed.reads).toEqual(["5"]);
 });
+
+test("an exit written with the cancel that raced it reads as cancelled only", async () => {
+  const raced = source([...initial, frame(4, { kind: "attempt_observed", ...a, status: "failed" }),
+    frame(5, { kind: "job_cancelled" })], []);
+  const kinds: string[] = [];
+  for await (const update of followProgress(raced, job)) kinds.push(update.kind);
+  expect(kinds).toEqual(["submitted", "assigned", "cancelled"]);
+});
