@@ -79,15 +79,16 @@ for await (const update of followProgress(jobs, job, { cursor: savedCursor })) {
 
 Start with a null cursor. After a disconnect, reconnect with the last cursor
 stored alongside the displayed milestone. The iterator reads one watch page
-at a time and filters out stale attempts. It stops when the job is finished or
-cancelled and surfaces transport errors and revoked watches. Pass an
+at a time and filters out stale attempts. It stops after `succeeded`, `failed` or
+`cancelled` and surfaces transport errors and revoked watches. Pass an
 AbortSignal as `signal` to stop between reads or events. An outstanding long
 poll may still finish.
 
-An attempt that exits on its own does not finish the job. The authority keeps
-the job open for a `move`, so the iterator reports no milestone for that exit
-and keeps waiting, one read each second. Use `inspect` for the attempt's
-status and the signal to stop.
+`succeeded` and `failed` report the exit of the primary's live attempt. The
+authority keeps the job open after that exit, so a `move` can still start a
+new attempt. To follow it, call `followProgress` again with the last cursor:
+it reports `assigned` for the new attempt and stops at its exit. With no new
+attempt that call waits, one read each second, until the signal aborts it.
 
 `elapsedMs` uses authority timestamps since job creation and is null if the
 clock moves behind that timestamp. `first_test_result` means the first recorded

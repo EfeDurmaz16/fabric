@@ -56,7 +56,7 @@ test("pull only, resume mid page, reject superseded work, measure the first comp
   expect(output.map((u) => [u.kind, u.elapsedMs])).toEqual([
     ["superseded", 20], ["assigned", 40], ["running", 60], ["first_test_result", 90], ["checkpoint", 110], ["failed", 120],
   ]);
-  expect(second.reads).toEqual(["3", "4", "4", "14"]);
+  expect(second.reads).toEqual(["3", "4", "4"]);
 });
 
 test("abort while a page is held, or reject a cursor for another job before reading", async () => {
@@ -99,4 +99,25 @@ test("a child task, a replaced attempt and a build receipt do not speak for the 
   const kinds: Progress["kind"][] = [];
   for await (const update of followProgress(jobs, job)) kinds.push(update.kind);
   expect(kinds).toEqual(["submitted", "assigned", "assigned", "failed"]);
+});
+
+test("an attempt that exits ends the stream, and the cursor follows a continue", async () => {
+  const exit = frame(5, { kind: "attempt_observed", ...a, status: "succeeded" });
+  const open = source([...initial, frame(4, { kind: "attempt_observed", ...a, status: "running" }), exit,
+    frame(6, { kind: "attempt_granted", task, ...b })], []);
+  const first: Progress[] = [];
+  for await (const update of followProgress(open, job)) first.push(update);
+  expect(first.map((u) => u.kind)).toEqual(["submitted", "assigned", "running", "succeeded"]);
+  expect(open.reads).toEqual([null]);
+
+  const resumed = source(
+    [frame(7, { kind: "attempt_granted", task, ...b }), frame(8, { kind: "attempt_observed", ...a, status: "failed" }),
+      frame(9, { kind: "attempt_observed", ...b, status: "lost" }), frame(10, { kind: "attempt_observed", ...b, status: "failed" }),
+      frame(11, { kind: "attempt_observed", ...b, status: "running" })],
+    [],
+  );
+  const second: string[] = [];
+  for await (const update of followProgress(resumed, job, { cursor: first.at(-1)!.cursor })) second.push(update.kind);
+  expect(second).toEqual(["assigned", "failed"]);
+  expect(resumed.reads).toEqual(["5"]);
 });

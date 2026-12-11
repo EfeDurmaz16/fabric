@@ -55,12 +55,20 @@ function milestone(state: ProgressCursor, { event }: FacadeEvent): Progress["kin
     state.current = null;
     return "superseded";
   }
-  if (event.kind === "attempt_observed" && event.status === "running") return "running";
+  if (event.kind === "attempt_observed") {
+    if (event.status === "running") return "running";
+    // The authority keeps the job open after an exit, so this is the last event it writes unasked.
+    if (event.status === "succeeded" || event.status === "failed") return event.status;
+  }
   if (event.kind === "checkpoint_acknowledged") return "checkpoint";
   return null;
 }
 
-/** Follow one primary task. A slow reader holds one watch page, with no background fetch. */
+/**
+ * Follow one primary task. A slow reader holds one watch page, with no background fetch.
+ * Ends after `succeeded` or `failed`: the live attempt exited, or the task finished.
+ * A later continue is followed by a new call with the last cursor.
+ */
 export async function* followProgress(
   jobs: Pick<FabricJobs, "watch">,
   job: JobId,
@@ -86,6 +94,7 @@ export async function* followProgress(
       state.after = frame.seq;
       const elapsed = frame.at_ms - state.submittedAtMs;
       yield { kind, elapsedMs: elapsed < 0 ? null : elapsed, cursor: structuredClone(state) };
+      if (kind === "succeeded" || kind === "failed") return;
     }
     if (page.closed === "finished") return;
     if (page.closed !== null) throw new ProtocolViolation("watch_closed", "authority closed the progress watch");
