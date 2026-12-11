@@ -258,6 +258,11 @@ jobs:
           bun run typecheck
           bun run test
 
+      - name: Test attempt usage accounting
+        if: runner.os == 'Linux'
+        working-directory: .
+        run: python3 -m unittest discover -s scripts -p test_fleet_usage.py
+
       - name: Test the durable Docker pool dispatch loop
         if: runner.os == 'Linux'
         working-directory: .
