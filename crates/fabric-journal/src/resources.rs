@@ -36,8 +36,9 @@ pub struct ResourceLimits {
     pub profiles: HashMap<String, Workload>,
 }
 
+/// Opaque resource charge for a single grant or a sum of active grants.
 #[derive(Clone, Copy, Debug, Default)]
-struct Usage([u64; 4]);
+pub struct Usage([u64; 4]);
 
 impl Usage {
     fn new(compute: Workload, disk: u64) -> Self {
@@ -82,7 +83,8 @@ impl super::Journal {
 }
 
 impl ResourceLimits {
-    fn charge(&self, intent: &Intent, policy: &JobPolicy) -> Usage {
+    /// Calculate a charge using the local workload profile.
+    pub fn charge(&self, intent: &Intent, policy: &JobPolicy) -> Usage {
         let class = match &intent.harness {
             HarnessKind::Acp { .. } => "acp".to_owned(),
             other => other.to_string(),
@@ -91,6 +93,15 @@ impl ResourceLimits {
             *self.profiles.get(&class).unwrap_or(&self.default),
             policy.placement.disk_bytes,
         )
+    }
+
+    /// Check a new charge against already admitted work on this node.
+    pub fn admits(&self, node: NodeId, active: impl Iterator<Item = Usage>, charge: Usage) -> bool {
+        let mut used = Usage::default();
+        for item in active {
+            used.add(item);
+        }
+        self.shortage(node, used, charge).is_none()
     }
 
     fn usage(&self, tx: &rusqlite::Connection) -> Result<HashMap<NodeId, Usage>, CommitError> {

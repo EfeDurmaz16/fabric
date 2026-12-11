@@ -67,7 +67,7 @@ pub use provider::{
     LocatorRecord, MAX_ABANDON_REASON, ProviderAnswer, ProviderDispatch, ProviderError,
     ProviderOperation, ProviderStatus, Purpose, Residual, ResourceKey,
 };
-pub use resources::{ResourceLimits, Workload};
+pub use resources::{ResourceLimits, Usage as ResourceCharge, Workload};
 pub use review_approval::{CheckpointReviewApproval, ReviewApprovalRequest};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 

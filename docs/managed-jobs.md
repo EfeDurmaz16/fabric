@@ -1242,6 +1242,23 @@ These are accounting units for grants from one authority. Configure OS
 limits and device access on the runner separately. No hardware discovery,
 GPU assignment or process isolation is implied.
 
+### Protect a worker shared by several authorities
+
+Set the worker's own node ID in its local `authority.toml` under
+`runner_slots`, `runner_resources` or both. Restart the worker. Use the same
+workload profiles on every node. The worker prices the requested launch
+harness locally, including a new harness after a switch. Upgrade dispatchers
+before enabling local limits so they understand the new `AtCapacity` reply.
+
+A worker checks all active attempts in this daemon together before accepting
+a launch. A busy worker leaves no launch record. The dispatcher retries the
+same grant on the same worker on a later pass, subject to the existing grant
+lifetime. A duplicate that already has a record still gets `AlreadyLaunched`.
+A request larger than the whole budget fails immediately. These reservations
+last until the local attempt loop exits. They do not account for other
+processes or survive a daemon restart. Workers without a local entry keep
+their existing behavior.
+
 ### What M2 to M4 already provide
 
 M5 adds only what is missing. These exist, are tested, and do not change:
@@ -1959,7 +1976,7 @@ pub struct LaunchRequest {
     pub package: Option<WorkPackage>,         // Some exactly when continuation is
 }
 pub enum LaunchAnswer { Accepted, Refused { reason: LaunchRefusal } }
-pub enum LaunchRefusal { AlreadyLaunched, Superseded { current: Generation }, HarnessMissing { harness: HarnessKind }, SecretUnresolved { name: SecretName }, BadProgram { task: TaskId, error: ProgramError }, Inconsistent { reason: String }, Internal { reason: String } }
+pub enum LaunchRefusal { AlreadyLaunched, Superseded { current: Generation }, HarnessMissing { harness: HarnessKind }, SecretUnresolved { name: SecretName }, BadProgram { task: TaskId, error: ProgramError }, Inconsistent { reason: String }, Internal { reason: String }, AtCapacity }
 
 pub enum Instruction { Spawn(TaskLaunch), Checkpoint { then: AfterCut }, Stop { reason: String } }
 pub enum AfterCut { Resume, End }
@@ -2051,7 +2068,8 @@ pub(crate) async fn run(node: Arc<Node>);
 //     sends each unsettled one once more); NotRunning ends the attempt Exited { Cancelled } here, which settles the cancel
 //   a grant with a cancel pending is not launched; its Stop ends it unlaunched
 //   every attempt `granted` on a remote node -> launch::plan then launch::send; Accepted and AlreadyLaunched record nothing
-//     (Started comes by report); Superseded records nothing; any other refusal is observed as Receipts (harness receipt
+//     (Started comes by report). Superseded records nothing. AtCapacity defers until another dispatch pass.
+//     Any other refusal is observed as Receipts (harness receipt
 //     Blocked { reason }) then Exited { Failed { code: None } }, so the attempt fails and the task is free
 // Fault points: `before_launch` (after the grant's commit, before Launch is sent), `after_launch_accepted`.
 

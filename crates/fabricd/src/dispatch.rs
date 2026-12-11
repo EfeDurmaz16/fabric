@@ -63,6 +63,8 @@ pub(crate) struct Seen {
     placed: HashSet<(JobId, OperationId)>,
     /// Grants sent and taken, or refused for good.
     launched: HashSet<AttemptId>,
+    /// Skip the second scan of this pass after a temporary refusal.
+    deferred: HashSet<AttemptId>,
     /// Cancels whose stop its node took, or answered for good.
     stopped: HashSet<(JobId, OperationId)>,
     /// Cancels whose stop did not reach its node or found it busy.
@@ -214,6 +216,7 @@ async fn pass_with_pool(
     seen: &mut Seen,
     pool: Option<&Pool>,
 ) {
+    seen.deferred.clear();
     launch_grants(authority, link, seen).await;
     resend(authority, link, seen).await;
     match authority.pending().await {
@@ -1381,7 +1384,7 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
     };
     for state in jobs {
         for attempt in grants(&state) {
-            if seen.launched.contains(&attempt) {
+            if seen.launched.contains(&attempt) || seen.deferred.contains(&attempt) {
                 continue;
             }
             if let Err(e) = launch_one(authority, link, seen, &state, attempt).await {
@@ -1443,6 +1446,14 @@ async fn launch_one(
             reason: LaunchRefusal::AlreadyLaunched | LaunchRefusal::Superseded { .. },
         }) => {
             seen.launched.insert(attempt);
+            Ok(())
+        }
+        Ok(LaunchAnswer::Refused {
+            reason: LaunchRefusal::AtCapacity,
+        }) => {
+            // No marker was taken. Recheck the live grant on the next pass.
+            seen.deferred.insert(attempt);
+            seen.retry = true;
             Ok(())
         }
         Ok(LaunchAnswer::Refused { reason }) => {
@@ -1889,6 +1900,30 @@ mod tests {
             state.attempt(attempt).unwrap().status,
             AttemptStatus::Granted
         );
+    }
+
+    #[tokio::test]
+    async fn local_capacity_retries_the_same_grant_then_stops_sending() {
+        let world = World::new();
+        let link = FakeLink::new();
+        let mut seen = Seen::default();
+        let job = world.created("create").await;
+        let attempt = world.granted(job, REMOTE).await;
+        *link.launch_answer.lock().unwrap() = LaunchAnswer::Refused {
+            reason: LaunchRefusal::AtCapacity,
+        };
+        pass(&world.authority, &link, &mut seen).await;
+        assert!(seen.retry);
+        assert_eq!(
+            world.state(job).await.attempt(attempt).unwrap().status,
+            AttemptStatus::Granted
+        );
+        *link.launch_answer.lock().unwrap() = LaunchAnswer::Accepted;
+        pass(&world.authority, &link, &mut seen).await;
+        pass(&world.authority, &link, &mut seen).await;
+        let launches = link.launches();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].1.token, launches[1].1.token);
     }
 
     /// Any other refusal fails the attempt with the harness receipt
