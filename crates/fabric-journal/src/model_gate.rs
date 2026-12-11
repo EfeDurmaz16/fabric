@@ -1,8 +1,14 @@
 //! Durable admission for the opt-in Capsule model gateway.
 use fabric_core::harness::HarnessKind;
-use fabric_core::managed::{OutcomePolicy, RecoveryPolicy, recovery_decision};
+use fabric_core::id::{JobId, NodeId};
+use fabric_core::managed::{
+    Attempt, AttemptId, AttemptStatus, ManagedState, Observation, OperationId, OutcomePolicy,
+    RecoveryPolicy, ResourceRef, Transition, apply_observation, recovery_decision,
+};
+use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::*;
+use crate::project::{load_state, sql_u64, write_transition};
+use crate::{Blocker, CommitError, Journal, provider};
 
 impl Journal {
     /// Binds a model gateway digest to one exact attempt without permitting rotation.

@@ -583,6 +583,52 @@ async fn place_create(
     Ok(PlacementProgress::Settled)
 }
 
+/// Finds the replacement this job can actually use under the owner route.
+pub(crate) fn capsule_replacement(
+    pool: &Pool,
+    state: &ManagedState,
+    task: TaskId,
+    lost: NodeId,
+) -> Option<NodeId> {
+    let policy = &state.job.policy.placement;
+    let dynamic = overflow_job(state)
+        && *state.task_harness(task) == fabric_core::harness::HarnessKind::Codex
+        && pool.overflow_primary(lost)
+        && pool.permits_overflow(policy.disk_bytes);
+    if !dynamic && !capsule_branch(state) {
+        return None;
+    }
+    let primary = policy.pin.or_else(|| dynamic.then_some(lost))?;
+    pool.replacement(primary, lost)
+}
+
+/// An early fence can grant a configured warm spare while the old VM
+/// is still charged to its lease. Cold replacements still require release.
+async fn replacement_allowed(
+    pool: &Pool,
+    authority: &Authority,
+    state: &ManagedState,
+    task: TaskId,
+    lost: NodeId,
+    replacement: NodeId,
+) -> Result<bool, AuthorityError> {
+    if pool.released(lost, state.job.id) {
+        return Ok(true);
+    }
+    if !pool.prestop_model_fence() || !pool.is_prewarmed(replacement) {
+        return Ok(false);
+    }
+    let Some(old) = state.attempts.iter().find(|attempt| {
+        attempt.task == task
+            && attempt.generation == state.job.generation
+            && attempt.resource == (ResourceRef::Node { node: lost })
+            && matches!(attempt.status, AttemptStatus::Superseded { by: None })
+    }) else {
+        return Ok(false);
+    };
+    authority.runner_model_fenced(old.id).await
+}
+
 /// Places `effect`'s recover once as a failover (ADR 0028) and records the
 /// decision: the M5 placement with the superseded attempt's node named as
 /// the current placement, not healthy, so it is excluded whatever it
@@ -619,29 +665,16 @@ async fn place_failover(
     };
     let mut job = state.job.clone();
     job.intent.harness = state.task_harness(task).clone();
-    // Only the authority's configured replacement for this pin can be
-    // considered, and only for a job that opted into checkpoint recovery.
-    let dynamic = overflow_job(&state)
-        && job.intent.harness == fabric_core::harness::HarnessKind::Codex
-        && pool.is_some_and(|pool| {
-            pool.overflow_primary(lost) && pool.permits_overflow(job.policy.placement.disk_bytes)
-        });
-    let replacement = pool
-        .zip(job.policy.placement.pin.or_else(|| dynamic.then_some(lost)))
-        .and_then(|(pool, primary)| {
-            if !dynamic && !capsule_branch(&state) {
-                return None;
-            }
-            pool.replacement(primary, lost).map(|node| (pool, node))
-        });
-    if let Some((pool, replacement)) = replacement {
+    if let Some((pool, replacement)) =
+        pool.and_then(|pool| capsule_replacement(pool, &state, task, lost).map(|node| (pool, node)))
+    {
         if let Some(reason) = authority.empty_exclusion(replacement, &state.job) {
             return park_route(authority, effect, &ask, replacement, reason).await;
         }
         if !authority
             .runner_available_for(replacement, effect.job)
             .await?
-            || !pool.released(lost, effect.job)
+            || !replacement_allowed(pool, authority, &state, task, lost, replacement).await?
         {
             return Ok(PlacementProgress::PendingWorker);
         }
