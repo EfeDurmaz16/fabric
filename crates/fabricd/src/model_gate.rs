@@ -4,13 +4,14 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId};
 use fabric_core::managed::{AttemptId, OperationId, RecoveryPolicy, ResourceRef};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -69,9 +70,13 @@ pub(crate) async fn accept(listener: Option<&UnixListener>) -> io::Result<UnixSt
 enum Request {
     #[serde(rename = "model_gate_register")]
     Register {
+        #[serde(deserialize_with = "text_id")]
         job: JobId,
+        #[serde(default, deserialize_with = "optional_text_id")]
         attempt: Option<AttemptId>,
+        #[serde(default, deserialize_with = "optional_text_id")]
         operation: Option<OperationId>,
+        #[serde(deserialize_with = "text_id")]
         node: NodeId,
         digest: String,
     },
@@ -81,13 +86,39 @@ enum Request {
     Complete { digest: String, request_id: String },
     #[serde(rename = "model_gate_fence")]
     Fence {
+        #[serde(deserialize_with = "text_id")]
         job: JobId,
+        #[serde(default, deserialize_with = "optional_text_id")]
         attempt: Option<AttemptId>,
+        #[serde(deserialize_with = "text_id")]
         operation: OperationId,
+        #[serde(deserialize_with = "text_id")]
         node: NodeId,
         #[serde(default)]
         require_disconnected: bool,
     },
+}
+
+fn text_id<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    String::deserialize(input)?
+        .parse()
+        .map_err(D::Error::custom)
+}
+
+fn optional_text_id<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    Option::<String>::deserialize(input)?
+        .map(|id| id.parse().map_err(D::Error::custom))
+        .transpose()
 }
 
 fn decode_hex<const N: usize>(input: &str) -> Option<[u8; N]> {
@@ -275,6 +306,33 @@ pub(crate) async fn serve(node: Arc<Node>, mut stream: UnixStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipc_accepts_operator_ids_in_their_canonical_text_format() {
+        let job = JobId::from_bytes([1; 16]);
+        let attempt = AttemptId::from_bytes([2; 16]);
+        let operation = OperationId::from_bytes([3; 16]);
+        let node = NodeId::from_bytes([4; 32]);
+        let mut register = serde_json::json!({
+            "op": "model_gate_register", "job": job.to_string(), "node": node.to_string(),
+            "digest": "00".repeat(32), "attempt": null,
+        });
+        assert!(
+            matches!(serde_json::from_value(register.clone()), Ok(Request::Register {
+            job: j, node: n, attempt: None, operation: None, ..
+        }) if j == job && n == node)
+        );
+        register["job"] = serde_json::json!(job.to_bytes());
+        assert!(serde_json::from_value::<Request>(register).is_err());
+        let fence = serde_json::json!({
+            "op": "model_gate_fence", "job": job.to_string(), "node": node.to_string(),
+            "attempt": attempt.to_string(), "operation": operation.to_string(),
+            "require_disconnected": true,
+        });
+        assert!(matches!(serde_json::from_value(fence), Ok(Request::Fence {
+            job: j, node: n, operation: op, attempt: Some(a), require_disconnected: true,
+        }) if j == job && n == node && op == operation && a == attempt));
+    }
 
     #[test]
     fn capability_bytes_are_canonical() {
