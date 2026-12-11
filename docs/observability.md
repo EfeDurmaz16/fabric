@@ -152,7 +152,8 @@ summed over cores. Memory is allocated MiB integrated over milliseconds.
 Idle time requires an independent idle meter. Cleanup can be `pending`,
 `failed` or `confirmed`. Leave missing counters and shared host charges
 unassigned. Missing values yield `null` for the affected total. Only supply
-zero for a measured zero. Duplicate and unmatched rows are errors.
+zero for a measured zero. Duplicate rows, unmatched rows and repeated JSON
+keys are errors.
 
 Costs use millionths of a US dollar. Supply the provider bill for the same
 scope, excluding model charges. The signed difference is bill minus assigned

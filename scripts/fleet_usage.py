@@ -101,9 +101,16 @@ def reconcile(documents, export=None):
     }
 
 
+def unique(pairs):
+    # json keeps the last of a repeated key, which would hide a second amount.
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "repeated JSON key")
+    return fields
+
+
 def read(path):
     with open(path, encoding="utf8") as source:
-        return json.load(source)
+        return json.load(source, object_pairs_hook=unique)
 
 
 def main():

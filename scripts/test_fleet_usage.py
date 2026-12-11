@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 
-from fleet_usage import reconcile
+from fleet_usage import read, reconcile
 
 
 class UsageTest(unittest.TestCase):
@@ -64,6 +64,14 @@ class UsageTest(unittest.TestCase):
         self.attempts[1]["attempt"] = "a"
         with self.assertRaises(ValueError):
             reconcile(self.docs)
+
+    def test_repeated_json_key_rejected(self):
+        with tempfile.TemporaryDirectory() as work:
+            usage = Path(work, "usage.json")
+            usage.write_text('{"schema": 1, "rows": [{"job": "j", "attempt": "a", '
+                             '"generation": 1, "provider_microusd": 4, "provider_microusd": 9}]}')
+            with self.assertRaises(ValueError):
+                read(usage)
 
     def test_cli_bill_check(self):
         with tempfile.TemporaryDirectory() as work:
