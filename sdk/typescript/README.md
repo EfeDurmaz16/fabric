@@ -67,6 +67,28 @@ revision mismatch. Counters travel as decimal strings.
 The lower-level `FabricClient` exposes node-owner administration and raw
 `facadeCall` for existing callers. See the [facade wire contract](https://github.com/EfeDurmaz16/fabric/blob/main/docs/facade-protocol.md).
 
+## Follow a job across reconnects
+
+```js
+import { followProgress } from "@fabric-jobs/client";
+
+for await (const update of followProgress(jobs, job, { cursor: savedCursor })) {
+  await saveTogether(update.kind, update.elapsedMs, update.cursor);
+}
+```
+
+Start with a null cursor. After a disconnect, reconnect with the last cursor
+stored alongside the displayed milestone. The iterator reads one watch page
+at a time and filters out stale attempts. It stops on completion and surfaces
+transport errors and revoked watches. Pass an AbortSignal as `signal` to stop
+between reads or events. An outstanding long poll may still finish.
+
+`elapsedMs` uses authority timestamps since job creation and is null if the
+clock moves behind that timestamp. `first_test_result` means the first recorded
+exit of a managed test under the primary attempt, including a failing test.
+Receipts can arrive at a checkpoint or shutdown. This does not time a model's
+first tool call or infer edits from terminal text.
+
 ## Six-method smoke test
 
 Start a disposable Fabric authority and mint a short-lived token for the six

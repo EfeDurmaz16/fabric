@@ -1,0 +1,87 @@
+import { z } from "zod";
+import { ProtocolViolation, type FacadeEvent } from "./facade.ts";
+import type { FabricJobs } from "./jobs.ts";
+import { AttemptId, Counter, JobId, TaskId } from "./schema.ts";
+
+const grant = z.object({ attempt: AttemptId, generation: Counter });
+const cursorSchema = z.object({
+  job: JobId,
+  after: Counter,
+  primary: TaskId,
+  submittedAtMs: z.number().int().nonnegative(),
+  current: grant.nullable(),
+  sawTest: z.boolean(),
+});
+
+/** Persist together with the rendered milestone. Includes no raw journal payload. */
+export type ProgressCursor = z.infer<typeof cursorSchema>;
+export type Progress = {
+  kind: "submitted" | "assigned" | "running" | "checkpoint" | "superseded" | "first_test_result" | "cancelled" | "succeeded" | "failed";
+  elapsedMs: number | null;
+  cursor: ProgressCursor;
+};
+
+function milestone(state: ProgressCursor, { event }: FacadeEvent): Progress["kind"] | null {
+  if (event.kind === "job_cancelled") return "cancelled";
+  if (event.kind === "task_finished" && event.task === state.primary) {
+    const outcome = event.outcome;
+    if (outcome === "succeeded" || outcome === "failed" || outcome === "cancelled") return outcome;
+  }
+  if (event.kind === "attempt_granted" && event.task === state.primary) {
+    const next = grant.parse(event);
+    if (state.current && BigInt(next.generation) <= BigInt(state.current.generation)) return null;
+    state.current = next;
+    return "assigned";
+  }
+  if (!state.current || event.attempt !== state.current.attempt) return null;
+  // Receipt frames identify their attempt, but carry no separate generation.
+  if (event.kind === "receipts_recorded" || event.kind === "checkpoint_cut_recorded") {
+    if (state.sawTest || !Array.isArray(event.receipts)) return null;
+    const result = event.receipts.some((r) => r !== null && typeof r === "object" && !Array.isArray(r)
+      && r.class === "test" && r.status === "exited" && r.interrupted === false && Number.isInteger(r.exit));
+    if (!result) return null;
+    state.sawTest = true;
+    return "first_test_result";
+  }
+  if (event.generation !== state.current.generation) return null;
+  if (event.kind === "grant_superseded") {
+    state.current = null;
+    return "superseded";
+  }
+  if (event.kind === "attempt_observed" && event.status === "running") return "running";
+  if (event.kind === "checkpoint_acknowledged") return "checkpoint";
+  return null;
+}
+
+/** Follow one primary task. A slow reader holds one watch page, with no background fetch. */
+export async function* followProgress(
+  jobs: Pick<FabricJobs, "watch">,
+  job: JobId,
+  options: { cursor?: ProgressCursor | null; signal?: AbortSignal } = {},
+): AsyncGenerator<Progress, void> {
+  let state = options.cursor ? cursorSchema.parse(options.cursor) : null;
+  if (state && state.job !== job) throw new ProtocolViolation("job_mismatch", "cursor names a different job");
+  let after = state?.after ?? null;
+  while (!options.signal?.aborted) {
+    const page = await jobs.watch(job, { after, waitMs: 1000 });
+    for (const frame of page.events) {
+      if (options.signal?.aborted) return;
+      let kind: Progress["kind"] | null;
+      if (!state) {
+        if (frame.event.kind !== "job_created") continue;
+        state = { job, after: frame.seq, primary: TaskId.parse(frame.event.primary),
+          submittedAtMs: frame.at_ms, current: null, sawTest: false };
+        kind = "submitted";
+      } else {
+        kind = milestone(state, frame);
+      }
+      if (!kind) continue;
+      state.after = frame.seq;
+      const elapsed = frame.at_ms - state.submittedAtMs;
+      yield { kind, elapsedMs: elapsed < 0 ? null : elapsed, cursor: structuredClone(state) };
+    }
+    if (page.closed === "finished") return;
+    if (page.closed !== null) throw new ProtocolViolation("watch_closed", "authority closed the progress watch");
+    after = page.next;
+  }
+}
