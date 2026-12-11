@@ -5,8 +5,10 @@ import net from 'node:net';
 const MAX_FRAME = 8192;
 const MAX_LINE = Math.ceil(MAX_FRAME / 3) * 4 + 1;
 const MAX_SOCKETS = 16;
+// Below the SDK's 512 KiB stdin POST limit after base64 framing.
+const MAX_STDIN_FRAMES = 32;
 
-export async function openBridge({ localPort, guestPort, guestScript }) {
+export async function openBridge({ localPort, guestPort, guestScript, onRelayLoss }) {
   let sandbox;
   const sockets = new Set();
   const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true }, socket => {
@@ -14,6 +16,7 @@ export async function openBridge({ localPort, guestPort, guestScript }) {
       socket.destroy();
       return;
     }
+    socket.setNoDelay(true);
     sockets.add(socket);
     const controller = new AbortController();
     socket.on('error', () => socket.destroy());
@@ -21,7 +24,8 @@ export async function openBridge({ localPort, guestPort, guestScript }) {
       sockets.delete(socket);
       controller.abort();
     });
-    void forward(sandbox, guestPort, guestScript, socket, controller.signal).catch(() => socket.destroy());
+    void forward(sandbox, guestPort, guestScript, socket, controller.signal, onRelayLoss)
+      .catch(() => socket.destroy());
   });
   server.listen({ host: '127.0.0.1', port: localPort, exclusive: true });
   await once(server, 'listening');
@@ -37,7 +41,7 @@ export async function openBridge({ localPort, guestPort, guestScript }) {
 // The Sandbox API streams text logs. Base64 records preserve Fabric's opaque
 // TLS frames. The provider already authenticates calls to the owned sandbox.
 // This relay binds to loopback and targets only the Fabric daemon's guest port.
-async function forward(sandbox, guestPort, guestScript, socket, signal) {
+async function forward(sandbox, guestPort, guestScript, socket, signal, onRelayLoss) {
   const command = await sandbox.runCommand({
     cmd: 'node', args: [guestScript, String(guestPort)], stdin: true, detached: true, signal,
   });
@@ -48,23 +52,39 @@ async function forward(sandbox, guestPort, guestScript, socket, signal) {
     return;
   }
   let input = Promise.resolve();
+  let ready = false;
+  let lossReported = false;
+  const reportLoss = () => {
+    if (ready && !signal.aborted && !lossReported) {
+      lossReported = true;
+      onRelayLoss?.();
+    }
+  };
   try {
     socket.on('data', chunk => {
       socket.pause();
       input = input.then(async () => {
-        for (let offset = 0; offset < chunk.length; offset += MAX_FRAME) {
-          const data = chunk.subarray(offset, offset + MAX_FRAME).toString('base64');
-          await command.writeStdin('D' + data + '\n', { abortSignal: signal });
+        let offset = 0;
+        while (offset < chunk.length) {
+          const frames = [];
+          const end = Math.min(offset + MAX_STDIN_FRAMES * MAX_FRAME, chunk.length);
+          for (; offset < end; offset += MAX_FRAME) {
+            const data = chunk.subarray(offset, offset + MAX_FRAME).toString('base64');
+            frames.push('D' + data + '\n');
+          }
+          await command.writeStdin(frames.join(''), { abortSignal: signal });
         }
         socket.resume();
       });
-      void input.catch(() => socket.destroy());
+      void input.catch(() => {
+        reportLoss();
+        socket.destroy();
+      });
     });
     socket.on('end', () => {
       void input.then(() => command.closeStdin({ abortSignal: signal })).catch(() => socket.destroy());
     });
     let pending = '';
-    let ready = false;
     for await (const log of command.logs({ signal })) {
       if (log.stream !== 'stdout') continue;
       pending += log.data;
@@ -77,6 +97,7 @@ async function forward(sandbox, guestPort, guestScript, socket, signal) {
           ready = true;
           socket.resume();
         } else if (line === 'E' && ready) {
+          reportLoss();
           socket.end();
         } else {
           assert.ok(ready && line.length <= MAX_LINE && /^D[A-Za-z0-9+/]+={0,2}$/.test(line),
@@ -89,6 +110,7 @@ async function forward(sandbox, guestPort, guestScript, socket, signal) {
       assert.ok(pending.length <= MAX_LINE, 'Oversized Fabric relay frame');
     }
   } finally {
+    reportLoss();
     socket.destroy();
     signal.removeEventListener('abort', terminate);
     terminate();

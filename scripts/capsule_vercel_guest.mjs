@@ -6,6 +6,7 @@ const port = Number(process.argv[2]);
 if (!Number.isInteger(port) || port < 1024 || port > 65535) process.exit(2);
 
 const socket = net.createConnection({ host: '127.0.0.1', port, allowHalfOpen: true });
+socket.setNoDelay(true);
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const failure = () => {
   process.exitCode = 1;

@@ -104,6 +104,7 @@ pub struct Node {
     dialing: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) harness_config: HarnessConfig,
     control: Mutex<Option<UnixListener>>,
+    model_gate: Mutex<Option<UnixListener>>,
     pub(crate) recovered: tokio::sync::watch::Sender<bool>,
     /// Peers being caught up now, each with whether a session with it
     /// began since, so its catch-up runs once more when it ends.
@@ -182,6 +183,11 @@ impl Node {
         let endpoint = Endpoint::bind(&identity, &trust, cfg.listen)?.with_dial_order(cfg.dial);
 
         let control = bind_control(&cfg.state)?;
+        let model_gate = capsule_pool
+            .as_ref()
+            .filter(|pool| pool.model_gate_enabled())
+            .map(|_| crate::model_gate::bind(root))
+            .transpose()?;
 
         let version = VersionText::new(env!("CARGO_PKG_VERSION"))?;
         let client_env = crate::local::read(&cfg.state.client_env()).unwrap_or_else(|e| {
@@ -224,6 +230,7 @@ impl Node {
             dialing: Mutex::new(HashMap::new()),
             harness_config,
             control: Mutex::new(Some(control)),
+            model_gate: Mutex::new(model_gate),
             recovered: tokio::sync::watch::Sender::new(false),
             catching_up: Mutex::new(BTreeMap::new()),
             waiting_catch_up: Mutex::new(BTreeSet::new()),
@@ -275,6 +282,10 @@ impl Node {
         let control = lock(&self.control)
             .take()
             .ok_or_else(|| NodeError::Task("the node is already running".to_owned()))?;
+        let model_gate = lock(&self.model_gate).take();
+        let gate_slots = Arc::new(tokio::sync::Semaphore::new(
+            crate::model_gate::MAX_CONNECTIONS,
+        ));
         // What a crashed runner left running is stopped before anything new
         // is launched (the launch path, failure mode 5).
         let records = self.cfg.state.root().join("runs").join("records");
@@ -319,6 +330,18 @@ impl Node {
                     }
                     Err(TransportError::EndpointClosed) => return Err(TransportError::EndpointClosed.into()),
                     Err(e) => tracing::warn!(error = %e, "accept failed"),
+                },
+                accepted = crate::model_gate::accept(model_gate.as_ref()) => match accepted {
+                    Ok(stream) => {
+                        if let Ok(slot) = Arc::clone(&gate_slots).try_acquire_owned() {
+                            let node = Arc::clone(&self);
+                            tokio::spawn(async move {
+                                let _slot = slot;
+                                crate::model_gate::serve(node, stream).await;
+                            });
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "model gate accept failed"),
                 },
                 accepted = control.accept() => match accepted {
                     Ok((stream, _)) => {
@@ -724,7 +747,8 @@ fn open_store(dir: &std::path::Path) -> Result<Store, NodeError> {
 /// where the adapters keep departure records and the Claude config lock
 /// under `~/.fabric`, which is the state directory unless `FABRIC_HOME`
 /// names another.
-const STATE_ENTRIES: [&str; 13] = [
+const STATE_ENTRIES: [&str; 14] = [
+    crate::model_gate::SOCKET_NAME,
     "authority.toml",
     "client-env",
     "daemon.lock",

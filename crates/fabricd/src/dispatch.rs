@@ -90,14 +90,18 @@ pub(crate) async fn run(node: Arc<Node>) {
     };
     let link = NodeLink(Arc::clone(&node));
     let mut seen = Seen::default();
+    let pool = node.capsule_pool.as_ref();
     loop {
         commits.borrow_and_update();
         // Sessions registered before this point are visible in the regular
         // probe. A connection racing that probe must still wake a waiter.
         let arrival = node.arrivals.notified();
-        let pool = node.capsule_pool.as_ref();
         if let Some(pool) = pool {
-            pool.reap(&node.authority).await;
+            let released = pool.reap(&node.authority).await;
+            if !released.is_empty() {
+                seen.probe_again
+                    .retain(|(job, _), _| !released.contains(job));
+            }
         }
         pass_with_pool(&node.authority, &link, &mut seen, pool).await;
         let retry = std::mem::take(&mut seen.retry) || pool.is_some_and(Pool::has_leases);
@@ -105,6 +109,7 @@ pub(crate) async fn run(node: Arc<Node>) {
         let next = seen.probe_again.values().copied().chain(wake).min();
         tokio::select! {
             biased;
+            () = async { if let Some(pool) = pool { pool.wait_for_exit().await; } }, if pool.is_some() => {}
             changed = commits.changed() => if changed.is_err() { return },
             () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {}
             () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}
@@ -578,6 +583,52 @@ async fn place_create(
     Ok(PlacementProgress::Settled)
 }
 
+/// Finds the replacement this job can actually use under the owner route.
+pub(crate) fn capsule_replacement(
+    pool: &Pool,
+    state: &ManagedState,
+    task: TaskId,
+    lost: NodeId,
+) -> Option<NodeId> {
+    let policy = &state.job.policy.placement;
+    let dynamic = overflow_job(state)
+        && *state.task_harness(task) == fabric_core::harness::HarnessKind::Codex
+        && pool.overflow_primary(lost)
+        && pool.permits_overflow(policy.disk_bytes);
+    if !dynamic && !capsule_branch(state) {
+        return None;
+    }
+    let primary = policy.pin.or_else(|| dynamic.then_some(lost))?;
+    pool.replacement(primary, lost)
+}
+
+/// An early fence can grant a configured warm spare while the old VM
+/// is still charged to its lease. Cold replacements still require release.
+async fn replacement_allowed(
+    pool: &Pool,
+    authority: &Authority,
+    state: &ManagedState,
+    task: TaskId,
+    lost: NodeId,
+    replacement: NodeId,
+) -> Result<bool, AuthorityError> {
+    if pool.released(lost, state.job.id) {
+        return Ok(true);
+    }
+    if !pool.prestop_model_fence() || !pool.is_prewarmed(replacement) {
+        return Ok(false);
+    }
+    let Some(old) = state.attempts.iter().find(|attempt| {
+        attempt.task == task
+            && attempt.generation == state.job.generation
+            && attempt.resource == (ResourceRef::Node { node: lost })
+            && matches!(attempt.status, AttemptStatus::Superseded { by: None })
+    }) else {
+        return Ok(false);
+    };
+    authority.runner_model_fenced(old.id).await
+}
+
 /// Places `effect`'s recover once as a failover (ADR 0028) and records the
 /// decision: the M5 placement with the superseded attempt's node named as
 /// the current placement, not healthy, so it is excluded whatever it
@@ -590,6 +641,7 @@ async fn place_failover(
     effect: &PendingEffect,
     pool: Option<&Pool>,
 ) -> Result<PlacementProgress, AuthorityError> {
+    let preflight = Instant::now();
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
     };
@@ -609,49 +661,45 @@ async fn place_failover(
         }),
         snapshot: Some(from),
         capsule_lease: None,
+        prewarmed_replacement: None,
     };
     let mut job = state.job.clone();
     job.intent.harness = state.task_harness(task).clone();
-    // Only the authority's configured replacement for this pin can be
-    // considered, and only for a job that opted into checkpoint recovery.
-    let dynamic = overflow_job(&state)
-        && job.intent.harness == fabric_core::harness::HarnessKind::Codex
-        && pool.is_some_and(|pool| {
-            pool.overflow_primary(lost) && pool.permits_overflow(job.policy.placement.disk_bytes)
-        });
-    let replacement = pool
-        .zip(job.policy.placement.pin.or_else(|| dynamic.then_some(lost)))
-        .and_then(|(pool, primary)| {
-            if !dynamic && !capsule_branch(&state) {
-                return None;
-            }
-            pool.replacement(primary, lost).map(|node| (pool, node))
-        });
-    if let Some((pool, replacement)) = replacement {
+    if let Some((pool, replacement)) =
+        pool.and_then(|pool| capsule_replacement(pool, &state, task, lost).map(|node| (pool, node)))
+    {
         if let Some(reason) = authority.empty_exclusion(replacement, &state.job) {
             return park_route(authority, effect, &ask, replacement, reason).await;
         }
         if !authority
             .runner_available_for(replacement, effect.job)
             .await?
-            || !pool.released(lost, effect.job)
+            || !replacement_allowed(pool, authority, &state, task, lost, replacement).await?
         {
             return Ok(PlacementProgress::PendingWorker);
         }
         job.policy.placement.pin = Some(replacement);
-        if pool.ensure(replacement, effect.job, effect.operation) {
+        if pool.is_prewarmed(replacement) {
+            ask.prewarmed_replacement = Some(replacement);
+        } else if pool.ensure(replacement, effect.job, effect.operation) {
             if !pool.owns(replacement, effect.job, effect.operation) {
                 return Ok(PlacementProgress::PendingWorker);
             }
             ask.capsule_lease = Some((replacement, effect.operation));
         }
     }
+    let preflight_us = preflight.elapsed().as_micros();
+    let probe = Instant::now();
     let decision = link.place(&job, &ask).await;
-    if let Some((node, _)) = ask.capsule_lease
+    let probe_us = probe.elapsed().as_micros();
+    if let Some(node) = ask
+        .prewarmed_replacement
+        .or(ask.capsule_lease.map(|(node, _)| node))
         && needs_capsule_worker(&decision, node)
     {
         return Ok(PlacementProgress::PendingWorker);
     }
+    let commit = Instant::now();
     let placed = authority
         .observe_authority(
             effect.job,
@@ -662,7 +710,16 @@ async fn place_failover(
             },
         )
         .await?;
-    tracing::info!(job = %effect.job, lost = %lost, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "failover placed");
+    tracing::info!(
+        job = %effect.job,
+        operation = %effect.operation,
+        lost = %lost,
+        chosen = ?recorded_choice(&placed).map(|n| n.to_string()),
+        preflight_us,
+        probe_us,
+        commit_us = commit.elapsed().as_micros(),
+        "failover placed"
+    );
     Ok(PlacementProgress::Settled)
 }
 
@@ -771,6 +828,7 @@ async fn place_handoff(
         }),
         snapshot: start.from,
         capsule_lease: None,
+        prewarmed_replacement: None,
     };
     let job = continuation_job(state, operation, task);
     let decision = link.place(&job, &ask).await;
@@ -887,6 +945,7 @@ async fn switch_blocker(
         current: None,
         snapshot: Some(snapshot),
         capsule_lease: None,
+        prewarmed_replacement: None,
     };
     let job = continuation_job(state, operation, attempt.task);
     Ok(link
@@ -1343,6 +1402,7 @@ async fn launch_one(
 ) -> Result<(), AuthorityError> {
     let job = state.job.id;
     crate::faults::hit(crate::faults::Point::BeforeLaunch).await;
+    let planning = Instant::now();
     let planned = authority
         .with_journal(false, move |journal| {
             let Some(state) = journal.job(job)? else {
@@ -1363,10 +1423,19 @@ async fn launch_one(
         }
     };
     let target = plan.node;
+    let planning_us = planning.elapsed().as_micros();
+    let send = Instant::now();
     match link.launch(target, plan.request).await {
         Ok(LaunchAnswer::Accepted) => {
             seen.launched.insert(attempt);
-            tracing::info!(%job, %attempt, node = %target, "launched");
+            tracing::info!(
+                %job,
+                %attempt,
+                node = %target,
+                planning_us,
+                launch_rpc_us = send.elapsed().as_micros(),
+                "launched"
+            );
             crate::faults::hit(crate::faults::Point::AfterLaunchAccepted).await;
             Ok(())
         }

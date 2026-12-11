@@ -17,13 +17,13 @@
 //! own bounds and every program are checked again here.
 //!
 //! What the runner counts: launches taken, reports sent and refused,
-//! heartbeats and grant-ending verdicts obeyed. Time is the Perf step's alone.
+//! heartbeats and grant-ending verdicts obeyed. Recovery phases are timed on the runner.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
@@ -46,6 +46,17 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use crate::executor::{Executor, ExecutorError};
 use crate::local;
+
+fn log_recovery_phase(token: GrantToken, phase: &'static str, start: Instant) {
+    tracing::info!(
+        job = %token.job,
+        attempt = %token.attempt,
+        generation = token.generation.get(),
+        phase,
+        elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        "managed runner phase"
+    );
+}
 
 /// What a prepared root offers the harness task.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,6 +563,7 @@ impl Runner {
         };
         let outcome = async {
             // Step 2: the root.
+            let prepare_start = Instant::now();
             let prepared = match host.prepare(from, &request).await {
                 Ok(prepared) => prepared,
                 Err(reason) => {
@@ -559,6 +571,10 @@ impl Runner {
                     return Ok(());
                 }
             };
+            let restoring = request.initial_checkpoint.is_some();
+            if restoring {
+                log_recovery_phase(token, "prepare", prepare_start);
+            }
             // Step 1: the executor's attempt, with its root and secrets.
             self.executor
                 .begin(
@@ -661,6 +677,7 @@ impl Runner {
                 prompt,
                 env,
             };
+            let launch_start = Instant::now();
             let mut harness = match host.launch_harness(plan).await {
                 Ok(harness) => harness,
                 Err(reason) => {
@@ -668,6 +685,10 @@ impl Runner {
                     return Ok(());
                 }
             };
+            if restoring {
+                log_recovery_phase(token, "harness_spawn", launch_start);
+            }
+            let adopt_start = Instant::now();
             if let Err(e) = self
                 .executor
                 .adopt(attempt, request.task, harness.pid(), None)
@@ -682,7 +703,11 @@ impl Runner {
                 reporter.fail_to_start(request.task, reason).await?;
                 return Ok(());
             }
+            if restoring {
+                log_recovery_phase(token, "harness_adopt_release", adopt_start);
+            }
             let mut exit = harness.wait();
+            let started_report = Instant::now();
             // Step 5: started, and what a continuation achieved.
             reporter
                 .send(Observation::Started {
@@ -690,6 +715,9 @@ impl Runner {
                     generation: token.generation,
                 })
                 .await?;
+            if restoring {
+                log_recovery_phase(token, "started_report", started_report);
+            }
             if let (Some(ask), Some(achieved)) = (&request.continuation, achieved) {
                 reporter
                     .send(Observation::Continued {
@@ -1549,16 +1577,20 @@ impl Host for NodeHost {
             set_aside(&root, request.token.attempt)?;
             let source = match request.initial_checkpoint {
                 Some(snapshot) => {
+                    let check_start = Instant::now();
                     let complete = crate::transfer::is_complete(&node.store, snapshot)
                         .await
                         .map_err(|e| e.to_string())?;
+                    log_recovery_phase(request.token, "checkpoint_check", check_start);
                     if !complete
                         && let Some(peer) = request.snapshot_at
                         && peer != node.id
                     {
+                        let fetch_start = Instant::now();
                         node.fetch_launch_base(from, peer, snapshot, request)
                             .await
                             .map_err(|e| e.to_string())?;
+                        log_recovery_phase(request.token, "checkpoint_fetch", fetch_start);
                     }
                     fabric_core::managed::SourceBinding::Snapshot { snapshot }
                 }
@@ -1586,9 +1618,13 @@ impl Host for NodeHost {
                         .map_err(|e| format!("{}: {e}", parent.display()))?;
                 }
             }
+            let restore_start = Instant::now();
             let prepared = crate::sources::prepare(&node, job, &source, state_dir.clone())
                 .await
                 .map_err(|e| e.to_string())?;
+            if request.initial_checkpoint.is_some() {
+                log_recovery_phase(request.token, "workspace_restore", restore_start);
+            }
             let root = match prepared {
                 crate::sources::Prepared::Cloned { root, .. }
                 | crate::sources::Prepared::Restored { root, .. }

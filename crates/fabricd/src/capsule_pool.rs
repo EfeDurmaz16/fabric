@@ -6,6 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
+use std::task::Poll;
 use std::time::Duration;
 
 use fabric_core::id::{JobId, NodeId};
@@ -15,7 +16,7 @@ use fabric_core::managed::{
 };
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::Instant;
 
 use crate::authority::{Authority, AuthorityError, PendingEffect, request_digest};
@@ -23,6 +24,7 @@ use crate::error::NodeError;
 use crate::node::lock;
 
 const RETRY: Duration = Duration::from_secs(5);
+const VERIFIED_PROVIDER_STOP_EXIT: i32 = 42;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Deserialize)]
@@ -31,7 +33,15 @@ struct Config {
     command: Vec<String>,
     ttl_ms: u64,
     checkpoint_before_expiry_ms: Option<u64>,
+    #[serde(default)]
+    verified_provider_stop: bool,
+    #[serde(default)]
+    prestop_model_fence: bool,
+    #[serde(default)]
+    model_gate: bool,
     routes: HashMap<String, String>,
+    #[serde(default)]
+    prewarmed_replacements: Vec<String>,
     #[serde(default)]
     overflow: Option<OverflowConfig>,
 }
@@ -165,9 +175,12 @@ impl Intent {
 struct Lease {
     intent: Intent,
     child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    exit_observed: Option<Instant>,
     draining_since: Option<Instant>,
     retry_at: Instant,
     verified_stop: bool,
+    provider_stopped: bool,
 }
 
 impl Lease {
@@ -175,9 +188,12 @@ impl Lease {
         Self {
             intent,
             child: None,
+            stdin: None,
+            exit_observed: None,
             draining_since: None,
             retry_at: Instant::now(),
             verified_stop: false,
+            provider_stopped: false,
         }
     }
 }
@@ -187,7 +203,11 @@ pub(crate) struct Pool {
     command: Vec<String>,
     ttl_ms: u64,
     checkpoint_before_expiry_ms: Option<u64>,
+    verified_provider_stop: bool,
+    prestop_model_fence: bool,
+    model_gate: bool,
     routes: HashMap<NodeId, NodeId>,
+    prewarmed_replacements: HashSet<NodeId>,
     overflow: Option<Overflow>,
     directory: PathBuf,
     leases: Mutex<HashMap<NodeId, Lease>>,
@@ -248,6 +268,24 @@ impl Pool {
             }
             routes.insert(primary, replacement);
         }
+        let mut prewarmed_replacements = HashSet::new();
+        for raw in &config.prewarmed_replacements {
+            let node = canonical_node(path, raw)?;
+            if !routes.values().any(|id| *id == node) || !prewarmed_replacements.insert(node) {
+                return Err(invalid(
+                    path,
+                    "prewarmed nodes must be distinct configured replacements",
+                ));
+            }
+        }
+        if config.prestop_model_fence
+            && (!config.verified_provider_stop || prewarmed_replacements.is_empty())
+        {
+            return Err(invalid(
+                path,
+                "prestop_model_fence requires verified_provider_stop and a prewarmed replacement",
+            ));
+        }
         let overflow = config
             .overflow
             .map(|cfg| cfg.validate(path, &routes))
@@ -262,24 +300,16 @@ impl Pool {
         let meta =
             fs::symlink_metadata(&directory).map_err(|error| NodeError::io(&directory, error))?;
         check_owner(&directory, &meta, true)?;
-        let mut leases = HashMap::new();
-        for node in nodes {
-            let path = directory.join(node.to_string());
-            match fs::read(&path) {
-                Ok(bytes) => {
-                    let intent = serde_json::from_slice(&bytes)
-                        .map_err(|error| invalid(&path, error.to_string()))?;
-                    leases.insert(node, Lease::new(intent));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(NodeError::io(&path, error)),
-            }
-        }
+        let leases = load_leases(&directory, nodes, &prewarmed_replacements)?;
         Ok(Some(Self {
             command: config.command,
             ttl_ms: config.ttl_ms,
             checkpoint_before_expiry_ms: config.checkpoint_before_expiry_ms,
+            verified_provider_stop: config.verified_provider_stop,
+            prestop_model_fence: config.prestop_model_fence,
+            model_gate: config.model_gate || config.prestop_model_fence,
             routes,
+            prewarmed_replacements,
             overflow,
             directory,
             leases: Mutex::new(leases),
@@ -422,6 +452,53 @@ impl Pool {
             .filter(|_| primary == lost)
     }
 
+    pub(crate) fn is_prewarmed(&self, node: NodeId) -> bool {
+        self.prewarmed_replacements.contains(&node)
+    }
+
+    pub(crate) fn model_gate_enabled(&self) -> bool {
+        self.model_gate
+    }
+
+    pub(crate) fn prestop_model_fence(&self) -> bool {
+        self.prestop_model_fence
+    }
+
+    pub(crate) fn model_gate_owner(
+        &self,
+        node: NodeId,
+        job: JobId,
+        operation: OperationId,
+    ) -> bool {
+        self.model_gate_primary(node) && self.owns(node, job, operation)
+    }
+
+    /// The trusted actuator attests that this exact guest can reach only
+    /// its scoped model gateway. This is separate from provider release.
+    pub(crate) fn model_fence_allowed(
+        &self,
+        node: NodeId,
+        job: JobId,
+        operation: OperationId,
+    ) -> bool {
+        self.prestop_model_fence
+            && self.model_gate_owner(node, job, operation)
+            && model_egress_attested(
+                &self
+                    .directory
+                    .join(format!("{node}.{operation}.model-gateway-only")),
+                job,
+            )
+    }
+
+    fn model_gate_primary(&self, node: NodeId) -> bool {
+        self.model_gate
+            && self
+                .routes
+                .get(&node)
+                .is_some_and(|spare| self.is_prewarmed(*spare))
+    }
+
     pub(crate) fn has_leases(&self) -> bool {
         lock(&self.leases)
             .values()
@@ -438,7 +515,7 @@ impl Pool {
     /// Persist before a provider effect. Wait for verified release before
     /// reusing a slot for another operation.
     pub(crate) fn ensure(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
-        if !self.contains(node) {
+        if !self.contains(node) || self.is_prewarmed(node) {
             return false;
         }
         let mut leases = lock(&self.leases);
@@ -501,9 +578,42 @@ impl Pool {
         self.release_receipt(node, job).is_file()
     }
 
+    /// Wait for a child to exit without closing its drain pipe or applying
+    /// policy. Tokio caches the status for advance to consume on the next pass.
+    pub(crate) async fn wait_for_exit(&self) {
+        std::future::poll_fn(|cx| {
+            let mut observed = false;
+            for (node, lease) in lock(&self.leases).iter_mut() {
+                if lease.exit_observed.is_some() {
+                    continue;
+                }
+                let Some(child) = &mut lease.child else {
+                    continue;
+                };
+                match std::pin::pin!(child.wait()).poll(cx) {
+                    Poll::Ready(Ok(_)) => {
+                        lease.exit_observed = Some(Instant::now());
+                        observed = true;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        tracing::warn!(%node, %error, "Capsule actuator wait failed");
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            if observed {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
     /// Reconcile children against pending effects and live grants in the
     /// authority journal. A restart uses the original lease parameters.
-    pub(crate) async fn reap(&self, authority: &Authority) {
+    pub(crate) async fn reap(&self, authority: &Authority) -> HashSet<JobId> {
+        let mut released = HashSet::new();
         let active: Vec<_> = lock(&self.leases)
             .iter()
             .filter(|(_, lease)| !lease.intent.closed)
@@ -537,7 +647,7 @@ impl Pool {
                         )
                     })
             });
-            {
+            let provider_stopped = {
                 let mut leases = lock(&self.leases);
                 let Some(lease) = leases
                     .get_mut(&node)
@@ -549,27 +659,15 @@ impl Pool {
                 if !lease.verified_stop {
                     continue;
                 }
-            }
+                lease.provider_stopped
+            };
             // Keep the slot reserved until the authority has made the stop
             // durable. A crash before closing the lease replays the same drain.
-            if let Some(attempt) = state.as_ref().and_then(|state| {
-                state
-                    .attempts
-                    .iter()
-                    .find(|attempt| {
-                        attempt.granted_by == intent.operation
-                            && attempt.resource == (ResourceRef::Node { node })
-                            && matches!(attempt.status, AttemptStatus::Superseded { .. })
-                    })
-                    .map(|attempt| attempt.id)
-            }) && let Err(error) = authority
-                .write_journal(false, move |journal| {
-                    journal.confirm_runner_release(intent.job, attempt, intent.operation, node)?;
-                    Ok(())
-                })
-                .await
+            if let Err(error) =
+                record_verified_stop(authority, state.as_ref(), intent, node, provider_stopped)
+                    .await
             {
-                tracing::warn!(%node, %error, "Capsule stop could not be recorded");
+                tracing::warn!(%node, %error, "Capsule stop could not be applied");
                 continue;
             }
             let mut leases = lock(&self.leases);
@@ -585,13 +683,17 @@ impl Pool {
                 match crate::durable::write_atomic(&receipt, b"released\n")
                     .and_then(|()| self.persist(node, closed))
                 {
-                    Ok(()) => lease.intent = closed,
+                    Ok(()) => {
+                        lease.intent = closed;
+                        released.insert(intent.job);
+                    }
                     Err(error) => {
                         tracing::warn!(%node, %error, "Capsule lease release could not be persisted");
                     }
                 }
             }
         }
+        released
     }
 
     fn advance(&self, node: NodeId, lease: &mut Lease, drain: bool) {
@@ -601,14 +703,27 @@ impl Pool {
         let now = Instant::now();
         if let Some(child) = &mut lease.child {
             if drain && lease.draining_since.is_none() {
-                drop(child.stdin.take());
+                drop(lease.stdin.take());
                 lease.draining_since = Some(now);
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     lease.child = None;
+                    lease.stdin = None;
+                    let observed = lease.exit_observed.take();
+                    tracing::info!(%node, job = %lease.intent.job, operation = %lease.intent.operation,
+                        code = status.code(), event_driven = observed.is_some(),
+                        observed_to_dispatch_us = observed.and_then(|at| u64::try_from(now.duration_since(at).as_micros()).ok()),
+                        "Capsule actuator exit collected");
                     if status.success() && lease.draining_since.is_some() {
                         lease.verified_stop = true;
+                        return;
+                    }
+                    if self.verified_provider_stop
+                        && status.code() == Some(VERIFIED_PROVIDER_STOP_EXIT)
+                    {
+                        lease.verified_stop = true;
+                        lease.provider_stopped = true;
                         return;
                     }
                     lease.retry_at = now + RETRY;
@@ -642,13 +757,27 @@ impl Pool {
                 lease.intent.ttl_ms.to_string(),
             ])
             .env("FABRIC_CAPSULE_DRAIN", if drain { "1" } else { "0" })
+            .env(
+                "FABRIC_CAPSULE_VERIFIED_STOP",
+                if self.verified_provider_stop {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env_remove(crate::model_gate::SOCKET_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        if self.model_gate_primary(node) && !drain {
+            let root = self.directory.parent().unwrap_or(Path::new("."));
+            command.env(crate::model_gate::SOCKET_ENV, crate::model_gate::path(root));
+        }
         match command.spawn() {
             Ok(mut child) => {
+                lease.stdin = child.stdin.take();
                 if drain {
-                    drop(child.stdin.take());
+                    drop(lease.stdin.take());
                 }
                 lease.draining_since = drain.then_some(now);
                 lease.child = Some(child);
@@ -657,6 +786,87 @@ impl Pool {
         }
         lease.retry_at = now + RETRY;
     }
+}
+
+async fn record_verified_stop(
+    authority: &Authority,
+    state: Option<&ManagedState>,
+    intent: Intent,
+    node: NodeId,
+    provider_stopped: bool,
+) -> Result<(), AuthorityError> {
+    let Some(attempt) = state.and_then(|state| {
+        state.attempts.iter().find(|attempt| {
+            attempt.granted_by == intent.operation
+                && attempt.resource == (ResourceRef::Node { node })
+        })
+    }) else {
+        return Ok(());
+    };
+    let id = attempt.id;
+    if provider_stopped && attempt.status.may_run() {
+        authority
+            .provider_stopped(intent.job, id, intent.operation, node)
+            .await?;
+    } else if matches!(attempt.status, AttemptStatus::Superseded { .. }) {
+        authority
+            .write_journal(false, move |journal| {
+                journal.confirm_runner_release(intent.job, id, intent.operation, node)?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+fn load_leases(
+    directory: &Path,
+    nodes: HashSet<NodeId>,
+    prewarmed: &HashSet<NodeId>,
+) -> Result<HashMap<NodeId, Lease>, NodeError> {
+    let mut leases = HashMap::new();
+    for node in nodes {
+        let path = directory.join(node.to_string());
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let intent = serde_json::from_slice(&bytes)
+                    .map_err(|error| invalid(&path, error.to_string()))?;
+                let lease = Lease::new(intent);
+                if prewarmed.contains(&node) && !lease.intent.closed {
+                    return Err(invalid(
+                        &path,
+                        "prewarmed replacement still has a managed lease",
+                    ));
+                }
+                leases.insert(node, lease);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(NodeError::io(&path, error)),
+        }
+    }
+    Ok(leases)
+}
+
+fn model_egress_attested(path: &Path, job: JobId) -> bool {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(fd) = rustix::fs::open(path, flags, Mode::empty()) else {
+        return false;
+    };
+    let file = File::from(fd);
+    let expected = format!("{job}\n");
+    if !file.metadata().is_ok_and(|meta| {
+        meta.is_file()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o7777 == 0o600
+            && meta.len() == expected.len() as u64
+    }) {
+        return false;
+    }
+    let mut content = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut content)
+        .is_ok()
+        && content == expected.as_bytes()
 }
 
 fn canonical_node(path: &Path, raw: &str) -> Result<NodeId, NodeError> {
@@ -692,6 +902,96 @@ fn invalid(path: &Path, reason: impl Into<String>) -> NodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_gateway_attestation_requires_the_exact_private_regular_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("attestation");
+        let link = dir.path().join("link");
+        let job = JobId::from_bytes([1; 16]);
+        let other = JobId::from_bytes([2; 16]);
+        assert!(!model_egress_attested(&file, job));
+        fs::write(&file, format!("{job}\n")).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!model_egress_attested(&file, job));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(model_egress_attested(&file, job));
+        assert!(!model_egress_attested(&file, other));
+        symlink(&file, &link).unwrap();
+        assert!(!model_egress_attested(&link, job));
+        fs::write(&file, format!("{job}\nextra")).unwrap();
+        assert!(!model_egress_attested(&file, job));
+    }
+
+    #[tokio::test]
+    async fn provider_stop_exit_code_requires_owner_opt_in() {
+        let primary = NodeId::from_bytes([1; 32]);
+        let replacement = NodeId::from_bytes([2; 32]);
+        let job = JobId::from_bytes([3; 16]);
+        let operation = OperationId::from_bytes([4; 16]);
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("pool.toml");
+            fs::write(
+                &config,
+                format!(
+                    "command = ['/bin/sh', '-c', 'exit 42']\nttl_ms = 120000\nverified_provider_stop = {enabled}\n[routes]\n'{primary}' = '{replacement}'\n"
+                ),
+            )
+            .unwrap();
+            let pool = Pool::load(&config).unwrap().unwrap();
+            assert!(pool.ensure(primary, job, operation));
+            tokio::time::timeout(Duration::from_secs(2), pool.wait_for_exit())
+                .await
+                .unwrap();
+            let mut leases = lock(&pool.leases);
+            let lease = leases.get_mut(&primary).unwrap();
+            assert!(lease.exit_observed.is_some());
+            pool.advance(primary, lease, false);
+            assert_eq!(lease.verified_stop, enabled);
+            assert_eq!(lease.provider_stopped, enabled);
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_exit_keeps_stdin_open_until_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("pool.toml");
+        let primary = NodeId::from_bytes([1; 32]);
+        let replacement = NodeId::from_bytes([2; 32]);
+        let job = JobId::from_bytes([3; 16]);
+        let operation = OperationId::from_bytes([4; 16]);
+        fs::write(
+            &config,
+            format!(
+                "command = ['/bin/sh', '-c', 'cat >/dev/null']\nttl_ms = 120000\n[routes]\n'{primary}' = '{replacement}'\n",
+            ),
+        )
+        .unwrap();
+        let pool = Pool::load(&config).unwrap().unwrap();
+        assert!(pool.ensure(primary, job, operation));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), pool.wait_for_exit())
+                .await
+                .is_err()
+        );
+        {
+            let mut leases = lock(&pool.leases);
+            let lease = leases.get_mut(&primary).unwrap();
+            assert!(lease.stdin.is_some());
+            pool.advance(primary, lease, true);
+        }
+        tokio::time::timeout(Duration::from_secs(2), pool.wait_for_exit())
+            .await
+            .unwrap();
+        let mut leases = lock(&pool.leases);
+        let lease = leases.get_mut(&primary).unwrap();
+        pool.advance(primary, lease, true);
+        assert!(lease.verified_stop);
+        assert!(!lease.provider_stopped);
+    }
 
     #[tokio::test]
     async fn primary_requests_one_checkpoint_across_pool_reload_and_waits_for_ack() {
@@ -814,6 +1114,39 @@ mod tests {
         assert!(!pool.released(primary, job));
         let restored = Pool::load(&config).unwrap().unwrap();
         assert!(restored.owns(primary, job, operation));
+    }
+
+    #[tokio::test]
+    async fn prewarmed_replacement_never_starts_an_actuator_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("pool.toml");
+        let primary = NodeId::from_bytes([1; 32]);
+        let spare = NodeId::from_bytes([2; 32]);
+        let configure = |warm| {
+            fs::write(
+                &config,
+                format!(
+                    r#"command = ["/bin/sh", "-c", "cat >/dev/null", "capsule-test"]
+ttl_ms = 120000
+prewarmed_replacements = ["{warm}"]
+[routes]
+"{primary}" = "{spare}"
+"#,
+                ),
+            )
+            .unwrap();
+        };
+        configure(spare);
+        let pool = Pool::load(&config).unwrap().unwrap();
+        let job = JobId::from_bytes([3; 16]);
+        let operation = OperationId::from_bytes([4; 16]);
+        assert!(pool.contains(spare));
+        assert!(pool.is_prewarmed(spare));
+        assert!(!pool.ensure(spare, job, operation));
+        assert!(!pool.owns(spare, job, operation));
+        assert!(!pool.released(primary, job));
+        configure(primary);
+        assert!(Pool::load(&config).is_err());
     }
 
     #[test]

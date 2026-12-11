@@ -1595,3 +1595,136 @@ async fn a_fenced_write_moves_the_counter_before_it_answers() {
     .await;
     assert!(moved, "the answer was delivered before the counter moved");
 }
+
+#[tokio::test]
+async fn verified_provider_stop_recovers_without_a_heartbeat_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path());
+    let authority = Authority::start(&state, NODE).unwrap();
+    let (job, token) = running_on_runner(&authority, RecoveryPolicy::RestartFromAcknowledged).await;
+    let snapshot = acknowledged(&authority, job, token).await;
+    let initial = authority.job(job).await.unwrap().unwrap();
+    let lease = initial.attempt(token.attempt).unwrap().granted_by;
+    for (wrong_lease, wrong_node) in [(OperationId::from_bytes([9; 16]), RUNNER), (lease, NODE)] {
+        authority
+            .provider_stopped(job, token.attempt, wrong_lease, wrong_node)
+            .await
+            .unwrap();
+        assert_eq!(status(&authority, token).await, AttemptStatus::Running);
+    }
+    authority
+        .provider_stopped(job, token.attempt, lease, RUNNER)
+        .await
+        .unwrap();
+    let ready = authority.job(job).await.unwrap().unwrap();
+    assert_eq!(
+        ready.attempt(token.attempt).unwrap().status,
+        AttemptStatus::Superseded { by: None }
+    );
+    let recovery = recover_of(&ready);
+    let task = ready.attempt(token.attempt).unwrap().task;
+    authority
+        .provider_stopped(job, token.attempt, lease, RUNNER)
+        .await
+        .unwrap();
+    assert_eq!(
+        authority.job(job).await.unwrap().unwrap().operations.len(),
+        ready.operations.len()
+    );
+    assert!(matches!(
+        authority
+            .heartbeat(RUNNER, beat(token))
+            .await
+            .unwrap()
+            .verdicts[0]
+            .1,
+        FenceVerdict::Superseded { .. }
+    ));
+    assert!(matches!(
+        authority
+            .report(
+                token,
+                Some(RUNNER),
+                Observation::Exited {
+                    attempt: token.attempt,
+                    generation: token.generation,
+                    outcome: fabric_core::managed::ExitOutcome::Succeeded,
+                }
+            )
+            .await
+            .unwrap(),
+        Err(FenceVerdict::Superseded { .. })
+    ));
+    authority
+        .observe_authority(
+            job,
+            Observation::Placed {
+                operation: recovery,
+                task,
+                decision: fabric_core::managed::PlacementDecision {
+                    kind: fabric_core::managed::PlacementKind::Failover,
+                    decided_at_ms: 1,
+                    candidates: Vec::new(),
+                    chosen: Some(NODE),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let after = authority.job(job).await.unwrap().unwrap();
+    assert_eq!(after.attempts.len(), 2);
+    assert_eq!(after.attempts[1].initial_checkpoint, Some(snapshot));
+}
+
+#[tokio::test]
+async fn verified_provider_stop_without_checkpoint_rejects_late_output_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path());
+    let authority = Authority::start(&state, NODE).unwrap();
+    let (job, token) = running_on_runner(&authority, RecoveryPolicy::RestartFromAcknowledged).await;
+    let initial = authority.job(job).await.unwrap().unwrap();
+    let lease = initial.attempt(token.attempt).unwrap().granted_by;
+    authority
+        .provider_stopped(job, token.attempt, lease, RUNNER)
+        .await
+        .unwrap();
+    assert_eq!(status(&authority, token).await, AttemptStatus::Unknown);
+    drop(authority);
+    let authority = Authority::start(&state, NODE).unwrap();
+    assert!(matches!(
+        authority
+            .heartbeat(RUNNER, beat(token))
+            .await
+            .unwrap()
+            .verdicts[0]
+            .1,
+        FenceVerdict::NotWritable {
+            status: AttemptStatus::Unknown
+        }
+    ));
+    assert!(matches!(
+        authority
+            .report(
+                token,
+                Some(RUNNER),
+                Observation::Exited {
+                    attempt: token.attempt,
+                    generation: token.generation,
+                    outcome: fabric_core::managed::ExitOutcome::Succeeded,
+                }
+            )
+            .await
+            .unwrap(),
+        Err(FenceVerdict::NotWritable {
+            status: AttemptStatus::Unknown
+        })
+    ));
+    let blocked = authority.job(job).await.unwrap().unwrap();
+    assert_eq!(blocked.attempts.len(), 1);
+    assert!(
+        !blocked
+            .operations
+            .iter()
+            .any(|o| o.kind == CommandKind::Recover)
+    );
+}
