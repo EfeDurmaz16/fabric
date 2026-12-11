@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -232,7 +233,7 @@ async function setRuntimeNetworkPolicy(sandbox, policy, privateGateway) {
 }
 
 async function attestModelGateway(spec, getSandbox, sessionId, socketPath) {
-  if (!socketPath) return;
+  if (!socketPath) return false;
   requireValue(typeof sessionId === 'string' && sessionId.length > 0,
     'Private model gateway requires an exact provider session');
   let checked;
@@ -253,12 +254,56 @@ async function attestModelGateway(spec, getSandbox, sessionId, socketPath) {
 
   const directory = path.join(path.dirname(localPath(socketPath)), 'capsule-pool.leases');
   const stat = await lstat(directory);
-  requireValue(stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o077),
-    'Model gateway proof directory must be private and operator-owned');
+  requireValue(stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o022),
+    'Model gateway proof directory must be operator-owned');
   const marker = path.join(directory, spec.node + '.' + spec.operation + '.model-gateway-only');
   const temporary = marker + '.' + process.pid + '.tmp';
   await writeFile(temporary, spec.job + '\n', { mode: 0o600, flag: 'wx', flush: true });
   await rename(temporary, marker);
+  return true;
+}
+
+function requestModelFence(spec, socketPath) {
+  return new Promise(resolve => {
+    const socket = createConnection({ path: socketPath });
+    let received = '';
+    const deadline = setTimeout(() => finish(false), 250);
+    const finish = ok => {
+      clearTimeout(deadline);
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setEncoding('utf8');
+    socket.once('connect', () => socket.end(JSON.stringify({
+      op: 'model_gate_fence', job: spec.job, operation: spec.operation, node: spec.node,
+      require_disconnected: true,
+    }) + '\n'));
+    socket.once('error', () => finish(false));
+    socket.once('close', () => finish(false));
+    socket.on('data', part => {
+      received += part;
+      if (received.length > 128) return finish(false);
+      if (!received.endsWith('\n')) return;
+      try { finish(JSON.parse(received).ok === true); }
+      catch { finish(false); }
+    });
+  });
+}
+
+function modelFenceRelayWake(spec, socketPath, isReady) {
+  if (!spec.modelGateway || !socketPath || process.env.FABRIC_CAPSULE_MODEL_GATE_RELAY_WAKE !== '1') return null;
+  let requested = false;
+  return () => {
+    if (requested || !isReady()) return;
+    requested = true;
+    // A single SDK relay can close before the authenticated native session
+    // monitor runs. Retry once and let Rust recheck disconnection on both.
+    void (async () => {
+      if (await requestModelFence(spec, socketPath) || !isReady()) return;
+      await sleep(40);
+      if (isReady()) await requestModelFence(spec, socketPath);
+    })().catch(() => {});
+  };
 }
 
 async function prepare(spec, sandbox, token) {
@@ -363,6 +408,7 @@ async function prepare(spec, sandbox, token) {
 async function main(args, token) {
   const spec = await settings(args, token);
   const { config, operation, node, job } = spec;
+  const gateSocket = process.env.FABRIC_CAPSULE_MODEL_GATE_SOCKET;
   const { vercelWorkerPool } = await import(pathToFileURL(localPath(config.capsuleBridgeEntry)));
   const { Sandbox } = await import(pathToFileURL(localPath(config.sandboxSdkEntry)));
   await freezeRequest(spec);
@@ -453,15 +499,19 @@ async function main(args, token) {
   let lastReadStarted;
   let lastReadEnded;
   let consecutiveReadDeadlines = 0;
+  let modelGatewayAttested = false;
+  let released = false;
+  const gateWake = modelFenceRelayWake(spec, gateSocket,
+    () => modelGatewayAttested && !released && Date.now() < spec.expiresAtMs);
   const bridge = await openBridge({
     localPort: spec.worker.localPort, guestPort: PORT, guestScript: RELAY,
-    onRelayLoss: cadenceEnabled ? () => {
-      if (watchRequested || relayPending) return;
+    onRelayLoss: cadenceEnabled || gateWake ? () => {
+      gateWake?.();
+      if (!cadenceEnabled || watchRequested || relayPending) return;
       relayPending = true;
       wakeRelay?.('relay');
     } : undefined,
   });
-  let released = false;
   const shutdown = new Promise(resolve => {
     process.stdin.once('end', () => {
       released = true;
@@ -509,7 +559,7 @@ async function main(args, token) {
         requireValue(checked.name === providerName, 'Private model gateway sandbox changed');
         return checked;
       };
-      await attestModelGateway(spec, getExactSandbox, gateSession, process.env.FABRIC_CAPSULE_MODEL_GATE_SOCKET);
+      modelGatewayAttested = await attestModelGateway(spec, getExactSandbox, gateSession, gateSocket);
     }
     const setupMs = Math.round(performance.now() - setupStart);
     if (released) {

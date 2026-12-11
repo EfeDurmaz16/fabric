@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { cp, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -13,9 +15,9 @@ assert.notEqual(footer, -1);
 await cp('scripts', path.join(scratch, 'scripts'), { recursive: true });
 const imported = path.join(scratch, 'scripts', 'actuator-test-loader.mjs');
 await writeFile(imported, source.slice(0, footer)
-  + '\nexport { attestModelGateway, denyEgressOnCreate, gatewayPolicy, prepare, settings };\n');
+  + '\nexport { attestModelGateway, denyEgressOnCreate, gatewayPolicy, prepare, requestModelFence, settings };\n');
 const bindings = await import(pathToFileURL(imported));
-const { attestModelGateway, denyEgressOnCreate, gatewayPolicy, prepare, settings } = bindings;
+const { attestModelGateway, denyEgressOnCreate, gatewayPolicy, prepare, requestModelFence, settings } = bindings;
 const account = 'team_test';
 const project = 'prj_test';
 const origin = 'https://sb-test.vercel.run';
@@ -185,6 +187,34 @@ test('only a fresh exact-session restricted policy can create the private marker
   assert.ok(stat.isFile());
   assert.equal(stat.mode & 0o777, 0o600);
   assert.equal(await readFile(marker, 'utf8'), job + '\n');
+});
+
+test('relay wake sends the scoped request with an authenticated-disconnect guard', async () => {
+  const ipc = path.join(scratch, 'relay.sock');
+  const requests = [];
+  const server = createServer({ allowHalfOpen: true }, stream => {
+    let input = '';
+    stream.setEncoding('utf8');
+    stream.on('data', part => {
+      input += part;
+      if (input.endsWith('\n')) {
+        requests.push(JSON.parse(input));
+        stream.end('{"ok":true}\n');
+      }
+    });
+  });
+  server.listen(ipc);
+  await once(server, 'listening');
+  try {
+    const spec = await save(makeConfig(), 'actor-ipc');
+    assert.equal(await requestModelFence(spec, ipc), true);
+    assert.deepEqual(requests, [{
+      op: 'model_gate_fence', job, operation: 'actor-ipc', node, require_disconnected: true,
+    }]);
+    assert.equal(await requestModelFence(spec, ipc + '.missing'), false);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
 });
 
 test.after(() => rm(scratch, { recursive: true, force: true }));
