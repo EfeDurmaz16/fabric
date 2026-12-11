@@ -87,3 +87,21 @@ Provider evidence remained variable. A separate valid warm-cache run reached run
 Follow-up SDK relay trials with bounded staggered stop reads reached running after 4,527 ms and 1,032 ms from disconnect, with both code outputs and cleanup verified. In the second trial, four parallel shadow reads of the exact provider session returned HTTP 200 and `stopping` with the project's OIDC credential. The shadow reads had no authority to grant a replacement. The regular scoped observation supplied the terminal proof.
 
 Two repeat WSS setups failed before any job started. A diagnostic repeat stopped before provisioning when the authenticated WebSocket upgrade to the temporary tunnel failed. Establishing and monitoring a stable reverse relay is a separate requirement for repeatable results.
+
+## Repeated stop verification comparison
+
+Forty-four Vercel trials compared the same two real Codex jobs with natural warm checkpoint prefetch, a prepaired spare, and the SDK relay. Both arms used the same binaries, bridge and instrumentation. The active stop cadence was the only setting that differed. Trial order was interleaved by pair. Twenty control and twenty-one adaptive trials completed with both code edits, exact checkpoint and distinct boot evidence, and the expected superseded and successful attempts. Three trials ended before a measured fault.
+
+| Authority interval | Control p50 | Control p95 | Adaptive p50 | Adaptive p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Disconnect to running | 1,254.280 ms | 9,148.182 ms | 1,179.988 ms | 1,573.754 ms |
+| Verified terminal session to running | 262.950 ms | 553.109 ms | 243.576 ms | 486.143 ms |
+| Disconnect to verified terminal session | 955.454 ms | 8,729.149 ms | 930.488 ms | 1,345.627 ms |
+
+The p95 is empirical nearest rank, with 20 control and 21 adaptive measurements. Worst disconnect to running was 10,969 ms in control and 2,981 ms with cadence. In the 19 complete pairs, the median adaptive-minus-control difference was −111 ms and the adaptive trial finished first in 12. The median verification GET count was three on each arm. Three adaptive trials ran continuation reads, with 153–303 ms measured gaps. The sample includes cases that settled before the continuation activated.
+
+Two control tails still saw scoped pending status on reads started more than seven seconds after disconnect. Their 3 s polling gaps and late webhook delivery are visible separately in the timing records. A bounded cadence removes the scheduled gap while the watch is active. The provider must still publish a usable exact state before recovery can proceed. The measured p95 depends on the distribution of those provider delays.
+
+The branch's separate strict-mode live smoke used the tracked actuator with cadence opted in. It recorded two pending observations separated by 152 ms, then obtained independent Vercel absence and exited with status 42. Both code outputs passed, the acknowledged checkpoint matched, and the three sandboxes and temporary subscription were removed. Disconnect to running was 3,244.396 ms, including 420.262 ms after the strict stop fence. This smoke is outside the percentile comparison. Across both suites, all 132 allocated test sandboxes were independently confirmed absent.
+
+[Opt-in actuator implementation](https://github.com/EfeDurmaz16/fabric/commit/0fbf4566) · [Vercel webhook timing](https://vercel.com/docs/sandbox/lifecycle-webhooks#handle-duplicate-and-delayed-events)
