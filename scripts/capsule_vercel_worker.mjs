@@ -62,6 +62,45 @@ function allowedHosts(hosts) {
   return hosts;
 }
 
+async function privateModelGateway(codex, worker, image, bootstrapHosts) {
+  const origin = codex?.gatewayOrigin;
+  const bearerFile = worker.codexGatewayBearerFile;
+  if (origin === undefined && bearerFile === undefined) return null;
+  requireValue(typeof origin === 'string'
+    && /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*\/?$/.test(origin)
+    && typeof codex?.executable === 'string' && codex.executable.startsWith('/usr/local/bin/')
+    && typeof image === 'string' && /@sha256:[a-f0-9]{64}$/.test(image)
+    && bootstrapHosts.length === 0,
+  'Private model gateway needs a pinned HTTPS host and a digest-pinned image with Codex preinstalled');
+  const endpoint = new URL(origin);
+  requireValue(endpoint.hostname !== GATEWAY, 'Private model gateway must be separate from AI Gateway');
+  const bearer = (await privateFile(bearerFile, 44, 0o077)).toString('utf8').replace(/\n$/, '');
+  requireValue(/^[A-Za-z0-9_-]{43}$/.test(bearer)
+    && Buffer.from(bearer, 'base64url').toString('base64url') === bearer,
+  'Invalid private model gateway capability');
+  return { origin: endpoint.origin, host: endpoint.hostname, bearer };
+}
+
+// The pinned worker pool exposes its scoped fetch, but not Sandbox
+// networkPolicy. Fail closed if its create request changes shape.
+function denyEgressOnCreate(transport, config) {
+  return (input, init) => {
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+    if (method !== 'POST') return transport(input, init);
+    const url = new URL(input instanceof Request ? input.url : input);
+    requireValue(url.origin === 'https://api.vercel.com' && url.pathname === '/v3/sandboxes'
+      && url.searchParams.get('teamId') === config.account && typeof init?.body === 'string',
+    'Private model gateway requires the scoped Vercel create request');
+    const body = JSON.parse(init.body);
+    requireValue(body?.projectId === config.project && body.persistent === false,
+      'Private model gateway requires a scoped nonpersistent sandbox');
+    const headers = new Headers(init.headers);
+    headers.delete('content-length');
+    return transport(input, { ...init, headers,
+      body: JSON.stringify({ ...body, networkPolicy: { mode: 'deny-all' } }) });
+  };
+}
+
 async function settings([filename, node, job, operation, at, ttl, ...extra], token) {
   requireValue(!extra.length && NODE_ID.test(node) && /^[0-9A-Z]{26}$/.test(job)
     && /^[A-Za-z0-9_.:-]{1,256}$/.test(operation) && /^\d{1,16}$/.test(at) && /^\d{1,8}$/.test(ttl),
@@ -132,14 +171,16 @@ async function settings([filename, node, job, operation, at, ttl, ...extra], tok
     sandbox: { idempotencyKey: operation, ...(config.image ? { image: config.image } : {}) }, requestedAtMs, ttlMs,
   };
   const bootstrapHosts = allowedHosts(config.bootstrapHosts ?? []);
+  const modelGateway = await privateModelGateway(codex, worker, config.image, bootstrapHosts);
   const fingerprint = sha(JSON.stringify({
     request, node, job, authority: config.authority, sha: config.sha256, ...(fabricExecutable !== BINARY ? { fabricExecutable } : {}), keySha: sha(key), localPort: worker.localPort,
     account: config.account, project: config.project, codex, bootstrapHosts,
+    ...(modelGateway ? { modelGatewayBearerSha: sha(modelGateway.bearer) } : {}),
     bootstrap: bootstrap ? {
       cmd: bootstrap.cmd, args: bootstrap.args, files: files.map(file => [file.path, sha(file.content)]),
     } : null,
   }));
-  return { config, worker, node, job, operation, expiresAtMs, request, stateDirectory, stopInbox, binary, fabricExecutable, key, codex, files, bootstrapHosts, fingerprint };
+  return { config, worker, node, job, operation, expiresAtMs, request, stateDirectory, stopInbox, binary, fabricExecutable, key, codex, files, bootstrapHosts, fingerprint, modelGateway };
 }
 
 async function freezeRequest(spec) {
@@ -170,14 +211,54 @@ function guestRunner(sandbox, fabricExecutable) {
   };
 }
 
-function gatewayPolicy(token) {
-  return { allow: { [GATEWAY]: [
+function gatewayPolicy(token, host = GATEWAY) {
+  return { allow: { [host]: [
     ...[['GET', '/codex/v1/models'], ['POST', '/codex/v1/responses']].map(([method, endpoint]) => ({
       match: { method: [method], path: { exact: endpoint } },
-      transform: [{ headers: { Authorization: 'Bearer ' + token, Host: GATEWAY } }],
+      transform: [{ headers: { Authorization: 'Bearer ' + token, Host: host } }],
     })),
     { response: { statusCode: 403 } },
   ] } };
+}
+
+async function setRuntimeNetworkPolicy(sandbox, policy, privateGateway) {
+  try {
+    await sandbox.updateNetworkPolicy(policy);
+  } catch (error) {
+    // Provider errors can contain the rejected request body.
+    if (privateGateway) throw new Error('Private model gateway firewall setup failed');
+    throw error;
+  }
+}
+
+async function attestModelGateway(spec, getSandbox, sessionId, socketPath) {
+  if (!socketPath) return;
+  requireValue(typeof sessionId === 'string' && sessionId.length > 0,
+    'Private model gateway requires an exact provider session');
+  let checked;
+  try { checked = await getSandbox(); }
+  catch { throw new Error('Private model gateway firewall readback failed'); }
+  const session = checked.currentSession();
+  requireValue(checked.status === 'running' && !checked.persistent
+    && session.sessionId === sessionId, 'Private model gateway session changed');
+  // The SDK redacts injection values and may represent the result as a
+  // domain list or keyed rules. Check effective allowlisted destinations.
+  const observed = session.networkPolicy;
+  const allow = observed?.allow;
+  const actual = Array.isArray(allow) ? allow : Object.keys(allow ?? {});
+  const expected = [spec.modelGateway.host, ...(spec.reverse ? [spec.reverse.host] : [])];
+  requireValue(!observed?.subnets?.allow?.length && actual.length === expected.length
+    && expected.every(host => actual.includes(host)),
+  'Private model gateway firewall readback did not match');
+
+  const directory = path.join(path.dirname(localPath(socketPath)), 'capsule-pool.leases');
+  const stat = await lstat(directory);
+  requireValue(stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o077),
+    'Model gateway proof directory must be private and operator-owned');
+  const marker = path.join(directory, spec.node + '.' + spec.operation + '.model-gateway-only');
+  const temporary = marker + '.' + process.pid + '.tmp';
+  await writeFile(temporary, spec.job + '\n', { mode: 0o600, flag: 'wx', flush: true });
+  await rename(temporary, marker);
 }
 
 async function prepare(spec, sandbox, token) {
@@ -196,8 +277,14 @@ async function prepare(spec, sandbox, token) {
   if (marker) {
     requireValue(marker.toString('utf8') === spec.fingerprint, 'Runtime configuration changed under an existing lease');
   } else {
-    const hosts = [...new Set([...spec.bootstrapHosts, ...(spec.codex && !spec.codex.executable ? ['registry.npmjs.org'] : [])])];
-    await sandbox.updateNetworkPolicy(hosts.length ? { allow: hosts } : 'deny-all');
+    if (spec.modelGateway) {
+      await sandbox.updateNetworkPolicy('deny-all');
+      await runner.run('test', ['-x', spec.codex.executable]);
+    } else {
+      const hosts = [...new Set([...spec.bootstrapHosts,
+        ...(spec.codex && !spec.codex.executable ? ['registry.npmjs.org'] : [])])];
+      await sandbox.updateNetworkPolicy(hosts.length ? { allow: hosts } : 'deny-all');
+    }
     await runner.run('mkdir', ['-p', ROOT + '/bin', STATE, HOME + '/.codex',
       ...spec.files.map(file => path.posix.dirname(file.path))]);
     const content = await readFile(new URL('./capsule_vercel_guest.mjs', import.meta.url));
@@ -214,7 +301,8 @@ async function prepare(spec, sandbox, token) {
         'web_search="disabled"', 'sandbox_mode="workspace-write"', 'approval_policy="never"',
         '[sandbox_workspace_write]', 'network_access=false',
         '[model_providers.vercel]', 'name="Vercel AI Gateway"',
-        'base_url="https://' + GATEWAY + '/codex/v1"', 'env_key="FABRIC_FIREWALL_PLACEHOLDER"',
+        'base_url=' + JSON.stringify((spec.modelGateway?.origin ?? 'https://' + GATEWAY) + '/codex/v1'),
+        'env_key="FABRIC_FIREWALL_PLACEHOLDER"',
         'wire_api="responses"',
       ];
       const shim = '#!/bin/sh\nexport FABRIC_FIREWALL_PLACEHOLDER=replaced-on-egress\nexec ' + executable + ' "$@"\n';
@@ -254,7 +342,9 @@ async function prepare(spec, sandbox, token) {
     await sandbox.writeFiles([{ path: ROOT + '/configured.sha256', content: Buffer.from(spec.fingerprint) }]);
   }
 
-  await measure('network_policy', () => sandbox.updateNetworkPolicy(spec.codex ? gatewayPolicy(token) : 'deny-all'));
+  const policy = spec.codex
+    ? gatewayPolicy(spec.modelGateway?.bearer ?? token, spec.modelGateway?.host) : 'deny-all';
+  await measure('network_policy', () => setRuntimeNetworkPolicy(sandbox, policy, spec.modelGateway !== null));
   await measure('runner_start', async () => {
     let identity = marker || spec.worker.bootstrap ? await runner.identity().catch(() => null) : null;
     if (!identity) {
@@ -281,10 +371,14 @@ async function main(args, token) {
   const cadenceEnabled = fastStop && process.env.FABRIC_CAPSULE_STOP_CADENCE === '1';
   const observeSignal = cadenceEnabled ? new AsyncLocalStorage() : null;
   const credentials = { teamId: config.account, projectId: config.project, token };
+  const observeFetch = observeSignal
+    ? (input, init) => fetch(input, stopReadRequestInit(input, init, observeSignal.getStore())) : null;
+  const poolFetch = spec.modelGateway
+    ? denyEgressOnCreate(observeFetch ?? globalThis.fetch, config) : observeFetch;
   const pool = vercelWorkerPool({
     binding: { account: config.account, project: config.project }, token, owner: 'fabric:' + config.authority,
     statePath: path.join(spec.stateDirectory, 'capsule.sqlite'),
-    ...(observeSignal ? { fetch: (input, init) => fetch(input, stopReadRequestInit(input, init, observeSignal.getStore())) } : {}),
+    ...(poolFetch ? { fetch: poolFetch } : {}),
   });
   const eventPath = path.join(spec.stateDirectory, sha(operation) + '.json');
   const update = async (event, fields = {}) => {
@@ -406,7 +500,17 @@ async function main(args, token) {
     requireValue(sandbox.name === providerName && sandbox.status === 'running' && !sandbox.persistent,
       'Vercel did not return the running nonpersistent worker');
     const setupStart = performance.now();
+    const gateSession = spec.modelGateway ? sandbox.currentSession().sessionId : null;
     const phases = await prepare(spec, sandbox, token);
+    if (spec.modelGateway) {
+      requireValue(sandbox.currentSession().sessionId === gateSession, 'Private model gateway session changed');
+      const getExactSandbox = async () => {
+        const checked = await Sandbox.get({ ...credentials, name: providerName, resume: false });
+        requireValue(checked.name === providerName, 'Private model gateway sandbox changed');
+        return checked;
+      };
+      await attestModelGateway(spec, getExactSandbox, gateSession, process.env.FABRIC_CAPSULE_MODEL_GATE_SOCKET);
+    }
     const setupMs = Math.round(performance.now() - setupStart);
     if (released) {
       await drainOnExit();

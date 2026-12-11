@@ -85,6 +85,8 @@ enum Request {
         attempt: Option<AttemptId>,
         operation: OperationId,
         node: NodeId,
+        #[serde(default)]
+        require_disconnected: bool,
     },
 }
 
@@ -160,8 +162,11 @@ async fn fence(
     attempt: Option<AttemptId>,
     operation: OperationId,
     worker: NodeId,
+    require_disconnected: bool,
 ) -> Result<bool, AuthorityError> {
-    if !pool.model_fence_allowed(worker, job, operation) {
+    if (require_disconnected && node.open_session(worker).is_some())
+        || !pool.model_fence_allowed(worker, job, operation)
+    {
         return Ok(false);
     }
     let Some(state) = node.authority.job(job).await? else {
@@ -231,7 +236,19 @@ async fn apply(node: &Node, request: Request) -> Result<bool, AuthorityError> {
             attempt,
             operation,
             node: worker,
-        } => fence(node, pool, job, attempt, operation, worker).await,
+            require_disconnected,
+        } => {
+            fence(
+                node,
+                pool,
+                job,
+                attempt,
+                operation,
+                worker,
+                require_disconnected,
+            )
+            .await
+        }
     }
 }
 

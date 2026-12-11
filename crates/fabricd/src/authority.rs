@@ -158,6 +158,7 @@ enum LossProof {
     IdleModelGate,
 }
 
+#[derive(Clone, Copy)]
 struct LossEvidence {
     job: JobId,
     attempt: AttemptId,
