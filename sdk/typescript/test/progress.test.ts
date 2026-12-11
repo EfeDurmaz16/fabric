@@ -84,3 +84,19 @@ test("a frame that breaks the wire contract is a protocol violation", async () =
   await granted.next();
   await expect(granted.next()).rejects.toMatchObject({ name: "ProtocolViolation", reason: "missing_field" });
 });
+
+test("a child task, a replaced attempt and a build receipt do not speak for the primary's live attempt", async () => {
+  const child = "01JABCDEFGHJKMNPQRSTVWXYZ4";
+  const jobs = source([
+    ...initial,
+    frame(4, { kind: "attempt_granted", task, ...b }),
+    frame(5, { kind: "attempt_granted", task: child, attempt: "01JABCDEFGHJKMNPQRSTVWXYZ5", generation: "3" }),
+    frame(6, { kind: "task_finished", task: child, outcome: "succeeded" }),
+    frame(7, { kind: "receipts_recorded", attempt: a.attempt, receipts: [testResult] }),
+    frame(8, { kind: "receipts_recorded", attempt: b.attempt, receipts: [{ ...testResult, class: "build" }] }),
+    frame(9, { kind: "task_finished", task, outcome: "failed" }),
+  ]);
+  const kinds: Progress["kind"][] = [];
+  for await (const update of followProgress(jobs, job)) kinds.push(update.kind);
+  expect(kinds).toEqual(["submitted", "assigned", "assigned", "failed"]);
+});
