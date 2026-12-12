@@ -29,20 +29,20 @@ What is attested is provenance. Each archive a tag builds gets a GitHub artifact
 ```sh
 gh attestation verify fabric-aarch64-apple-darwin.tar.gz -R EfeDurmaz16/fabric \
   --signer-workflow EfeDurmaz16/fabric/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.1.0
+  --source-ref refs/tags/v0.2.0
 ```
 
 The attestation proves where an archive was built, not that the code is safe; the SBOM says what went into it.
 
 ## How a release is cut
 
-1. Check `version` in `[workspace.package]` in `Cargo.toml`. The first release is already set to `0.1.0`. For later releases, bump it in a PR and update any versioned examples in `docs/cli-contract.md`. Merge the PR after its checks pass, including the `Release` workflow that builds and tests every archive.
+1. Check `version` in `[workspace.package]` in `Cargo.toml`. Bump the workspace version in a PR, refresh `Cargo.lock` and update the versioned examples in `docs/cli-contract.md`, `docs/start/install.md` and this guide. Merge the PR after its checks pass, including the `Release` workflow that builds and tests every archive.
 2. Fetch `main` and tag the exact commit on `origin/main` that was approved for release. Replace `MERGE_COMMIT_SHA` with that commit's SHA:
 
    ```sh
    git fetch origin main
-   git tag v0.1.0 MERGE_COMMIT_SHA
-   git push origin refs/tags/v0.1.0
+   git tag v0.2.0 MERGE_COMMIT_SHA
+   git push origin refs/tags/v0.2.0
    ```
 
 3. The workflow runs `plan`, builds the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.2.0-rc.1`, is published as a prerelease.

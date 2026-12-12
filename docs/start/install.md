@@ -7,7 +7,7 @@ Download a release archive if one is available for your platform, or build from 
 If [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases) has the version you want, download and verify the archive for your platform:
 
 ```sh
-tag=v0.1.0                    # the release to install
+tag=v0.2.0                    # the release to install
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
 base=https://github.com/EfeDurmaz16/fabric/releases/download/$tag
 curl --fail --location --remote-name "$base/fabric-$target.tar.gz" \
@@ -79,7 +79,7 @@ codex login status
 fabric init
 ```
 
-If the first command is missing, build a revision that contains it. For the unreleased fleet changes, use the [PR head](https://github.com/EfeDurmaz16/fabric/pull/177) in the source checkout before building. After merging, use main.
+The fleet commands require Fabric 0.2.0 or later. If the first command is missing, check `command -v fabric` and `fabric --version` before installing a newer archive or building from source.
 
 A fresh `fabric init` starts a local daemon and checks Codex by default. It makes no model call. Check that your default Codex model is available to your account. An existing stopped node needs an explicit restart.
 
