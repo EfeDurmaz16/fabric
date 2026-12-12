@@ -18,6 +18,9 @@ type Receipt = {
   batch: string
   jobs: string[]
   digest: string
+  patch: string | null
+  head: string
+  project: string
   applied: boolean
   files: string[]
 }
@@ -163,6 +166,8 @@ function BatchReview({ project, batch, writable, done }: Props) {
             "Results changed. Review the updated files and select jobs again.",
           )
         }
+        if (!result.patch || !result.head || result.project !== project)
+          throw new Error("Check the target and full patch with fabric accept.")
         setReceipt(result)
       }
     } catch (err) {
@@ -225,6 +230,8 @@ function BatchReview({ project, batch, writable, done }: Props) {
             Apply these changes in <strong>{project}</strong>? Files will remain
             unstaged.
           </p>
+          <p>Git HEAD <code>{receipt.head}</code></p>
+          <pre tabIndex={0} aria-label="Full patch">{receipt.patch}</pre>
           {receipt.files.map((file) => (
             <div key={file}>
               <code>

@@ -212,7 +212,9 @@ impl Action {
                 {
                     return None;
                 }
-                &["batch", "jobs", "files", "digest", "applied"]
+                &[
+                    "batch", "jobs", "files", "digest", "applied", "patch", "head", "project",
+                ]
             }
         };
         for &key in keys {
@@ -282,6 +284,9 @@ pub async fn execute(route: &str, project: &Path, binary: &Path, body: &[u8]) ->
         let Ok(Some(data)) = result else {
             return error(StatusCode::CONFLICT, action.failure());
         };
+        if matches!(action, Action::Review { digest: None, .. }) && (!data["patch"].is_string() || !data["head"].is_string() || !data["project"].is_string()) {
+            return error(StatusCode::CONFLICT, "Full preview unavailable. Review this selection with fabric accept in the terminal.");
+        }
         if action.required().is_none() {
             let Some(digest) = data["digest"].as_str().filter(|v| batch_id(v)) else {
                 return error(StatusCode::BAD_GATEWAY, "No valid preview returned.");

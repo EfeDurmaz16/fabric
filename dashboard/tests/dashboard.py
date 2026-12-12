@@ -136,6 +136,8 @@ def test(exe, home, project=None, environ=None, fab=None):
         _, preview = request("/api/preview", 200, action, json.dumps(selected))
         data = json.loads(preview)
         assert not data["applied"] and data["files"] == ["hello.txt"]
+        assert data["project"] == project.name and data["head"]
+        assert "+first" in data["patch"]
         selected["digest"] = data["digest"]
         _, applied = request("/api/accept", 200, action, json.dumps(selected))
         assert json.loads(applied)["applied"]
