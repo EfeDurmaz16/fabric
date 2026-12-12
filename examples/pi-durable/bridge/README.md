@@ -4,7 +4,8 @@ Build Fabric with `cargo build --locked -p fabric` and use Node 22.23.2 or compa
 
 ```sh
 cd examples/pi-durable/bridge
-node --test stop.test.mjs
+node --test stop.test.mjs pool.test.mjs
+node pool-smoke.mjs
 node reject.mjs
 node smoke.mjs --timer
 node smoke.mjs
@@ -35,6 +36,41 @@ The caller must independently verify provider ownership, source termination and 
 Compare times.kill to times.unavailable, times.granted and times.resume in milliseconds on one host. The last interval includes the restored worker callback and broker checks. Setup, checkpointing and spare preparation occur before kill. The timer control changes only verified stop handling.
 
 Only use this example with its trusted, fixed same-user workers. Local files and process IDs do not isolate hostile code running under the same UID. No remote machine death, network partition, process memory transfer, broker crash or exactly-once external effect is established. A real remote actuator must verify the exact provider session independently. Do not sign on a socket close, missing heartbeat or guest self-report.
+
+## Optional single-use target pool
+
+The trusted host can reserve one empty sandbox per Fabric job. Omit `target` to keep the original callbacks. The following sketch uses application-supplied provider and checkpoint functions.
+
+```js
+await runFabric({
+  target: {
+    provider: "modal",
+    warm: true,
+    ttlMs: 90_000,
+    async create({ scope, provider, job, runner }) {
+      const sandbox = await createPrivateSandbox({ scope, provider, job, runner });
+      return {
+        env: sandbox.env,
+        cleanup: async () => ({ removed: await sandbox.destroyAndConfirm() }),
+      };
+    },
+  },
+  start: async (_, { signal, assertCurrent }) =>
+    checkpointAndConfirmSourceGone(signal, assertCurrent),
+  async resume(receipt, { target, signal, assertCurrent }) {
+    assertCurrent();
+    await restoreVerifiedCheckpoint(target.env, receipt, signal, assertCurrent);
+    assertCurrent();
+    return finishTask(target.env, signal, assertCurrent);
+  },
+});
+```
+
+Warm preparation runs before the source callback. Set `warm: false` to create on claim. Neither mode sends a handle to a runner. A claim requires the restored receipt, confirmed source stop and current generation 2 on the designated replacement. The broker rechecks the authority after provisioning and on every `target.env` access. Trusted host code must also call `assertCurrent()` before each write, await all operations and never retain or return the raw environment. Authority checks cannot revoke a captured object or cancel an in-flight provider write.
+
+The idle deadline starts at provisioning and ends at claim. Expired or failed slots are never reused. The broker awaits confirmed removal even for unused slots and withholds success if cleanup is uncertain. Set an independent provider lifetime and request timeout, verify ownership and handle partial creation in the factory, including ambiguous responses. The pool lives in this example broker's memory. A broker crash requires provider expiry or external reconciliation.
+
+Compare `times.prepared - times.preparing` for provisioning, `times.claimed - times.claim` for assignment including checks, and `times.removed - times.completed` for cleanup. Include prewarming when reporting end-to-end cost. `node pool-smoke.mjs` runs the real local authority and runners with an in-memory target fixture. It checks both modes, stale access, unconfirmed source stop, failed restore and uncertain deletion.
 
 ## Local measurements
 
