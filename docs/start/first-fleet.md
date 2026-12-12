@@ -20,6 +20,22 @@ for **each** file you want to send. This replaces the default selection.
 Use the checkout root. The default selection refuses symlinks and submodules
 that remain after exclusions. Each selected file must fit in 64 MiB.
 
+## Choose a Codex model
+
+Direct goals use each runner's Codex configuration by default. To request the
+same model for all goals, set `MODEL` to a name available to each runner and
+preview the selection. Remove `--plan` to submit.
+
+```sh
+fabric run --model "$MODEL" --goal "Shorten the README opening" --goal "Add a README example" --plan
+```
+
+The preview checks syntax offline. It cannot check account access. This
+option applies to fresh Codex turns with `--goal`. It does not change the
+saved Codex configuration or override a resumed native session. Upgrade
+the submitting node and workers together. Older workers can ignore the
+model selection. Other harnesses and TOML manifests reject this flag.
+
 ## Submit and come back
 
 ```sh
@@ -41,8 +57,8 @@ Use `fabric ps` for a single listing or add `--json` for scripts.
 [Compare edits](../fleet-diff.md) before accepting anything. Overlapping
 edits stay separate. A successful exit alone cannot supply a diff.
 
-Repeating the same command with identical selected files, harness and
-ordered goals recovers the same job IDs. For a fresh run add a new
+Repeating the same command with identical selected files, harness, model selection
+and ordered goals recovers the same job IDs. For a fresh run add a new
 `--operation-key`. Reusing an explicit key with different inputs fails.
 Keep the submitting node's state directory to retain the batch index.
 

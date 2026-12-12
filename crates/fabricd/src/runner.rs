@@ -74,6 +74,7 @@ pub(crate) struct Prepared {
 #[derive(Debug, Clone)]
 pub(crate) struct HarnessPlan {
     direct_snapshot: bool,
+    codex_model: Option<String>,
     /// The attempt.
     pub attempt: AttemptId,
     /// The harness.
@@ -102,6 +103,12 @@ impl HarnessPlan {
                 Codex::new(env.home.clone(), env.path_var.clone())
                     .for_direct_snapshot()
                     .with_overrides(CodexOverrides {
+                        model: self
+                            .codex_model
+                            .as_deref()
+                            .map(fabric_harness::ModelName::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
                         sandbox: Some(SandboxMode::WorkspaceWrite),
                         ..Default::default()
                     }),
@@ -748,6 +755,9 @@ impl Runner {
                 }
             };
             let plan = HarnessPlan {
+                codex_model: request.intent.acceptance.iter().find_map(|line|
+                    line.strip_prefix(fabric_core::managed::launch::DIRECT_CODEX_MODEL)
+                        .map(str::to_owned)),
                 direct_snapshot: request.intent.acceptance.iter().any(|s| s == crate::launch::OUTPUT_CRITERION),
                 attempt,
                 harness: request.intent.harness.clone(),

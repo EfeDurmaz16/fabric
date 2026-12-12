@@ -28,6 +28,11 @@ use crate::harness::HarnessKind;
 use crate::id::{JobId, NodeId, SnapshotId};
 use crate::path::RelPath;
 
+/// A direct fleet selection carried in the job's existing acceptance list.
+/// Only a fresh Codex launch with an authority issued direct output marker
+/// may use this entry. Both ends validate the name before using it.
+pub const DIRECT_CODEX_MODEL: &str = "fabric.direct-fleet.codex-model.v1:";
+
 /// The most arguments a program names, the command included.
 pub const MAX_ARGV: usize = 64;
 /// The most bytes of one argument.

@@ -19,10 +19,13 @@ if [ "$1" = exec ]; then
     test ! -e .git || exit 41
     test "$2" = --skip-git-repo-check || exit 42
     edit=no
+    selected=no
     for arg do
         last=$arg
         if [ "$arg" = 'sandbox_mode="workspace-write"' ]; then edit=yes; fi
+        if [ "$arg" = 'model="example-model"' ]; then selected=yes; fi
     done
+    test "$selected" = yes || exit 44
     test "$edit" = yes || exit 43
     printf '%s\n' "$last" > hello.txt
 fi
@@ -45,6 +48,8 @@ exec fixture-codex "$@"
         "first",
         "--goal",
         "second",
+        "--model",
+        "example-model",
         "--operation-key",
         "pilot",
         "--json",
@@ -53,6 +58,7 @@ exec fixture-codex "$@"
     let preview = answer(&node.ok(&args)?)?;
     args.pop();
     assert_eq!(preview["submitted"], false);
+    assert_eq!(preview["model"], "example-model");
     assert_eq!(
         answer(&node.ok(&["ps", "--json"])?)?["jobs"],
         serde_json::json!([])
@@ -72,6 +78,13 @@ exec fixture-codex "$@"
         assert!(row["changes"].to_string().contains(expected), "{diff}");
     }
     assert_eq!(fs::read_to_string(&input)?, "original\n");
+    let mut different = args.clone();
+    let i = different
+        .iter()
+        .position(|arg| *arg == "--model")
+        .ok_or("model")?;
+    different[i + 1] = "a-different-model";
+    node.fails(&different)?;
     fs::write(input, "changed\n")?;
     node.fails(&args)?;
     assert_eq!(
@@ -81,5 +94,35 @@ exec fixture-codex "$@"
             .len(),
         2
     );
+    Ok(())
+}
+
+#[test]
+fn model_selection_is_validated_and_part_of_the_default_batch() -> Fallible {
+    let env = Env::new()?;
+    let node = Node::new(&env, "owner", Wire::TcpTls)?;
+    let project = env.root.join("source");
+    fs::create_dir(&project)?;
+    fs::write(project.join("hello.txt"), "original\n")?;
+    let args = [
+        "run",
+        "--repo",
+        project.to_str().ok_or("path")?,
+        "--include",
+        "hello.txt",
+        "--goal",
+        "test",
+        "--plan",
+        "--json",
+    ];
+    let preview = |more: &[&str]| answer(&node.ok(&[&args[..], more].concat())?);
+    let default = preview(&[])?;
+    let first = preview(&["--model", "model-a"])?;
+    let second = preview(&["--model", "model-b"])?;
+    assert_ne!(first["batch"], second["batch"]);
+    assert_ne!(first["batch"], default["batch"]);
+    assert_eq!(first["batch"], preview(&["--model", "model-a"])?["batch"]);
+    node.fails(&[&args[..], &["--model", "bad name"]].concat())?;
+    node.fails(&[&args[..], &["--model", "model-a", "--harness", "claude"]].concat())?;
     Ok(())
 }

@@ -11,8 +11,9 @@ use fabric_client::{
 };
 use fabric_core::{
     id::{ChunkId, JobId, SnapshotId},
-    managed::OperationKey,
+    managed::{OperationKey, launch::DIRECT_CODEX_MODEL},
 };
+use fabric_harness::ModelName;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -33,6 +34,9 @@ pub(crate) struct Direct {
     /// Harness to launch for every goal. Defaults to codex.
     #[arg(long, requires = "goals")]
     harness: Option<String>,
+    /// Codex model for each goal. Defaults to the runner's Codex configuration.
+    #[arg(long, requires = "goals", value_name = "NAME", value_parser = ModelName::parse)]
+    model: Option<ModelName>,
     /// Set an explicit replay key. Change it for a fresh batch.
     #[arg(long, requires = "goals")]
     operation_key: Option<String>,
@@ -88,20 +92,25 @@ fn persist(path: &Path, index: &Index) -> Result<()> {
     Ok(())
 }
 
-fn fingerprint(staged: &source::Staged, harness: &str, goals: &[String]) -> Result<String> {
+fn fingerprint(
+    staged: &source::Staged,
+    harness: &str,
+    goals: &[String],
+    model: Option<&ModelName>,
+) -> Result<String> {
     let mut entries = Vec::new();
     for name in &staged.files {
         let path = staged.path().join(name);
         let executable = fs::metadata(&path)?.permissions().mode() & 0o111 != 0;
         entries.push((name, executable, ChunkId::of(&fs::read(path)?).to_string()));
     }
-    Ok(ChunkId::of(&serde_json::to_vec(&(
-        "direct-v1",
-        harness,
-        goals,
-        entries,
-    ))?)
-    .to_string())
+    // Existing submissions must keep their key when no override was requested.
+    let input = ("direct-v1", harness, goals, entries);
+    let bytes = match model {
+        None => serde_json::to_vec(&input)?,
+        Some(name) => serde_json::to_vec(&("codex-model-v1", name.as_str(), input))?,
+    };
+    Ok(ChunkId::of(&bytes).to_string())
 }
 
 pub(crate) async fn direct(
@@ -117,6 +126,10 @@ pub(crate) async fn direct(
     );
     let harness = args.harness.as_deref().unwrap_or("codex");
     let kind = harness_arg(harness).map_err(anyhow::Error::msg)?;
+    ensure!(
+        args.model.is_none() || kind == fabric_core::harness::HarnessKind::Codex,
+        "--model requires the codex harness"
+    );
     let key = args
         .operation_key
         .as_deref()
@@ -134,13 +147,16 @@ pub(crate) async fn direct(
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     let staged = source::stage(&root, &args.include)?;
-    let fingerprint = fingerprint(&staged, harness, &args.goals)?;
+    let fingerprint = fingerprint(&staged, harness, &args.goals, args.model.as_ref())?;
     let batch = key.map_or_else(
         || fingerprint.clone(),
         |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
     );
     if plan {
-        let doc = json!({"batch":batch,"files":staged.files,"goals":args.goals.len(),"mode":"automatic","submitted":false});
+        let mut doc = json!({"batch":batch,"files":staged.files,"goals":args.goals.len(),"mode":"automatic","submitted":false});
+        if let Some(model) = &args.model {
+            doc["model"] = json!(model.as_str());
+        }
         if run.modes.json {
             contract::print_document(run.modes, &doc)?;
         } else {
@@ -149,6 +165,9 @@ pub(crate) async fn direct(
                 args.goals.len(),
                 staged.files.len()
             )])?;
+            if let Some(model) = &args.model {
+                Notes::Stdout.print(&[format!("Codex model: {}", model.as_str())])?;
+            }
             for name in &staged.files {
                 Notes::Stdout.print(&[format!("  {name:?}")])?;
             }
@@ -160,7 +179,11 @@ pub(crate) async fn direct(
         staged,
         args.goals,
         kind,
-        BatchIdentity { batch, fingerprint },
+        BatchIdentity {
+            batch,
+            fingerprint,
+            model: args.model,
+        },
         run,
         follow,
     )
@@ -170,6 +193,7 @@ pub(crate) async fn direct(
 struct BatchIdentity {
     batch: String,
     fingerprint: String,
+    model: Option<ModelName>,
 }
 
 async fn submit_staged(
@@ -181,7 +205,15 @@ async fn submit_staged(
     run: &contract::Run,
     follow: bool,
 ) -> Result<ExitCode> {
-    let BatchIdentity { batch, fingerprint } = identity;
+    let BatchIdentity {
+        batch,
+        fingerprint,
+        model,
+    } = identity;
+    let acceptance: Vec<_> = model
+        .into_iter()
+        .map(|name| format!("{DIRECT_CODEX_MODEL}{}", name.as_str()))
+        .collect();
     let dir = directory()?;
     if !dir.is_dir() {
         fs::DirBuilder::new()
@@ -230,7 +262,7 @@ async fn submit_staged(
             operation_key: OperationKey::parse(&format!("direct-fleet-v1:{batch}:{i}"))?,
             goal,
             harness: kind.clone(),
-            acceptance: Vec::new(),
+            acceptance: acceptance.clone(),
             source: ManagedSource::Snapshot { snapshot },
             policy: None,
         };
