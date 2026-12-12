@@ -77,7 +77,16 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Managed jobs",
         &[
-            "run", "ps", "diff", "managed", "facade", "gateway", "inspect", "audit",
+            "run",
+            "ps",
+            "diff",
+            "accept",
+            "dashboard",
+            "managed",
+            "facade",
+            "gateway",
+            "inspect",
+            "audit",
         ],
     ),
 ];
@@ -435,6 +444,14 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "dashboard",
+        &[("Open a local project dashboard", "fabric dashboard")],
+    ),
+    (
+        "accept",
+        &[("Preview an edit", "fabric accept <BATCH> --job <JOB>")],
+    ),
+    (
         "diff",
         &[("Compare verified results", "fabric diff <BATCH>")],
     ),
@@ -448,6 +465,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     (
         "run",
         &[
+            (
+                "Ask Codex to plan two jobs for review",
+                "fabric run <TEXT> --agents 2",
+            ),
             (
                 "Plan two tasks from Git HEAD",
                 "fabric run --goal <TEXT_A> --goal <TEXT_B> --plan",

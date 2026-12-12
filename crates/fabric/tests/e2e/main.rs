@@ -24,6 +24,7 @@
 //! row per PR 5 adapter (docs/harness-adapters.md).
 
 mod ab;
+mod accept;
 mod acp_cli;
 mod bench;
 mod budget;
@@ -51,6 +52,7 @@ mod opencode;
 mod partition;
 mod pi;
 mod placement;
+mod planner;
 mod preflight;
 mod psf;
 mod relay;

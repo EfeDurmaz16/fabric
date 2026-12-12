@@ -30,6 +30,8 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "placement/connect.rs: pinned pairing and reachability",
     ),
     ("ps", "direct_fleet.rs: reconnect to submitted attempts"),
+    ("accept", "accept.rs: preview and apply verified outputs"),
+    ("dashboard", "dashboard.rs: launch only the trusted sibling"),
     ("diff", "direct_fleet.rs: compare independent edits"),
     (
         "checkpoint-fork",
