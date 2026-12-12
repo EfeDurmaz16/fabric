@@ -241,7 +241,10 @@ impl super::ManagedState {
     }
 }
 
-fn direct_fleet_key(key: &str) -> bool {
+/// Exact owner key for a direct batch goal. The same identity must select
+/// both the Capsule route and the verified final workspace.
+#[must_use]
+pub fn direct_fleet_key(key: &str) -> bool {
     let Some((digest, index)) = key
         .strip_prefix("direct-fleet-v1:")
         .and_then(|v| v.split_once(':'))
