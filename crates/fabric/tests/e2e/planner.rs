@@ -1,0 +1,234 @@
+//! A scripted local planner exercises the real CLI and daemon without inference.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use crate::placement::answer;
+use crate::world::{Env, Fallible, Node, Wire};
+
+fn cli(env: &Env, node: &Node, args: &[&str], success: bool) -> Fallible<String> {
+    let out = env
+        .command(env.fabric(), node.state())
+        .env("SECRET_SENTINEL", "do-not-copy")
+        .current_dir(&env.repo)
+        .arg("run")
+        .args(args)
+        .arg("--json")
+        .output()?;
+    let stdout = String::from_utf8(out.stdout)?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert_eq!(out.status.success(), success, "{stdout} {stderr}");
+    assert!(!format!("{stdout}{stderr}").contains("do-not-copy"));
+    Ok(stdout)
+}
+
+const ARGS: &[&str] = &[
+    "Improve greetings",
+    "--agents",
+    "2",
+    "--model",
+    "planner-test",
+];
+
+#[test]
+fn preview_then_approve_is_bound_to_the_batch_and_idempotent() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    env.install_fake_codex()?;
+    fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+if [ "$2" != "--sandbox" ]; then exec fixture-codex "$@"; fi
+set -eu
+test "$1" = exec && test "$3" = read-only || exit 10
+test ! -e README.md
+test -z "${SECRET_SENTINEL:-}"
+test ! -e "$HOME/prompt"
+cat >"$HOME/prompt"
+grep -q 'Improve greetings' "$HOME/prompt"
+grep -q 'src/greet.txt' "$HOME/prompt"
+if grep -q 'do-not-copy\|hello, world' "$HOME/prompt"; then exit 11; fi
+while [ "$1" != "--output-schema" ]; do shift; done
+test -f "$2"
+test "$3" = "--output-last-message"
+test "$5" = "--model"
+test "$6" = "planner-test"
+echo '{"goals":["Write greetings","Document greetings"]}' >"$4"
+"#,
+    )?;
+    fs::write(env.repo.join(".env"), "do-not-copy")?;
+    let preview = answer(&cli(&env, &node, ARGS, true)?)?;
+    assert_eq!(
+        preview["goals"],
+        serde_json::json!(["Write greetings", "Document greetings"])
+    );
+    assert_eq!(preview["model"], "planner-test");
+    assert_eq!(preview["submitted"], false);
+    let digest = preview["digest"].as_str().ok_or("missing digest")?;
+    let plan = node.state().join("plans").join(digest);
+    assert_eq!(fs::metadata(&plan)?.permissions().mode() & 0o077, 0);
+    let bytes = fs::read(&plan)?;
+    node.daemon_env("FAKE_CODEX_BURST_DELAY", "0.1".into());
+    node.start(None)?;
+    let approve = ["--approve", digest];
+    fs::write(&plan, "do-not-copy")?;
+    cli(&env, &node, &approve, false)?;
+    fs::write(&plan, bytes)?;
+    for option in [
+        "--repo",
+        "--harness",
+        "--operation-key",
+        "--include",
+        "--model",
+    ] {
+        cli(&env, &node, &["--approve", digest, option, "extra"], false)?;
+    }
+    assert_eq!(
+        answer(&node.ok(&["ps", "--json"])?)?["jobs"],
+        serde_json::json!([])
+    );
+    let submission = answer(&cli(&env, &node, &approve, true)?)?;
+    assert_eq!(submission["batch"], preview["batch"]);
+    assert_eq!(submission["jobs"].as_array().ok_or("jobs")?.len(), 2);
+    assert_eq!(submission, answer(&cli(&env, &node, &approve, true)?)?);
+    let batch = submission["batch"].as_str().ok_or("missing batch")?;
+    let result = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(result["succeeded"], 2, "{result}");
+    fs::write(env.repo.join("README.md"), "updated")?;
+    assert!(
+        env.command("git", node.state())
+            .current_dir(&env.repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qam",
+                "changed"
+            ])
+            .status()?
+            .success()
+    );
+    cli(&env, &node, &approve, false)?;
+    Ok(())
+}
+
+#[test]
+fn malformed_plans_and_ambiguous_invocations_never_submit() -> Fallible {
+    let env = Env::new()?;
+    let node = Node::new(&env, "owner", Wire::TcpTls)?;
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+set -eu
+cat >/dev/null
+echo do-not-copy >&2
+echo do-not-copy
+while [ "$1" != "--output-last-message" ]; do shift; done
+cp "$HOME/answer" "$2"
+"#,
+    )?;
+    for reply in [
+        "do-not-copy",
+        r#"{"goals":["one"]}"#,
+        r#"{"goals":["one","one"]}"#,
+        r#"{"goals":["one","two"],"command":"do-not-copy"}"#,
+        r#"{"goals":["one","two\u001b"]}"#,
+        r#"{"goals":["one","--model"]}"#,
+    ] {
+        fs::write(env.home.join("answer"), reply)?;
+        cli(&env, &node, ARGS, false)?;
+    }
+    fs::write(env.home.join("answer"), r#"{"goals":["one","two"]}"#)?;
+    for args in [
+        &["objective", "--agents", "11"][..],
+        &["--agents", "2"],
+        &["objective", "--agents", "2", "--plan"],
+        &["objective", "--agents", "2", "--follow"],
+        &["objective", "--agents", "2", "--repo", "other"],
+        &["objective", "--agents", "2", "--harness", "claude"],
+        &["objective", "--agents", "2", "--goal", "extra"],
+        &["--approve", "../outside"],
+        &["--approve", "digest", "--model", "override"],
+    ] {
+        cli(&env, &node, args, false)?;
+    }
+    assert!(!node.state().join("plans").exists());
+    Ok(())
+}
+
+#[test]
+fn configured_model_is_pinned_through_approval_and_rejection_never_fans_out() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    env.install_fake_codex()?;
+    fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = exec ] && [ "$2" = --sandbox ]; then
+    cat >/dev/null
+    while [ "$1" != --output-last-message ]; do shift; done
+    echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
+    if [ "$3" = - ]; then exit 0; fi
+    test "$3" = --model
+    if [ "$4" = rejected ]; then
+        echo do-not-copy >&2
+        echo do-not-copy > "$HOME/attempted"
+        exit 1
+    fi
+    test "$4" = planner-test
+    exit 0
+fi
+if [ "$1" = exec ]; then
+    selected=no
+    for arg do
+        if [ "$arg" = 'model="planner-test"' ]; then selected=yes; fi
+    done
+    test "$selected" = yes
+fi
+exec fixture-codex "$@"
+"#,
+    )?;
+    let config = env.home.join(".codex/config.toml");
+    fs::create_dir_all(env.home.join(".codex"))?;
+    fs::write(&config, "model = 'rejected'")?;
+    let args = &ARGS[..3];
+    cli(&env, &node, args, false)?;
+    assert!(env.home.join("attempted").exists());
+    assert!(!node.state().join("plans").exists());
+    fs::write(&config, "")?;
+    let unpinned = answer(&cli(&env, &node, args, true)?)?;
+    assert!(unpinned["model"].is_null());
+    fs::write(&config, "model = 'rejected'")?;
+    // An explicit model takes precedence. Selecting the same model via
+    // config must yield the same fingerprint and approved plan.
+    let explicit = answer(&cli(&env, &node, ARGS, true)?)?;
+    fs::write(&config, "model = 'planner-test'")?;
+    let preview = answer(&cli(&env, &node, args, true)?)?;
+    assert_eq!(preview["model"], "planner-test");
+    assert_eq!(preview, explicit);
+    fs::write(&config, "model = 'changed-since-preview'")?;
+    node.daemon_env("FAKE_CODEX_BURST_DELAY", "0.1".into());
+    node.start(None)?;
+    let stale = unpinned["digest"].as_str().ok_or("missing digest")?;
+    cli(&env, &node, &["--approve", stale], false)?;
+    let digest = preview["digest"].as_str().ok_or("missing digest")?;
+    fs::write(&config, "model_provider = 'other'")?;
+    cli(&env, &node, &["--approve", digest], false)?;
+    assert_eq!(
+        answer(&node.ok(&["ps", "--json"])?)?["jobs"],
+        serde_json::json!([])
+    );
+    fs::write(&config, "model = 'changed-since-preview'")?;
+    let submission = answer(&cli(&env, &node, &["--approve", digest], true)?)?;
+    let batch = submission["batch"].as_str().ok_or("batch")?;
+    let result = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(result["succeeded"], 2, "{result}");
+    Ok(())
+}

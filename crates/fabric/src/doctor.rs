@@ -1,16 +1,30 @@
 //! Local diagnostics only. Do not send the model catalog or config to peers.
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result, ensure};
 use fabric_client::api::{DoctorReport, Fact, Reply};
 use fabric_harness::ModelName;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Config {
-    model: String,
+    model: Option<String>,
+    model_provider: Option<String>,
+    openai_base_url: Option<String>,
+    profile: Option<String>,
+    #[serde(default)]
+    profiles: BTreeMap<String, Profile>,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    model: Option<String>,
+    model_provider: Option<String>,
+    openai_base_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -40,15 +54,59 @@ fn read(path: &Path) -> Option<String> {
     (n as u64 <= MAX_BYTES).then_some(text)
 }
 
+pub(crate) fn codex_home(home: &Path) -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| home.join(".codex"), PathBuf::from)
+}
+
+// The planner ignores user config so that it cannot load local tools.
+// Pin just the validated model. Never silently route a custom provider's
+// objective or file names to the built-in provider.
+pub(crate) fn planning_model(
+    home: &Path,
+    requested: Option<&ModelName>,
+) -> Result<Option<ModelName>> {
+    ensure!(home.is_absolute(), "expected an absolute Codex home");
+    let path = home.join("config.toml");
+    if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(requested.cloned());
+    }
+    let config: Config = read(&path)
+        .and_then(|text| toml::from_str(&text).ok())
+        .context("check the local Codex configuration before planning")?;
+    let active = config
+        .profile
+        .as_ref()
+        .map(|name| config.profiles.get(name).context("unknown Codex profile"))
+        .transpose()?;
+    let provider = active
+        .and_then(|p| p.model_provider.as_deref())
+        .or(config.model_provider.as_deref());
+    ensure!(
+        provider.is_none_or(|id| id == "openai")
+            && config.openai_base_url.is_none()
+            && active.is_none_or(|p| p.openai_base_url.is_none()),
+        "local planning requires the built-in Codex provider. Use --goal for manual jobs"
+    );
+    if let Some(name) = requested {
+        return Ok(Some(name.clone()));
+    }
+    active
+        .and_then(|p| p.model.as_deref())
+        .or(config.model.as_deref())
+        .map(|name| {
+            ModelName::parse(name)
+                .ok()
+                .context("invalid Codex model, choose --model NAME")
+        })
+        .transpose()
+}
+
 fn cached(home: &Path, requested: Option<&ModelName>) -> Option<bool> {
-    let configured;
-    let name = if let Some(name) = requested {
-        name
-    } else {
-        let config: Config = toml::from_str(&read(&home.join("config.toml"))?).ok()?;
-        configured = ModelName::parse(&config.model).ok()?;
-        &configured
-    };
+    let name = requested
+        .cloned()
+        .or_else(|| planning_model(home, None).ok().flatten())?;
     let cache: Cache = serde_json::from_str(&read(&home.join("models_cache.json"))?).ok()?;
     let mut visible = cache
         .models
@@ -66,9 +124,7 @@ pub(crate) fn add_hints(reply: &mut Reply, home: &Path, model: Option<&ModelName
     else {
         return;
     };
-    let dir = std::env::var_os("CODEX_HOME")
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| home.join(".codex"), PathBuf::from);
+    let dir = codex_home(home);
     let listing = if dir.is_absolute() {
         cached(&dir, model)
     } else {
@@ -123,6 +179,7 @@ fn annotate(facts: &mut Vec<Fact>, listing: Option<bool>, explicit: bool) {
             }),
         ),
         ("codex.model_cache", Some(status)),
+        ("codex.model_access", Some("unverified")),
         ("codex.model_hint", hint),
         ("codex.login_hint", login),
         ("authority.slot_hint", capacity),
@@ -162,6 +219,34 @@ mod tests {
         symlink("real", path.join("config.toml")).unwrap();
         assert_eq!(cached(path, None), None);
         assert_eq!(cached(path, Some(&model)), Some(true));
+    }
+
+    #[test]
+    fn config_cannot_redirect_custom_provider_work_to_the_default() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let config = path.join("config.toml");
+        assert!(planning_model(path, None).unwrap().is_none());
+        std::fs::write(
+            &config,
+            "model = 'first'\nprofile = 'other'\n[profiles.other]\nmodel = 'second'",
+        )
+        .unwrap();
+        assert_eq!(
+            planning_model(path, None).unwrap().unwrap().as_str(),
+            "second"
+        );
+        let explicit = ModelName::parse("example").unwrap();
+        for text in [
+            "model = 'do-not-copy'\nmodel_provider = 'other'",
+            "profile = 'other'\n[profiles.other]\nmodel_provider = 'other'",
+            "openai_base_url = 'https://example.invalid'",
+            "profile = 'missing'",
+            "model = ",
+        ] {
+            std::fs::write(&config, text).unwrap();
+            assert!(planning_model(path, Some(&explicit)).is_err());
+        }
     }
 
     #[test]

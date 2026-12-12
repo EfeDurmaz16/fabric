@@ -28,9 +28,11 @@ Work on jobs:
   codex-runner     Submit and process detached Codex handoffs on a trusted SSH runner
 
 Managed jobs:
-  run              Submit a fleet manifest or repeat --goal to run from a project
+  run              Run a manifest, repeat --goal or preview an objective with --agents
   ps               List managed attempts or follow a batch
   diff             Compare verified outputs from a direct batch
+  accept           Preview or apply verified edits to a clean checkout
+  dashboard        Start the optional local fleet dashboard
   managed          Make, cancel and read managed jobs, and the M5 operations on them (experimental)
   facade           Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
   gateway          Serve the scoped job facade over HTTPS for one authority
@@ -798,12 +800,14 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 
 ```text
 Usage: fabric run [OPTIONS] [MANIFEST]
-Submit a fleet manifest or repeat --goal to run from a project
+Run a manifest, repeat --goal or preview an objective with --agents
 
 Arguments:
-  [MANIFEST]  Version 1 TOML manifest with a snapshot, harness, operation key and goals
+  [MANIFEST]  Version 1 TOML manifest, or an objective with --agents
 
 Options:
+      --agents <N>                     Preview N goals for Git HEAD using local Codex (may incur model costs)
+      --approve <DIGEST>               Submit an unchanged preview from this project without replanning
       --follow                         Wait for all jobs and report progress. Interrupting leaves them running
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
       --harness <HARNESS>              Harness to launch for every goal. Defaults to codex
@@ -816,6 +820,9 @@ Options:
 Global Options: See `fabric --help`
 
 Examples:
+  Ask Codex to plan two jobs for review
+    fabric run <TEXT> --agents 2
+
   Plan two tasks from Git HEAD
     fabric run --goal <TEXT_A> --goal <TEXT_B> --plan
 
@@ -874,6 +881,45 @@ Examples:
     fabric diff <BATCH>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-diff
+```
+
+### `fabric accept`
+
+```text
+Usage: fabric accept [OPTIONS] --job <JOB> <BATCH>
+Preview or apply verified edits to a clean checkout
+
+Arguments:
+  <BATCH>  Batch ID from fabric run
+
+Options:
+      --apply <DIGEST>  Apply only the exact digest from a previous preview
+      --job <JOB>       Verified job to include. Repeat for disjoint edits
+
+Global Options: See `fabric --help`
+
+Examples:
+  Preview an edit
+    fabric accept <BATCH> --job <JOB>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-accept
+```
+
+### `fabric dashboard`
+
+```text
+Usage: fabric dashboard
+Start the optional local fleet dashboard
+
+
+
+Global Options: See `fabric --help`
+
+Examples:
+  Open a local project dashboard
+    fabric dashboard
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-dashboard
 ```
 
 ### `fabric managed`

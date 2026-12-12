@@ -71,6 +71,7 @@ mod codex_runner;
 mod codex_vm;
 mod connect;
 pub mod contract;
+mod dashboard;
 mod doctor;
 mod gateway;
 mod gc;
@@ -101,11 +102,18 @@ enum Command {
     Ps(managed::ps::Args),
     /// Compare verified outputs from a direct batch.
     Diff(managed::diff::Args),
-    /// Submit a fleet manifest or repeat --goal to run from a project.
+    /// Preview or apply verified edits to a clean checkout.
+    Accept(managed::accept::Args),
+    /// Start the optional local fleet dashboard.
+    Dashboard,
+    /// Run a manifest, repeat --goal or preview an objective with --agents.
     Run {
-        /// Version 1 TOML manifest with a snapshot, harness, operation key and goals.
-        #[arg(required_unless_present = "goals")]
+        /// Version 1 TOML manifest, or an objective with --agents.
+        #[arg(required_unless_present_any = ["goals", "approve"])]
         manifest: Option<PathBuf>,
+        /// Preview N goals for Git HEAD using local Codex (may incur model costs).
+        #[arg(long, group = "goal_source", requires = "manifest", conflicts_with_all = ["plan", "follow", "approve"], value_parser = clap::value_parser!(u8).range(1..=10), value_name = "N")]
+        agents: Option<u8>,
         #[command(flatten)]
         direct: managed::batch::Direct,
         /// Check routes and declared costs offline without starting jobs.
@@ -706,15 +714,28 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
         )
         .into());
     }
-    if let Command::Run {
-        manifest: Some(manifest),
-        plan: true,
-        ..
-    } = &cli.command
-    {
-        return fleet_plan(manifest, run);
+    match cli.command {
+        Command::Run {
+            manifest: Some(manifest),
+            plan: true,
+            ..
+        } => fleet_plan(&manifest, run),
+        Command::Run {
+            manifest: Some(objective),
+            agents: Some(count),
+            direct,
+            ..
+        } => {
+            Box::pin(managed::planner::preview(
+                &objective,
+                count,
+                direct.model,
+                run,
+            ))
+            .await
+        }
+        other => dispatch(other, run).await,
     }
-    dispatch(cli.command, run).await
 }
 
 async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
@@ -732,7 +753,10 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
             direct,
             plan,
             follow,
+            ..
         } => Box::pin(managed::batch::direct(&client, direct, plan, follow, run)).await,
+        Command::Accept(args) => Box::pin(managed::accept::run(&client, args, run)).await,
+        Command::Dashboard => dashboard::run(state.root(), run),
         Command::Diff(args) => Box::pin(managed::diff::run(&client, args, run)).await,
         Command::Ps(args) => Box::pin(managed::ps::run(&client, args, run)).await,
         Command::Init(args) => Box::pin(init::run(args, run)).await,

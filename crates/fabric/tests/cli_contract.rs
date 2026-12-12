@@ -235,7 +235,7 @@ goals = ["demo"]
             .unwrap();
             path.display().to_string()
         }
-        "job" | "JOB" => JOB.to_owned(),
+        "job" | "jobs" | "JOB" => JOB.to_owned(),
         "node" | "to" | "on" | "peer" | "NODE" | "authority" | "pin_a" | "NODE_A" => node(),
         "pin_b" | "NODE_B" => NodeId::from_bytes([8; 32]).to_string(),
         "MODEL" => "example-model".to_owned(),
@@ -751,13 +751,13 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             continue;
         }
 
-        if path == ["checkpoint-fork"] {
+        if path == ["checkpoint-fork"] || path == ["accept"] {
             let doc = error_document(&sandbox.run(&args), &name);
             assert_eq!(doc["reason"], "failed", "{name}: {doc}");
             continue;
         }
-        // Both listeners can start without a daemon.
-        if path == ["serve"] || path == ["gateway"] {
+        // These commands can start without a daemon.
+        if path == ["serve"] || path == ["gateway"] || path == ["dashboard"] {
             continue;
         }
         if path.first().is_some_and(|name| name == "codex-runner") {
@@ -823,7 +823,7 @@ fn no_color_removes_every_escape_sequence() {
     let sandbox = Sandbox::new();
     let escapes = |output: &Output| output.stdout.contains(&0x1b) || output.stderr.contains(&0x1b);
     for path in contract::paths().into_iter().filter(|path| is_leaf(path)) {
-        if path == ["serve"] {
+        if path == ["serve"] || path == ["dashboard"] {
             continue;
         }
         let name = joined(&path);

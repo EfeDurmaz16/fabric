@@ -15,10 +15,12 @@
 //! way, and its answer is the JSON the authority wrote, since that JSON
 //! is the contract (docs/facade-protocol.md).
 
+pub(crate) mod accept;
 pub(crate) mod batch;
 pub(crate) mod diff;
 pub(crate) mod fleet;
 pub(crate) mod follow;
+pub(crate) mod planner;
 pub(crate) mod ps;
 pub(crate) mod source;
 
