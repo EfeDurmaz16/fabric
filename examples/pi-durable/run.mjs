@@ -5,19 +5,54 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [pkg, image] = process.argv.slice(2);
-assert(pkg && /@sha256:[0-9a-f]{64}$/.test(image), "Usage: node run.mjs CAPSULE_PACKAGE IMAGE@sha256:DIGEST");
+const args = process.argv.slice(2);
+const check = args[0] === "--check";
+if (check) args.shift();
+const [pkg, image = "node@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"] = args;
+function fail(message) {
+  console.error("Pi preflight: " + message);
+  process.exit(1);
+}
+if (!pkg || pkg.startsWith("-") || args.length > 2 || !/^[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}$/.test(image)) {
+  fail("Usage: node run.mjs [--check] CAPSULE_PACKAGE [IMAGE@sha256:DIGEST]");
+}
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (major < 22 || (major === 22 && minor < 19)) fail("Use Node 22.19 or newer.");
 const capsule = resolve(pkg);
-const { cleanupWorkspace, workspaceStatus } = await import(join(capsule, "dist/index.js"));
+const entry = join(capsule, "dist/index.js");
+if (!existsSync(entry)) fail("Build @capsule-sdk/pi-durable and pass the path to its packages/pi-durable directory.");
+if (!existsSync(join(capsule, "node_modules/@earendil-works/pi-ai"))) {
+  fail("Install Capsule with dev dependencies using pnpm install --frozen-lockfile.");
+}
+const { cleanupWorkspace, workspaceStatus, openWorkspace } = await import(pathToFileURL(entry).href)
+  .catch(() => fail("Cannot load Capsule. Rebuild the pinned workspace and its dependencies."));
+if (![cleanupWorkspace, workspaceStatus, openWorkspace].every(fn => typeof fn === "function")) {
+  fail("Missing Capsule workspace APIs. Use the pinned Capsule revision.");
+}
 const fabric = resolve(process.env.FABRIC_BIN ?? "target/debug/fabric");
-assert(existsSync(fabric), "Build Fabric or set FABRIC_BIN first");
-const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", timeout: 15000 }).trim();
-const host = process.env.DOCKER_HOST ?? docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}");
-assert(host.startsWith("unix:///"), "Select a local Docker socket");
+function probe(binary, argv, hint) {
+  try {
+    return execFileSync(binary, argv, { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch {
+    fail(hint);
+  }
+}
+probe(fabric, ["--version"], "Build Fabric or set FABRIC_BIN.");
+const host = process.env.DOCKER_HOST ?? probe("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], "Install Docker and select a local context.");
+if (!host.startsWith("unix:///")) fail("Select a local Docker socket.");
 process.env.DOCKER_HOST = host;
 delete process.env.DOCKER_CONTEXT;
+probe("docker", ["version", "--format", "{{.Server.Version}}"], "Start the local Docker engine.");
+const os = probe("docker", ["image", "inspect", "--format", "{{.Os}}", image], "Pull the image first: docker pull " + image);
+if (os !== "linux") fail("Use a Linux Docker image.");
+if (check) {
+  console.log(JSON.stringify({ ready: true, image }));
+  process.exit(0);
+}
+const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", timeout: 15000 }).trim();
 process.umask(0o077);
 const root = mkdtempSync("/tmp/pi-fabric-");
 const nodes = [];
