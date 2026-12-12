@@ -8,8 +8,9 @@ fn connect_checks_the_endpoint_before_saving_trust() -> Fallible {
     let mut owner = Node::new(&env, "owner", Wire::TcpTls)?;
     let mut worker = Node::new(&env, "worker", Wire::TcpTls)?;
     let mut other = Node::new(&env, "other", Wire::TcpTls)?;
-    owner.start(None)?;
     worker.start(None)?;
+    super::write_authority_config(&owner, &format!("[runner_slots]\n\"{}\" = 3\n", worker.id))?;
+    owner.start(None)?;
     other.start(None)?;
     let before = owner.ok(&["node", "ls", "--json"])?;
     owner.fails(&["connect", &worker.id, &worker.addr()])?;
@@ -28,13 +29,14 @@ fn connect_checks_the_endpoint_before_saving_trust() -> Fallible {
     assert_eq!(response["login"]["codex"], "yes");
     assert_eq!(response["cordoned"], false);
     assert_eq!(response["blockers"], 0);
-    assert!(response["available_slots"].is_null());
+    assert_eq!(response["configured_slots"], 3);
+    assert_eq!(response["estimated_available_slots"], 3);
     let peers = owner.ok(&["node", "ls", "--json"])?;
     owner.ok(&pair)?;
     assert_eq!(peers, owner.ok(&["node", "ls", "--json"])?);
     owner.ok(&["managed", "drain", &worker.id])?;
     let check = super::answer(&owner.ok(&["connect", &worker.id, "--json"])?)?;
     assert_eq!(check["cordoned"], true);
-    assert_eq!(check["available_slots"], 0);
+    assert_eq!(check["estimated_available_slots"], 0);
     Ok(())
 }

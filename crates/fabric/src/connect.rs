@@ -124,28 +124,39 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
             _ => "unknown",
         }
     };
-    // The drain API reports the authority's blockers, not the worker's limit.
+    // The slot limit is local to this authority. Pending claims consume
+    // slots even if a runner is down. Load and resource checks still apply.
+    let limit = rows
+        .iter()
+        .find(|row| row.fact == "authority.runner_slots")
+        .and_then(|row| row.here.as_deref())
+        .and_then(|text| text.parse::<u16>().ok());
     let blockers = drain.blockers.len() + drain.left_out as usize;
+    let available = if drain.cordoned {
+        Some(0)
+    } else {
+        limit.map(|n| usize::from(n).saturating_sub(blockers))
+    };
     if run.modes.json {
         contract::print_document(
             run.modes,
             &serde_json::json!({
                 "node":node.to_string(), "reachable":true, "wire":pong.wire,
                 "rtt_ms":pong.rtt_ms, "cordoned":drain.cordoned,
-                "blockers":blockers, "available_slots":drain.cordoned.then_some(0),
+                "blockers":blockers, "configured_slots":limit, "estimated_available_slots":available,
                 "login":{"codex":codex, "claude":claude}, "resume":mode,
             }),
         )?;
     } else {
         let slots = if drain.cordoned {
-            "0 (cordoned)"
+            "0 (cordoned)".to_owned()
         } else {
-            "unknown"
+            available.map_or_else(|| "unknown".to_owned(), |n| n.to_string())
         };
         Notes::Stdout.print(&[
             format!("{node} connected via {} ({} ms)", pong.wire, pong.rtt_ms),
             format!("Login: Codex {codex}, Claude {claude}. Resume: {mode}."),
-            format!("Available slots: {slots}. Local authority blockers: {blockers}."),
+            format!("Estimated available slots: {slots}. Local authority blockers: {blockers}."),
         ])?;
     }
     Ok(ExitCode::SUCCESS)
