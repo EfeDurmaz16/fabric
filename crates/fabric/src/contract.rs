@@ -685,23 +685,37 @@ fn whole(color: ColorChoice) -> Command {
 
 /// The command tree a run parses `argv` with: the arguments, options and
 /// settings of [`command`] on the commands `argv` names, without the help
-/// text, the templates and the examples. Every other command is a name and
-/// a summary: clap builds a command's arguments only when the parse enters
-/// it, and the global options go on the commands the words name, so a run
-/// pays for its own path and not for the whole tree.
+/// text, the templates and the examples. For a known command group, skip
+/// unrelated groups entirely. Clap builds a leaf's arguments on entry.
+/// Global options go on the commands the words name.
 ///
 /// A parse that enters a command this walk did not name finds no global
 /// option there, so it can only refuse more than [`command`] does, never
 /// accept more or read a word otherwise: a refusal starts again on
 /// [`command`] ([`parse_and_render`]), which answers it.
 fn parsing_command(argv: &[OsString]) -> Command {
+    // Derive defers leaf arguments but still builds all siblings of nested
+    // subcommands. Use the same derived group and the same root flags.
+    fn group<S: clap::Subcommand>(name: &'static str) -> Command {
+        let required = |name| {
+            Command::new(name)
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+        };
+        required("fabric").subcommand(S::augment_subcommands(required(name)))
+    }
+
+    fn command_index(words: &[OsString]) -> Option<usize> {
+        words.iter().position(|word| {
+            !word.as_encoded_bytes().starts_with(b"-") || word.as_encoded_bytes() == b"--"
+        })
+    }
+
     /// The options on `cmd`, and on the command below it that the first
     /// word that is not an option names, and so on down.
     fn named(cmd: Command, words: &[OsString]) -> Command {
         let cmd = options(cmd, false);
-        let Some(at) = words.iter().position(|word| {
-            !word.as_encoded_bytes().starts_with(b"-") || word.as_encoded_bytes() == b"--"
-        }) else {
+        let Some(at) = command_index(words) else {
             return cmd;
         };
         let Some(name) = cmd
@@ -712,10 +726,20 @@ fn parsing_command(argv: &[OsString]) -> Command {
         };
         cmd.mut_subcommand(name, |sub| named(sub, &words[at + 1..]))
     }
-    let root = Cli::command()
-        .disable_version_flag(true)
-        .subcommand(Command::new("help").defer(|help| help.arg(Arg::new("command").num_args(0..))));
-    named(root, argv.get(1..).unwrap_or_default())
+    let words = argv.get(1..).unwrap_or_default();
+    let root = match command_index(words).and_then(|i| words[i].to_str()) {
+        Some("job") => group::<crate::JobCommand>("job"),
+        Some("node") => group::<crate::NodeCommand>("node"),
+        Some("managed") => group::<crate::managed::ManagedCommand>("managed"),
+        Some("facade") => group::<crate::managed::FacadeCommand>("facade"),
+        Some("psf") => group::<crate::psf::PsfCommand>("psf"),
+        Some("audit") => group::<crate::audit::AuditCommand>("audit"),
+        Some("codex-runner") => group::<crate::codex_runner::RunnerCommand>("codex-runner"),
+        _ => Cli::command().disable_version_flag(true).subcommand(
+            Command::new("help").defer(|help| help.arg(Arg::new("command").num_args(0..))),
+        ),
+    };
+    named(root, words)
 }
 
 /// What changes what parses, on one command: the settings, `--help` and
@@ -1902,6 +1926,17 @@ mod tests {
                     Globals::from_matches(&matches)
                 )
             }
+        }
+    }
+
+    #[test]
+    fn nested_commands_omit_sibling_groups_even_after_global_flags() {
+        for group in command().get_subcommands().filter(|s| s.has_subcommands()) {
+            let name = group.get_name();
+            let argv = ["fabric", "--json", name].map(OsString::from);
+            let root = parsing_command(&argv);
+            assert_eq!(root.get_subcommands().count(), 1, "{name}");
+            assert!(root.find_subcommand(name).is_some());
         }
     }
 
