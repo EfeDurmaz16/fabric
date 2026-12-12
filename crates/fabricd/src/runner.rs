@@ -204,6 +204,7 @@ enum Work {
 
 /// One attempt this node runs.
 struct Ctl {
+    charge: fabric_journal::ResourceCharge,
     token: GrantToken,
     /// The authority that launched it; only it instructs it.
     from: Option<NodeId>,
@@ -220,6 +221,7 @@ pub(crate) struct Runner {
     host: OnceLock<Arc<dyn Host>>,
     /// Where the records of the launches taken live.
     taken: PathBuf,
+    limits: Option<(NodeId, Arc<crate::authority_config::RunnerLimits>)>,
     attempts: Mutex<BTreeMap<AttemptId, Arc<Ctl>>>,
     heartbeat: Duration,
     launches: AtomicU64,
@@ -272,6 +274,7 @@ impl Runner {
             executor,
             host: OnceLock::new(),
             taken,
+            limits: None,
             attempts: Mutex::new(BTreeMap::new()),
             heartbeat: Duration::from_millis(HEARTBEAT_MS),
             launches: AtomicU64::new(0),
@@ -281,6 +284,52 @@ impl Runner {
             stale_obeyed: AtomicU64::new(0),
             presented: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn with_limits(
+        mut self,
+        node: NodeId,
+        limits: Option<Arc<crate::authority_config::RunnerLimits>>,
+    ) -> Self {
+        self.limits = limits.map(|limits| (node, limits));
+        self
+    }
+
+    // The caller holds the attempts lock through insertion. Charges live exactly
+    // as long as the corresponding attempt, including preparation and shutdown.
+    fn admit(
+        &self,
+        attempts: &BTreeMap<AttemptId, Arc<Ctl>>,
+        request: &LaunchRequest,
+    ) -> Result<fabric_journal::ResourceCharge, LaunchRefusal> {
+        let Some((node, limits)) = &self.limits else {
+            return Ok(fabric_journal::ResourceCharge::default());
+        };
+        let resources = limits
+            .resources
+            .as_ref()
+            .filter(|pool| pool.runners.contains_key(node));
+        let charge = if let Some(pool) = resources {
+            let charge = pool.charge(&request.intent, &request.policy);
+            if !pool.admits(*node, std::iter::empty(), charge) {
+                return Err(LaunchRefusal::Inconsistent {
+                    reason: "job exceeds the local runner budget".into(),
+                });
+            }
+            if !pool.admits(*node, attempts.values().map(|ctl| ctl.charge), charge) {
+                return Err(LaunchRefusal::AtCapacity);
+            }
+            charge
+        } else {
+            fabric_journal::ResourceCharge::default()
+        };
+        if limits
+            .slots_for(*node)
+            .is_some_and(|cap| attempts.len() >= usize::from(cap.get()))
+        {
+            return Err(LaunchRefusal::AtCapacity);
+        }
+        Ok(charge)
     }
 
     /// Binds the host; a second bind changes nothing.
@@ -331,6 +380,25 @@ impl Runner {
 
     fn taken_path(&self, attempt: AttemptId) -> PathBuf {
         self.taken.join(format!("{attempt}.json"))
+    }
+
+    fn record_launch(
+        &self,
+        token: GrantToken,
+        from: Option<NodeId>,
+    ) -> Result<(), local::LocalError> {
+        std::fs::create_dir_all(&self.taken).map_err(|source| local::LocalError::Io {
+            path: self.taken.clone(),
+            source,
+        })?;
+        local::write(
+            &self.taken_path(token.attempt),
+            &Taken {
+                token,
+                from,
+                ended: None,
+            },
+        )
     }
 
     /// Takes a grant: checks it, writes the launch record, answers, and
@@ -401,28 +469,18 @@ impl Runner {
         {
             return refused(LaunchRefusal::SecretUnresolved { name });
         }
-        if let Err(e) = std::fs::create_dir_all(&self.taken)
-            .map_err(|source| local::LocalError::Io {
-                path: self.taken.clone(),
-                source,
-            })
-            .and_then(|()| {
-                local::write(
-                    &self.taken_path(token.attempt),
-                    &Taken {
-                        token,
-                        from,
-                        ended: None,
-                    },
-                )
-            })
-        {
+        let charge = match self.admit(&attempts, &request) {
+            Ok(charge) => charge,
+            Err(reason) => return refused(reason),
+        };
+        if let Err(e) = self.record_launch(token, from) {
             return refused(LaunchRefusal::Internal {
                 reason: e.to_string(),
             });
         }
         let (work, rx) = mpsc::unbounded_channel();
         let ctl = Arc::new(Ctl {
+            charge,
             token,
             from,
             work,
@@ -2371,6 +2429,88 @@ mod tests {
         assert_eq!(b.runner.counters().launches, 0);
         assert!(!b.runner.taken_path(token(1).attempt).exists());
         assert!(b.host.harness_pids.lock().unwrap().is_empty());
+    }
+
+    fn limited_bench(cpu: u32, memory: u32, slots: u16) -> Bench {
+        let mut b = bench(Script::default());
+        let node = NodeId::from_bytes([3; 32]);
+        let path = b.dir.path().join("authority.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[runner_slots]\n{node}={slots}\n[runner_resources.{node}]\n\
+             cpu_millis={cpu}\nmemory_mib={memory}\ndisk_bytes=17179869184\n\
+             [workload_resources.default]\ncpu_millis=1000\nmemory_mib=512\n"
+            ),
+        )
+        .unwrap();
+        let limits = crate::authority_config::load(&path)
+            .unwrap()
+            .runner_limits
+            .unwrap();
+        Arc::get_mut(&mut b.runner).unwrap().limits = Some((node, limits));
+        b
+    }
+
+    #[tokio::test]
+    async fn concurrent_grants_share_local_capacity_and_retry_without_duplicate_launches() {
+        for (cpu, memory, slots) in [(1000, 1024, 2), (2000, 512, 2), (2000, 1024, 1)] {
+            let b = limited_bench(cpu, memory, slots);
+            let a = request(1);
+            let mut c = request(2);
+            c.token.job = JobId::from_bytes([2; 16]);
+            let (left, right) = tokio::join!(
+                b.runner.launch(None, a.clone()),
+                b.runner.launch(None, c.clone()),
+            );
+            let (winner, pending, first, second, refusal) = if left == LaunchAnswer::Accepted {
+                (a, c, 1, 2, right)
+            } else {
+                assert_eq!(right, LaunchAnswer::Accepted);
+                (c, a, 2, 1, left)
+            };
+            assert_eq!(refusal, refused(LaunchRefusal::AtCapacity));
+            assert!(!b.runner.taken_path(pending.token.attempt).exists());
+            // A lost acceptance retried under pressure must still be idempotent.
+            assert_eq!(
+                b.runner.launch(None, winner.clone()).await,
+                refused(LaunchRefusal::AlreadyLaunched)
+            );
+            assert_eq!(b.runner.counters().launches, 1);
+            until("started", || names(&b.host).contains(&"started")).await;
+            let stop = Instruction::Stop {
+                reason: "done".into(),
+            };
+            b.runner.instruct(None, winner.token, stop.clone()).await;
+            ended(&b, first).await;
+            assert_eq!(
+                b.runner.launch(None, pending.clone()).await,
+                LaunchAnswer::Accepted
+            );
+            until("started twice", || {
+                names(&b.host)
+                    .iter()
+                    .filter(|name| **name == "started")
+                    .count()
+                    == 2
+            })
+            .await;
+            b.runner.instruct(None, pending.token, stop).await;
+            ended(&b, second).await;
+            assert_eq!(b.runner.counters().launches, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_grant_is_permanently_refused_before_taking_it() {
+        let b = limited_bench(999, 1024, 1);
+        assert!(matches!(
+            b.runner.launch(None, request(1)).await,
+            LaunchAnswer::Refused {
+                reason: LaunchRefusal::Inconsistent { .. }
+            }
+        ));
+        assert!(!b.runner.taken_path(token(1).attempt).exists());
     }
 
     #[tokio::test]

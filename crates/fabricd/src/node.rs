@@ -207,11 +207,17 @@ impl Node {
             &cfg.state,
             identity.node_id(),
             trace.clone(),
-            policy.runner_limits,
+            policy.runner_limits.clone(),
         )
         .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?
         .with_fair_dispatch(policy.fair_dispatch);
-        let (runner, capturer) = prepare_runner(&cfg.state, &store, identity.node_id(), trace.on());
+        let (runner, capturer) = prepare_runner(
+            &cfg.state,
+            &store,
+            identity.node_id(),
+            trace.on(),
+            policy.runner_limits,
+        );
         let node = Arc::new(Self {
             id: identity.node_id(),
             cfg,
@@ -633,6 +639,7 @@ fn prepare_runner(
     store: &Store,
     node: NodeId,
     tracing: bool,
+    limits: Option<Arc<crate::authority_config::RunnerLimits>>,
 ) -> (
     Arc<crate::runner::Runner>,
     Arc<crate::capturer::NodeCapturer>,
@@ -653,7 +660,9 @@ fn prepare_runner(
         capturer.clone(),
     ));
     executor.set_traceparent(tracing);
-    let runner = Arc::new(crate::runner::Runner::new(executor, runs.join("taken")));
+    let runner = Arc::new(
+        crate::runner::Runner::new(executor, runs.join("taken")).with_limits(node, limits),
+    );
     (runner, capturer)
 }
 

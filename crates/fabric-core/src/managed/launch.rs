@@ -322,6 +322,9 @@ pub enum LaunchRefusal {
         /// Why.
         reason: String,
     },
+    /// Another attempt has reserved the remaining capacity. Retry this grant.
+    #[error("runner capacity temporarily occupied")]
+    AtCapacity,
 }
 
 /// What the authority asks of a running attempt.
