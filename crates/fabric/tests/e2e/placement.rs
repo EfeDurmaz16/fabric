@@ -1283,5 +1283,6 @@ async fn late_runner_makespan() -> Fallible {
     Ok(())
 }
 
+mod connect;
 mod fleet_capsule;
 mod overflow;
