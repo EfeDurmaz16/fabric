@@ -67,6 +67,22 @@ Local tests `fence_only_the_live_attempt_from_its_node_is_live` and
 The live run confirms supersession. It did not inject a late report, run
 a second model on the spare or demonstrate native conversation transfer.
 
+## Local follow up
+
+The prewarmed path now dials the pinned paired address when its session
+is absent. A spare without a dialable address still needs to connect.
+The preview and the model fence before provider stop retain their existing
+session requirements.
+
+```sh
+cargo test --locked -p fabric --test e2e fleet_capsule_dials_a_paired_prewarmed_spare_without_a_manual_ping
+```
+
+With local TCP/TLS daemons and a scripted harness the test timed out on the
+original path. After the fix, recovery used the acknowledged checkpoint with
+no manual ping and no second provision. This change has not been retried on
+Vercel. The timings above describe the original live build.
+
 ## Tested artifacts
 
 The Mac ran a sprint debug build of Fabric 0.1.0. The Vercel guest was a
