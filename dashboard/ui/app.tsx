@@ -132,7 +132,7 @@ function NewRun({
             apply.
           </p>
           {plan.capsule && (
-            <section>
+            <article>
               <p>
                 Job {plan.capsule.goal_index + 1} sends Git HEAD to a Capsule
                 cloud worker on{" "}
@@ -152,7 +152,7 @@ function NewRun({
                 />
                 The last job is safe to repeat
               </label>
-            </section>
+            </article>
           )}
         </>
       ) : (
