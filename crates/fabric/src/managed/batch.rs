@@ -1,0 +1,268 @@
+//! Local batch index. The authority owns all decisions. The index holds no goals.
+use std::fs::{self, File};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, ensure};
+use fabric_client::{
+    Client,
+    api::{ManagedSource, Request},
+};
+use fabric_core::{
+    id::{ChunkId, JobId, SnapshotId},
+    managed::OperationKey,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::{AdmissionFailure, Submitted, source, submit_one};
+use crate::{Notes, contract, harness_arg};
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct Direct {
+    /// An independent task. Repeat for parallel jobs on the same snapshot.
+    #[arg(long = "goal", value_name = "TEXT", conflicts_with = "manifest")]
+    goals: Vec<String>,
+    /// Project root. Defaults to the current directory.
+    #[arg(long, requires = "goals")]
+    repo: Option<PathBuf>,
+    /// Select only these regular files from disk instead of Git HEAD.
+    #[arg(long, requires = "goals", value_name = "FILE")]
+    include: Vec<PathBuf>,
+    /// Harness to launch for every goal. Defaults to codex.
+    #[arg(long, requires = "goals")]
+    harness: Option<String>,
+    /// Set an explicit replay key. Change it for a fresh batch.
+    #[arg(long, requires = "goals")]
+    operation_key: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Index {
+    fingerprint: String,
+    base: String,
+    jobs: Vec<String>,
+}
+
+fn directory() -> Result<PathBuf> {
+    Ok(crate::state_dir(&crate::home()?)?.root().join("batches"))
+}
+
+fn read(batch: &str) -> Result<Index> {
+    ensure!(
+        batch.parse::<ChunkId>()?.to_string() == batch,
+        "invalid batch ID"
+    );
+    let path = directory()?.join(batch);
+    let index: Index = serde_json::from_slice(
+        &fs::read(path).context("read local batch on the submitting authority")?,
+    )?;
+    ensure!(index.jobs.len() <= 1000, "invalid batch size");
+    for job in &index.jobs {
+        job.parse::<JobId>()?;
+    }
+    Ok(index)
+}
+
+pub(crate) fn batch_jobs(batch: &str) -> Result<Vec<String>> {
+    let jobs = read(batch)?.jobs;
+    ensure!(
+        !jobs.is_empty(),
+        "no acknowledged jobs yet, retry the original submission"
+    );
+    Ok(jobs)
+}
+
+pub(crate) fn batch_base(batch: &str) -> Result<SnapshotId> {
+    Ok(read(batch)?.base.parse()?)
+}
+
+fn persist(path: &Path, index: &Index) -> Result<()> {
+    let parent = path.parent().context("batch directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut tmp, index)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn fingerprint(staged: &source::Staged, harness: &str, goals: &[String]) -> Result<String> {
+    let mut entries = Vec::new();
+    for name in &staged.files {
+        let path = staged.path().join(name);
+        let executable = fs::metadata(&path)?.permissions().mode() & 0o111 != 0;
+        entries.push((name, executable, ChunkId::of(&fs::read(path)?).to_string()));
+    }
+    Ok(ChunkId::of(&serde_json::to_vec(&(
+        "direct-v1",
+        harness,
+        goals,
+        entries,
+    ))?)
+    .to_string())
+}
+
+pub(crate) async fn direct(
+    client: &Client,
+    args: Direct,
+    plan: bool,
+    follow: bool,
+    run: &contract::Run,
+) -> Result<ExitCode> {
+    ensure!(
+        (1..=1000).contains(&args.goals.len()) && args.goals.iter().all(|g| !g.trim().is_empty()),
+        "expected 1 to 1000 nonempty goals"
+    );
+    let harness = args.harness.as_deref().unwrap_or("codex");
+    let kind = harness_arg(harness).map_err(anyhow::Error::msg)?;
+    let key = args
+        .operation_key
+        .as_deref()
+        .map(OperationKey::parse)
+        .transpose()?;
+    if !plan {
+        client
+            .node_id(|_| {})
+            .await
+            .map_err(crate::Refused::from_client)?;
+    }
+    let root = args
+        .repo
+        .as_deref()
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let staged = source::stage(&root, &args.include)?;
+    let fingerprint = fingerprint(&staged, harness, &args.goals)?;
+    let batch = key.map_or_else(
+        || fingerprint.clone(),
+        |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
+    );
+    if plan {
+        let doc = json!({"batch":batch,"files":staged.files,"goals":args.goals.len(),"mode":"automatic","submitted":false});
+        if run.modes.json {
+            contract::print_document(run.modes, &doc)?;
+        } else {
+            Notes::Stdout.print(&[format!(
+                "Offline plan for {} jobs, {} files. Nothing submitted.",
+                args.goals.len(),
+                staged.files.len()
+            )])?;
+            for name in &staged.files {
+                Notes::Stdout.print(&[format!("  {name:?}")])?;
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    submit_staged(
+        client,
+        staged,
+        args.goals,
+        kind,
+        BatchIdentity { batch, fingerprint },
+        run,
+        follow,
+    )
+    .await
+}
+
+struct BatchIdentity {
+    batch: String,
+    fingerprint: String,
+}
+
+async fn submit_staged(
+    client: &Client,
+    staged: source::Staged,
+    goals: Vec<String>,
+    kind: fabric_core::harness::HarnessKind,
+    identity: BatchIdentity,
+    run: &contract::Run,
+    follow: bool,
+) -> Result<ExitCode> {
+    let BatchIdentity { batch, fingerprint } = identity;
+    let dir = directory()?;
+    if !dir.is_dir() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)?;
+    }
+    let path = dir.join(&batch);
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{batch}.lock")))?;
+    lock.try_lock()
+        .context("batch submission in progress, retry the same command")?;
+    let mut index = if path.try_exists()? {
+        let index = read(&batch)?;
+        ensure!(
+            index.fingerprint == fingerprint,
+            "operation key already used with different inputs"
+        );
+        index
+    } else {
+        let snapshot = client
+            .managed_import(
+                crate::system_path(&staged.path().canonicalize()?)?,
+                Vec::new(),
+                |_| {},
+            )
+            .await
+            .map_err(crate::Refused::from_client)?
+            .snapshot;
+        let index = Index {
+            fingerprint,
+            base: snapshot.to_string(),
+            jobs: Vec::new(),
+        };
+        persist(&path, &index)?;
+        index
+    };
+    drop(staged);
+    let snapshot = index.base.parse::<SnapshotId>()?;
+    run.notes().print(&[format!("Batch {batch}")])?;
+    for (i, goal) in goals.into_iter().enumerate() {
+        let request = Request::ManagedSubmit {
+            operation_key: OperationKey::parse(&format!("direct-fleet-v1:{batch}:{i}"))?,
+            goal,
+            harness: kind.clone(),
+            acceptance: Vec::new(),
+            source: ManagedSource::Snapshot { snapshot },
+            policy: None,
+        };
+        let id = match submit_one(client, &request, run).await {
+            Ok(id) => id.to_string(),
+            Err(error) => {
+                return Err(AdmissionFailure {
+                    key: batch,
+                    submitted: Submitted::Direct(index.jobs),
+                    error,
+                }
+                .into());
+            }
+        };
+        if let Some(previous) = index.jobs.get(i) {
+            ensure!(previous == &id, "authority changed a job ID");
+        } else {
+            index.jobs.push(id);
+            persist(&path, &index)?;
+        }
+    }
+    drop(lock);
+    if follow {
+        return super::follow::follow_batch(client, &index.jobs, run, &batch).await;
+    }
+    if run.modes.json {
+        contract::print_document(
+            run.modes,
+            &json!({"batch":batch,"base":index.base,"jobs":index.jobs}),
+        )?;
+    } else {
+        Notes::Stdout.print(&index.jobs)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
