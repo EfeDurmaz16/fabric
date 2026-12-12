@@ -229,3 +229,5 @@ export {
   WorkspaceState,
   Written,
 } from "./schema.ts";
+
+export { followProgress, type Progress, type ProgressCursor } from "./progress.ts";

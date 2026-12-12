@@ -21,6 +21,7 @@ import {
   Epoch,
   FabricClient,
   FabricJobs,
+  followProgress,
   HelloAnswer,
   JobId,
   type KnownEvent,
@@ -390,6 +391,10 @@ describe.skipIf(BIN === "")("against a real fabric daemon", () => {
     expect((await connect().inspect(job)).job.job).toBe(job);
     const before = await connect().watch(job, { waitMs: 0 });
     expect(before.events.length).toBeGreaterThan(0);
+    const stream = followProgress(connect(), job);
+    const submitted = (await stream.next()).value!;
+    expect(submitted.kind).toBe("submitted");
+    await stream.return();
     const epoch = await connect().inspect(job);
     const readOnlyKey = newOperationKey();
     for (const call of [
@@ -402,6 +407,12 @@ describe.skipIf(BIN === "")("against a real fabric daemon", () => {
 
     const cancelKey = newOperationKey();
     expect(await jobs.cancel(job, { key: cancelKey, reason: "done" })).toMatchObject({ job, key: cancelKey });
+    const milestones = [];
+    for await (const update of followProgress(connect(), job, { cursor: submitted.cursor })) {
+      milestones.push(update.kind);
+    }
+    expect(milestones).toContain("cancelled");
+    expect(milestones).not.toContain("submitted");
     const after = await connect().watch(job, { after: before.next, waitMs: 0 });
     expect(after.events.length).toBeGreaterThan(0);
     expect(BigInt(after.events[0]!.seq)).toBeGreaterThan(BigInt(before.next!));
