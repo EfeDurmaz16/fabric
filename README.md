@@ -39,4 +39,6 @@ fabric job run "$job"
 
 [Pair your workers](docs/guides/managed-jobs.md#run-on-a-paired-runner-and-disconnect) and [define your jobs in a manifest](docs/managed-jobs.md#submit-a-fleet). Submit them with `fabric run fleet.toml`. The [local fleet demo](docs/evidence/fleet-containers/README.md) verifies 100 scripted jobs on ten Linux containers on one host.
 
+The [Pi Durable recovery example](examples/pi-durable/README.md) uses three local nodes and Docker to check that a replacement runner can reopen a Pi conversation and its workspace. It requires the paired Capsule branch.
+
 [Docs](docs/README.md) · [CLI reference](docs/reference/cli.md) · [Node SDK](sdk/typescript/README.md) · [Python SDK](sdk/python/README.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
