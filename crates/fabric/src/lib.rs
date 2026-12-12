@@ -94,6 +94,12 @@ enum Command {
     Run {
         /// Version 1 TOML manifest with a snapshot, harness, operation key and goals.
         manifest: PathBuf,
+        /// Check routes and declared costs offline without starting jobs.
+        #[arg(long, conflicts_with = "follow")]
+        plan: bool,
+        /// Wait for all jobs and report progress. Interrupting leaves them running.
+        #[arg(long)]
+        follow: bool,
     },
     /// Run the node daemon in the foreground.
     Serve(ServeArgs),
@@ -634,6 +640,46 @@ fn runtime_for(command: &Command) -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+fn fleet_plan(path: &Path, run: &contract::Run) -> Result<ExitCode> {
+    let plan = managed::fleet::plan(path)?;
+    if run.modes.json {
+        contract::print_document(run.modes, &plan)?;
+    } else {
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "Offline plan for {} jobs. Nothing submitted.",
+            plan["goals"]
+        )?;
+        writeln!(out, "Snapshot: {}", plan["base"])?;
+        if let Some(routes) = plan["placements"].as_array() {
+            for route in routes {
+                writeln!(
+                    out,
+                    "  [{}] {} {}",
+                    route["goal_index"],
+                    route["mode"].as_str().unwrap_or_default(),
+                    route["node"].as_str().unwrap_or("at dispatch")
+                )?;
+            }
+        }
+        if plan["capsule_goals"] != 0 {
+            let estimate = plan["estimated_capsule_microusd"]
+                .as_u64()
+                .map_or_else(|| "unknown".to_owned(), |v| format!("{v} microUSD"));
+            writeln!(
+                out,
+                "Declared Capsule estimate: {estimate}. Actual charges may vary."
+            )?;
+        }
+        writeln!(
+            out,
+            "Worker availability and snapshot access are checked at runtime."
+        )?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     if run.modes.json
         && let Command::Job(JobCommand::Run { .. } | JobCommand::Resume { .. }) = &cli.command
@@ -643,11 +689,21 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
         )
         .into());
     }
+    if let Command::Run {
+        manifest,
+        plan: true,
+        ..
+    } = &cli.command
+    {
+        return fleet_plan(manifest, run);
+    }
     let home = home()?;
     let state = state_dir(&home)?;
     let client = client(&state);
     match cli.command {
-        Command::Run { manifest } => managed::fleet::submit(&client, &manifest, run).await,
+        Command::Run {
+            manifest, follow, ..
+        } => managed::fleet::submit(&client, &manifest, run, follow).await,
         Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
         // Keep the server state machines off the stack of ordinary CLI calls.
         // Only the selected server command pays for its pinned allocation.

@@ -16,6 +16,7 @@
 //! is the contract (docs/facade-protocol.md).
 
 pub(crate) mod fleet;
+pub(crate) mod follow;
 
 use std::{path::PathBuf, process::ExitCode};
 
