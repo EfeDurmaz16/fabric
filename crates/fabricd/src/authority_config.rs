@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fabric_core::id::NodeId;
+use fabric_core::managed::place::{Routing, RunnerRoute};
 use fabric_journal::{Journal, ResourceLimits, Workload};
 use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
@@ -145,10 +146,39 @@ struct AuthorityConfig {
     #[serde(default)]
     fair_dispatch: bool,
     locality: Option<LocalityConfig>,
+    routing: Option<RoutingConfig>,
     #[serde(default)]
     runner_resources: HashMap<String, Budget>,
     #[serde(default)]
     workload_resources: HashMap<String, Compute>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutingConfig {
+    #[serde(default)]
+    strict_price: bool,
+    #[serde(default)]
+    runners: BTreeMap<String, RunnerRoute>,
+}
+
+impl RoutingConfig {
+    fn parse(self, path: &Path) -> Result<Routing, NodeError> {
+        let mut runners = BTreeMap::new();
+        for (key, profile) in self.runners {
+            let node = key
+                .parse::<NodeId>()
+                .map_err(|e| invalid(path, format!("invalid routing runner: {e}")))?;
+            if key != node.to_string() {
+                return Err(invalid(path, "routing requires canonical node IDs"));
+            }
+            runners.insert(node, profile);
+        }
+        Ok(Routing {
+            strict_price: self.strict_price,
+            runners,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -182,6 +212,7 @@ fn runner_rates<'de, D: serde::Deserializer<'de>>(
 pub(crate) struct Policy {
     pub(crate) runner_limits: Option<Arc<RunnerLimits>>,
     pub(crate) locality: Option<LocalityConfig>,
+    pub(crate) routing: Option<Routing>,
     pub(crate) fair_dispatch: bool,
 }
 
@@ -258,6 +289,7 @@ pub(crate) fn load(path: &Path) -> Result<Policy, NodeError> {
             })
         }),
         locality: config.locality,
+        routing: config.routing.map(|r| r.parse(path)).transpose()?,
         fair_dispatch: config.fair_dispatch,
     })
 }
@@ -275,6 +307,33 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
+
+    #[test]
+    fn routing_distinguishes_missing_and_free_prices_and_rejects_bad_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.toml");
+        let node = NodeId::from_bytes([1; 32]);
+        let header = format!("[routing]\nstrict_price = true\n[routing.runners.{node}]");
+        fs::write(
+            &path,
+            format!("{header}\nscarce=true\nestimated_cost_microusd=0"),
+        )
+        .unwrap();
+        let routing = load(&path).unwrap().routing.unwrap();
+        assert!(!routing.excludes(node));
+        assert!(routing.excludes(NodeId::from_bytes([2; 32])));
+        for bad in [
+            "startup_ms=-1",
+            "wat_ms=1",
+            "estimated_cost_microusd=-1",
+            "scarce=1",
+        ] {
+            fs::write(&path, format!("{header}\n{bad}")).unwrap();
+            assert!(load(&path).is_err(), "{bad}");
+        }
+        fs::write(&path, "[routing.runners.invalid]").unwrap();
+        assert!(load(&path).is_err());
+    }
 
     #[test]
     fn runner_slots_require_distinct_canonical_nodes_and_positive_u16_limits() {

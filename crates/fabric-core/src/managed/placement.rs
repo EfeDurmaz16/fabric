@@ -228,6 +228,8 @@ pub enum Exclusion {
         /// Requested by this grant.
         need: u64,
     },
+    /// The authority requires a price but none was declared for this runner.
+    UnknownPrice,
 }
 
 /// Authority reservation unit.
@@ -266,6 +268,19 @@ pub enum RankReason {
         transfer_ms: u64,
         /// Weighted one-minute load. Unknown load sorts last.
         load_ms: Option<u64>,
+    },
+    /// Authority estimates and observed occupied slots when routing is enabled.
+    Routing {
+        /// Expected time before this runner can accept work, in milliseconds.
+        wait_ms: u32,
+        /// Expected setup time for a new attempt, in milliseconds.
+        startup_ms: u32,
+        /// Declared cost per attempt, in millionths of a US dollar.
+        estimated_cost_microusd: Option<u64>,
+        /// Prefer an equivalent general purpose runner when possible.
+        scarce: bool,
+        /// Outstanding grants and slot limit, when a limit is configured.
+        slots: Option<(u64, u16)>,
     },
 }
 
