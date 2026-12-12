@@ -47,7 +47,7 @@ Use Node 22.23.2 or compatible on Unix. From the repository root:
 ```sh
 cargo build --locked -p fabric
 cd examples/pi-durable/bridge
-node --test stop.test.mjs pool.test.mjs
+node --test stop.test.mjs pool.test.mjs reserve.test.mjs
 node pool-smoke.mjs
 node reject.mjs
 node smoke.mjs --timer
@@ -101,6 +101,7 @@ await runFabric({
   target: {
     provider: "modal",
     warm: true,
+    reserve: approvedPolicy,
     ttlMs: 90_000,
     async create({ scope, provider, job, runner }) {
       const sandbox = await createPrivateSandbox({ scope, provider, job, runner });
@@ -121,9 +122,68 @@ await runFabric({
 });
 ```
 
-Warm preparation runs before the source callback. Set `warm: false` to create on claim. Neither mode sends a handle to a runner. A claim requires the restored receipt, confirmed source stop and current generation 2 on the designated replacement. The broker rechecks the authority after provisioning and on every `target.env` access. Trusted host code must also call `assertCurrent()` before each write, await all operations and never retain or return the raw environment. Authority checks cannot revoke a captured object or cancel an in-flight provider write.
+By default, the broker creates the target on demand after the source has stopped.
+The operator must set `warm: true` **and** supply a supported `reserve` to open
+a spare before the source callback. Callers that previously supplied only
+`warm: true` now get the demand path. Omit `target` entirely for no provisioning.
+The fallback `create` callback can incur charges when invoked on demand.
 
-The idle deadline starts at provisioning and ends at claim. Expired or failed slots are never reused. The broker awaits confirmed removal even for unused slots and withholds success if cleanup is uncertain. Set an independent provider lifetime and request timeout, verify ownership and handle partial creation in the factory, including ambiguous responses. The pool lives in this example broker's memory. A broker crash requires provider expiry or external reconciliation.
+A claim requires the restored receipt, confirmed source stop and current
+generation 2 on the designated replacement. The broker rechecks the authority
+after provisioning and on every `target.env` access. Host code must also call
+`assertCurrent()` before each write and never retain a raw environment.
+
+**Experimental reserve policy.** Feed [the offline sizing report](../../../docs/fleet-capacity.md)
+for the same provider and worker pool into a trusted host adapter. The report
+uses actual queue delays and an operator measured startup p95. This example
+does not estimate a bill or equip a cloud provider with missing capabilities.
+
+```js
+import { reconcileReserve } from "./reserve.mjs";
+
+const approvedPolicy = {
+  path: "/private/operator/fleet.sqlite", // persistent, operator owned
+  provider: "modal", // illustrative, no built in adapter
+  report, // parsed JSON from fleet_capacity.py
+  trust: binding => inventory.authorized(binding), // synchronous, boolean
+  quoteMicrousd: 30000, maxMicrousd: 50000, // per spare, all amounts illustrative
+  leaseMs: 180000,
+  enforcesExpiry: true,
+  open: intent => adapter.reserve(intent),
+  drain: intent => adapter.fenceAndDrain(intent),
+  remove: intent => adapter.destroyAndConfirm(intent),
+};
+await reconcileReserve(approvedPolicy);
+```
+
+Use one database per pool across all brokers on the same host. Keep the
+database in a private directory outside any workspace. Run reconciliation
+on startup and periodically. No new warm create can replace an unresolved
+intent. The unique slot covers pending, claimed and draining resources.
+Retries for a recorded job are refused. A missing recommendation, nonpositive
+slot suggestion, incompatible provider, untrusted route, missing estimate,
+over budget estimate or occupied slot keeps a new job on demand.
+
+The host must enforce the following contract before enabling this policy.
+
+* `open` binds a private sandbox to the exact job, scope, runner, provider and
+  idempotency ID. Enforce `maxMicrousd` and hard `expiresAt` independently of
+  the broker. Return `{id, expiresAt, env}`. Apply provider request timeouts.
+  Only the nonsecret intent is persisted. The idle pool timer ends on claim,
+  but the provider expiry must survive the broker and span the entire task.
+* `drain` must fence even a late create, stop new work and return
+  `{id, drained: true}` only after all claims finish or are revoked.
+  `remove` returns `{id, removed: true, retainedBytes}` after confirming
+  compute deletion. Unknown retained storage is reported as `null`.
+  Both operations verify the binding and are idempotent even if create failed.
+* Recovery retires an expired or draining intent by its original ID. It
+  never recreates an ambiguous sandbox or resumes a crashed broker's grant.
+  An expired timestamp alone cannot release the slot. Unconfirmed cleanup
+  blocks further warm starts until reconciliation succeeds.
+
+The [tests](reserve.test.mjs) exercise two bursts, idle expiry, a child
+process exiting after intent persistence, lost replies and uncertain drain.
+Provider callbacks are local test doubles. No hosted provider is certified.
 
 Compare `times.prepared - times.preparing` for provisioning, `times.claimed - times.claim` for assignment including checks, and `times.removed - times.completed` for cleanup. Include prewarming when reporting end-to-end cost. `node pool-smoke.mjs` runs the real local authority and runners with an in-memory target fixture. It checks both modes, stale access, unconfirmed source stop, failed restore and uncertain deletion.
 
