@@ -17,6 +17,8 @@ By default Fabric reads committed files at HEAD. Check the preview for
 private data. Exclusions such as `.fabricignore` filter paths, not file
 contents. To use uncommitted or non Git files, add `--include README.md`
 for **each** file you want to send. This replaces the default selection.
+Use the checkout root. The default selection refuses symlinks and submodules
+that remain after exclusions. Each selected file must fit in 64 MiB.
 
 ## Submit and come back
 
@@ -64,7 +66,8 @@ The first handshake checks the pinned identity. Reported slots are estimates.
 
 Use a manifest for [paid overflow](../fleet-budget.md). Direct goals do not
 request new Capsule workers. The following local example uses an existing
-node and a repository at `./project`.
+node and a repository at `./project`. The [Vercel pilot](../evidence/zero-cloud/README.md)
+documents a separate paid run including the manual reconnect it required.
 
 In a second terminal, make a clean input directory containing only files you
 intend the agents to read. For a Git repository called `project`, export
