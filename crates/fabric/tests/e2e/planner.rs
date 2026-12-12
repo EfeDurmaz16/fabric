@@ -232,3 +232,78 @@ exec fixture-codex "$@"
     assert_eq!(result["succeeded"], 2, "{result}");
     Ok(())
 }
+
+#[test]
+fn capsule_last_requires_consent_and_binds_the_route_to_the_plan() -> Fallible {
+    use fabric_core::id::NodeId;
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+set -eu
+test "$1" = exec || exit 1
+cat >/dev/null
+touch "$HOME/planned"
+while [ "$1" != "--output-last-message" ]; do shift; done
+echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
+"#,
+    )?;
+    let primary = NodeId::from_bytes([1; 32]).to_string();
+    let other = NodeId::from_bytes([2; 32]).to_string();
+    let route = [
+        "--capsule-last",
+        primary.as_str(),
+        "--capsule-model",
+        "cloud",
+        "--replay-safe",
+    ];
+    for incomplete in [
+        &route[..4],
+        &route[2..],
+        &["--capsule-last", &primary, "--replay-safe"][..],
+    ] {
+        cli(&env, &node, &[ARGS, incomplete].concat(), false)?;
+    }
+    for bad in [
+        &["objective", "--agents", "1"][..],
+        &["--goal", "manual"],
+        &["manifest.toml"],
+    ] {
+        cli(&env, &node, &[bad, &route].concat(), false)?;
+    }
+    assert!(!env.home.join("planned").exists());
+
+    let plain = answer(&cli(&env, &node, ARGS, true)?)?;
+    assert!(plain.get("capsule").is_none());
+    let preview = |flags: &[&str]| answer(&cli(&env, &node, &[ARGS, flags].concat(), true)?);
+    let plan = preview(&route)?;
+    assert_eq!(plan["model"], "planner-test");
+    assert_eq!(
+        plan["capsule"],
+        serde_json::json!({
+            "primary":primary, "model":"cloud", "goal_index":1, "replay_safe":true
+        })
+    );
+    let mut moved = route;
+    moved[1] = &other;
+    let mut changed = route;
+    changed[3] = "another";
+    for variant in [plain, preview(&moved)?, preview(&changed)?] {
+        assert_ne!(plan["digest"], variant["digest"]);
+        assert_ne!(plan["batch"], variant["batch"]);
+    }
+    let digest = plan["digest"].as_str().ok_or("missing digest")?;
+    let path = node.state().join("plans").join(digest);
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    stored["capsule"]["primary"] = serde_json::json!(other);
+    fs::write(path, serde_json::to_vec(&stored)?)?;
+    node.start(None)?;
+    cli(&env, &node, &["--approve", digest], false)?;
+    assert_eq!(
+        answer(&node.ok(&["ps", "--json"])?)?["jobs"],
+        serde_json::json!([])
+    );
+    Ok(())
+}
