@@ -45,7 +45,7 @@ fn git(root: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
-fn clean_head(root: &Path) -> Result<Vec<u8>> {
+fn clean_head(root: &Path) -> Result<String> {
     let top = git(root)?.args(["rev-parse", "--show-toplevel"]).output()?;
     ensure!(
         top.status.success()
@@ -69,7 +69,7 @@ fn clean_head(root: &Path) -> Result<Vec<u8>> {
         status.status.success() && status.stdout.is_empty(),
         "fabric accept requires a clean Git checkout including untracked files"
     );
-    Ok(head.stdout)
+    Ok(String::from_utf8(head.stdout)?.trim_end().to_owned())
 }
 
 // Git represents only the executable bit. Review materialization strips write
@@ -234,14 +234,18 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
         requests.push((index, request));
     }
     let path = patch(stage.path())?;
-    let hash = ChunkId::of(&diff::file_bytes(&path)?).to_string();
+    // Jobs are a set. Neither argument order nor completion order changes
+    // the resulting patch because overlapping paths were rejected above.
+    requests.sort_unstable_by_key(|(index, _)| *index);
+    let bytes = diff::file_bytes(&path)?;
+    let hash = ChunkId::of(&bytes).to_string();
     let digest = ChunkId::of(&serde_json::to_vec(&(
         "accept-v1",
         &args.batch,
         &project,
         &head,
         &requests,
-        hash,
+        &hash,
     ))?)
     .to_string();
     if let Some(expected) = &args.apply {
@@ -266,32 +270,75 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
         apply(&project, &path, false)?;
     }
     if run.modes.json {
+        let text = json_patch(&bytes, applied);
         contract::print_document(
             run.modes,
-            &json!({"batch":args.batch,"jobs":args.jobs,"files":files,"digest":digest,"applied":applied}),
+            &json!({
+                "batch":args.batch,"jobs":args.jobs,"files":files,"digest":digest,"applied":applied,
+                "head":head,"project":project.file_name().and_then(|s| s.to_str()),
+                "patch":text,"patch_bytes":bytes.len(),"patch_digest":hash,
+            }),
         )?;
     } else {
         let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "Checkout {} at {head}",
+            project.to_string_lossy().escape_debug()
+        )?;
         for file in files {
             writeln!(out, "  {file:?}")?;
         }
         if applied {
             writeln!(out, "Applied to the working tree. Review with git status.")?;
         } else {
+            write_patch(&mut out, &bytes)?;
             writeln!(
                 out,
-                "Preview only. Inspect edits with fabric diff {}.",
-                args.batch
+                "Preview only. Repeat this command with --apply {digest}"
             )?;
-            writeln!(out, "Repeat this command with --apply {digest}")?;
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
+// Never pass an abbreviated patch off as complete to clients.
+fn json_patch(bytes: &[u8], applied: bool) -> Option<&str> {
+    if applied || bytes.len() > 128 * 1024 {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+// The comparison view can abbreviate a change. The approval view prints all
+// lines of the actual patch, escaping terminal control characters.
+fn write_patch(out: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        if let Ok(text) = std::str::from_utf8(line) {
+            writeln!(out, "{}", text.escape_debug())?;
+        } else {
+            writeln!(out, "{}", line.escape_ascii())?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_shows_the_entire_patch_and_escapes_control_bytes() -> Result<()> {
+        let mut patch = vec![b'x'; 140 * 1024];
+        patch.extend_from_slice(b"\n+final edit\x1b[2J\n");
+        let mut out = Vec::new();
+        assert_eq!(json_patch(&patch, false), None);
+        write_patch(&mut out, &patch)?;
+        let text = String::from_utf8(out)?;
+        assert!(text.contains("+final edit") && !text.contains('\x1b'));
+        Ok(())
+    }
 
     #[test]
     fn additions_must_not_follow_links_or_replace_ignored_data() -> Result<()> {
