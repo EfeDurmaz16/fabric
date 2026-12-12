@@ -206,6 +206,51 @@ pub struct LaunchRequest {
     pub package: Option<WorkPackage>,
 }
 
+impl GrantToken {
+    /// A final workspace has its own domain. An earlier manual checkpoint
+    /// from this same attempt cannot satisfy the final output requirement.
+    #[must_use]
+    pub fn output_digest(self, snapshot: SnapshotId) -> super::CutDigest {
+        let mut hash = blake3::Hasher::new_derive_key("fabric.direct-fleet.output.v1");
+        hash.update(&self.job.to_bytes());
+        hash.update(&self.attempt.to_bytes());
+        hash.update(&self.generation.get().to_le_bytes());
+        hash.update(&snapshot.to_bytes());
+        super::CutDigest::from_bytes(*hash.finalize().as_bytes())
+    }
+}
+
+impl super::ManagedState {
+    /// Only an owner submission with a canonical direct fleet key can
+    /// request automatic export of its primary workspace. Facade calls
+    /// have a principal prefix and therefore cannot enable it.
+    #[must_use]
+    pub fn requires_final_output(&self, task: TaskId) -> bool {
+        task == self.job.primary
+            && matches!(self.job.source, SourceBinding::Snapshot { .. })
+            && self.job.policy.secrets.is_empty()
+            && self.job.policy.export_allowlist.is_empty()
+            && self.operations.iter().any(|op| {
+                op.kind == super::CommandKind::CreateJob && direct_fleet_key(op.key.as_str())
+            })
+    }
+}
+
+fn direct_fleet_key(key: &str) -> bool {
+    let Some((digest, index)) = key
+        .strip_prefix("direct-fleet-v1:")
+        .and_then(|v| v.split_once(':'))
+    else {
+        return false;
+    };
+    digest
+        .parse::<crate::id::ChunkId>()
+        .is_ok_and(|id| id.to_string() == digest)
+        && index
+            .parse::<usize>()
+            .is_ok_and(|n| n < 1000 && n.to_string() == index)
+}
+
 impl LaunchRequest {
     /// Refuses a launch the node must not take as sent: more than
     /// `MAX_TASK_LAUNCHES` tasks, a task's program failing its check, a
@@ -649,6 +694,18 @@ pub struct HeartbeatAnswer {
 mod tests {
     use super::*;
     use crate::id::ParseIdError;
+
+    #[test]
+    fn direct_fleet_keys_require_an_owner_and_canonical_batch_and_index() {
+        let prefix = format!("direct-fleet-v1:{}", "ab".repeat(32));
+        assert!(direct_fleet_key(&format!("{prefix}:0")));
+        assert!(direct_fleet_key(&format!("{prefix}:999")));
+        for suffix in ["", "+1", "00", "1000", "1:2"] {
+            assert!(!direct_fleet_key(&format!("{prefix}:{suffix}")));
+        }
+        assert!(!direct_fleet_key(&format!("facade:principal:{prefix}:0")));
+        assert!(!direct_fleet_key("direct-fleet-v1:bad:0"));
+    }
 
     fn program(argv: &[&str]) -> Program {
         Program {

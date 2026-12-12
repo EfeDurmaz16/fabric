@@ -840,8 +840,13 @@ impl Runner {
                                 receipt.interrupted = false;
                             }
                         }
+                        let capture = code == Some(0) && request.intent.acceptance.iter()
+                            .any(|s| s == crate::launch::OUTPUT_CRITERION);
+                        let verified = !capture || self.final_output(&reporter, &prepared.root, request.task, &receipts).await?;
                         reporter.send(Observation::Receipts { attempt, generation: token.generation, receipts }).await?;
-                        let outcome = if code == Some(0) {
+                        let outcome = if !verified {
+                            ExitOutcome::Failed { code: None }
+                        } else if code == Some(0) {
                             ExitOutcome::Succeeded
                         } else {
                             ExitOutcome::Failed { code }
@@ -893,6 +898,48 @@ impl Runner {
         let _ = self.executor.end(attempt).await;
         host.attempt_root(attempt, None);
         self.forget(attempt).await;
+    }
+
+    /// The harness has exited and its process group has been stopped. Do
+    /// not release the grant until the authority has verified the bytes.
+    async fn final_output(
+        &self,
+        reporter: &Reporter<'_>,
+        root: &AbsPath,
+        primary: fabric_core::managed::TaskId,
+        receipts: &[TaskReceipt],
+    ) -> Result<bool, Ended> {
+        let token = reporter.token;
+        let attempt = token.attempt;
+        if !receipts.iter().any(|r| r.task == primary && r.passed())
+            || !self.executor.blockers(attempt, root).await.is_empty()
+        {
+            tracing::warn!(%attempt, "final workspace is not quiescent or lacks an exit receipt");
+            return Ok(false);
+        }
+        let stopped = crate::executor::Quiescence {
+            receipts: receipts.to_owned(),
+            blockers: Vec::new(),
+        };
+        let snapshot = match self.executor.cut(attempt, &stopped).await {
+            Ok(cut) => cut.snapshot,
+            Err(error) => {
+                tracing::warn!(%attempt, %error, "final workspace capture failed");
+                return Ok(false);
+            }
+        };
+        let report = reporter.send(Observation::Captured {
+            attempt,
+            generation: token.generation,
+            snapshot,
+            cut: token.output_digest(snapshot),
+        });
+        if let Ok(answer) = tokio::time::timeout(Duration::from_mins(1), report).await {
+            Ok(matches!(answer?, ReportAnswer::Recorded { .. }))
+        } else {
+            tracing::warn!(%attempt, %snapshot, "final workspace was not acknowledged in time");
+            Ok(false)
+        }
     }
 
     async fn native_cut(
