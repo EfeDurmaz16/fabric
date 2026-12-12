@@ -5,6 +5,7 @@
 # Start here
 
 - [Install](start/install.md)
+- [First fleet](start/first-fleet.md)
 - [First move](start/first-move.md)
 - [What moves and what does not](start/what-moves.md)
 
@@ -27,6 +28,11 @@
 - [Headless turns](guides/headless.md)
 - [Modal VM checkpoint](guides/modal-handoff.md)
 - [Managed jobs](guides/managed-jobs.md)
+- [Fleet limits](fleet-budget.md)
+- [Queue overflow](warm-capacity.md)
+- [Checkpoint routing](checkpoint-routing.md)
+- [Warm capacity planning](fleet-capacity.md)
+- [Fleet experiments](fleet-design-notes.md)
 - [Sync alone](guides/sync-alone.md)
 
 # Reference
