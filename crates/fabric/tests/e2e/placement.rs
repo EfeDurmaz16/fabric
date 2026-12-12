@@ -1286,3 +1286,50 @@ async fn late_runner_makespan() -> Fallible {
 mod connect;
 mod fleet_capsule;
 mod overflow;
+
+#[test]
+fn e2e_routing_explains_scarce_capacity_in_preview_and_dispatch() -> Fallible {
+    let env = Env::new()?;
+    let (mut a, b, token) = world(&env, &[("FABRIC_SECRET_DEPLOY_KEY", "only-b-has-it")])?;
+    a.kill()?;
+    write_authority_config(
+        &a,
+        &format!(
+            r#"[runner_slots]
+"{}" = 4
+"{}" = 4
+[routing]
+strict_price = true
+[routing.runners.{}]
+estimated_cost_microusd = 9
+[routing.runners.{}]
+estimated_cost_microusd = 1
+scarce = true
+"#,
+            a.id, b.id, a.id, b.id
+        ),
+    )?;
+    a.start(None)?;
+    b.ok(&["node", "ping", &a.id])?;
+    for (key, args, expected) in [
+        ("flex-a", &[][..], &a.id),
+        ("private-a", &["--secret", "DEPLOY_KEY"][..], &b.id),
+        ("private-b", &["--secret", "DEPLOY_KEY"][..], &b.id),
+        ("flex-b", &[][..], &a.id),
+    ] {
+        let id = submit(&b, &a, &token, key, args)?;
+        let recorded = placed(&b, &a, &token, &id)?;
+        let preview = answer(&a.ok(&["managed", "placement-plan", &id, "--json"])?)?;
+        let plan = &preview["placement_plan"];
+        let actual = &recorded["placements"][0];
+        assert_eq!(actual["chosen"], expected.as_str(), "{actual}");
+        assert_eq!(plan["recommended"], expected.as_str(), "{plan}");
+        for decision in [actual, plan] {
+            let route = &candidate(decision, &b.id)?["verdict"]["eligible"]["rank"][0]["routing"];
+            assert_eq!(route["scarce"], true, "{decision}");
+            assert_eq!(route["estimated_cost_microusd"], "1", "{decision}");
+            assert_eq!(route["slots"]["limit"], 4, "{decision}");
+        }
+    }
+    Ok(())
+}
