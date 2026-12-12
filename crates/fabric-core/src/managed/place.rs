@@ -9,7 +9,7 @@
 //! a rank reason is only ever given to a node that passed every filter.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 
 use super::placement::{
     Candidate, CurrentPlacement, Exclusion, MAX_CANDIDATES, NodeAdvert, PROBE_BOUND_MS,
@@ -92,6 +92,70 @@ pub fn place_with_runner_rates(
     locality: Option<Locality>,
     rates: &BTreeMap<NodeId, NonZeroU32>,
 ) -> PlacementDecision {
+    place_with_routing(input, locality, rates, None, &BTreeMap::new())
+}
+
+/// Operator estimates per attempt. Costs are advisory, not billing limits.
+#[derive(Debug, Default, Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RunnerRoute {
+    /// Wait before new work can begin.
+    pub wait_ms: u32,
+    /// Setup delay before the agent is ready.
+    pub startup_ms: u32,
+    /// Unknown prices are distinct from an explicitly free runner.
+    pub estimated_cost_microusd: Option<u64>,
+    /// Conserve this runner when alternatives are equally fast.
+    pub scarce: bool,
+}
+
+/// Optional authority policy, keyed by the authenticated identity.
+#[derive(Debug, Default)]
+pub struct Routing {
+    /// Exclude unpriced runners from ranked placement.
+    pub strict_price: bool,
+    /// User supplied estimates. Absent nodes have unknown cost.
+    pub runners: BTreeMap<NodeId, RunnerRoute>,
+}
+
+impl Routing {
+    /// Unpriced nodes are forbidden even before a paid provisioning request.
+    #[must_use]
+    pub fn excludes(&self, node: NodeId) -> bool {
+        self.strict_price
+            && self
+                .runners
+                .get(&node)
+                .and_then(|r| r.estimated_cost_microusd)
+                .is_none()
+    }
+
+    /// Rank unstarted overflow routes using their declared estimates. Preserve
+    /// operator order on ties. Live placement repeats the full eligibility test.
+    pub fn order_overflow(&self, candidates: &mut Vec<NodeId>) {
+        candidates.retain(|node| !self.excludes(*node));
+        candidates.sort_by_key(|node| {
+            let r = self.runners.get(node).copied().unwrap_or_default();
+            (
+                u64::from(r.wait_ms) + u64::from(r.startup_ms),
+                RouteKey::of((r, None)),
+            )
+        });
+    }
+}
+
+/// Occupied grant counts and configured limits sampled by the authority.
+pub type SlotUsage = BTreeMap<NodeId, (u64, NonZeroU16)>;
+
+/// Rank live candidates. Slot counts are hints, never authorization for a grant.
+#[must_use]
+pub fn place_with_routing(
+    input: &PlacementInput<'_>,
+    locality: Option<Locality>,
+    rates: &BTreeMap<NodeId, NonZeroU32>,
+    routing: Option<&Routing>,
+    usage: &SlotUsage,
+) -> PlacementDecision {
     let mut eligible: Vec<(Key, Candidate)> = Vec::new();
     let mut excluded: Vec<Candidate> = Vec::new();
     let mut seen: Vec<crate::id::NodeId> = Vec::new();
@@ -100,7 +164,14 @@ pub fn place_with_runner_rates(
             continue;
         }
         seen.push(probe.node);
-        let reasons = exclusions(input, probe);
+        let mut reasons = exclusions(input, probe);
+        let route = routing.map(|policy| {
+            let profile = policy.runners.get(&probe.node).copied().unwrap_or_default();
+            if policy.excludes(probe.node) {
+                reasons.push(Exclusion::UnknownPrice);
+            }
+            (profile, usage.get(&probe.node).copied())
+        });
         if reasons.is_empty() {
             // `exclusions` is empty only when the advert answered.
             if let Some(advert) = &probe.advert {
@@ -111,13 +182,13 @@ pub fn place_with_runner_rates(
                     }
                     model.estimate(advert)
                 });
-                let key = Key::of(input.current, probe.node, advert, cost);
+                let key = Key::of(input.current, probe.node, advert, cost, route);
                 eligible.push((
                     key,
                     Candidate {
                         node: probe.node,
                         verdict: Verdict::Eligible {
-                            rank: key.reasons(cost),
+                            rank: key.reasons(cost, route),
                         },
                     },
                 ));
@@ -217,12 +288,39 @@ fn same_harness(have: &HarnessKind, need: &HarnessKind) -> bool {
     }
 }
 
+type Route = (RunnerRoute, Option<(u64, NonZeroU16)>);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RouteKey {
+    scarce: bool,
+    unpriced: bool,
+    price: u64,
+    idle_or_unmeasured: bool,
+    pressure: u64,
+}
+
+impl RouteKey {
+    fn of((profile, slots): Route) -> Self {
+        let active = slots.filter(|(used, limit)| *used > 0 && *used < u64::from(limit.get()));
+        Self {
+            scarce: profile.scarce,
+            unpriced: profile.estimated_cost_microusd.is_none(),
+            price: profile.estimated_cost_microusd.unwrap_or_default(),
+            idle_or_unmeasured: active.is_none(),
+            // Fractions with u16 denominators differ by at least 1 / 65535².
+            pressure: active.map_or(0, |(used, limit)| (used << 32) / u64::from(limit.get())),
+        }
+    }
+}
+
 /// The total order of the eligible set, lowest first. Booleans are stored
 /// inverted so that `true` sorts first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     not_current_healthy: bool,
-    estimated_ms: Option<u64>,
+    // Reserve the higher bucket for occupied runners so an idle one can win.
+    delay: (bool, u64),
+    route: Option<RouteKey>,
     no_bundle_chain: bool,
     no_workspace: bool,
     load_1m_milli: u32,
@@ -239,11 +337,20 @@ impl Key {
         node: crate::id::NodeId,
         advert: &NodeAdvert,
         cost: Option<Estimate>,
+        route: Option<Route>,
     ) -> Key {
         let current_healthy = current.is_some_and(|c| c.healthy && c.node == node);
         Key {
             not_current_healthy: !current_healthy,
-            estimated_ms: cost.map(Estimate::total),
+            delay: (
+                route
+                    .and_then(|(_, slots)| slots)
+                    .is_some_and(|(used, limit)| used >= u64::from(limit.get())),
+                cost.map_or(0, Estimate::total).saturating_add(
+                    route.map_or(0, |(r, _)| u64::from(r.wait_ms) + u64::from(r.startup_ms)),
+                ),
+            ),
+            route: route.map(RouteKey::of),
             no_bundle_chain: !advert.warmth.bundle_chain,
             no_workspace: !advert.warmth.workspace,
             load_1m_milli: advert.capacity.load_1m_milli,
@@ -252,7 +359,7 @@ impl Key {
     }
 
     /// The rank reasons, in the order of weight.
-    fn reasons(self, cost: Option<Estimate>) -> Vec<RankReason> {
+    fn reasons(self, cost: Option<Estimate>, route: Option<Route>) -> Vec<RankReason> {
         let mut out = Vec::with_capacity(5 + usize::from(cost.is_some()));
         if !self.not_current_healthy {
             out.push(RankReason::CurrentHealthy);
@@ -265,6 +372,15 @@ impl Key {
             out.push(RankReason::Locality {
                 transfer_ms,
                 load_ms,
+            });
+        }
+        if let Some((r, slots)) = route {
+            out.push(RankReason::Routing {
+                wait_ms: r.wait_ms,
+                startup_ms: r.startup_ms,
+                estimated_cost_microusd: r.estimated_cost_microusd,
+                scarce: r.scarce,
+                slots: slots.map(|(used, limit)| (used, limit.get())),
             });
         }
         if !self.no_bundle_chain {

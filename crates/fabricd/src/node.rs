@@ -203,7 +203,7 @@ impl Node {
             .map_or_else(crate::otel::Tracer::off, |endpoint| {
                 crate::otel::Tracer::start(endpoint, identity.node_id())
             });
-        let authority = crate::authority::Authority::start_traced(
+        let mut authority = crate::authority::Authority::start_traced(
             &cfg.state,
             identity.node_id(),
             trace.clone(),
@@ -211,6 +211,7 @@ impl Node {
         )
         .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?
         .with_fair_dispatch(policy.fair_dispatch);
+        authority.routing = policy.routing.map(Arc::new);
         let (runner, capturer) = prepare_runner(
             &cfg.state,
             &store,

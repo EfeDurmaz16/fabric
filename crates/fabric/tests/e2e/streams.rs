@@ -22,6 +22,16 @@ use crate::{AGENT, setup};
 /// The leaf commands whose answer another test holds, and where.
 const ELSEWHERE: &[(&str, &str)] = &[
     (
+        "init",
+        "scripts/zero-fleet-smoke.py: fresh setup and a second check",
+    ),
+    (
+        "connect",
+        "placement/connect.rs: pinned pairing and reachability",
+    ),
+    ("ps", "direct_fleet.rs: reconnect to submitted attempts"),
+    ("diff", "direct_fleet.rs: compare independent edits"),
+    (
         "checkpoint-fork",
         "tests/checkpoint_fork.rs: verified offline workspace copies",
     ),

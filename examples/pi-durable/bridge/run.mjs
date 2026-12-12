@@ -25,15 +25,16 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "./pool.mjs";
+import { reserveOne } from "./reserve.mjs";
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export async function runFabric({ start, resume, verified = true, target }) {
   assert.equal(typeof verified, "boolean");
   assert.equal(typeof start, "function");
   assert.equal(typeof resume, "function");
-  const { create, provider, ttlMs, warm = true } = target ?? {};
+  const { create, provider, ttlMs, warm: requested = false } = target ?? {};
   if (target !== undefined) {
     assert.equal(typeof create, "function");
-    assert.equal(typeof warm, "boolean");
+    assert.equal(typeof requested, "boolean");
     assert(
       typeof provider === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(provider),
     );
@@ -179,7 +180,8 @@ export async function runFabric({ start, resume, verified = true, target }) {
     return { ...info, child, cli, key };
   }
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  let report, first, second, oldPid, pool;
+  let report, first, second, oldPid, pool, retainedBytes;
+  let warm = false;
   try {
     publish("scope", scope);
     const control = await node("control");
@@ -273,16 +275,19 @@ export async function runFabric({ start, resume, verified = true, target }) {
     assert.equal(await request("start", first, 1), "");
     const route = Object.freeze({ scope, provider, job, runner: second.node });
     if (target) {
+      let open;
       pool = new Pool({
         ...route,
         ttlMs,
         create: async () => {
           mark("preparing");
-          const resource = await create(route);
+          const resource = open ? await open() : await create(route);
           mark("prepared");
           return resource;
         },
       });
+      if (requested) open = reserveOne(route, target.reserve);
+      warm = Boolean(open);
       if (warm) await pool.prepare();
       assert(!stopping);
       grant(first, 1);
@@ -374,7 +379,7 @@ export async function runFabric({ start, resume, verified = true, target }) {
     );
     mark("completed");
     if (pool) {
-      await pool.close();
+      ({ retainedBytes } = await pool.close());
       mark("removed");
     }
     grant(second, 2);
@@ -420,6 +425,7 @@ export async function runFabric({ start, resume, verified = true, target }) {
               runner: second.node,
               generation: Number(attempts[1].generation),
               removed: true,
+              retainedBytes,
             },
           }
         : {}),

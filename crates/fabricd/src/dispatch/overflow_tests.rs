@@ -671,3 +671,33 @@ async fn overflow_expired_grace_starts_once_even_when_creates_race() {
         pool.assigned(b.job, b.operation).is_some()
     );
 }
+
+#[tokio::test]
+async fn routing_blocks_unpriced_starts_then_selects_the_only_priced_overflow() {
+    use fabric_core::managed::place::{Routing, RunnerRoute};
+
+    let world = World::new();
+    let mut owner = world.authority.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&capped_pool(&dir)).unwrap().unwrap();
+    let effect = submit(&owner, "capsule-overflow-v1:pricing").await;
+    let mut policy = Routing {
+        strict_price: true,
+        runners: std::collections::BTreeMap::new(),
+    };
+    owner.routing = Some(Arc::new(policy));
+    assert!(!pool.reserve_test_job(&owner, &effect).await.unwrap());
+    assert!(!pool.has_leases());
+    let priced = NodeId::from_bytes([31; 32]);
+    policy = Arc::try_unwrap(owner.routing.take().unwrap()).unwrap();
+    policy.runners.insert(
+        priced,
+        RunnerRoute {
+            estimated_cost_microusd: Some(800),
+            ..RunnerRoute::default()
+        },
+    );
+    owner.routing = Some(Arc::new(policy));
+    assert!(pool.reserve_test_job(&owner, &effect).await.unwrap());
+    assert_eq!(pool.assigned(effect.job, effect.operation), Some(priced));
+}

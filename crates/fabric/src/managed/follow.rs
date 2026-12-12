@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use fabric_client::api::{Inspection, RefusalKind};
+use fabric_client::api::{Inspection, ManagedJob, RefusalKind};
 use fabric_client::{Client, ClientError};
 use fabric_core::id::JobId;
 use serde::Serialize;
@@ -15,12 +15,12 @@ const INITIAL: Duration = Duration::from_millis(250);
 const MAX_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-struct Observation {
-    job: String,
-    state: &'static str,
-    job_state: String,
+pub(super) struct Observation {
+    pub(super) job: String,
+    pub(super) state: &'static str,
+    pub(super) job_state: String,
     attempt: Option<String>,
-    runner: Option<String>,
+    pub(super) runner: Option<String>,
 }
 
 impl Observation {
@@ -30,9 +30,13 @@ impl Observation {
 
     // Never print the inspection itself. It can include private goals, commands,
     // provider locators and notes. Use only typed IDs and known state names.
-    fn read(id: JobId, inspection: &Inspection) -> Result<Self> {
-        let job = &inspection.job;
-        ensure!(id == job.job, "inspection returned another job");
+    pub(super) fn read(id: JobId, inspection: &Inspection) -> Result<Self> {
+        ensure!(id == inspection.job.job, "inspection returned another job");
+        Self::from_job(&inspection.job, Some(inspection.parked))
+    }
+
+    pub(super) fn from_job(job: &ManagedJob, parked: Option<bool>) -> Result<Self> {
+        let id = job.job;
         let primary = job.tasks.iter().find(|task| task.task == job.primary_task);
         let last = job
             .attempts
@@ -48,7 +52,8 @@ impl Observation {
                 Some("succeeded") => "succeeded",
                 Some("failed") => "failed",
                 Some("cancelled") => "cancelled",
-                _ if inspection.parked => "parked",
+                _ if parked == Some(true) => "parked",
+                None if parked.is_none() => "pending",
                 Some("running") => "running",
                 Some("granted") => "granted",
                 Some("checkpointed") => "checkpointed",
@@ -85,6 +90,31 @@ pub(crate) async fn follow(
     jobs: &[String],
     run: &contract::Run,
 ) -> Result<ExitCode> {
+    observe(client, jobs, run, None).await
+}
+
+pub(crate) async fn follow_batch(
+    client: &Client,
+    jobs: &[String],
+    run: &contract::Run,
+    batch: &str,
+) -> Result<ExitCode> {
+    observe(client, jobs, run, Some(batch)).await
+}
+
+fn identify(mut doc: serde_json::Value, batch: Option<&str>) -> serde_json::Value {
+    if let Some(batch) = batch {
+        doc["batch"] = json!(batch);
+    }
+    doc
+}
+
+async fn observe(
+    client: &Client,
+    jobs: &[String],
+    run: &contract::Run,
+    batch: Option<&str>,
+) -> Result<ExitCode> {
     let ids = jobs
         .iter()
         .map(|id| id.parse::<JobId>())
@@ -110,9 +140,12 @@ pub(crate) async fn follow(
                 let mut failure = Refused::local(
                     kind,
                     "fleet_follow_interrupted",
-                    format!("Could not inspect {id}. Repeat the same fleet manifest to reconnect."),
+                    format!("Could not inspect {id}. Use fabric ps to reconnect."),
                 );
-                failure.data = Some(json!({"jobs": jobs, "job": id.to_string()}));
+                failure.data = Some(identify(
+                    json!({"jobs": jobs, "job": id.to_string()}),
+                    batch,
+                ));
                 failure
             })?;
             let next = Observation::read(id, &inspection)?;
@@ -144,10 +177,13 @@ pub(crate) async fn follow(
     let message = format!(
         "Execution: {succeeded} succeeded, {failed} failed, {cancelled} cancelled. Output acceptance is separate."
     );
-    let doc = json!({
-        "jobs": jobs, "outcomes": outcomes, "succeeded": succeeded,
-        "failed": failed, "cancelled": cancelled
-    });
+    let doc = identify(
+        json!({
+            "jobs": jobs, "outcomes": outcomes, "succeeded": succeeded,
+            "failed": failed, "cancelled": cancelled
+        }),
+        batch,
+    );
     if failed + cancelled > 0 {
         let mut failure = Refused::local(RefusalKind::Failed, "fleet_incomplete", message);
         failure.data = Some(doc);
@@ -212,6 +248,16 @@ mod tests {
         }
         assert!(Observation::read(JobId::from_bytes([4; 16]), &data).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn batch_identifier_is_only_added_when_supplied() {
+        let old = json!({"jobs": []});
+        assert_eq!(identify(old.clone(), None), old);
+        assert_eq!(
+            identify(old, Some("abc")),
+            json!({"jobs": [], "batch": "abc"})
+        );
     }
 
     #[test]

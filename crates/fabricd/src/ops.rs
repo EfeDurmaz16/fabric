@@ -3148,6 +3148,17 @@ impl Node {
             (Some(_), None) => Some(CarryReport::default()),
             (None, _) => None,
         };
+        // The authority sets this limit. Never use a capacity reported by
+        // the remote peer as a grant or as the authority's configuration.
+        if let Some(limit) = self.authority.configured_slots(peer) {
+            rows.push(doctor::Row {
+                fact: "authority.runner_slots",
+                here: Some(limit.to_string()),
+                peer: None,
+                outcome: doctor::Outcome::Equal,
+                note: "Local slot limit for this peer before admission checks".into(),
+            });
+        }
         Ok(DoctorReport::Compared {
             peer,
             rows: rows.iter().map(doctor::Row::to_wire).collect(),

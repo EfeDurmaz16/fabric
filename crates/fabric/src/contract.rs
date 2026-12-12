@@ -60,7 +60,10 @@ const GLOBALS: &[(&str, &str, Option<char>, &str)] = &[
 
 /// How the root help groups the commands: in the order a user meets them.
 const GROUPS: &[(&str, &[&str])] = &[
-    ("Set up a node", &["serve", "node", "doctor", "gc"]),
+    (
+        "Set up a node",
+        &["init", "connect", "serve", "node", "doctor", "gc"],
+    ),
     (
         "Work on jobs",
         &[
@@ -73,7 +76,9 @@ const GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Managed jobs",
-        &["run", "managed", "facade", "gateway", "inspect", "audit"],
+        &[
+            "run", "ps", "diff", "managed", "facade", "gateway", "inspect", "audit",
+        ],
     ),
 ];
 
@@ -156,6 +161,11 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             "Serve the delegated facade on loopback",
             "fabric gateway --authority <NODE> --cert <PATH> --key <PATH>",
         )],
+    ),
+    ("init", &[("Check the local worker", "fabric init --check")]),
+    (
+        "connect",
+        &[("Check a paired worker", "fabric connect <NODE>")],
     ),
     (
         "doctor",
@@ -421,8 +431,23 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "diff",
+        &[("Compare verified results", "fabric diff <BATCH>")],
+    ),
+    (
+        "ps",
+        &[
+            ("List managed attempts", "fabric ps"),
+            ("Watch a batch", "fabric ps <BATCH> --watch"),
+        ],
+    ),
+    (
         "run",
         &[
+            (
+                "Plan two tasks from Git HEAD",
+                "fabric run --goal <TEXT_A> --goal <TEXT_B> --plan",
+            ),
             ("Check routes offline", "fabric run <MANIFEST> --plan"),
             (
                 "Submit every goal from a fleet manifest",
@@ -1269,6 +1294,15 @@ fn usage_failure(error: &clap::Error, reached: &str) -> Failure {
             ),
             false,
         ),
+        ErrorKind::MissingRequiredArgument
+            if path == "fabric run" && invalid.as_deref() == Some("<MANIFEST>") =>
+        {
+            (
+                "missing_argument",
+                "Pass a fleet manifest or use --goal for each task.".to_owned(),
+                true,
+            )
+        }
         ErrorKind::MissingRequiredArgument => (
             "missing_argument",
             format!(
@@ -1507,7 +1541,7 @@ impl Run {
             let mut failure = self.failure(&batch.error);
             let empty = match &batch.submitted {
                 Submitted::Branch(job) => job.is_none(),
-                Submitted::Fleet(jobs) => jobs.is_empty(),
+                Submitted::Fleet(jobs) | Submitted::Direct(jobs) => jobs.is_empty(),
             };
             if empty && failure.reason != "unknown_outcome" {
                 return failure;
@@ -1517,10 +1551,13 @@ impl Run {
                 Some(other) => Map::from_iter([("detail".to_owned(), other)]),
                 None => Map::new(),
             };
-            data.insert("operation_key".to_owned(), json!(batch.key));
-            failure
-                .rows
-                .push(("Operation key".to_owned(), batch.key.clone()));
+            let (field, label) = if matches!(batch.submitted, Submitted::Direct(_)) {
+                ("batch", "Batch")
+            } else {
+                ("operation_key", "Operation key")
+            };
+            data.insert(field.to_owned(), json!(batch.key));
+            failure.rows.push((label.to_owned(), batch.key.clone()));
             match &batch.submitted {
                 Submitted::Branch(job) => {
                     if let Some(job) = job {
@@ -1532,6 +1569,15 @@ impl Run {
                             .headline
                             .push_str(". Repeat the pair with the same key and arguments");
                     }
+                }
+                Submitted::Direct(jobs) => {
+                    data.insert("jobs".to_owned(), json!(jobs));
+                    failure
+                        .rows
+                        .push(("Acknowledged jobs".to_owned(), jobs.join(" ")));
+                    failure
+                        .headline
+                        .push_str(". Retry with the same project, goals and options");
                 }
                 Submitted::Fleet(jobs) => {
                     data.insert("jobs".to_owned(), json!(jobs));

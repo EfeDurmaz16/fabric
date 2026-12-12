@@ -34,6 +34,11 @@ use crate::node::Node;
 use crate::package::{BuildError, build_for_continue};
 use crate::placement::PlacementAsk;
 
+/// Authority-selected launch criterion, carried on the existing protocol.
+/// Old peers ignore this, and cannot report a successful direct job
+/// without an acknowledged output. This never changes the user prompt.
+pub(crate) const OUTPUT_CRITERION: &str = "fabric.direct-fleet.final-workspace.v1";
+
 /// How long the authority waits for a node to answer a launch or an
 /// instruction: the answer says the node took it, never what came of it,
 /// so it is short however long a clone or a drain takes.
@@ -222,6 +227,10 @@ pub(crate) fn plan(
     };
     let mut intent = state.job.intent.clone();
     intent.harness = state.attempt_harness(found).clone();
+    intent.acceptance.retain(|s| s != OUTPUT_CRITERION);
+    if state.requires_final_output(found.task) {
+        intent.acceptance.push(OUTPUT_CRITERION.to_owned());
+    }
     let request = LaunchRequest {
         token: GrantToken {
             job: state.job.id,

@@ -13,6 +13,8 @@ Usage: fabric [OPTIONS] <COMMAND>
 Move a development job between your machines and harnesses
 
 Set up a node:
+  init             Prepare a private local fleet and check the harness
+  connect          Check or pair a trusted worker by its verified identity
   serve            Run the node daemon in the foreground
   node             Read this node's identity and pair it with other nodes
   doctor           Print this node's facts, or compare them with a paired node's before a move
@@ -26,7 +28,9 @@ Work on jobs:
   codex-runner     Submit and process detached Codex handoffs on a trusted SSH runner
 
 Managed jobs:
-  run              Submit the goals in a fleet manifest to the managed queue
+  run              Submit a fleet manifest or repeat --goal to run from a project
+  ps               List managed attempts or follow a batch
+  diff             Compare verified outputs from a direct batch
   managed          Make, cancel and read managed jobs, and the M5 operations on them (experimental)
   facade           Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
   gateway          Serve the scoped job facade over HTTPS for one authority
@@ -53,6 +57,48 @@ Examples:
     fabric job move <JOB> --to <NODE>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md
+```
+
+### `fabric init`
+
+```text
+Usage: fabric init [OPTIONS]
+Prepare a private local fleet and check the harness
+
+Options:
+      --check              Check an existing daemon without starting one
+      --harness <HARNESS>  Check the local harness installation and login without printing credentials [default: codex] [possible values: codex, claude]
+
+Global Options: See `fabric --help`
+
+Examples:
+  Check the local worker
+    fabric init --check
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-init
+```
+
+### `fabric connect`
+
+```text
+Usage: fabric connect [OPTIONS] <NODE> [HOST:PORT]
+Check or pair a trusted worker by its verified identity
+
+Arguments:
+  <NODE>       The peer ID verified out of band with fabric node id
+  [HOST:PORT]  Peer address for initial verification (requires TCP). Only with --pair
+
+Options:
+      --job <JOB>  Check continuity for a local movable job with this peer
+      --pair       Trust this ID after a pinned handshake. First add our ID on the peer
+
+Global Options: See `fabric --help`
+
+Examples:
+  Check a paired worker
+    fabric connect <NODE>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-connect
 ```
 
 ### `fabric serve`
@@ -747,19 +793,27 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 ### `fabric run`
 
 ```text
-Usage: fabric run [OPTIONS] <MANIFEST>
-Submit the goals in a fleet manifest to the managed queue
+Usage: fabric run [OPTIONS] [MANIFEST]
+Submit a fleet manifest or repeat --goal to run from a project
 
 Arguments:
-  <MANIFEST>  Version 1 TOML manifest with a snapshot, harness, operation key and goals
+  [MANIFEST]  Version 1 TOML manifest with a snapshot, harness, operation key and goals
 
 Options:
-      --follow  Wait for all jobs and report progress. Interrupting leaves them running
-      --plan    Check routes and declared costs offline without starting jobs
+      --follow                         Wait for all jobs and report progress. Interrupting leaves them running
+      --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
+      --harness <HARNESS>              Harness to launch for every goal. Defaults to codex
+      --include <FILE>                 Select only these regular files from disk instead of Git HEAD
+      --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
+      --plan                           Check routes and declared costs offline without starting jobs
+      --repo <REPO>                    Project root. Defaults to the current directory
 
 Global Options: See `fabric --help`
 
 Examples:
+  Plan two tasks from Git HEAD
+    fabric run --goal <TEXT_A> --goal <TEXT_B> --plan
+
   Check routes offline
     fabric run <MANIFEST> --plan
 
@@ -770,6 +824,48 @@ Examples:
     fabric run <MANIFEST> --follow
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-run
+```
+
+### `fabric ps`
+
+```text
+Usage: fabric ps [OPTIONS] [BATCH]
+List managed attempts or follow a batch
+
+Arguments:
+  [BATCH]  Local batch ID. Omit to list this authority's managed jobs
+
+Options:
+      --watch  Follow the selected jobs until their primary attempts exit
+
+Global Options: See `fabric --help`
+
+Examples:
+  List managed attempts
+    fabric ps
+
+  Watch a batch
+    fabric ps <BATCH> --watch
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-ps
+```
+
+### `fabric diff`
+
+```text
+Usage: fabric diff <BATCH>
+Compare verified outputs from a direct batch
+
+Arguments:
+  <BATCH>  Local batch ID from fabric run
+
+Global Options: See `fabric --help`
+
+Examples:
+  Compare verified results
+    fabric diff <BATCH>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-diff
 ```
 
 ### `fabric managed`

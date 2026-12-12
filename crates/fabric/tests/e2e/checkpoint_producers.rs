@@ -36,11 +36,21 @@ async fn e2e_live_producers_cut_complete_outputs_and_exit_on_the_same_grants() -
 
     let a = produce(&env, &node, &client, base, "a", b"answer-a\n").await?;
     let b = produce(&env, &node, &client, base, "b", b"answer-b\n").await?;
+    node.kill()?;
+    verify_producer_files(&env, &node, base, [a, b], b"common base\n")
+}
+
+fn verify_producer_files(
+    env: &Env,
+    node: &Node,
+    base: SnapshotId,
+    [a, b]: [AcceptedCheckpointPair; 2],
+    expected_base: &[u8],
+) -> Fallible {
     let plan = CheckpointInputPlan {
         base,
         jobs: [a.token().job, b.token().job],
     };
-    node.kill()?;
     let store = Store::open(&node.state().join("store"))?;
     let staged = stage_checkpoint_inputs(&store, &env.root, plan, [a, b])?;
     let ordered = if a.token().job < b.token().job {
@@ -50,7 +60,7 @@ async fn e2e_live_producers_cut_complete_outputs_and_exit_on_the_same_grants() -
     };
     for (dir, expected) in ["a", "b"].into_iter().zip(ordered) {
         let input = staged.root().join(dir);
-        assert_eq!(fs::read(input.join("base.txt"))?, b"common base\n");
+        assert_eq!(fs::read(input.join("base.txt"))?, expected_base);
         assert_eq!(fs::read(input.join("answer.bin"))?, expected);
     }
     Ok(())
@@ -512,4 +522,100 @@ goals = [{goals}]
     assert_eq!(error["data"]["operation_key"], "retry");
     assert_eq!(client.managed_list(|_| {}).await?.jobs.len(), 3);
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_direct_fleet_acknowledges_local_and_remote_outputs_before_success() -> Fallible {
+    let env = Env::new()?;
+    install_checkpoint_harness(&env)?;
+    let mut owner = Node::new(&env, "a", Wire::TcpTls)?;
+    let mut peer = Node::new(&env, "b", Wire::TcpTls)?;
+    owner.start(None)?;
+    peer.start(None)?;
+    crate::world::pair(&owner, &peer)?;
+    let source = env.root.join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("base.txt"), b"base")?;
+    let base = Client::new(owner.state().join("fabric.sock"))
+        .managed_import(
+            SystemPath::parse(source.to_str().ok_or("non-UTF-8 source")?)?,
+            Vec::new(),
+            |_| {},
+        )
+        .await?
+        .snapshot;
+
+    let mut jobs = Vec::new();
+    for (i, (runner, goal)) in [(&owner, "produce-a"), (&peer, "produce-b")]
+        .into_iter()
+        .enumerate()
+    {
+        let gate = producer_gate(runner, goal)?;
+        let id = owner.ok(&[
+            "managed",
+            "create",
+            "--snapshot",
+            &base.to_string(),
+            "--goal",
+            goal,
+            "--harness",
+            "codex",
+            "--pin",
+            &runner.id,
+            "--disk-bytes",
+            "1048576",
+            "--operation-key",
+            &format!("direct-fleet-v1:{}:{i}", "ab".repeat(32)),
+        ])?;
+        let job = id.lines().next().ok_or("missing job")?.parse()?;
+        wait_for_producer_ready(runner, goal, job)?;
+        jobs.push((job, runner.id.parse::<fabric_core::id::NodeId>()?, gate));
+    }
+    for (_, _, gate) in &mut jobs {
+        gate.write_all(b"release\n")?;
+    }
+    let journal = Journal::open(&owner.state().join("managed").join(FILE_NAME))?;
+    let mut pairs = Vec::new();
+    for (job, node, _) in jobs {
+        let start = Instant::now();
+        loop {
+            let state = journal.job(job)?.ok_or("missing producer")?;
+            let [attempt] = state.attempts.as_slice() else {
+                return Err("expected one attempt".into());
+            };
+            if attempt.status == AttemptStatus::Succeeded {
+                let token = GrantToken {
+                    job,
+                    attempt: attempt.id,
+                    generation: attempt.generation,
+                };
+                let [capture] = state.checkpoints.as_slice() else {
+                    return Err("missing final capture".into());
+                };
+                assert_eq!(capture.cut, token.output_digest(capture.snapshot));
+                assert_eq!(
+                    capture.ack.as_ref().ok_or("missing ack")?.fetched_from,
+                    node
+                );
+                pairs.push(state.accepted_checkpoint_pair(token, base, capture.snapshot)?);
+                break;
+            }
+            if attempt.status == AttemptStatus::Failed || start.elapsed() > Duration::from_secs(25)
+            {
+                return Err(format!(
+                    "no final output: {state:?}\n{}\n{}",
+                    owner.log(),
+                    peer.log()
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    peer.kill()?;
+    owner.kill()?;
+    let [a, b] = pairs.as_slice() else {
+        return Err("expected two results".into());
+    };
+    verify_producer_files(&env, &owner, base, [*a, *b], b"base")
 }

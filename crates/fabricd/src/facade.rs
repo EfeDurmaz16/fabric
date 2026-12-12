@@ -1087,6 +1087,21 @@ fn rank_wire(reason: &RankReason) -> RankWire {
                 "load_ms": load_ms.map(|ms| ms.to_string()),
             }
         }))),
+        RankReason::Routing {
+            wait_ms,
+            startup_ms,
+            estimated_cost_microusd,
+            scarce,
+            slots,
+        } => RankWire::Detailed(object(json!({
+            "routing": {
+                "wait_ms": wait_ms,
+                "startup_ms": startup_ms,
+                "estimated_cost_microusd": estimated_cost_microusd.map(|cost| cost.to_string()),
+                "scarce": scarce,
+                "slots": slots.map(|(used, limit)| json!({"occupied": used.to_string(), "limit": limit})),
+            }
+        }))),
         RankReason::Identity => RankWire::Named("identity".into()),
         RankReason::Load { milli } => RankWire::Detailed(object(json!({ "load": milli }))),
     }
@@ -1120,6 +1135,7 @@ fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
         Exclusion::Pin { pinned } => detailed(json!({ "pin": { "pinned": pinned.to_string() } })),
         Exclusion::Unavailable => ExclusionWire::Named("unavailable".into()),
         Exclusion::RunnerDraining => ExclusionWire::Named("runner_draining".into()),
+        Exclusion::UnknownPrice => ExclusionWire::Named("unknown_price".into()),
         Exclusion::OutsideResourcePool => ExclusionWire::Named("outside_resource_pool".into()),
         Exclusion::RunnerResource {
             dimension,

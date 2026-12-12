@@ -248,7 +248,7 @@ goals = ["demo"]
         "operation_key" | "KEY" => "retry-1".to_owned(),
         "REVISION" => "3".to_owned(),
         "candidate" | "CANDIDATE" => "ef".repeat(32),
-        "token" | "BEARER" => "ab".repeat(32),
+        "token" | "BEARER" | "batch" | "BATCH" => "ab".repeat(32),
         "actor" | "ACTOR" => "e2e".to_owned(),
         "token_id" | "TOKEN_ID" => "01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned(),
         "parent" | "TASK" => "01JABCDEFGHJKMNPQRSTVWXYZ2".to_owned(),
@@ -327,6 +327,12 @@ fn remove_option(args: &mut Vec<String>, option: &str) {
 fn runnable(path: &[String], sandbox: &Sandbox) -> Vec<String> {
     let cmd = find(path);
     let mut args = path.to_vec();
+    if path == ["run"] {
+        args.extend(["--goal".to_owned(), "check".to_owned()]);
+    }
+    if path == ["init"] {
+        args.push("--check".to_owned());
+    }
     if path == ["codex-handoff"] {
         args.extend([
             "--executor".to_owned(),
@@ -690,6 +696,13 @@ fn the_gateway_validates_its_tls_identity_before_announcing_a_listener() {
 
 /// A failure under `--json`: standard output empty, standard error one
 /// JSON document; in words, standard output empty and an `Error:` line.
+fn mints_operation_key(path: &[String]) -> bool {
+    path != ["run"]
+        && find(path)
+            .get_arguments()
+            .any(|arg| arg.get_id() == "operation_key" && !arg.is_required_set())
+}
+
 /// Two failures every command can meet: a state directory that is not an
 /// absolute path, before any work, and no node to answer.
 #[test]
@@ -699,10 +712,7 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
         let name = joined(&path);
         let mut args = runnable(&path, &sandbox);
         let harness = runs_a_harness(&path);
-        // A key the CLI makes for a changing command is in its failure, for a retry.
-        let mints_a_key = find(&path)
-            .get_arguments()
-            .any(|arg| arg.get_id() == "operation_key" && !arg.is_required_set());
+        let mints_a_key = mints_operation_key(&path);
 
         // A relative state directory fails every command before it does anything.
         add_option(&mut args, "--json");

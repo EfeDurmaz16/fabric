@@ -1,16 +1,73 @@
 # Run two jobs from one snapshot
 
-Use a trusted project with a test suite. This example starts two independent
-Codex attempts. They share an input snapshot and have separate workspaces.
-They may run sequentially when only one slot is available.
-
-Build [Fabric from this checkout](install.md). Check that `fabric run --help`
-lists both flags. On a clean machine, install Codex and sign in as the user
-who runs the daemon. Start one node in a terminal and leave it running.
+[Install Fabric](install.md) from this revision. Use Git and a working Codex
+login on the machine running the daemon. Model usage can incur charges.
+From a trusted repository with a README, preview the selected files.
 
 ```sh
-fabric serve --listen 127.0.0.1:7777
+fabric init
+fabric run --goal "Shorten the README opening" --goal "Add a README example" --plan
 ```
+
+A fresh node listens on loopback. An existing running node keeps its
+configuration and can send jobs to eligible peers. For a stopped node, start
+it deliberately with `fabric serve`. Use `fabric init --check` to diagnose setup.
+
+By default Fabric reads committed files at HEAD. Check the preview for
+private data. Exclusions such as `.fabricignore` filter paths, not file
+contents. To use uncommitted or non Git files, add `--include README.md`
+for **each** file you want to send. This replaces the default selection.
+Use the checkout root. The default selection refuses symlinks and submodules
+that remain after exclusions. Each selected file must fit in 64 MiB.
+
+## Submit and come back
+
+```sh
+fabric run --goal "Shorten the README opening" --goal "Add a README example" --follow
+```
+
+Save the printed batch ID. With two free slots you can see both attempts
+running at once. With one slot they can queue. Once submitted, interrupting
+the watcher leaves the jobs running. On the submitting machine, replace
+the value below with your batch ID.
+
+```sh
+BATCH=your_batch_id
+fabric ps "$BATCH" --watch
+fabric diff "$BATCH"
+```
+
+Use `fabric ps` for a single listing or add `--json` for scripts.
+[Compare edits](../fleet-diff.md) before accepting anything. Overlapping
+edits stay separate. A successful exit alone cannot supply a diff.
+
+Repeating the same command with identical selected files, harness and
+ordered goals recovers the same job IDs. For a fresh run add a new
+`--operation-key`. Reusing an explicit key with different inputs fails.
+Keep the submitting node's state directory to retain the batch index.
+
+## Optional second machine
+
+Use a trusted network. Start a [reachable worker](../guides/two-macs.md)
+with a working harness. Exchange `fabric node id` values through a trusted
+channel. On the worker run `fabric node add "$AUTHORITY_ID"`. On the
+submitting node, use the verified worker ID and its TCP address.
+
+```sh
+fabric connect "$WORKER_ID" "$WORKER_ADDRESS" --pair
+fabric connect "$WORKER_ID"
+fabric doctor
+```
+
+The first handshake checks the pinned identity. Reported slots are estimates.
+[Configure routing](../fleet-routing.md) for scarce workers and declared prices.
+
+## Optional manifest for explicit routes
+
+Use a manifest for [paid overflow](../fleet-budget.md). Direct goals do not
+request new Capsule workers. The following local example uses an existing
+node and a repository at `./project`. The [Vercel pilot](../evidence/zero-cloud/README.md)
+documents a separate paid run including the manual reconnect it required.
 
 In a second terminal, make a clean input directory containing only files you
 intend the agents to read. For a Git repository called `project`, export

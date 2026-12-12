@@ -12,6 +12,7 @@ use fabric_core::id::{ChunkId, NodeId, SnapshotId};
 use fabric_core::managed::OperationKey;
 use serde::Deserialize;
 
+pub(crate) use super::batch::{batch_base, batch_jobs};
 use super::{AdmissionFailure, PolicyArgs, Submitted, submit_one};
 use crate::{Notes, contract, harness_arg};
 
