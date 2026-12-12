@@ -1,7 +1,14 @@
 // Real Fabric daemons, one trusted host callback broker. Never give cloud credentials to a runner.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import {
+  generateKeyPairSync,
+  sign,
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+} from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync,
@@ -18,7 +25,8 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
-export async function runFabric({ start, resume }) {
+export async function runFabric({ start, resume, verified = true }) {
+  assert.equal(typeof verified, "boolean");
   assert.equal(typeof start, "function");
   assert.equal(typeof resume, "function");
   const fabric = resolve(
@@ -51,7 +59,7 @@ export async function runFabric({ start, resume }) {
         throw Error("ACP agent failed " + read("fault"));
       const value = predicate();
       if (value) return value;
-      await delay(125);
+      await delay(10);
     }
     throw Error("Interrupted or timed out waiting for " + label);
   }
@@ -77,7 +85,7 @@ export async function runFabric({ start, resume }) {
       HOME: home,
       FABRIC_HOME: state,
       PATH: [
-        root,
+        path(name),
         dirname(process.execPath),
         "/usr/local/bin",
         "/opt/homebrew/bin",
@@ -86,7 +94,34 @@ export async function runFabric({ start, resume }) {
       ].join(":"),
     };
     const key = randomBytes(32).toString("hex");
-    if (name !== "authority") env.FABRIC_SECRET_PI_WORKSPACE = key;
+    if (name !== "authority") {
+      copyFileSync(
+        join(import.meta.dirname, "worker.mjs"),
+        path(name + "/pi-workspace"),
+      );
+      chmodSync(path(name + "/pi-workspace"), 0o700);
+      if (name !== "control")
+        writeFileSync(path(name + "/key"), key, { mode: 0o600 });
+    } else {
+      writeFileSync(
+        join(state, "capsule-pool.toml"),
+        [
+          "command = " +
+            JSON.stringify([
+              process.execPath,
+              join(import.meta.dirname, "stop.mjs"),
+              root,
+              publicKey.export({ type: "spki", format: "pem" }),
+            ]),
+          "ttl_ms = 300000",
+          "verified_provider_stop = " + verified,
+          "prewarmed_replacements = " + JSON.stringify([second.node]),
+          "[routes]",
+          '"' + first.node + '" = "' + second.node + '"',
+        ].join("\n"),
+        { mode: 0o600 },
+      );
+    }
     writeFileSync(
       join(state, "harness.toml"),
       '[acp.pi-workspace]\nstate_dir = ".pi-workspace"\n',
@@ -128,35 +163,44 @@ export async function runFabric({ start, resume }) {
     }
     return { ...info, child, cli, key };
   }
-  let report;
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  let report, first, second, oldPid;
   try {
-    copyFileSync(join(import.meta.dirname, "worker.mjs"), path("pi-workspace"));
-    chmodSync(path("pi-workspace"), 0o700);
     publish("scope", scope);
+    const control = await node("control");
+    first = await node("first");
+    second = await node("second");
     const authority = await node("authority"),
       { cli } = authority;
-    async function pair(name) {
-      const runner = await node(name);
+    for (const runner of [control, first, second]) {
       runner.cli("node", "add", authority.node);
       cli("node", "add", runner.node, runner.listen);
-      return runner;
     }
-    const first = await pair("first");
-    const job = cli(
+    mkdirSync(path("fixture"));
+    publish("fixture/fixture.txt", scope);
+    cli("node", "ping", second.node);
+    const base = cli("managed", "import", path("fixture")).snapshot.snapshot;
+    const { a, b: job } = cli(
       "managed",
-      "create",
-      "--empty",
-      "--goal",
+      "branch",
+      "--base",
+      base,
+      "--goal-a",
+      "Check fixture",
+      "--goal-b",
       "Recover the synthetic Pi task",
-      "--harness",
-      "acp:pi-workspace",
-      "--secret",
-      "PI_WORKSPACE",
-      "--recovery",
+      "--pin-a",
+      control.node,
+      "--pin-b",
+      first.node,
+      "--recovery-b",
       "restart_from_acknowledged",
       "--operation-key",
       scope,
-    ).operation.job.job;
+      "--harness",
+      "acp:pi-workspace",
+    );
+    assert(job);
     mark("created");
     const inspect = () => {
       const {
@@ -167,10 +211,11 @@ export async function runFabric({ start, resume }) {
       assert(!["failed", "cancelled"].includes(status), "Attempt " + status);
       return { attempts, placements };
     };
-    const events = () =>
-      cli("audit", "export")
-        .records.filter((r) => r.type === "event")
-        .map((r) => r.kind);
+    const audit = () =>
+      cli("audit", "export").records.filter(
+        (r) => r.type === "event" && r.job === job,
+      );
+    const events = () => audit().map((r) => r.kind);
     function grant(runner, n) {
       const { attempts, placements } = inspect(),
         current = attempts.at(-1);
@@ -200,11 +245,13 @@ export async function runFabric({ start, resume }) {
           inspect().attempts[n - 1]?.status === "running",
       );
       grant(runner, n);
-      const { receipt, mac } = JSON.parse(read(mode + ".request"));
+      const { receipt, mac, pid } = JSON.parse(read(mode + ".request"));
       const expected = createHmac("sha256", runner.key)
-        .update(JSON.stringify([scope, mode, receipt]))
+        .update(JSON.stringify([scope, mode, receipt, pid]))
         .digest("hex");
       assert(mac === expected, "Unexpected runner request");
+      assert(Number.isSafeInteger(pid) && pid > 1);
+      if (n === 1) oldPid = pid;
       return receipt;
     }
     assert.equal(await request("start", first, 1), "");
@@ -216,6 +263,7 @@ export async function runFabric({ start, resume }) {
     );
     const text = JSON.stringify(receipt);
     assert(Buffer.byteLength(text) <= 65536, "Receipt limit exceeded");
+    assert.equal(JSON.parse(text)?.sourceGone, true, "Source stop unconfirmed");
     const digest = sha(text);
     mark("receipt");
     grant(first, 1);
@@ -229,14 +277,43 @@ export async function runFabric({ start, resume }) {
       return history.includes("checkpoint_acknowledged");
     });
     mark("ack");
-    const second = await pair("second");
+    await until(
+      "fixture check",
+      () =>
+        cli("managed", "inspect", a).job.job.attempts[0]?.status ===
+        "succeeded",
+    );
+    const lease = JSON.parse(read("lease"));
+    assert.equal(lease[0], first.node);
+    assert.equal(lease[1], job);
+    assert.equal(
+      lease[2],
+      audit().find((r) => r.kind === "command_accepted")?.operation,
+    );
+    cli("node", "ping", second.node);
     grant(first, 1);
+    process.kill(oldPid, 0);
     mark("kill");
     const exited = once(first.child, "exit");
     assert(first.child.kill("SIGKILL"));
     await exited;
     assert.equal(first.child.signalCode, "SIGKILL");
     publish("crash", "kill");
+    // A successful signal send alone does not prove termination.
+    await until("old ACP exit", () => {
+      try {
+        process.kill(oldPid, 0);
+        return false;
+      } catch (error) {
+        if (error.code === "ESRCH") return true;
+        throw error;
+      }
+    });
+    mark("reaped");
+    publish(
+      "proof",
+      sign(null, Buffer.from(JSON.stringify(lease)), privateKey),
+    );
     const restored = await request("resume", second, 2);
     assert(sha(restored) === digest, "Restored checkpoint mismatch");
     mark("resume");
@@ -262,7 +339,15 @@ export async function runFabric({ start, resume }) {
       ["1", "2"],
     );
     mark("succeeded");
+    const history = audit();
+    times.unavailable = Number(
+      history.find((r) => r.kind === "attempt_unavailable").at_ms,
+    );
+    times.granted = Number(
+      history.filter((r) => r.kind === "attempt_granted")[1].at_ms,
+    );
     report = {
+      verified,
       job,
       nodes: nodes.length,
       attempts,

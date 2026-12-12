@@ -6,7 +6,7 @@ import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-const shared = import.meta.dirname;
+const shared = join(import.meta.dirname, "..");
 function publish(name, bytes) {
   const dest = join(shared, name),
     tmp = dest + "." + process.pid;
@@ -17,7 +17,7 @@ async function wait(name) {
   const deadline = Date.now() + 240000;
   while (!existsSync(join(shared, name))) {
     assert(Date.now() < deadline && !existsSync(join(shared, "stop")));
-    await delay(50);
+    await delay(10);
   }
   return readFileSync(join(shared, name));
 }
@@ -55,13 +55,19 @@ async function run() {
       mode &&
       params.sessionId === scope
     ) {
-      assert(process.env.PI_WORKSPACE);
+      assert.equal(readFileSync("fixture.txt", "utf8"), scope);
+      if (import.meta.dirname.endsWith("/control")) {
+        reply({ stopReason: "end_turn" });
+        return;
+      }
+      const key = readFileSync(join(import.meta.dirname, "key"), "utf8");
+      const pid = process.pid;
       const receipt =
         mode === "resume" ? readFileSync(sessionFile, "utf8") : "";
-      const mac = createHmac("sha256", process.env.PI_WORKSPACE)
-        .update(JSON.stringify([scope, mode, receipt]))
+      const mac = createHmac("sha256", key)
+        .update(JSON.stringify([scope, mode, receipt, pid]))
         .digest("hex");
-      publish(mode + ".request", JSON.stringify({ receipt, mac }));
+      publish(mode + ".request", JSON.stringify({ receipt, mac, pid }));
       const bytes = await wait(mode + ".response");
       if (mode === "start") {
         writeFileSync(sessionFile, bytes, {

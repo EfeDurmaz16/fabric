@@ -11,6 +11,7 @@ for (const [reply, expected] of [
     /source cleanup unknown/,
   ],
   [() => ({ payload: "a".repeat(65536) }), /Receipt limit/],
+  [() => ({ sourceGone: false }), /Source stop unconfirmed/],
   [() => null, /Need an acknowledged/],
 ]) {
   await assert.rejects(
@@ -26,12 +27,17 @@ for (const [reply, expected] of [
     expected,
   );
 }
-assert.equal(startCount, 3);
+assert.equal(startCount, 4);
 assert.equal(resumeCount, 0);
 console.log(
   JSON.stringify({
     startCount,
     resumeCount,
-    blocked: ["uncertain deletion", "oversized receipt", "absent receipt"],
+    blocked: [
+      "uncertain deletion",
+      "oversized receipt",
+      "negative confirmation",
+      "absent receipt",
+    ],
   }),
 );
