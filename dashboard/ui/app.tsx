@@ -83,6 +83,7 @@ function NewRun({
       if (plan) {
         const run = await api<{ jobs: string[] }>("/api/run", {
           digest: plan.digest,
+          replay_safe: plan.capsule && replaySafe ? true : undefined,
         })
         done("Tracking " + run.jobs.length + " jobs in Fabric.")
       } else {

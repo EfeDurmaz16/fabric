@@ -130,6 +130,13 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
                     **fleet["capsule"], "goal_index": 1, "replay_safe": True,
                 }
                 assert not preview["submitted"]
+                approval = {"digest": preview["digest"]}
+                request("/api/run", 409, action, json.dumps(approval))
+                for consent, expected in [(False, 409), ("true", 400), (True, 200)]:
+                    request(
+                        "/api/run", expected, action,
+                        json.dumps({**approval, "replay_safe": consent}),
+                    )
                 request("/api/run", 400, action, json.dumps({
                     "digest": preview["digest"], "capsule": True,
                 }))
@@ -246,6 +253,11 @@ if __name__ == "__main__":
         home = Path(tmp)
         exe = home / "fabric"
         exe.write_text("""#!/bin/sh
+if [ "$1" = run ] && [ "$2" = --approve ]; then
+  test "$*" = "run --approve $(printf '%064d' 0) --json" || exit 1
+  printf '{"batch":"%064d","jobs":["01J123456789ABCDEFGHJKMNPQ","01J123456789ABCDEFGHJKMNPR"]}' 0
+  exit 0
+fi
 if [ "$1" = run ]; then
   test "$*" = "run --agents 2 --capsule-last $FABRIC_DASHBOARD_CAPSULE_PRIMARY --capsule-model cloud --replay-safe --json -- test" || exit 1
   printf '{"digest":"%064d","goals":["one","two"],"submitted":false,"capsule":{"primary":"%s","model":"cloud","goal_index":1,"replay_safe":true}}' 0 "$FABRIC_DASHBOARD_CAPSULE_PRIMARY"

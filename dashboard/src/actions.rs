@@ -19,6 +19,7 @@ static PREVIEWS: Mutex<VecDeque<Approval>> = Mutex::const_new(VecDeque::new());
 #[derive(PartialEq)]
 struct Approval {
     digest: String,
+    replay_safe: bool,
     selection: Option<(String, Vec<String>)>,
 }
 
@@ -28,7 +29,10 @@ enum Action {
         agents: u64,
         capsule: Value,
     },
-    Run(String),
+    Run {
+        digest: String,
+        replay_safe: bool,
+    },
     Review {
         batch: String,
         jobs: Vec<String>,
@@ -134,7 +138,12 @@ fn parse_with(route: &str, data: &[u8], configured: Option<Capsule>) -> Option<A
                 capsule,
             }
         }
-        "run" => Action::Run(hash(take("digest")?)?),
+        "run" => Action::Run {
+            digest: hash(take("digest")?)?,
+            replay_safe: take("replay_safe")
+                .unwrap_or(Value::Bool(false))
+                .as_bool()?,
+        },
         "preview" | "accept" => {
             let batch = hash(take("batch")?)?;
             let selected = take("jobs")?;
@@ -169,7 +178,7 @@ impl Action {
     fn args(&self) -> Vec<String> {
         match self {
             Self::Plan { args, .. } => args.clone(),
-            Self::Run(digest) => vec![
+            Self::Run { digest, .. } => vec![
                 "run".into(),
                 "--approve".into(),
                 digest.clone(),
@@ -197,15 +206,23 @@ impl Action {
             Self::Review { batch, jobs, .. } => Some((batch.clone(), jobs.clone())),
             _ => None,
         };
+        // A paid preview requires a separate acknowledgement at submission.
+        // The CLI digest already binds the exact route, model and ordered goals.
+        let replay_safe = match self {
+            Self::Plan { capsule, .. } => !capsule.is_null(),
+            Self::Run { replay_safe, .. } => *replay_safe,
+            Self::Review { .. } => false,
+        };
         Approval {
             digest: digest.into(),
+            replay_safe,
             selection,
         }
     }
 
     fn required(&self) -> Option<Approval> {
         match self {
-            Self::Run(digest)
+            Self::Run { digest, .. }
             | Self::Review {
                 digest: Some(digest),
                 ..
@@ -219,7 +236,7 @@ impl Action {
             Self::Plan { .. } => {
                 "No jobs started. Check codex login status and the Git project. Choose a model your account can run, then preview again. For custom providers use fabric run --goal."
             }
-            Self::Run(_) => {
+            Self::Run { .. } => {
                 "Could not confirm submission. Check fabric ps before retrying the same plan."
             }
             Self::Review { .. } => {
@@ -247,7 +264,7 @@ impl Action {
                 }
                 &["digest", "goals", "model", "submitted", "batch", "capsule"]
             }
-            Self::Run(_) => {
+            Self::Run { .. } => {
                 let ids = data["jobs"].as_array()?;
                 if !batch_id(data["batch"].as_str()?)
                     || ids.is_empty()
@@ -433,6 +450,15 @@ mod tests {
             ]
         );
         let plain = parse_with("plan", br#"{"objective":"test","agents":2}"#, config()).unwrap();
+        let digest = "d".repeat(64);
+        let local = action("run", json!({"digest": digest})).required().unwrap();
+        let paid = action("run", json!({"digest": digest, "replay_safe": true}))
+            .required()
+            .unwrap();
+        assert!(local == plain.approval(&digest));
+        assert!(local != plan.approval(&digest));
+        assert!(paid == plan.approval(&digest));
+        assert!(paid != plain.approval(&digest));
         let mut preview = json!({"goals":["A","B"], "submitted":false});
         assert!(plain.project(&preview).is_some());
         assert!(plan.project(&preview).is_none());
