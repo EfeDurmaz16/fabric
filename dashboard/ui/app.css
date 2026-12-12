@@ -332,7 +332,15 @@ li {
   color: var(--bad);
   overflow-wrap: anywhere;
 }
-.review input[type="checkbox"] {
+.capsule-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+}
+dialog input[type="checkbox"] {
+  flex-shrink: 0;
+  min-height: 16px;
   width: 16px;
   height: 16px;
   vertical-align: middle;
@@ -422,7 +430,4 @@ pre {
 }
 .review summary {
   min-height: 32px;
-}
-.review input[type="checkbox"] {
-  min-height: 16px;
 }

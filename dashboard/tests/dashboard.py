@@ -13,11 +13,19 @@ import time
 from urllib.parse import urlsplit
 
 
-def test(exe, home, project=None, environ=None, fab=None):
+PRIMARY = "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq"
+
+
+def test(exe, home, project=None, environ=None, fab=None, capsule=False):
     writable = project is not None
     env = {**(environ or os.environ), "FABRIC_HOME": str(home), "FABRIC_BIN": str(exe)}
     env.pop("FABRIC_DASHBOARD_PORT", None)
     env.pop("FABRIC_PROJECT", None)
+    env.pop("FABRIC_DASHBOARD_CAPSULE_PRIMARY", None)
+    env.pop("FABRIC_DASHBOARD_CAPSULE_MODEL", None)
+    if capsule:
+        env["FABRIC_DASHBOARD_CAPSULE_PRIMARY"] = PRIMARY
+        env["FABRIC_DASHBOARD_CAPSULE_MODEL"] = "cloud"
     if writable:
         env["FABRIC_PROJECT"] = str(project)
     binary = (
@@ -65,6 +73,7 @@ def test(exe, home, project=None, environ=None, fab=None):
         _, response = request("/", 200, {**cookie, "X-Inertia": "true"})
         inertia = json.loads(response)
         assert inertia["component"] == "Dashboard"
+        assert "capsule" not in inertia["props"]
         assert not inertia["props"]["writable"]
         assert not inertia["props"]["project"]
         assert not inertia["props"]["fleet"]["jobs"]
@@ -108,6 +117,24 @@ def test(exe, home, project=None, environ=None, fab=None):
         assert fleet["error"] is None and fleet["writable"] == writable
         if writable:
             assert fleet["project"] == project.name
+            _, reply = request(
+                "/api/plan",
+                200 if capsule else 400,
+                action,
+                json.dumps({"objective": "test", "agents": 2, "capsule": True}),
+            )
+            if capsule:
+                assert fleet["capsule"] == {"primary": PRIMARY, "model": "cloud"}
+                preview = json.loads(reply)
+                assert preview["capsule"] == {
+                    **fleet["capsule"], "goal_index": 1, "replay_safe": True,
+                }
+                assert not preview["submitted"]
+                request("/api/run", 400, action, json.dumps({
+                    "digest": preview["digest"], "capsule": True,
+                }))
+        if not (writable and capsule):
+            assert "capsule" not in fleet
         request("/api/batches/--help/diff", 404, auth)
         request("/api/batches/" + "a" * 64 + "/diff", 404, auth)
         if fab is None:
@@ -219,12 +246,19 @@ if __name__ == "__main__":
         home = Path(tmp)
         exe = home / "fabric"
         exe.write_text("""#!/bin/sh
+if [ "$1" = run ]; then
+  test "$*" = "run --agents 2 --capsule-last $FABRIC_DASHBOARD_CAPSULE_PRIMARY --capsule-model cloud --replay-safe --json -- test" || exit 1
+  printf '{"digest":"%064d","goals":["one","two"],"submitted":false,"capsule":{"primary":"%s","model":"cloud","goal_index":1,"replay_safe":true}}' 0 "$FABRIC_DASHBOARD_CAPSULE_PRIMARY"
+  exit 0
+fi
 test "$*" = "ps --json" || exit 1
 echo '{"jobs":[],"outcomes":[],"left_out":0}'
 """)
         exe.chmod(0o700)
         test(exe, home)
         test(exe, home, home)
+        test(exe, home, capsule=True)
+        test(exe, home, home, capsule=True)
         print("HTTP and Inertia contracts passed")
     if len(sys.argv) == 2:
         with tempfile.TemporaryDirectory() as tmp:
