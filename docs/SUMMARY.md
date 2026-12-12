@@ -6,6 +6,8 @@
 
 - [Install](start/install.md)
 - [First fleet](start/first-fleet.md)
+- [Compare outputs](fleet-diff.md)
+- [Route jobs](fleet-routing.md)
 - [First move](start/first-move.md)
 - [What moves and what does not](start/what-moves.md)
 

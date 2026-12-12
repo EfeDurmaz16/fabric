@@ -1,49 +1,25 @@
 # Fabric
 
-Fabric runs coding agent jobs on workers you connect. Give each job its requirements and let Fabric pick a compatible worker. When a job moves, it can continue from a checkpoint that includes its uncommitted changes.
+Run coding agents in parallel on your own machines. Give them the same starting files, close your terminal, then come back to compare their edits. Fabric chooses an eligible worker for each job.
 
-## Try Fabric
+## Try two jobs
 
-On macOS or Linux, install [Rust via rustup](https://rustup.rs/), a C compiler, Git and jq. This demo builds Fabric, starts two local workers, and shows why each job ran where it did. It uses a fixture agent and needs no model login or cloud account.
-
-```sh
-git clone https://github.com/EfeDurmaz16/fabric.git
-cd fabric
-bash examples/first-placement/run.sh
-```
-
-## Install
-
-Use a [verified release archive](docs/start/install.md#download-a-release) or build from the checkout:
+[Install Fabric](docs/start/install.md) on macOS or Linux. Use a build that includes `fabric init`. Sign in to Codex and open a trusted Git project with a README.
 
 ```sh
-cargo build --release --locked -p fabric
-mkdir -p ~/.local/bin
-cp target/release/fabric ~/.local/bin/
+fabric init
+fabric run --goal "Shorten the README opening" --goal "Add a README example" --follow
 ```
 
-Put `~/.local/bin` on your PATH. See the [installation guide](docs/start/install.md) for setup and troubleshooting.
-
-## One Mac, first run
-
-Install and sign in to Codex. Start the node with `fabric serve --listen 127.0.0.1:7777` and leave it running. In another terminal, open a Git repository and run:
+Copy the batch ID. You can close the watcher after submission. The daemon keeps working.
 
 ```sh
-job=$(fabric job new --repo "$PWD" --harness codex --goal "Explain this project")
-fabric job run "$job"
+fabric ps <BATCH>
+fabric diff <BATCH>
 ```
 
-[Pause and resume a job](docs/start/first-move.md), [pair two Macs](docs/guides/two-macs.md), or check [what moves between workers](docs/start/what-moves.md).
+Replace `<BATCH>` with that ID. Each agent edits its own copy of Git HEAD. Your checkout stays untouched. Add `--plan` to the run command to see the files before submitting. Model usage may cost money. No cloud account is required.
 
-## Run a fleet
+[First fleet](docs/start/first-fleet.md) · [Demo without a model](examples/first-placement/README.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Pi recovery](examples/pi-durable/README.md)
 
-[Run two jobs from one snapshot](docs/start/first-fleet.md) on a single machine or [pair workers](docs/guides/managed-jobs.md#run-on-a-paired-runner-and-disconnect). With a manifest, preview your routes offline, then submit and watch the attempts.
-
-```sh
-fabric run fleet.toml --plan
-fabric run fleet.toml --follow
-```
-
-[Allow cloud overflow](docs/fleet-budget.md) · [Try Pi recovery](examples/pi-durable/README.md) · [100 scripted jobs on one host](docs/evidence/fleet-containers/README.md)
-
-[Docs](docs/README.md) · [CLI reference](docs/reference/cli.md) · [Node SDK](sdk/typescript/README.md) · [Python SDK](sdk/python/README.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Docs](docs/README.md) · [CLI](docs/reference/cli.md) · [Node SDK](sdk/typescript/README.md) · [Python SDK](sdk/python/README.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
