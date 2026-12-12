@@ -72,7 +72,7 @@ ttl_ms = 120000
 "{primary}" = "{spare}"
 [overflow]
 primaries = ["{primary}"]
-disk_bytes = 1048576
+disk_bytes = 2147483648
 "#
         ),
     )?;
@@ -81,15 +81,20 @@ disk_bytes = 1048576
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpinned_overflow_launches_one_worker_and_drains_to_zero() -> Fallible {
-    run(false).await
+    run(false, false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpinned_overflow_reuses_released_primary_after_failover_and_restart() -> Fallible {
-    run(true).await
+    run(true, false).await
 }
 
-async fn run(failover: bool) -> Fallible {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_plans_then_bursts_and_follows_without_a_primary_id() -> Fallible {
+    run(false, true).await
+}
+
+async fn run(failover: bool, fleet: bool) -> Fallible {
     let env = Env::new()?;
     let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
     let mut runner = Node::new(&env, "burst", Wire::TcpTls)?;
@@ -125,7 +130,11 @@ async fn run(failover: bool) -> Fallible {
         .await?
         .snapshot;
     let snapshot = snapshot.to_string();
-    let job = create(&authority, &snapshot, "capsule-overflow-v1:example")?;
+    let job = if fleet {
+        fleet_job(&env, &authority, &runner, &snapshot)?
+    } else {
+        create(&authority, &snapshot, "capsule-overflow-v1:example")?
+    };
     if failover {
         cut_and_kill(&authority, &runner, &client, job).await?;
         wait_release(&authority, &spare, &client, job).await?;
@@ -184,6 +193,42 @@ async fn run(failover: bool) -> Fallible {
     );
     assert!(runner.state().join("stopped").exists());
     Ok(())
+}
+
+fn fleet_job(env: &Env, authority: &Node, runner: &Node, snapshot: &str) -> Fallible<JobId> {
+    let manifest = env.root.join("burst.toml");
+    let path = manifest.to_str().ok_or("manifest path")?;
+    let body = format!(
+        r#"version = 1
+base = "{snapshot}"
+operation_key = "one-burst"
+harness = "codex"
+goals = ["private instruction"]
+max_capsule_goals = 1
+max_estimated_capsule_microusd = 100
+[[capsule]]
+goal_index = 0
+overflow = true
+replay_safe = true
+estimated_cost_microusd = 100
+"#
+    );
+    fs::write(path, body.replace("= 100\n[[", "= 99\n[["))?;
+    authority.fails(&["run", path])?;
+    fs::write(path, &body)?;
+    let preview = authority.ok(&["run", path, "--plan", "--json"])?;
+    assert!(!preview.contains("private instruction"));
+    assert_eq!(
+        super::answer(&preview)?["placements"][0]["mode"],
+        "overflow"
+    );
+    authority.fails(&["run", path, "--plan", "--follow"])?;
+    assert!(!runner.state().join("requests").exists());
+    let result = super::answer(&authority.ok(&["run", path, "--follow", "--json"])?)?;
+    assert_eq!(result["succeeded"], 1, "{result}");
+    let replay = super::answer(&authority.ok(&["run", path, "--json"])?)?;
+    assert_eq!(replay["jobs"], result["jobs"]);
+    Ok(result["jobs"][0].as_str().ok_or("missing job")?.parse()?)
 }
 
 fn create(authority: &Node, snapshot: &str, key: &str) -> Fallible<JobId> {
@@ -269,5 +314,43 @@ async fn wait_release(authority: &Node, runner: &Node, client: &Client, job: Job
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    Ok(())
+}
+
+#[test]
+fn local_fleet_follows_independent_attempts_and_reconnects() -> Fallible {
+    let env = Env::new()?;
+    let mut owner = Node::new(&env, "owner", Wire::TcpTls)?;
+    owner.daemon_env("FAKE_PARALLEL_SESSIONS", "1".into());
+    owner.start(None)?;
+    let input = env.root.join("project");
+    fs::create_dir(&input)?;
+    fs::write(input.join("hello.txt"), "hello")?;
+    let snapshot = owner.ok(&["managed", "import", input.to_str().ok_or("input path")?])?;
+    let snapshot = snapshot
+        .split_whitespace()
+        .last()
+        .ok_or("missing snapshot")?;
+    let file = env.root.join("local.toml");
+    fs::write(
+        &file,
+        format!(
+            r#"version = 1
+base = "{snapshot}"
+operation_key = "two-local"
+harness = "acp:fabric-fake-agent"
+goals = ["Read the greeting", "Check spelling"]
+max_capsule_goals = 0
+"#
+        ),
+    )?;
+    let path = file.to_str().ok_or("manifest path")?;
+    let watch = ["run", path, "--follow", "--json"];
+    let result = super::answer(&owner.ok(&watch)?)?;
+    assert_eq!(result["succeeded"], 2, "{result}");
+    assert_ne!(result["jobs"][0], result["jobs"][1]);
+    assert_eq!(result, super::answer(&owner.ok(&watch)?)?);
+    let sessions = fs::read_dir(env.home.join(".fake-agent"))?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(sessions.len(), 2, "{sessions:?}");
     Ok(())
 }
