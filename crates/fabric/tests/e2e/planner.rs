@@ -275,8 +275,8 @@ echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
     }
     assert!(!env.home.join("planned").exists());
 
-    let plain = answer(&cli(&env, &node, ARGS, true)?)?;
-    assert!(plain.get("capsule").is_none());
+    let default_route = answer(&cli(&env, &node, ARGS, true)?)?;
+    assert!(default_route.get("capsule").is_none());
     let preview = |flags: &[&str]| answer(&cli(&env, &node, &[ARGS, flags].concat(), true)?);
     let plan = preview(&route)?;
     assert_eq!(plan["model"], "planner-test");
@@ -290,7 +290,7 @@ echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
     moved[1] = &other;
     let mut changed = route;
     changed[3] = "another";
-    for variant in [plain, preview(&moved)?, preview(&changed)?] {
+    for variant in [default_route, preview(&moved)?, preview(&changed)?] {
         assert_ne!(plan["digest"], variant["digest"]);
         assert_ne!(plan["batch"], variant["batch"]);
     }
