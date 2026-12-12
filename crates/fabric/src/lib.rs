@@ -725,15 +725,7 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
             agents: Some(count),
             direct,
             ..
-        } => {
-            Box::pin(managed::planner::preview(
-                &objective,
-                count,
-                direct.model,
-                run,
-            ))
-            .await
-        }
+        } => Box::pin(managed::planner::preview(&objective, count, &direct, run)).await,
         other => dispatch(other, run).await,
     }
 }

@@ -7,17 +7,17 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use fabric_client::{
     Client,
-    api::{ManagedSource, Request},
+    api::{ManagedPolicy, ManagedSource, RecoveryName, Request},
 };
 use fabric_core::{
-    id::{ChunkId, JobId, SnapshotId},
+    id::{ChunkId, JobId, NodeId, SnapshotId},
     managed::{OperationKey, launch::DIRECT_CODEX_MODEL},
 };
 use fabric_harness::ModelName;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{AdmissionFailure, Submitted, source, submit_one};
+use super::{AdmissionFailure, PolicyArgs, Submitted, source, submit_one};
 use crate::{Notes, contract, harness_arg};
 
 #[derive(Debug, clap::Args)]
@@ -42,12 +42,52 @@ pub(crate) struct Direct {
     /// Harness to launch for every goal. Defaults to codex.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     harness: Option<String>,
-    /// Codex model for each goal. Defaults to the runner's Codex configuration.
+    /// Codex model for planning and regular jobs. Capsule uses --capsule-model.
     #[arg(long, requires = "goal_source", value_name = "NAME", value_parser = ModelName::parse)]
-    pub(crate) model: Option<ModelName>,
+    pub(super) model: Option<ModelName>,
+    /// Assign the last of at least two planned goals to a paid Capsule primary.
+    #[arg(long, requires_all = ["agents", "capsule_model", "replay_safe"], value_name = "NODE")]
+    capsule_last: Option<NodeId>,
+    /// Codex model on the Capsule worker for the final goal.
+    #[arg(long, requires = "capsule_last", value_name = "NAME", value_parser = ModelName::parse)]
+    capsule_model: Option<ModelName>,
+    /// Confirm the Capsule goal can restart from an acknowledged checkpoint.
+    #[arg(long, requires = "capsule_last")]
+    replay_safe: bool,
     /// Set an explicit replay key. Change it for a fresh batch.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     operation_key: Option<String>,
+}
+
+// Kept in the digest alongside the model and ordered goals. The planner
+// can propose text only. The operator supplies all placement decisions.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Capsule {
+    pub(super) primary: String,
+    pub(super) model: String,
+    pub(super) goal_index: usize,
+    replay_safe: bool,
+}
+
+impl Direct {
+    pub(super) fn capsule(&self, count: u8) -> Result<Option<Capsule>> {
+        let Some(primary) = self.capsule_last else {
+            return Ok(None);
+        };
+        ensure!(count >= 2, "--capsule-last requires at least two agents");
+        ensure!(self.replay_safe, "Capsule requires --replay-safe");
+        let model = self
+            .capsule_model
+            .as_ref()
+            .context("missing --capsule-model")?;
+        Ok(Some(Capsule {
+            primary: primary.to_string(),
+            model: model.as_str().to_owned(),
+            goal_index: usize::from(count - 1),
+            replay_safe: true,
+        }))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +145,7 @@ pub(super) fn fingerprint(
     harness: &str,
     goals: &[String],
     model: Option<&ModelName>,
+    capsule: Option<&Capsule>,
 ) -> Result<String> {
     let mut entries = Vec::new();
     for name in &staged.files {
@@ -118,7 +159,12 @@ pub(super) fn fingerprint(
         None => serde_json::to_vec(&input)?,
         Some(name) => serde_json::to_vec(&("codex-model-v1", name.as_str(), input))?,
     };
-    Ok(ChunkId::of(&bytes).to_string())
+    let base = ChunkId::of(&bytes).to_string();
+    if let Some(route) = capsule {
+        let routed = serde_json::to_vec(&("direct-capsule-v1", base, route))?;
+        return Ok(ChunkId::of(&routed).to_string());
+    }
+    Ok(base)
 }
 
 pub(crate) async fn direct(
@@ -158,7 +204,7 @@ pub(crate) async fn direct(
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     let staged = source::stage(&root, &args.include)?;
-    let fingerprint = fingerprint(&staged, harness, &args.goals, args.model.as_ref())?;
+    let fingerprint = fingerprint(&staged, harness, &args.goals, args.model.as_ref(), None)?;
     let batch = key.map_or_else(
         || fingerprint.clone(),
         |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
@@ -194,6 +240,7 @@ pub(crate) async fn direct(
             batch,
             fingerprint,
             model: args.model,
+            capsule: None,
         },
         run,
         follow,
@@ -204,18 +251,36 @@ pub(crate) async fn direct(
 pub(super) async fn approved(
     client: &Client,
     staged: source::Staged,
-    expected: String,
-    goals: Vec<String>,
+    plan: super::planner::Plan,
     model: Option<ModelName>,
     follow: bool,
     run: &contract::Run,
 ) -> Result<ExitCode> {
     // Pass precisely the staged tree we checked, even if HEAD changes during admission.
-    let fingerprint = fingerprint(&staged, "codex", &goals, model.as_ref())?;
+    let super::planner::Plan {
+        batch: expected,
+        goals,
+        capsule,
+        ..
+    } = plan;
+    let fingerprint = fingerprint(&staged, "codex", &goals, model.as_ref(), capsule.as_ref())?;
     ensure!(
         fingerprint == expected,
         "project inputs changed, preview the objective again"
     );
+    // Validate the saved route before admitting even the first ordinary job.
+    let capsule = if let Some(route) = capsule {
+        ensure!(
+            goals.len() >= 2 && route.goal_index == goals.len() - 1 && route.replay_safe,
+            "invalid Capsule route in approved plan"
+        );
+        Some((
+            route.primary.parse::<NodeId>()?,
+            ModelName::parse(&route.model)?,
+        ))
+    } else {
+        None
+    };
     submit_staged(
         client,
         staged,
@@ -225,6 +290,7 @@ pub(super) async fn approved(
             batch: expected,
             fingerprint,
             model,
+            capsule,
         },
         run,
         follow,
@@ -236,6 +302,16 @@ struct BatchIdentity {
     batch: String,
     fingerprint: String,
     model: Option<ModelName>,
+    capsule: Option<(NodeId, ModelName)>,
+}
+
+fn capsule_policy(primary: NodeId) -> Option<ManagedPolicy> {
+    PolicyArgs {
+        pin: Some(primary),
+        recovery: Some(RecoveryName::RestartFromAcknowledged),
+        ..Default::default()
+    }
+    .policy()
 }
 
 async fn submit_staged(
@@ -251,11 +327,8 @@ async fn submit_staged(
         batch,
         fingerprint,
         model,
+        capsule,
     } = identity;
-    let acceptance: Vec<_> = model
-        .into_iter()
-        .map(|name| format!("{DIRECT_CODEX_MODEL}{}", name.as_str()))
-        .collect();
     let dir = directory()?;
     if !dir.is_dir() {
         fs::DirBuilder::new()
@@ -299,14 +372,20 @@ async fn submit_staged(
     drop(staged);
     let snapshot = index.base.parse::<SnapshotId>()?;
     run.notes().print(&[format!("Batch {batch}")])?;
+    let count = goals.len();
     for (i, goal) in goals.into_iter().enumerate() {
+        let route = capsule.as_ref().filter(|_| i + 1 == count);
+        let selected = route.map(|(_, remote)| remote).or(model.as_ref());
         let request = Request::ManagedSubmit {
             operation_key: OperationKey::parse(&format!("direct-fleet-v1:{batch}:{i}"))?,
             goal,
             harness: kind.clone(),
-            acceptance: acceptance.clone(),
+            acceptance: selected
+                .into_iter()
+                .map(|name| format!("{DIRECT_CODEX_MODEL}{}", name.as_str()))
+                .collect(),
             source: ManagedSource::Snapshot { snapshot },
-            policy: None,
+            policy: route.and_then(|(primary, _)| capsule_policy(*primary)),
         };
         let id = match submit_one(client, &request, run).await {
             Ok(id) => id.to_string(),
