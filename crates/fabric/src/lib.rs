@@ -71,6 +71,7 @@ mod codex_runner;
 mod codex_vm;
 mod connect;
 pub mod contract;
+mod doctor;
 mod gateway;
 mod gc;
 mod init;
@@ -140,6 +141,9 @@ enum Command {
     Audit(audit::AuditCommand),
     /// Print this node's facts, or compare them with a paired node's before a move.
     Doctor {
+        /// Check a Codex model against the local cache without making a model call.
+        #[arg(long, conflicts_with = "peer", value_name = "NAME", value_parser = fabric_harness::ModelName::parse)]
+        model: Option<fabric_harness::ModelName>,
         /// The node to compare with.
         #[arg(long, value_name = "NODE")]
         peer: Option<NodeId>,
@@ -767,13 +771,14 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
             answer(run, &reply, None)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { peer, job } => {
+        Command::Doctor { peer, job, model } => {
             let request = Request::Doctor {
                 peer,
                 job,
                 env: Some(ClientEnv::current()?),
             };
-            let reply = ask(&client, &request, run.notes()).await?;
+            let mut reply = ask(&client, &request, run.notes()).await?;
+            doctor::add_hints(&mut reply, &home, model.as_ref());
             // The node reports; a row or a path that would stop a move
             // still fails the command, as a preflight does. In words the
             // rows print first; under `--json` they are the failure's data.

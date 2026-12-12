@@ -3070,6 +3070,41 @@ impl Node {
         Ok(text)
     }
 
+    async fn local_facts(self: &Arc<Self>, env: &ToolEnv) -> DoctorReport {
+        let measured = NodeFacts::measure(&self.cfg.home, env, Probes::ALL).await;
+        let mut facts: Vec<_> = measured
+            .iter()
+            .map(|(name, value)| Fact {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            })
+            .collect();
+        let limit = self.authority.configured_slots(self.id);
+        facts.push(Fact {
+            name: "authority.runner_slots".into(),
+            value: limit.map_or_else(|| "unconfigured".into(), |n| n.to_string()),
+        });
+        // This journal view is local only. Never transmit claims or capacity
+        // to a peer. A failed read must not imply an empty queue.
+        let free = match self
+            .managed_drain(self.id, fabric_client::api::DrainAction::Status)
+            .await
+        {
+            Ok(report) if report.cordoned => Some(0),
+            Ok(report) => limit.map(|n| {
+                usize::from(n.get())
+                    .saturating_sub(report.blockers.len() + report.left_out as usize)
+            }),
+            Err(_) => None,
+        };
+        facts.push(Fact {
+            name: "authority.estimated_available_slots".into(),
+            value: free.map_or_else(|| "unknown".into(), |n| n.to_string()),
+        });
+        facts.sort_by(|a, b| a.name.cmp(&b.name));
+        DoctorReport::Facts { facts }
+    }
+
     async fn doctor(
         self: &Arc<Self>,
         peer: Option<NodeId>,
@@ -3078,16 +3113,7 @@ impl Node {
         out: &mut Out,
     ) -> Result<DoctorReport, NodeError> {
         let Some(peer) = peer else {
-            let facts = NodeFacts::measure(&self.cfg.home, env, Probes::ALL).await;
-            return Ok(DoctorReport::Facts {
-                facts: facts
-                    .iter()
-                    .map(|(name, value)| Fact {
-                        name: name.to_owned(),
-                        value: value.to_owned(),
-                    })
-                    .collect(),
-            });
+            return Ok(self.local_facts(env).await);
         };
         let (harness, root, floor, latest) = match job {
             Some(id) => {

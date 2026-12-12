@@ -398,3 +398,41 @@ fn e2e_doctor_measures_in_the_clis_environment_not_the_nodes() {
         "{printed}"
     );
 }
+
+#[test]
+fn e2e_doctor_reports_local_model_cache_and_slots_without_config_values() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "doctor", Wire::TcpTls)?;
+    node.start(None)?;
+    node.kill()?;
+    let home = env.home.join(".codex");
+    std::fs::create_dir_all(&home)?;
+    std::fs::write(
+        home.join("config.toml"),
+        "model = 'missing-private-model'\nprivate = 'do-not-print'\n",
+    )?;
+    std::fs::write(
+        home.join("models_cache.json"),
+        r#"{"models":[{"slug":"example","visibility":"list"}],"identity":"do-not-print"}"#,
+    )?;
+    std::fs::write(
+        node.state().join("authority.toml"),
+        format!("[runner_slots]\n\"{}\" = 1\n", node.id),
+    )?;
+    node.start(None)?;
+    let text = node.ok(&["doctor"])?;
+    assert!(text.contains("codex.model_cache: not_listed"), "{text}");
+    assert!(
+        text.contains("authority.estimated_available_slots: 1"),
+        "{text}"
+    );
+    assert!(text.contains("fabric run --model"), "{text}");
+    assert!(!text.contains("do-not-print") && !text.contains("missing-private-model"));
+    let data = node.ok(&["doctor", "--model", "example", "--json"])?;
+    let doc: serde_json::Value = serde_json::from_str(&data)?;
+    assert!(doc.to_string().contains("\"listed\""), "{doc}");
+    assert!(!data.contains("do-not-print") && !data.contains("missing-private-model"));
+    node.fails(&["doctor", "--model", "example", "--peer", &node.id])?;
+    node.fails(&["doctor", "--model", "two words"])?;
+    Ok(())
+}
