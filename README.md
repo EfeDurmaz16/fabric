@@ -11,14 +11,15 @@ fabric init
 fabric run --goal "Shorten the README opening" --goal "Add a README example" --follow
 ```
 
-Copy the batch ID. You can close the watcher after submission. The daemon keeps working.
+Set `BATCH` to the printed batch ID. You can close the watcher after submission. The daemon keeps working.
 
 ```sh
-fabric ps <BATCH>
-fabric diff <BATCH>
+BATCH=your_batch_id
+fabric ps "$BATCH"
+fabric diff "$BATCH"
 ```
 
-Replace `<BATCH>` with that ID. Each agent edits its own copy of Git HEAD. Your checkout stays untouched. Add `--plan` to the run command to see the files before submitting. Model usage may cost money. No cloud account is required.
+Each agent edits its own copy of Git HEAD. Your checkout stays untouched. Add `--plan` to the run command to see the files before submitting. Model usage may cost money. No cloud account is required.
 
 [First fleet](docs/start/first-fleet.md) · [Demo without a model](examples/first-placement/README.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Pi recovery](examples/pi-durable/README.md)
 

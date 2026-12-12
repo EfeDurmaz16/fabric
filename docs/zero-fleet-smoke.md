@@ -24,6 +24,11 @@ Each row is one clean install. Transfer is separate. All other times are cumulat
 | Linux ARM64 1 | 8 | 166 | 226 | 244 | 305 | 369 | 626 | 664 |
 | Linux ARM64 2 | 9 | 166 | 227 | 247 | 329 | 394 | 654 | 691 |
 | Linux ARM64 3 | 8 | 162 | 279 | 296 | 634 | 800 | 1582 | 1699 |
+| macOS ARM64 1 | 11 | 88 | 428 | 493 | 628 | 760 | 1020 | 1079 |
+| macOS ARM64 2 | 172 | 515 | 1236 | 1314 | 1560 | 1691 | 1951 | 1990 |
+| macOS ARM64 3 | 15 | 227 | 628 | 696 | 820 | 949 | 1209 | 1265 |
+
+macOS used an isolated temporary home for each invocation on the same Mac with a local dist build of the sprint branch. The archive was 9,913,292 bytes, SHA256 `ef63232ad330eeb8e128b0af95bf83f7cd74635312a49825d2026a8b71a55843`. First observed file edits occurred at 699, 1691 and 888 ms respectively. Adding loopback transfer to both running times gives 771, 1863 and 964 ms. These timings do not include downloading a signed release from GitHub.
 
 Linux used a locally packaged ARM64 binary built with Rust 1.97.1 from `8e69f739` using `cargo build --locked --profile dist -p fabric --bin fabric`. Each run used a fresh Debian Bookworm container as UID 10001 with external networking disabled. Only the script and archive directory were mounted, both read only. The archive was 10,510,154 bytes, SHA256 `44bdd098479956b1316e3c9e12fd00c5210c9c83f30caf61c0e2dc5f175ea474`. This ARM64 run does not verify the published x86_64 Linux target.
 
