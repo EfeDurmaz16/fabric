@@ -14,7 +14,15 @@ Planning runs local Codex in a temporary directory with a read only sandbox.
 It sends the objective and up to 100 sample file paths from Git HEAD. Avoid
 sensitive objectives and paths. This uses your Codex account and may cost
 money even if you decline the plan. Choose 1 to 10 agents. Add `--model NAME`
-to select a model. For manual goals use `--goal` instead.
+to select a model for both planning and execution. Without that flag,
+Fabric reads the active local Codex profile, then the top level model.
+If neither sets a model, the planner and each worker use their own defaults.
+Check the model in the preview before approval. A local catalog entry in
+`fabric doctor` does not prove account access or remote worker access.
+
+Planning uses the built-in Codex provider in isolation. It refuses custom
+provider or endpoint overrides and requires a readable regular configuration
+file when present. For manual jobs without this planning step, use `--goal`.
 
 Inspect every goal. To decline, do nothing. Copy the printed digest to
 approve the exact plan on the same node from the same project.

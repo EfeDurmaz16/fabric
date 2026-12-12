@@ -24,7 +24,7 @@ type Panel =
   | { kind: "new" }
   | { kind: "job"; id: string }
   | { kind: "review"; batch: string }
-type Plan = { goals: string[]; digest: string }
+type Plan = { goals: string[]; digest: string; model: string | null }
 const short = (id: string) => id.slice(-8)
 const active = (job: Job) =>
   ["running", "starting", "dispatched", "assigned"].includes(job.state)
@@ -79,7 +79,7 @@ function NewRun({ done }: { done: (message: string) => void }) {
         )
       }
     } catch (e) {
-      setError(String(e))
+      setError(e instanceof Error ? e.message : "Could not reach Fabric.")
     } finally {
       setBusy(false)
     }
@@ -101,8 +101,14 @@ function NewRun({ done }: { done: (message: string) => void }) {
             ))}
           </ol>
           <p className="muted">
-            These jobs will run independently on the same Git snapshot using{" "}
-            {model || "the default Codex model"}. Model and worker charges may
+            {plan.model ? (
+              <>
+                Plan and jobs use <code>{plan.model}</code>.
+              </>
+            ) : (
+              "No model pinned. Each worker may choose a different default."
+            )}{" "}
+            Jobs use separate copies of Git HEAD. Model and worker charges may
             apply.
           </p>
         </>
@@ -141,14 +147,14 @@ function NewRun({ done }: { done: (message: string) => void }) {
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 disabled={busy}
-                placeholder="Codex default"
+                placeholder="Local Codex settings"
               />
             </label>
           </div>
           <p className="muted">
-            Local Codex will use your account to plan from the objective and
-            sample file paths. Planning can incur charges. Jobs start only after
-            approval.
+            Local Codex plans from your objective and sample file paths. Leave
+            Model blank to use your configured model. Planning can incur
+            charges. Jobs start only after approval.
           </p>
         </>
       )}

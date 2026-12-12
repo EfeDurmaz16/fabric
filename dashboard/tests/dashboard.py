@@ -119,6 +119,7 @@ def test(exe, home, project=None, environ=None, fab=None):
             json.dumps({"objective": "Improve greetings", "agents": 2}),
         )
         plan = json.loads(plan)
+        assert plan["model"] == "fixture-model"
         assert plan["goals"] == ["first", "second"] and not plan["submitted"]
         _, batch = request(
             "/api/run", 200, action, json.dumps({"digest": plan["digest"]})
@@ -155,6 +156,8 @@ def real_fabric(binary, root):
     home, project, tools = [root / name for name in ("home", "repo", "bin")]
     for directory in (home, project, tools):
         directory.mkdir()
+    (home / ".codex").mkdir()
+    (home / ".codex/config.toml").write_text('model = "fixture-model"\n')
     harness = tools / "fixture-codex"
     harness.write_text(runpy.run_path(str(script))["CODEX"])
     harness.chmod(0o700)

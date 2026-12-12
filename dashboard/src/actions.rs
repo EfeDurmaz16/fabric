@@ -160,7 +160,7 @@ impl Action {
     fn failure(&self) -> &'static str {
         match self {
             Self::Plan(_) => {
-                "Could not create a plan. Check Codex login, model access and the project with fabric doctor."
+                "No jobs started. Check codex login status and the Git project. Choose a model your account can run, then preview again. For custom providers use fabric run --goal."
             }
             Self::Run(_) => {
                 "Could not confirm submission. Check fabric ps before retrying the same plan."
