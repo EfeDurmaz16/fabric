@@ -42,3 +42,8 @@ This covers process loss with a surviving host. It does not establish
 machine-loss recovery, partition fencing across hosts, arbitrary ACP prompt
 execution or exactly-once effects. The driver leaves local state in its
 private temporary directory if sandbox cleanup fails.
+
+For a second host-side example, run the [checkpoint bridge](bridge/README.md).
+It passes an application receipt between independent runners and gates the
+restore callback on an acknowledged checkpoint and a superseding grant.
+The smoke test uses a synthetic receipt with no cloud credentials.
