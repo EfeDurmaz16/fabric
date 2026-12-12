@@ -238,6 +238,7 @@ goals = ["demo"]
         "job" | "JOB" => JOB.to_owned(),
         "node" | "to" | "on" | "peer" | "NODE" | "authority" | "pin_a" | "NODE_A" => node(),
         "pin_b" | "NODE_B" => NodeId::from_bytes([8; 32]).to_string(),
+        "MODEL" => "example-model".to_owned(),
         "goal_a" | "TEXT_A" => "try A".to_owned(),
         "goal_b" | "TEXT_B" => "try B".to_owned(),
         "repo" | "path" | "PATH" | "dir" | "workspace" | "cert" | "key" => {

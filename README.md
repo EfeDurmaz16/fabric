@@ -10,8 +10,11 @@ Each Codex agent can edit its own copy of Git HEAD. Your checkout stays untouche
 
 ```sh
 fabric init
+fabric doctor
 fabric run --goal "Shorten the README opening" --goal "Add a README example" --follow
 ```
+
+To choose a model, check `fabric doctor --model NAME` and add `--model NAME` to the run command. The local model list may be stale.
 
 Set `BATCH` to the printed batch ID. You can close the watcher after submission. The daemon keeps working.
 

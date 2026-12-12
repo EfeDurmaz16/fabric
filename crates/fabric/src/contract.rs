@@ -172,6 +172,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Print this node's facts", "fabric doctor"),
             (
+                "Check the local Codex catalog",
+                "fabric doctor --model <MODEL>",
+            ),
+            (
                 "Check a move before making it",
                 "fabric doctor --peer <NODE> --job <JOB>",
             ),
@@ -447,6 +451,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             (
                 "Plan two tasks from Git HEAD",
                 "fabric run --goal <TEXT_A> --goal <TEXT_B> --plan",
+            ),
+            (
+                "Choose a Codex model",
+                "fabric run --goal <TEXT> --model <MODEL>",
             ),
             ("Check routes offline", "fabric run <MANIFEST> --plan"),
             (

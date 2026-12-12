@@ -220,14 +220,18 @@ Usage: fabric doctor [OPTIONS]
 Print this node's facts, or compare them with a paired node's before a move
 
 Options:
-      --job <JOB>    The job a move would carry; only with --peer
-      --peer <NODE>  The node to compare with
+      --job <JOB>     The job a move would carry; only with --peer
+      --model <NAME>  Check a Codex model against the local cache without making a model call
+      --peer <NODE>   The node to compare with
 
 Global Options: See `fabric --help`
 
 Examples:
   Print this node's facts
     fabric doctor
+
+  Check the local Codex catalog
+    fabric doctor --model <MODEL>
 
   Check a move before making it
     fabric doctor --peer <NODE> --job <JOB>
@@ -804,6 +808,7 @@ Options:
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
       --harness <HARNESS>              Harness to launch for every goal. Defaults to codex
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
+      --model <NAME>                   Codex model for each goal. Defaults to the runner's Codex configuration
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
       --plan                           Check routes and declared costs offline without starting jobs
       --repo <REPO>                    Project root. Defaults to the current directory
@@ -813,6 +818,9 @@ Global Options: See `fabric --help`
 Examples:
   Plan two tasks from Git HEAD
     fabric run --goal <TEXT_A> --goal <TEXT_B> --plan
+
+  Choose a Codex model
+    fabric run --goal <TEXT> --model <MODEL>
 
   Check routes offline
     fabric run <MANIFEST> --plan

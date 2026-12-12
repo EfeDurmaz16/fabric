@@ -27,9 +27,13 @@ same model for all goals, set `MODEL` to a name available to each runner and
 preview the selection. Remove `--plan` to submit.
 
 ```sh
+fabric doctor --model "$MODEL"
 fabric run --model "$MODEL" --goal "Shorten the README opening" --goal "Add a README example" --plan
 ```
 
+Doctor reports login, a local slot estimate when available, and whether the
+model appears in the local Codex cache. A missing or stale cache cannot
+confirm account access. Use the worker's own doctor for remote execution.
 The preview checks syntax offline. It cannot check account access. This
 option applies to fresh Codex turns with `--goal`. It does not change the
 saved Codex configuration or override a resumed native session. Upgrade
@@ -52,6 +56,10 @@ BATCH=your_batch_id
 fabric ps "$BATCH" --watch
 fabric diff "$BATCH"
 ```
+
+A failed attempt can leave the job open. Read the suggested next action in
+`fabric ps "$BATCH"`. An exit code alone does not identify the provider error.
+After correcting a failed run, use a new operation key for a fresh attempt.
 
 Use `fabric ps` for a single listing or add `--json` for scripts.
 [Compare edits](../fleet-diff.md) before accepting anything. Overlapping
