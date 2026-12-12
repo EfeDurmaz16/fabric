@@ -22,23 +22,31 @@ use crate::{Notes, contract, harness_arg};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Direct {
+    /// Submit an unchanged preview from this project without replanning.
+    #[arg(long, conflicts_with_all = ["manifest", "goals", "model", "plan"], value_name = "DIGEST")]
+    approve: Option<String>,
     /// An independent task. Repeat for parallel jobs on the same snapshot.
-    #[arg(long = "goal", value_name = "TEXT", conflicts_with = "manifest")]
+    #[arg(
+        long = "goal",
+        group = "goal_source",
+        value_name = "TEXT",
+        conflicts_with = "manifest"
+    )]
     goals: Vec<String>,
     /// Project root. Defaults to the current directory.
-    #[arg(long, requires = "goals")]
+    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     repo: Option<PathBuf>,
     /// Select only these regular files from disk instead of Git HEAD.
-    #[arg(long, requires = "goals", value_name = "FILE")]
+    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"], value_name = "FILE")]
     include: Vec<PathBuf>,
     /// Harness to launch for every goal. Defaults to codex.
-    #[arg(long, requires = "goals")]
+    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     harness: Option<String>,
     /// Codex model for each goal. Defaults to the runner's Codex configuration.
-    #[arg(long, requires = "goals", value_name = "NAME", value_parser = ModelName::parse)]
-    model: Option<ModelName>,
+    #[arg(long, requires = "goal_source", value_name = "NAME", value_parser = ModelName::parse)]
+    pub(crate) model: Option<ModelName>,
     /// Set an explicit replay key. Change it for a fresh batch.
-    #[arg(long, requires = "goals")]
+    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     operation_key: Option<String>,
 }
 
@@ -92,7 +100,7 @@ fn persist(path: &Path, index: &Index) -> Result<()> {
     Ok(())
 }
 
-fn fingerprint(
+pub(super) fn fingerprint(
     staged: &source::Staged,
     harness: &str,
     goals: &[String],
@@ -120,6 +128,9 @@ pub(crate) async fn direct(
     follow: bool,
     run: &contract::Run,
 ) -> Result<ExitCode> {
+    if let Some(digest) = args.approve {
+        return super::planner::approve(client, &digest, follow, run).await;
+    }
     ensure!(
         (1..=1000).contains(&args.goals.len()) && args.goals.iter().all(|g| !g.trim().is_empty()),
         "expected 1 to 1000 nonempty goals"
@@ -183,6 +194,37 @@ pub(crate) async fn direct(
             batch,
             fingerprint,
             model: args.model,
+        },
+        run,
+        follow,
+    )
+    .await
+}
+
+pub(super) async fn approved(
+    client: &Client,
+    staged: source::Staged,
+    expected: String,
+    goals: Vec<String>,
+    model: Option<ModelName>,
+    follow: bool,
+    run: &contract::Run,
+) -> Result<ExitCode> {
+    // Pass precisely the staged tree we checked, even if HEAD changes during admission.
+    let fingerprint = fingerprint(&staged, "codex", &goals, model.as_ref())?;
+    ensure!(
+        fingerprint == expected,
+        "project inputs changed, preview the objective again"
+    );
+    submit_staged(
+        client,
+        staged,
+        goals,
+        fabric_core::harness::HarnessKind::Codex,
+        BatchIdentity {
+            batch: expected,
+            fingerprint,
+            model,
         },
         run,
         follow,
