@@ -24,11 +24,20 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
+import { Pool } from "./pool.mjs";
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
-export async function runFabric({ start, resume, verified = true }) {
+export async function runFabric({ start, resume, verified = true, target }) {
   assert.equal(typeof verified, "boolean");
   assert.equal(typeof start, "function");
   assert.equal(typeof resume, "function");
+  const { create, provider, ttlMs, warm = true } = target ?? {};
+  if (target !== undefined) {
+    assert.equal(typeof create, "function");
+    assert.equal(typeof warm, "boolean");
+    assert(
+      typeof provider === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(provider),
+    );
+  }
   const fabric = resolve(
     process.env.FABRIC_BIN ??
       join(import.meta.dirname, "../../../target/debug/fabric"),
@@ -63,17 +72,23 @@ export async function runFabric({ start, resume, verified = true }) {
     }
     throw Error("Interrupted or timed out waiting for " + label);
   }
-  async function call(fn, arg) {
+  async function call(fn, arg, current) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 180000);
     try {
       // A timeout forbids reassignment. Never let an outstanding provider call race B.
-      const value = await fn(arg, { signal: controller.signal });
+      const assertCurrent = () => {
+        controller.signal.throwIfAborted();
+        assert(!stopping);
+        return current();
+      };
+      const value = await fn(arg, { signal: controller.signal, assertCurrent });
       controller.signal.throwIfAborted();
       assert(!stopping);
       return value;
     } finally {
       clearTimeout(timer);
+      controller.abort();
     }
   }
   async function node(name) {
@@ -164,7 +179,7 @@ export async function runFabric({ start, resume, verified = true }) {
     return { ...info, child, cli, key };
   }
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  let report, first, second, oldPid;
+  let report, first, second, oldPid, pool;
   try {
     publish("scope", scope);
     const control = await node("control");
@@ -236,6 +251,7 @@ export async function runFabric({ start, resume, verified = true }) {
         ])
           assert(history.includes(kind));
       }
+      return Number(current.generation);
     }
     async function request(mode, runner, n) {
       await until(
@@ -255,8 +271,24 @@ export async function runFabric({ start, resume, verified = true }) {
       return receipt;
     }
     assert.equal(await request("start", first, 1), "");
+    const route = Object.freeze({ scope, provider, job, runner: second.node });
+    if (target) {
+      pool = new Pool({
+        ...route,
+        ttlMs,
+        create: async () => {
+          mark("preparing");
+          const resource = await create(route);
+          mark("prepared");
+          return resource;
+        },
+      });
+      if (warm) await pool.prepare();
+      assert(!stopping);
+      grant(first, 1);
+    }
     mark("start");
-    const receipt = await call(start);
+    const receipt = await call(start, undefined, () => grant(first, 1));
     assert(
       receipt && typeof receipt === "object",
       "Need an acknowledged, non-secret receipt",
@@ -317,8 +349,34 @@ export async function runFabric({ start, resume, verified = true }) {
     const restored = await request("resume", second, 2);
     assert(sha(restored) === digest, "Restored checkpoint mismatch");
     mark("resume");
-    const result = await call(resume, JSON.parse(restored));
+    async function onResume(checkpoint, context) {
+      if (!pool) return resume(checkpoint, context);
+      mark("claim");
+      const generation = context.assertCurrent();
+      const resource = await pool.claim({
+        ...route,
+        generation,
+        sourceGone: checkpoint.sourceGone,
+      });
+      context.assertCurrent();
+      assert(resource.env != null, "Missing target environment");
+      mark("claimed");
+      const lease = Object.freeze({
+        get env() {
+          context.assertCurrent();
+          return resource.env;
+        },
+      });
+      return resume(checkpoint, { ...context, target: lease });
+    }
+    const result = await call(onResume, JSON.parse(restored), () =>
+      grant(second, 2),
+    );
     mark("completed");
+    if (pool) {
+      await pool.close();
+      mark("removed");
+    }
     grant(second, 2);
     publish("resume.response", "completed");
     const { attempts } = await until("recovery", () => {
@@ -353,25 +411,45 @@ export async function runFabric({ start, resume, verified = true }) {
       attempts,
       events: events(),
       times,
+      ...(pool
+        ? {
+            target: {
+              provider,
+              warm,
+              job,
+              runner: second.node,
+              generation: Number(attempts[1].generation),
+              removed: true,
+            },
+          }
+        : {}),
       receiptSha256: digest,
       runnerSignal: first.child.signalCode,
       result,
     };
   } finally {
-    publish("stop", "stop");
-    await Promise.all(
-      nodes.map(async (child) => {
-        if (!child.pid || child.exitCode !== null || child.signalCode !== null)
-          return;
-        const closed = once(child, "close");
-        child.kill();
-        const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
-        await closed;
-        clearTimeout(timer);
-      }),
-    );
-    for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, stop);
-    rmSync(root, { recursive: true, force: true });
+    try {
+      publish("stop", "stop");
+      await Promise.all(
+        nodes.map(async (child) => {
+          if (
+            !child.pid ||
+            child.exitCode !== null ||
+            child.signalCode !== null
+          )
+            return;
+          const closed = once(child, "close");
+          child.kill();
+          const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+          await closed;
+          clearTimeout(timer);
+        }),
+      );
+      for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, stop);
+      rmSync(root, { recursive: true, force: true });
+    } finally {
+      await pool?.close();
+    }
     mark("cleaned");
   }
   return { ...report, cleaned: true };
