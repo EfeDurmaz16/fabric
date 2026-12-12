@@ -73,6 +73,8 @@ pub(crate) struct Prepared {
 /// What the harness task is started with (the launch path, step 4).
 #[derive(Debug, Clone)]
 pub(crate) struct HarnessPlan {
+    direct_snapshot: bool,
+    codex_model: Option<String>,
     /// The attempt.
     pub attempt: AttemptId,
     /// The harness.
@@ -85,6 +87,35 @@ pub(crate) struct HarnessPlan {
     pub prompt: String,
     /// The job's secrets, under their names. Held only until the launch.
     pub env: Vec<(String, String)>,
+}
+
+impl HarnessPlan {
+    fn adapter(
+        &self,
+        env: &crate::harnesses::HarnessEnv,
+    ) -> Result<Box<dyn fabric_harness::Harness>, String> {
+        use fabric_harness::codex::{
+            Codex,
+            overrides::{CodexOverrides, SandboxMode},
+        };
+        if self.direct_snapshot && self.harness == HarnessKind::Codex && self.resume.is_none() {
+            return Ok(Box::new(
+                Codex::new(env.home.clone(), env.path_var.clone())
+                    .for_direct_snapshot()
+                    .with_overrides(CodexOverrides {
+                        model: self
+                            .codex_model
+                            .as_deref()
+                            .map(fabric_harness::ModelName::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        sandbox: Some(SandboxMode::WorkspaceWrite),
+                        ..Default::default()
+                    }),
+            ));
+        }
+        crate::harnesses::adapter(&self.harness, env, None).map_err(|e| e.to_string())
+    }
 }
 
 /// A harness process its adapter started held in a group of its own.
@@ -724,6 +755,10 @@ impl Runner {
                 }
             };
             let plan = HarnessPlan {
+                codex_model: request.intent.acceptance.iter().find_map(|line|
+                    line.strip_prefix(fabric_core::managed::launch::DIRECT_CODEX_MODEL)
+                        .map(str::to_owned)),
+                direct_snapshot: request.intent.acceptance.iter().any(|s| s == crate::launch::OUTPUT_CRITERION),
                 attempt,
                 harness: request.intent.harness.clone(),
                 root: prepared.root.clone(),
@@ -840,8 +875,13 @@ impl Runner {
                                 receipt.interrupted = false;
                             }
                         }
+                        let capture = code == Some(0) && request.intent.acceptance.iter()
+                            .any(|s| s == crate::launch::OUTPUT_CRITERION);
+                        let verified = !capture || self.final_output(&reporter, &prepared.root, request.task, &receipts).await?;
                         reporter.send(Observation::Receipts { attempt, generation: token.generation, receipts }).await?;
-                        let outcome = if code == Some(0) {
+                        let outcome = if !verified {
+                            ExitOutcome::Failed { code: None }
+                        } else if code == Some(0) {
                             ExitOutcome::Succeeded
                         } else {
                             ExitOutcome::Failed { code }
@@ -893,6 +933,48 @@ impl Runner {
         let _ = self.executor.end(attempt).await;
         host.attempt_root(attempt, None);
         self.forget(attempt).await;
+    }
+
+    /// The harness has exited and its process group has been stopped. Do
+    /// not release the grant until the authority has verified the bytes.
+    async fn final_output(
+        &self,
+        reporter: &Reporter<'_>,
+        root: &AbsPath,
+        primary: fabric_core::managed::TaskId,
+        receipts: &[TaskReceipt],
+    ) -> Result<bool, Ended> {
+        let token = reporter.token;
+        let attempt = token.attempt;
+        if !receipts.iter().any(|r| r.task == primary && r.passed())
+            || !self.executor.blockers(attempt, root).await.is_empty()
+        {
+            tracing::warn!(%attempt, "final workspace is not quiescent or lacks an exit receipt");
+            return Ok(false);
+        }
+        let stopped = crate::executor::Quiescence {
+            receipts: receipts.to_owned(),
+            blockers: Vec::new(),
+        };
+        let snapshot = match self.executor.cut(attempt, &stopped).await {
+            Ok(cut) => cut.snapshot,
+            Err(error) => {
+                tracing::warn!(%attempt, %error, "final workspace capture failed");
+                return Ok(false);
+            }
+        };
+        let report = reporter.send(Observation::Captured {
+            attempt,
+            generation: token.generation,
+            snapshot,
+            cut: token.output_digest(snapshot),
+        });
+        if let Ok(answer) = tokio::time::timeout(Duration::from_mins(1), report).await {
+            Ok(matches!(answer?, ReportAnswer::Recorded { .. }))
+        } else {
+            tracing::warn!(%attempt, %snapshot, "final workspace was not acknowledged in time");
+            Ok(false)
+        }
     }
 
     async fn native_cut(
@@ -1716,8 +1798,7 @@ impl Host for NodeHost {
             let node = self.node()?;
             let tool_env = node.node_env();
             let harness_env = node.harness_env(&tool_env).map_err(|e| e.to_string())?;
-            let adapter = crate::harnesses::adapter(&plan.harness, &harness_env, None)
-                .map_err(|e| e.to_string())?;
+            let adapter = plan.adapter(&harness_env)?;
             // The daemon's environment, as a CLI run passes the user's,
             // without the node's secrets; the job's own under their names.
             let mut env: Vec<(fabric_core::env::EnvVarName, String)> = std::env::vars_os()

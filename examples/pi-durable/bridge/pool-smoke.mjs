@@ -1,21 +1,48 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { runFabric } from "./run.mjs";
 
+const root = mkdtempSync(join(tmpdir(), "pi-reserve-"));
+process.on("exit", () => rmSync(root, { recursive: true, force: true }));
 for (const mode of [
   "warm",
   "cold",
+  "unsupported",
   "unconfirmed",
   "failed-restore",
   "unknown-cleanup",
 ]) {
-  const warm = mode !== "cold";
+  const warm = !["cold", "unsupported"].includes(mode);
   const env = {};
   const calls = [];
   let route, stale, old;
   const run = runFabric({
     target: {
       provider: "fixture",
-      warm,
+      ...(mode === "cold" ? {} : { warm: true }),
+      reserve: {
+        path: join(root, mode),
+        provider: "fixture",
+        enforcesExpiry: mode !== "unsupported",
+        trust: () => true,
+        maxMicrousd: 0, quoteMicrousd: 0, leaseMs: 120_000,
+        report: { schema: 1, suggested_extra_warm_slots: 1 },
+        async open(intent) {
+          route = intent;
+          calls.push("create");
+          return { id: intent.id, env, expiresAt: intent.expiresAt };
+        },
+        async drain({ id }) {
+          calls.push("drain");
+          return { id, drained: true };
+        },
+        async remove({ id }) {
+          calls.push("cleanup");
+          return { id, removed: mode !== "unknown-cleanup", retainedBytes: 10 };
+        },
+      },
       async create(binding) {
         route = binding;
         calls.push("create");
@@ -48,7 +75,7 @@ for (const mode of [
   });
   if (mode === "unconfirmed") {
     await assert.rejects(run, /Source stop unconfirmed/);
-    assert.deepEqual(calls, ["create", "start", "cleanup"]);
+    assert.deepEqual(calls, ["create", "start", "drain", "cleanup"]);
   } else {
     if (mode === "failed-restore") await assert.rejects(run, /restore refused/);
     else if (mode === "unknown-cleanup")
@@ -64,6 +91,7 @@ for (const mode of [
         runner: route.runner,
         generation: 2,
         removed: true,
+        retainedBytes: warm ? 10 : undefined,
       });
       assert(
         warm ? times.prepared <= times.start : times.preparing >= times.resume,
@@ -76,6 +104,7 @@ for (const mode of [
     assert.deepEqual(calls, [
       ...(warm ? ["create", "start"] : ["start", "create"]),
       "resume",
+      ...(warm ? ["drain"] : []),
       "cleanup",
     ]);
   }

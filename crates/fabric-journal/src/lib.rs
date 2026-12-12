@@ -1077,6 +1077,30 @@ impl Journal {
         self.resources = limits;
     }
 
+    /// Sample slot pressure in one grouped read. This is a ranking hint. The
+    /// authority still checks the live grants and adaptive limits at commit.
+    #[doc(hidden)]
+    pub fn routing_slots(
+        &self,
+        nodes: Vec<NodeId>,
+    ) -> Result<fabric_core::managed::place::SlotUsage, CommitError> {
+        let Some(limits) = &self.runner_limits else {
+            return Ok(fabric_core::managed::place::SlotUsage::new());
+        };
+        let mut used: HashMap<_, _> = nodes
+            .into_iter()
+            .filter(|n| limits.contains_key(n))
+            .map(|n| (n, 0))
+            .collect();
+        if !used.is_empty() {
+            add_runner_usage(&self.conn, &mut used)?;
+        }
+        Ok(used
+            .into_iter()
+            .map(|(n, count)| (n, (count, limits[&n])))
+            .collect())
+    }
+
     /// Keep only dedicated worker identities with no outstanding grants.
     /// Advisory before provisioning; grant admission still checks in its transaction.
     #[doc(hidden)]

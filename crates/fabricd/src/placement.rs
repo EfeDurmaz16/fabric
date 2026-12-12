@@ -18,7 +18,7 @@ use fabric_client::api::{PlacementMeasurement, PlacementPlan, PlacementPlanCandi
 use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
-use fabric_core::managed::place::{Locality, place_with_runner_rates};
+use fabric_core::managed::place::{Locality, Routing, SlotUsage, place_with_routing};
 use fabric_core::managed::placement::{
     Candidate, Capacity, CurrentPlacement, Exclusion, HarnessInventory, MAX_CANDIDATES,
     PROBE_BOUND_MS, PathLayout, PlacementInput, PlacementKind, Probe, Verdict, Warmth,
@@ -65,14 +65,19 @@ pub(crate) struct PlacementAsk {
     pub(crate) snapshot: Option<SnapshotId>,
     /// A pool runner this specific job and placement operation leased.
     pub(crate) capsule_lease: Option<(NodeId, OperationId)>,
-    /// A separately managed, connected spare admitted only for this failover.
+    /// A separately managed, paired spare admitted only for this failover.
     pub(crate) prewarmed_replacement: Option<NodeId>,
 }
 
-#[derive(Clone, Copy)]
 struct RouteEstimate<'a> {
     model: Locality,
     rates: &'a BTreeMap<NodeId, std::num::NonZeroU32>,
+}
+
+struct Weights<'a> {
+    locality: Option<RouteEstimate<'a>>,
+    routing: Option<&'a Routing>,
+    slots: SlotUsage,
 }
 
 impl PlacementAsk {
@@ -99,8 +104,15 @@ impl PlacementAsk {
         job: &ManagedJob,
         candidates: Vec<Probe>,
         now_ms: u64,
-        locality: Option<RouteEstimate<'_>>,
+        weights: Weights<'_>,
     ) -> PlacementDecision {
+        // A busy writer may have delayed the advisory slot read. Never
+        // extend the original freshness window of a probe to compensate.
+        let now_ms = if weights.routing.is_some() {
+            now_ms.max(crate::clock::now_ms())
+        } else {
+            now_ms
+        };
         let input = PlacementInput {
             job,
             task: self.task,
@@ -110,10 +122,11 @@ impl PlacementAsk {
             candidates,
             now_ms,
         };
-        match locality {
-            Some(route) => place_with_runner_rates(&input, Some(route.model), route.rates),
-            None => fabric_core::managed::place::place(&input),
-        }
+        let empty = BTreeMap::new();
+        let (model, rates) = weights
+            .locality
+            .map_or((None, &empty), |r| (Some(r.model), r.rates));
+        place_with_routing(&input, model, rates, weights.routing, &weights.slots)
     }
 }
 
@@ -376,6 +389,33 @@ impl Node {
         })
     }
 
+    async fn weights<'a>(
+        &'a self,
+        locality: Option<RouteEstimate<'a>>,
+        round: &Round,
+    ) -> Weights<'a> {
+        let routing = self.authority.routing.as_deref();
+        let slots = if routing.is_some() {
+            let nodes = round.probes.iter().map(|p| p.node).collect();
+            self.authority.read_journal(move |journal| {
+                match journal {
+                    Some(journal) => Ok(journal.routing_slots(nodes)?),
+                    None => Ok(SlotUsage::default()),
+                }
+            }).await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "slot estimates unavailable, retaining atomic admission checks");
+                SlotUsage::default()
+            })
+        } else {
+            SlotUsage::default()
+        };
+        Weights {
+            locality,
+            routing,
+            slots,
+        }
+    }
+
     /// Decides where `job`'s task runs: one probe round, then `place`.
     pub(crate) async fn place_job(
         self: &Arc<Self>,
@@ -405,7 +445,8 @@ impl Node {
     ) -> PlacementDecision {
         let locality = self.locality_estimate(ask).await;
         let round = self.placement_probes(job, ask, peers).await;
-        let mut decision = ask.decide(job, round.probes, round.decided_at_ms, locality);
+        let weights = self.weights(locality, &round).await;
+        let mut decision = ask.decide(job, round.probes, round.decided_at_ms, weights);
         if !round.pin_exclusions.is_empty() {
             decision.candidates.extend(round.pin_exclusions);
             if decision.chosen.is_none() {
@@ -437,12 +478,13 @@ impl Node {
         let round = self
             .placement_probes(job, &ask, ProbePeers::ExistingSessions)
             .await;
+        let weights = self.weights(locality, &round).await;
         Ok(preview(
             job,
             &ask,
             round.probes,
             round.decided_at_ms,
-            locality,
+            weights,
         ))
     }
 
@@ -476,11 +518,9 @@ impl Node {
                 .map(|s| SecretNameText::truncated(s.name.as_str()))
                 .collect(),
         };
-        let peer_scope = if ask.prewarmed_replacement.is_some() {
-            ProbePeers::ExistingSessions
-        } else {
-            peer_scope
-        };
+        // Pin the spare without narrowing the caller's scope. Failover may
+        // reconnect that paired peer within the probe deadline. Preview and
+        // backfill still use existing sessions only.
         let pin = ask.prewarmed_replacement.or(match (peer_scope, ask.kind) {
             (ProbePeers::DialIfNeeded, PlacementKind::Initial) => job.policy.placement.pin,
             _ => None,
@@ -499,7 +539,7 @@ fn preview(
     ask: &PlacementAsk,
     probes: Vec<Probe>,
     decided_at_ms: u64,
-    locality: Option<RouteEstimate<'_>>,
+    weights: Weights<'_>,
 ) -> PlacementPlan {
     let mut observations = BTreeMap::new();
     for probe in &probes {
@@ -516,11 +556,11 @@ fn preview(
             (probe.probe_ms, measurement)
         });
     }
-    let decision = ask.decide(job, probes, decided_at_ms, locality);
+    let decision = ask.decide(job, probes, decided_at_ms, weights);
     PlacementPlan {
         job: job.id,
         revision: job.revision,
-        decided_at_ms,
+        decided_at_ms: decision.decided_at_ms,
         recommended: decision.chosen,
         candidates: decision
             .candidates

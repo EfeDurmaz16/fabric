@@ -419,7 +419,7 @@ impl Pool {
         let (job, operation) = (effect.job, effect.operation);
         // Skip the journal scan when all routes are occupied. Recheck
         // leases under the lock after any asynchronous journal read.
-        let candidates: Vec<_> = {
+        let mut candidates: Vec<_> = {
             let leases = lock(&self.leases);
             if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
                 return Ok(!previous.intent.closed && !previous.intent.expired());
@@ -436,6 +436,9 @@ impl Pool {
                 idle
             }
         };
+        if let Some(policy) = &authority.routing {
+            policy.order_overflow(&mut candidates);
+        }
         for &node in self.routes.keys() {
             if self
                 .release_receipt(node, job)

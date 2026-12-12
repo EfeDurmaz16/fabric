@@ -1,0 +1,545 @@
+//! Compare independent, acknowledged snapshots without approving a result.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail, ensure};
+use fabric_client::Client;
+use fabric_client::api::{
+    EvidenceRecord, ManagedConsumerSelection, ManagedJob, ManagedReviewFormat,
+    ManagedReviewPreviewRequest, Reply, Request,
+};
+use fabric_core::id::{ChunkId, JobId, SnapshotId};
+use fabric_core::managed::GrantToken;
+use fabric_store::capture::LARGE_UNTRACKED_LIMIT;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::{Refused, contract};
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct Args {
+    /// Local batch ID from fabric run.
+    batch: String,
+}
+
+// Use the event sequence, never a runner clock. Do not substitute an older
+// acknowledged snapshot when the newest capture is still being verified.
+fn select(
+    job: &ManagedJob,
+    evidence: &[EvidenceRecord],
+    base: SnapshotId,
+) -> Result<Option<ManagedReviewPreviewRequest>> {
+    let mut primary = job.attempts.iter().filter(|a| a.task == job.primary_task);
+    let Some(last) = primary.next_back() else {
+        return Ok(None);
+    };
+    if last.generation != job.generation || last.status != "succeeded" || job.state == "cancelled" {
+        return Ok(None);
+    }
+    let Some(capture) = evidence
+        .iter()
+        .rev()
+        .find(|row| row.attempt == Some(last.attempt) && row.kind == "checkpoint")
+    else {
+        return Ok(None);
+    };
+    let acknowledged = |attempt, snapshot: SnapshotId| {
+        evidence.iter().rev().find(|row| {
+            row.kind == "checkpoint_ack"
+                && row.attempt == Some(attempt)
+                && row.reference == snapshot.to_string()
+        })
+    };
+    let result: SnapshotId = capture.reference.parse()?;
+    let token = GrantToken {
+        job: job.job,
+        attempt: last.attempt,
+        generation: last.generation,
+    };
+    if capture.digest.as_deref() != Some(token.output_digest(result).to_string().as_str())
+        || !acknowledged(last.attempt, result)
+            .is_some_and(|ack| ack.seq > capture.seq && ack.digest == capture.digest)
+    {
+        return Ok(None);
+    }
+    let initial = last
+        .initial_checkpoint
+        .context("missing initial checkpoint")?;
+    // On recovery the preview API checks the latest grant against its own
+    // initial snapshot. Trace each earlier handoff to the common batch base.
+    let mut from = initial;
+    let mut generation = last.generation;
+    for old in primary.rev() {
+        if from == base {
+            break;
+        }
+        ensure!(
+            old.status == "superseded"
+                && old.generation < generation
+                && acknowledged(old.attempt, from).is_some(),
+            "unverified checkpoint ancestry"
+        );
+        generation = old.generation;
+        from = old
+            .initial_checkpoint
+            .context("missing earlier checkpoint")?;
+    }
+    ensure!(from == base, "unexpected batch base");
+    Ok(Some(ManagedReviewPreviewRequest {
+        base: initial,
+        target: base,
+        input: ManagedConsumerSelection {
+            job: job.job,
+            attempt: last.attempt,
+            generation: last.generation,
+            result,
+        },
+    }))
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+struct Version {
+    kind: &'static str,
+    mode: u32,
+    blake3: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Change {
+    path: String,
+    before: Option<Version>,
+    after: Option<Version>,
+    /// One changed span, omitted for binary and large edits.
+    edit: Option<Edit>,
+}
+
+#[derive(Debug, Serialize)]
+struct Edit {
+    line: usize,
+    removed: String,
+    added: String,
+}
+
+type Tree = BTreeMap<String, Version>;
+
+fn file_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)?
+        .take(LARGE_UNTRACKED_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= LARGE_UNTRACKED_LIMIT,
+        "review file exceeds 64 MiB"
+    );
+    Ok(bytes)
+}
+
+fn tree(root: &Path) -> Result<Tree> {
+    ensure!(root.symlink_metadata()?.is_dir(), "invalid review root");
+    let mut paths = Tree::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for item in fs::read_dir(dir)? {
+            let path = item?.path();
+            let meta = path.symlink_metadata()?;
+            let name = path
+                .strip_prefix(root)?
+                .to_str()
+                .context("expected UTF-8 path")?;
+            let (kind, digest) = if meta.is_dir() {
+                dirs.push(path.clone());
+                ("directory", None)
+            } else if meta.is_symlink() {
+                (
+                    "symlink",
+                    Some(ChunkId::of(
+                        fs::read_link(&path)?.as_os_str().as_encoded_bytes(),
+                    )),
+                )
+            } else {
+                ensure!(meta.is_file(), "invalid review entry");
+                ("file", Some(ChunkId::of(&file_bytes(&path)?)))
+            };
+            paths.insert(
+                name.to_owned(),
+                Version {
+                    kind,
+                    mode: meta.permissions().mode() & 0o777,
+                    blake3: digest.map(|v| v.to_string()),
+                },
+            );
+        }
+    }
+    Ok(paths)
+}
+
+// Compare one contiguous span. This keeps the worst case linear in file size.
+// No editor, external diff driver, or executable from a checkout runs here.
+fn excerpt(root: &Path, name: &str, entry: Option<&Version>) -> Result<Option<String>> {
+    let Some(entry) = entry else {
+        return Ok(Some(String::new()));
+    };
+    if entry.kind != "file" || root.join(name).symlink_metadata()?.len() > 128 * 1024 {
+        return Ok(None);
+    }
+    let bytes = file_bytes(&root.join(name))?;
+    ensure!(
+        Some(ChunkId::of(&bytes).to_string()) == entry.blake3,
+        "review changed"
+    );
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0')))
+}
+
+fn changes(root: &Path, budget: &mut usize) -> Result<Vec<Change>> {
+    let target = root.join("target");
+    let child = root.join("child");
+    let mut original = tree(&target)?;
+    let mut revised = tree(&child)?;
+    let names = original
+        .keys()
+        .chain(revised.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let mut result = Vec::new();
+    for path in names {
+        let before = original.remove(&path);
+        let after = revised.remove(&path);
+        if before == after {
+            continue;
+        }
+        let mut edit = None;
+        if *budget > 0
+            && let Some(left) = excerpt(&target, &path, before.as_ref())?
+            && let Some(right) = excerpt(&child, &path, after.as_ref())?
+            && left != right
+        {
+            let mut a: Vec<_> = left.split_inclusive('\n').collect();
+            let mut b: Vec<_> = right.split_inclusive('\n').collect();
+            let shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            while a.len() > shared && b.len() > shared && a.last() == b.last() {
+                a.pop();
+                b.pop();
+            }
+            let removed = a[shared..].concat();
+            let added = b[shared..].concat();
+            let size = removed.len() + added.len();
+            if size <= (*budget).min(16 * 1024) {
+                *budget -= size;
+                edit = Some(Edit {
+                    line: shared + 1,
+                    removed,
+                    added,
+                });
+            }
+        }
+        result.push(Change {
+            path,
+            before,
+            after,
+            edit,
+        });
+    }
+    Ok(result)
+}
+
+async fn selection(
+    client: &Client,
+    id: JobId,
+    base: SnapshotId,
+    batch: &str,
+    index: usize,
+) -> Result<Option<ManagedReviewPreviewRequest>> {
+    let report = client
+        .inspect(id, None)
+        .await
+        .map_err(Refused::from_client)?;
+    ensure!(report.inspection.job.job == id, "incorrect job returned");
+    let key = format!("direct-fleet-v1:{batch}:{index}");
+    ensure!(
+        report
+            .operations
+            .iter()
+            .any(|operation| operation.operation_key == key && operation.kind == "create_job"),
+        "cannot verify this job belongs to the batch"
+    );
+    select(&report.inspection.job, &report.evidence, base)
+}
+
+async fn preview(
+    client: &Client,
+    expected: ManagedReviewPreviewRequest,
+    budget: &mut usize,
+) -> Result<Vec<Change>> {
+    let parent = crate::state_dir(&crate::home()?)?.root().canonicalize()?;
+    let request = Request::ManagedReviewPreview(Box::new(expected));
+    let Reply::ManagedReviewPreview(reply) = client
+        .call(&request, |_| {})
+        .await
+        .map_err(Refused::from_client)?
+    else {
+        bail!("review reply missing");
+    };
+    let root = reply.directory.as_path();
+    // Delete only a fresh review directory inside this authority's private state.
+    let ext = match reply.format {
+        ManagedReviewFormat::Plain => "review",
+        ManagedReviewFormat::Git => "git-review",
+    };
+    let stem = root
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let mut parts = stem.split('-');
+    ensure!(
+        (0..3).all(|_| parts
+            .next()
+            .is_some_and(|value| value.parse::<u64>().is_ok()))
+            && parts.next().is_none()
+            && root.parent() == Some(parent.as_path())
+            && root.extension().is_some_and(|v| v == ext)
+            && root.symlink_metadata()?.is_dir()
+            && root.canonicalize()? == root,
+        "invalid review directory"
+    );
+    ensure!(
+        reply.input == expected.input.into()
+            && reply.base == expected.base
+            && reply.target == expected.target,
+        "review selection changed"
+    );
+    let result = match reply.format {
+        ManagedReviewFormat::Plain => changes(root, budget),
+        ManagedReviewFormat::Git => Err(anyhow::anyhow!(
+            "use managed review-preview for native Git checkpoints"
+        )),
+    };
+    fabric_store::restore::open_up(root)?;
+    fs::remove_dir_all(root)?;
+    result
+}
+
+#[derive(Serialize)]
+struct Alternative {
+    job: String,
+    input: Option<ManagedConsumerSelection>,
+    changes: Vec<Change>,
+}
+
+fn render(base: SnapshotId, rows: &[Alternative], overlaps: &[&str]) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "Base {base}")?;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(input) = row.input else {
+            writeln!(out, "[{index}] {} no verified output yet", row.job)?;
+            continue;
+        };
+        writeln!(out, "[{index}] {} checkpoint {}", row.job, input.result)?;
+        for change in &row.changes {
+            let describe = |v: &Option<Version>| {
+                v.as_ref().map_or_else(
+                    || "absent".to_owned(),
+                    |v| {
+                        format!(
+                            "{} {:03o} {}",
+                            v.kind,
+                            v.mode,
+                            v.blake3.as_deref().unwrap_or("")
+                        )
+                    },
+                )
+            };
+            writeln!(
+                out,
+                "  {:?} {} -> {}",
+                change.path,
+                describe(&change.before),
+                describe(&change.after)
+            )?;
+            if let Some(edit) = &change.edit {
+                writeln!(out, "  line {}", edit.line)?;
+                for (sign, text) in [('-', &edit.removed), ('+', &edit.added)] {
+                    for line in text.lines() {
+                        writeln!(out, "  {sign} {}", line.escape_debug())?;
+                    }
+                }
+            }
+        }
+    }
+    for name in overlaps {
+        writeln!(out, "Changed by multiple jobs: {name:?}")?;
+    }
+    Ok(())
+}
+
+fn confirm(
+    restored: ManagedConsumerSelection,
+    current: Option<ManagedReviewPreviewRequest>,
+) -> Result<()> {
+    ensure!(
+        current.map(|r| r.input) == Some(restored),
+        "output changed while comparing jobs, run diff again"
+    );
+    Ok(())
+}
+
+pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Result<ExitCode> {
+    client.node_id(|_| {}).await.map_err(Refused::from_client)?;
+    let jobs = super::fleet::batch_jobs(&args.batch)?;
+    let base = super::fleet::batch_base(&args.batch)?;
+    let mut rows = Vec::new();
+    let mut budget = 1024 * 1024;
+    for (index, job) in jobs.into_iter().enumerate() {
+        let request = selection(client, job.parse()?, base, &args.batch, index).await?;
+        let changes = match request {
+            Some(expected) => preview(client, expected, &mut budget).await?,
+            None => Vec::new(),
+        };
+        rows.push(Alternative {
+            job,
+            input: request.map(|r| r.input),
+            changes,
+        });
+    }
+    // An earlier sibling may be superseded while a later one is restored.
+    let mut counts = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(input) = row.input {
+            confirm(
+                input,
+                selection(client, input.job, base, &args.batch, index).await?,
+            )?;
+        }
+        for change in &row.changes {
+            *counts.entry(change.path.as_str()).or_insert(0usize) += 1;
+        }
+    }
+    let overlaps: Vec<_> = counts
+        .into_iter()
+        .filter_map(|(name, count)| (count > 1).then_some(name))
+        .collect();
+    if run.modes.json {
+        contract::print_document(
+            run.modes,
+            &json!({
+                "batch":args.batch, "base":base.to_string(), "alternatives":rows, "overlaps":overlaps,
+            }),
+        )?;
+    } else {
+        render(base, &rows, &overlaps)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_core::managed::{AttemptId, Generation, TaskId};
+
+    #[test]
+    fn separate_edits_and_binary_hashes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let left = root.path().join("target");
+        let right = root.path().join("child");
+        fs::create_dir(&left)?;
+        fs::create_dir(&right)?;
+        fs::write(left.join("file"), "header\nold\nfooter\n")?;
+        fs::write(right.join("binary"), [0, 42])?;
+        std::os::unix::fs::symlink("/absent", right.join("link"))?;
+        let mut budget = 1024;
+        for replacement in ["one\n", "two\n"] {
+            fs::write(right.join("file"), format!("header\n{replacement}footer\n"))?;
+            let rows = changes(root.path(), &mut budget)?;
+            assert_eq!(rows.len(), 3);
+            assert!(rows[0].edit.is_none());
+            assert_eq!(
+                rows[0].after.as_ref().unwrap().blake3,
+                Some(ChunkId::of(&[0, 42]).to_string())
+            );
+            let edit = rows[1].edit.as_ref().unwrap();
+            assert_eq!(edit.line, 2);
+            assert_eq!(edit.removed, "old\n");
+            assert_eq!(edit.added, replacement);
+            assert_eq!(rows[2].after.as_ref().unwrap().kind, "symlink");
+        }
+        assert_eq!(
+            fs::read_to_string(left.join("file"))?,
+            "header\nold\nfooter\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn future_clock_old_writer_and_unacknowledged_capture_cannot_win() -> Result<()> {
+        let primary = TaskId::from_bytes([1; 16]).to_string();
+        let base = SnapshotId::from_bytes([2; 32]);
+        let from = SnapshotId::from_bytes([3; 32]);
+        let output = SnapshotId::from_bytes([4; 32]);
+        let old = AttemptId::from_bytes([5; 16]);
+        let current = AttemptId::from_bytes([6; 16]);
+        let mut job: ManagedJob = serde_json::from_value(json!({
+            "job":JobId::from_bytes([7;16]).to_string(),"revision":"7","generation":"2",
+            "state":"active","goal":"private","harness":{"kind":"codex"},
+            "primary_task":primary,"tasks":[],
+            "attempts":[
+                {"attempt":old.to_string(),"task":primary,"generation":"1","status":"superseded","initial_checkpoint":base.to_string()},
+                {"attempt":current.to_string(),"task":primary,"generation":"2","status":"succeeded","initial_checkpoint":from.to_string()}
+            ]
+        }))?;
+        let event = |seq, kind: &str, attempt, result: SnapshotId| EvidenceRecord {
+            seq,
+            kind: kind.to_owned(),
+            attempt: Some(attempt),
+            revision: seq,
+            reference: result.to_string(),
+            digest: Some(
+                GrantToken {
+                    job: job.job,
+                    attempt,
+                    generation: job.generation,
+                }
+                .output_digest(result)
+                .to_string(),
+            ),
+            at_ms: if attempt == old { u64::MAX } else { 0 },
+        };
+        let mut rows = vec![
+            event(1, "checkpoint_ack", old, from),
+            event(2, "checkpoint", current, output),
+        ];
+        assert!(select(&job, &rows, base)?.is_none());
+        rows.push(event(3, "checkpoint_ack", current, output));
+        rows.push(event(4, "checkpoint_ack", old, base));
+        let mut other_cut = rows.clone();
+        for event in &mut other_cut {
+            event.digest = Some("a".repeat(64));
+        }
+        assert!(select(&job, &other_cut, base)?.is_none());
+        let selected = select(&job, &rows, base)?.unwrap();
+        assert_eq!(selected.input.result, output);
+        assert_eq!(selected.input.attempt, current);
+        assert_eq!(selected.base, from);
+        assert_eq!(selected.target, base);
+        assert!(select(&job, &rows, output).is_err());
+        job.attempts[0].status = "failed".into();
+        assert!(select(&job, &rows, base).is_err());
+        job.attempts[0].status = "superseded".into();
+        rows.push(event(5, "checkpoint", current, base));
+        assert!(select(&job, &rows, base)?.is_none());
+        rows.pop();
+        // The earlier preview was valid when materialized. Its writer was
+        // superseded while the next sibling was being restored.
+        confirm(selected.input, select(&job, &rows, base)?)?;
+        job.generation = Generation::new(3).unwrap();
+        assert!(confirm(selected.input, select(&job, &rows, base)?).is_err());
+        Ok(())
+    }
+}

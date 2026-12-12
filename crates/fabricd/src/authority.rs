@@ -288,6 +288,7 @@ enum Ids {
 /// The handle the daemon's tasks call the authority through.
 #[derive(Debug, Clone)]
 pub(crate) struct Authority {
+    pub(crate) routing: Option<Arc<fabric_core::managed::place::Routing>>,
     fair_dispatch: bool,
     writer: Arc<Mutex<Writer>>,
     runner_limits: Option<Arc<RunnerLimits>>,
@@ -366,6 +367,7 @@ impl Authority {
         // which fails closed on it.
         let journal = !matches!(managed_dir(state).join(FILE_NAME).try_exists(), Ok(false));
         let authority = Authority {
+            routing: None,
             fair_dispatch: false,
             writer: Arc::new(Mutex::new(Writer::Idle(state.clone(), node))),
             runner_limits,
@@ -665,12 +667,20 @@ impl Authority {
             .is_some_and(|limits| limits.adaptive())
     }
 
+    /// Static slot ceiling before any adaptive load adjustment.
+    pub(crate) fn configured_slots(&self, node: NodeId) -> Option<std::num::NonZeroU16> {
+        self.runner_limits.as_ref()?.slots_for(node)
+    }
+
     /// This policy is immutable for the lifetime of the writer.
     pub(crate) fn empty_exclusion(
         &self,
         node: NodeId,
         job: &fabric_core::managed::ManagedJob,
     ) -> Option<fabric_core::managed::placement::Exclusion> {
+        if self.routing.as_ref().is_some_and(|r| r.excludes(node)) {
+            return Some(fabric_core::managed::placement::Exclusion::UnknownPrice);
+        }
         self.runner_limits
             .as_ref()?
             .resources

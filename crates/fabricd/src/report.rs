@@ -104,6 +104,15 @@ impl Node {
     /// cut or capture starts its verification (ADR 0028).
     pub(crate) async fn accept_report(&self, from: Option<NodeId>, report: Report) -> ReportAnswer {
         let job = report.token.job;
+        let token = report.token;
+        let output = match &report.observation {
+            Observation::Captured { snapshot, cut, .. }
+                if *cut == token.output_digest(*snapshot) =>
+            {
+                Some(*snapshot)
+            }
+            _ => None,
+        };
         let portable = match &report.observation {
             Observation::PortableCutPrepared { operation, .. } => Some(*operation),
             _ => None,
@@ -116,6 +125,34 @@ impl Node {
         let answer = accept(&self.authority, from, report).await;
         if captures && matches!(answer, ReportAnswer::Recorded { .. }) {
             self.verifier.check(job);
+            if let Some(snapshot) = output {
+                // Subscribe first, then read. Wait outside the writer. A slow
+                // transfer is retried by the existing idempotent report path.
+                let verified = async {
+                    let mut commits = self.authority.commits().ok()?;
+                    loop {
+                        commits.borrow_and_update();
+                        let state = self.authority.job(job).await.ok()??;
+                        let capture = state.checkpoint(snapshot)?;
+                        if capture.attempt != token.attempt
+                            || capture.generation != token.generation
+                            || capture.cut != token.output_digest(snapshot)
+                        {
+                            return None;
+                        }
+                        if capture.ack.is_some() {
+                            return Some(());
+                        }
+                        commits.changed().await.ok()?;
+                    }
+                };
+                if !matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(5), verified).await,
+                    Ok(Some(()))
+                ) {
+                    return refused(ReportRefusal::Unavailable);
+                }
+            }
             if let Some(operation) = portable {
                 crate::faults::hit(crate::faults::Point::BeforePortableApproval).await;
                 let answer = self.approve_portable_cut(job, operation).await;
@@ -217,6 +254,40 @@ mod tests {
 
     fn token(state: &ManagedState, attempt: fabric_core::managed::AttemptId) -> GrantToken {
         crate::launch::token_of(state, attempt).unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_fleet_does_not_accept_an_old_runner_exit_without_output() {
+        use fabric_core::managed::{ExitOutcome, SourceBinding, apply_observation};
+
+        let world = World::new();
+        let job = world
+            .created(&format!("direct-fleet-v1:{}:0", "ab".repeat(32)))
+            .await;
+        let attempt = world.granted(job, REMOTE).await;
+        world.started(job, attempt).await;
+        let mut state = world.state(job).await;
+        let exit = Observation::Exited {
+            attempt,
+            generation: token(&state, attempt).generation,
+            outcome: ExitOutcome::Succeeded,
+        };
+        let observed = |state: &ManagedState| {
+            let transition = apply_observation(state, &exit).unwrap();
+            let ManagedEvent::AttemptObserved { status, .. } = &transition.events[0] else {
+                panic!("missing exit status")
+            };
+            status.clone()
+        };
+        assert_eq!(observed(&state), AttemptStatus::Succeeded);
+        state.job.source = SourceBinding::Snapshot {
+            snapshot: fabric_core::id::SnapshotId::of(b"input"),
+        };
+        assert_eq!(observed(&state), AttemptStatus::Failed);
+        world.cut(job, attempt, REMOTE).await;
+        state.checkpoints = world.state(job).await.checkpoints;
+        assert_eq!(state.checkpoints.len(), 1);
+        assert_eq!(observed(&state), AttemptStatus::Failed);
     }
 
     /// A report at an older generation is refused `StaleGeneration` and

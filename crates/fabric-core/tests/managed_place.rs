@@ -600,3 +600,111 @@ fn locality_rates_follow_authenticated_runners_and_cannot_relax_filters() {
     request.candidates.push(probe(advert(4, 0, 1 << 40, WARM)));
     assert_eq!(choose(&request).chosen, Some(node(4)));
 }
+
+#[test]
+fn routing_estimates_are_scoped_to_identity_and_subordinate_to_requirements() {
+    use fabric_core::managed::place::{Routing, RunnerRoute, place_with_routing};
+    use std::collections::BTreeMap;
+    let route = |startup_ms, price, scarce| RunnerRoute {
+        startup_ms,
+        wait_ms: 5,
+        estimated_cost_microusd: Some(price),
+        scarce,
+    };
+    let mut policy = Routing {
+        strict_price: true,
+        runners: BTreeMap::from([
+            (node(1), route(0, 0, true)),
+            (node(2), route(0, 9, false)),
+            (node(3), route(0, 4, false)),
+            (node(4), route(500, 0, false)),
+            (node(5), route(0, 0, false)),
+        ]),
+    };
+    let mut job = job(PlacementPolicy::DEFAULT);
+    let candidates = (1..=6)
+        .map(|id| {
+            let mut p = probe(advert(id, 0, if id == 5 { 0 } else { 1 << 40 }, COLD));
+            if id == 6 {
+                p.advert.as_mut().unwrap().node = node(1);
+            }
+            p
+        })
+        .collect::<Vec<_>>();
+    let choose = |policy: &Routing, job: &ManagedJob, candidates: Vec<Probe>| {
+        place_with_routing(
+            &input(job, None, candidates),
+            None,
+            &BTreeMap::new(),
+            Some(policy),
+            &BTreeMap::new(),
+        )
+    };
+    let first = choose(&policy, &job, candidates.clone());
+    assert_eq!(first.chosen, Some(node(3)));
+    assert_eq!(reasons(&first, 6), vec![Exclusion::UnknownPrice]);
+    assert!(matches!(reasons(&first, 5)[..], [Exclusion::Disk { .. }]));
+    let mut reversed = candidates.clone();
+    reversed.reverse();
+    assert_eq!(choose(&policy, &job, reversed).chosen, first.chosen);
+    let mut overflow = vec![node(6), node(4), node(2), node(3), node(1)];
+    policy.order_overflow(&mut overflow);
+    assert_eq!(overflow, vec![node(3), node(2), node(1), node(4)]);
+    job.policy.placement.pin = Some(node(1));
+    assert_eq!(
+        choose(&policy, &job, candidates.clone()).chosen,
+        Some(node(1))
+    );
+    job.policy.placement.pin = Some(node(6));
+    assert_eq!(choose(&policy, &job, candidates.clone()).chosen, None);
+    policy.strict_price = false;
+    let unpriced = choose(&policy, &job, candidates);
+    assert!(
+        matches!(&unpriced.candidates[0].verdict,Verdict::Eligible{rank}
+        if matches!(rank[0],RankReason::Routing{estimated_cost_microusd:None,..}))
+    );
+}
+
+#[test]
+fn routing_reuses_slots_with_headroom_and_prefers_lower_fraction() {
+    use fabric_core::managed::place::{Locality, Routing, SlotUsage, place_with_routing};
+    let job = job(PlacementPolicy::DEFAULT);
+    let make = |n, load| probe(advert(n, load, 1 << 40, COLD));
+    let request = input(
+        &job,
+        None,
+        vec![make(1, 0), make(2, 100), make(3, 250), make(4, 0)],
+    );
+    let policy = Routing::default();
+    let mut slots = SlotUsage::from([
+        (node(1), (0, 2_u16.try_into().unwrap())),
+        (node(2), (1, 2_u16.try_into().unwrap())),
+        (node(3), (2, 8_u16.try_into().unwrap())),
+        (node(4), (1, 1_u16.try_into().unwrap())),
+    ]);
+    let choose = |usage: &SlotUsage, model| {
+        place_with_routing(
+            &request,
+            model,
+            &std::collections::BTreeMap::new(),
+            Some(&policy),
+            usage,
+        )
+    };
+    let decision = choose(&slots, None);
+    assert_eq!(decision.chosen, Some(node(3)));
+    assert!(
+        matches!(&decision.candidates[0].verdict, Verdict::Eligible{rank}
+        if matches!(rank[0], RankReason::Routing { slots:Some((2,8)),.. }))
+    );
+    let model = Locality {
+        cold_bytes: 0,
+        transfer_mib_per_second: 5_u32.try_into().unwrap(),
+        load_unit_ms: 500_u32.try_into().unwrap(),
+    };
+    assert_eq!(choose(&slots, Some(model)).chosen, Some(node(1)));
+    slots.insert(node(3), (8, 8_u16.try_into().unwrap()));
+    assert_eq!(choose(&slots, None).chosen, Some(node(2)));
+    slots.insert(node(2), (2, 2_u16.try_into().unwrap()));
+    assert_eq!(choose(&slots, None).chosen, Some(node(1)));
+}

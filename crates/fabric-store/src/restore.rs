@@ -13,6 +13,9 @@
 //! directory a crash leaves says whose it is without any journal
 //! (docs/concepts/residuals.md).
 
+mod project;
+pub use project::stage_project;
+
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;

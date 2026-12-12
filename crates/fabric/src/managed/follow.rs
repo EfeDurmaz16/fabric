@@ -3,8 +3,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use fabric_client::api::{Inspection, RefusalKind};
+use fabric_client::api::{
+    ExclusionWire, Inspection, ManagedJob, ReceiptWire, RefusalKind, VerdictWire,
+};
 use fabric_client::{Client, ClientError};
+use fabric_core::harness::HarnessKind;
 use fabric_core::id::JobId;
 use serde::Serialize;
 use serde_json::json;
@@ -15,12 +18,136 @@ const INITIAL: Duration = Duration::from_millis(250);
 const MAX_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-struct Observation {
-    job: String,
-    state: &'static str,
-    job_state: String,
+pub(super) struct Observation {
+    pub(super) job: String,
+    pub(super) state: &'static str,
+    pub(super) job_state: String,
     attempt: Option<String>,
-    runner: Option<String>,
+    pub(super) runner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic: Option<Diagnostic>,
+}
+
+/// Only local, fixed text and typed exit codes leave the inspection boundary.
+/// A runner can put arbitrary text (including secrets) in a blocked receipt.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct Diagnostic {
+    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    hint: &'static str,
+}
+
+impl Diagnostic {
+    fn new(reason: &'static str, hint: &'static str) -> Self {
+        Self {
+            reason,
+            hint,
+            exit_code: None,
+        }
+    }
+
+    fn failed(harness: &HarnessKind, receipt: Option<&ReceiptWire>) -> Self {
+        let codex = matches!(harness, HarnessKind::Codex);
+        if let Some(r) = receipt
+            && r.status == "blocked"
+        {
+            if codex && r.reason.as_deref() == Some("model_not_found") {
+                return Self::new(
+                    "model_not_found",
+                    "Model unavailable. Check fabric doctor --model NAME on the runner. For direct goals retry with an available --model NAME.",
+                );
+            }
+            return Self::new(
+                "harness_blocked",
+                "Check the runner with fabric doctor and verify its workspace and harness installation.",
+            );
+        }
+        let code = receipt
+            .filter(|r| r.status == "exited" && !r.interrupted)
+            .and_then(|r| r.exit);
+        if code == Some(0) {
+            return Self {
+                reason: "attempt_failed_after_exit",
+                exit_code: code,
+                hint: "The process succeeded but the attempt failed. Check the final workspace checkpoint before retrying.",
+            };
+        }
+        let hint = if codex {
+            "Check codex login status and fabric doctor --model NAME on the runner. For direct goals, check the runner supports Git-free snapshots and select an available --model NAME."
+        } else {
+            "Run fabric doctor on the runner and check its harness login and workspace."
+        };
+        Self {
+            reason: if code.is_some() {
+                "harness_exited"
+            } else {
+                "attempt_failed"
+            },
+            exit_code: code,
+            hint,
+        }
+    }
+
+    fn parked(inspection: &Inspection) -> Self {
+        let reasons = inspection
+            .placements
+            .last()
+            .filter(|p| p.chosen.is_none())
+            .into_iter()
+            .flat_map(|p| &p.candidates)
+            .filter_map(|c| match &c.verdict {
+                VerdictWire::Excluded { reasons } => Some(reasons),
+                VerdictWire::Eligible { .. } => None,
+            })
+            .flatten();
+        for reason in reasons {
+            let key = match reason {
+                ExclusionWire::Named(k) => k.as_str(),
+                ExclusionWire::Detailed(m) if m.len() == 1 => {
+                    m.keys().next().map_or("", String::as_str)
+                }
+                ExclusionWire::Detailed(_) => continue,
+            };
+            match key {
+                "harness_missing" | "harness_version" => {
+                    return Self::new(
+                        "harness_unavailable",
+                        "Check the harness installation and version with fabric doctor on the runner.",
+                    );
+                }
+                "runner_capacity" | "runner_resource" => {
+                    return Self::new(
+                        "capacity_unavailable",
+                        "Wait for a slot or connect a runner with enough capacity.",
+                    );
+                }
+                "unknown_price" => {
+                    return Self::new(
+                        "unknown_price",
+                        "Configure a price for an eligible runner before using strict price routing.",
+                    );
+                }
+                "disk" => {
+                    return Self::new(
+                        "insufficient_disk",
+                        "Free disk space on the runner or connect a runner with more space.",
+                    );
+                }
+                "unavailable" | "no_answer" => {
+                    return Self::new(
+                        "runner_unreachable",
+                        "Check the worker daemon and verify connectivity with fabric connect NODE.",
+                    );
+                }
+                _ => {}
+            }
+        }
+        Self::new(
+            "no_eligible_runner",
+            "Check runner availability and job requirements with fabric managed placement-plan JOB.",
+        )
+    }
 }
 
 impl Observation {
@@ -30,9 +157,25 @@ impl Observation {
 
     // Never print the inspection itself. It can include private goals, commands,
     // provider locators and notes. Use only typed IDs and known state names.
-    fn read(id: JobId, inspection: &Inspection) -> Result<Self> {
-        let job = &inspection.job;
-        ensure!(id == job.job, "inspection returned another job");
+    pub(super) fn read(id: JobId, inspection: &Inspection) -> Result<Self> {
+        ensure!(id == inspection.job.job, "inspection returned another job");
+        let mut row = Self::from_job(&inspection.job, Some(inspection.parked))?;
+        if row.state == "parked" {
+            row.diagnostic = Some(Diagnostic::parked(inspection));
+        }
+        Ok(row)
+    }
+
+    pub(super) fn guidance(&self) -> Option<String> {
+        let diagnostic = self.diagnostic.as_ref()?;
+        let exit = diagnostic
+            .exit_code
+            .map_or(String::new(), |code| format!("Exit {code}. "));
+        Some(format!("{}  {exit}{}", self.job, diagnostic.hint))
+    }
+
+    pub(super) fn from_job(job: &ManagedJob, parked: Option<bool>) -> Result<Self> {
+        let id = job.job;
         let primary = job.tasks.iter().find(|task| task.task == job.primary_task);
         let last = job
             .attempts
@@ -48,7 +191,8 @@ impl Observation {
                 Some("succeeded") => "succeeded",
                 Some("failed") => "failed",
                 Some("cancelled") => "cancelled",
-                _ if inspection.parked => "parked",
+                _ if parked == Some(true) => "parked",
+                None if parked.is_none() => "pending",
                 Some("running") => "running",
                 Some("granted") => "granted",
                 Some("checkpointed") => "checkpointed",
@@ -58,7 +202,18 @@ impl Observation {
             },
             _ => bail!("unrecognized primary state for job {id}"),
         };
+        // A task receipt can come from a previous attempt. The wire does
+        // not identify its attempt, so never attribute it after a retry.
+        let diagnostic = (state == "failed").then(|| {
+            let mut attempts = job.attempts.iter().filter(|a| a.task == job.primary_task);
+            let receipt = match (attempts.next(), attempts.next()) {
+                (Some(a), None) if a.status == "failed" => primary.and_then(|t| t.receipt.as_ref()),
+                _ => None,
+            };
+            Diagnostic::failed(&job.harness, receipt)
+        });
         Ok(Self {
+            diagnostic,
             job: id.to_string(),
             state,
             job_state: job.state.clone(),
@@ -85,6 +240,31 @@ pub(crate) async fn follow(
     jobs: &[String],
     run: &contract::Run,
 ) -> Result<ExitCode> {
+    observe(client, jobs, run, None).await
+}
+
+pub(crate) async fn follow_batch(
+    client: &Client,
+    jobs: &[String],
+    run: &contract::Run,
+    batch: &str,
+) -> Result<ExitCode> {
+    observe(client, jobs, run, Some(batch)).await
+}
+
+fn identify(mut doc: serde_json::Value, batch: Option<&str>) -> serde_json::Value {
+    if let Some(batch) = batch {
+        doc["batch"] = json!(batch);
+    }
+    doc
+}
+
+async fn observe(
+    client: &Client,
+    jobs: &[String],
+    run: &contract::Run,
+    batch: Option<&str>,
+) -> Result<ExitCode> {
     let ids = jobs
         .iter()
         .map(|id| id.parse::<JobId>())
@@ -110,9 +290,12 @@ pub(crate) async fn follow(
                 let mut failure = Refused::local(
                     kind,
                     "fleet_follow_interrupted",
-                    format!("Could not inspect {id}. Repeat the same fleet manifest to reconnect."),
+                    format!("Could not inspect {id}. Use fabric ps to reconnect."),
                 );
-                failure.data = Some(json!({"jobs": jobs, "job": id.to_string()}));
+                failure.data = Some(identify(
+                    json!({"jobs": jobs, "job": id.to_string()}),
+                    batch,
+                ));
                 failure
             })?;
             let next = Observation::read(id, &inspection)?;
@@ -129,6 +312,9 @@ pub(crate) async fn follow(
                 .map_or(String::new(), |r| format!(" runner {r}"));
             run.notes()
                 .print(&[format!("[{index}] {id} {}{runner}", next.state)])?;
+            if let Some(hint) = next.guidance() {
+                run.notes().print(&[hint])?;
+            }
             *row = Some(next);
         }
         if remaining > 0 {
@@ -144,10 +330,13 @@ pub(crate) async fn follow(
     let message = format!(
         "Execution: {succeeded} succeeded, {failed} failed, {cancelled} cancelled. Output acceptance is separate."
     );
-    let doc = json!({
-        "jobs": jobs, "outcomes": outcomes, "succeeded": succeeded,
-        "failed": failed, "cancelled": cancelled
-    });
+    let doc = identify(
+        json!({
+            "jobs": jobs, "outcomes": outcomes, "succeeded": succeeded,
+            "failed": failed, "cancelled": cancelled
+        }),
+        batch,
+    );
     if failed + cancelled > 0 {
         let mut failure = Refused::local(RefusalKind::Failed, "fleet_incomplete", message);
         failure.data = Some(doc);
@@ -212,6 +401,74 @@ mod tests {
         }
         assert!(Observation::read(JobId::from_bytes([4; 16]), &data).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn failure_hints_never_copy_private_text_or_assign_old_exits() -> Result<()> {
+        let mut data = inspection()?;
+        let id = data.job.job;
+        data.job.attempts[0].status = "failed".into();
+        data.job.tasks[0].receipt = Some(serde_json::from_value(json!({
+            "status":"blocked","interrupted":false,"reason":"model_not_found: private-key"
+        }))?);
+        let row = Observation::read(id, &data)?;
+        assert!(!row.guidance().unwrap().contains("private"));
+        assert!(!serde_json::to_string(&row)?.contains("private"));
+        assert_eq!(row.diagnostic.unwrap().reason, "harness_blocked");
+        data.job.tasks[0].receipt.as_mut().unwrap().reason = Some("model_not_found".into());
+        let row = Observation::read(id, &data)?;
+        assert!(
+            row.guidance()
+                .unwrap()
+                .contains("fabric doctor --model NAME")
+        );
+        assert_eq!(row.diagnostic.unwrap().reason, "model_not_found");
+
+        data.job.tasks[0].receipt = Some(serde_json::from_value(json!({
+            "status":"exited","exit":1,"interrupted":false
+        }))?);
+        let row = Observation::read(id, &data)?;
+        assert!(row.guidance().unwrap().contains("Exit 1."));
+        assert_eq!(row.diagnostic.unwrap().reason, "harness_exited");
+        data.job.tasks[0].receipt.as_mut().unwrap().exit = Some(0);
+        assert_eq!(
+            Observation::read(id, &data)?.diagnostic.unwrap().reason,
+            "attempt_failed_after_exit"
+        );
+
+        data.job.attempts[1].task = data.job.primary_task;
+        let row = Observation::read(id, &data)?;
+        assert_eq!(row.diagnostic.unwrap().exit_code, None);
+        data.job.attempts[1].status = "succeeded".into();
+        assert!(Observation::read(id, &data)?.diagnostic.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn parked_guidance_uses_known_categories_only() -> Result<()> {
+        let mut data = inspection()?;
+        data.parked = true;
+        data.placements.push(serde_json::from_value(json!({
+            "seq":"1", "kind":"initial", "chosen":null, "candidates":[{
+                "node":fabric_core::id::NodeId::from_bytes([7;32]).to_string(),
+                "verdict":{"excluded":{"reasons":[{"secret":{"name":"private"}},{"harness_missing":{"harness":"private"}}]}}
+            }]
+        }))?);
+        let row = Observation::read(data.job.job, &data)?;
+        assert_eq!(row.state, "parked");
+        assert!(!serde_json::to_string(&row)?.contains("private"));
+        assert_eq!(row.diagnostic.unwrap().reason, "harness_unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn batch_identifier_is_only_added_when_supplied() {
+        let old = json!({"jobs": []});
+        assert_eq!(identify(old.clone(), None), old);
+        assert_eq!(
+            identify(old, Some("abc")),
+            json!({"jobs": [], "batch": "abc"})
+        );
     }
 
     #[test]

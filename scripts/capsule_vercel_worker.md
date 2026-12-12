@@ -24,9 +24,9 @@ With `verified_provider_stop = true`, set `FABRIC_CAPSULE_STOP_CADENCE=1` in the
 
 The watch does not certify a stop on relay closure, webhook delivery, or a pending provider state. The actuator still requires Capsule's owned lease release and a fresh independent provider 404 before reporting exit 42. A stop observation can only speed up when these existing checks run. The process emits `stop_cadence_begin`, `stop_cadence_read` and `stop_cadence_end` measurements without credentials.
 
-## Route to a connected spare
+## Route to a paired spare
 
-In `capsule-pool.toml`, list an existing route's replacement node ID in `prewarmed_replacements` before the `[routes]` table. Provision and pair that worker separately before the failure. The authority checks the old lease release and the spare's capacity, then grants from the acknowledged checkpoint. Ordinary jobs cannot select the reserved spare. If the spare is offline the route waits for it. The operator owns spare provisioning, replacement and cleanup.
+In `capsule-pool.toml`, list an existing route's replacement node ID in `prewarmed_replacements` before the `[routes]` table. Provision and pair that worker separately before the failure. The authority checks the old lease release and the spare's capacity, then grants from the acknowledged checkpoint. Ordinary jobs cannot select the reserved spare. On failover, the authority reuses the spare's session or dials its paired address within the placement probe deadline. For an inbound only worker with no dialable address, the route waits for it to reconnect. The optional model fence before provider stop still requires a connected spare. The operator owns spare provisioning, replacement and cleanup.
 
 See the [live two-job recovery timings](../docs/evidence/vercel-worker-recovery/README.md) for cold and prewarmed worker measurements.
 

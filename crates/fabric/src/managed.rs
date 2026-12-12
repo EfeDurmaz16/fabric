@@ -15,8 +15,12 @@
 //! way, and its answer is the JSON the authority wrote, since that JSON
 //! is the contract (docs/facade-protocol.md).
 
+pub(crate) mod batch;
+pub(crate) mod diff;
 pub(crate) mod fleet;
 pub(crate) mod follow;
+pub(crate) mod ps;
+pub(crate) mod source;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -276,6 +280,7 @@ pub(crate) struct BranchArgs {
 pub(crate) enum Submitted {
     Branch(Option<JobId>),
     Fleet(Vec<String>),
+    Direct(Vec<String>),
 }
 
 #[derive(Debug)]

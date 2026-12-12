@@ -106,7 +106,10 @@ export class Pool {
     this.#resource = undefined;
     if (resource) {
       try {
-        if ((await resource.cleanup())?.removed !== true) throw Error();
+        const deletion = await resource.cleanup();
+        if (deletion?.removed !== true) throw Error();
+        if ("retainedBytes" in deletion)
+          return { removed: true, retainedBytes: deletion.retainedBytes };
       } catch {
         throw Error("Sandbox cleanup unconfirmed");
       }

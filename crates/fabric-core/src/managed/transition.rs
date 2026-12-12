@@ -1214,6 +1214,28 @@ pub fn apply_observation(
     if let Some(stale) = check_generation(job, attempt, generation)? {
         return transition(stale);
     }
+    // Older runners may ignore an output requirement. Settle such an
+    // attempt as failed rather than publishing an unverified success.
+    let status = if status == AttemptStatus::Succeeded && job.requires_final_output(attempt.task) {
+        let grant = super::GrantToken {
+            job: job.job.id,
+            attempt: attempt_id,
+            generation,
+        };
+        let verified = job
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|c| c.attempt == attempt_id && c.generation == generation)
+            .is_some_and(|c| c.ack.is_some() && c.cut == grant.output_digest(c.snapshot));
+        if verified {
+            status
+        } else {
+            AttemptStatus::Failed
+        }
+    } else {
+        status
+    };
     if attempt.status == status {
         return Ok(unchanged(job));
     }

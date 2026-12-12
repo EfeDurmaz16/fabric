@@ -36,7 +36,10 @@ What was run to prove a claim, kept in the repository: gate logs, A/B performanc
 | [perf-node-runtime](../evidence/perf-node-runtime/README.md) | Node runtime: counters, not timings |
 | [perf-store-git](../evidence/perf-store-git/README.md) | The store-git group: counters against the anchor |
 | [pr12](../evidence/pr12/README.md) | PR 12: spans of a managed job through two fabricd processes |
+| [two-codex](../evidence/two-codex/README.md) | Two Codex edits to the same README |
 | [two-mac-gate-pending.md](../evidence/two-mac-gate-pending.md) | Checks that need the second Mac |
 | [usable-from-main](../evidence/usable-from-main/walk.md) | Walk of `main` on one Mac, 2026-11-03 |
 | [vercel-worker-recovery](../evidence/vercel-worker-recovery/README.md) | Vercel worker recovery with a prewarmed spare |
 | [warm-handoff](../evidence/warm-handoff/README.md) | Warm managed handoff on one Mac |
+| [zero-cloud](../evidence/zero-cloud/README.md) | Overflow to Vercel and recovery to a Mac |
+| [zero-fleet-mixed](../evidence/zero-fleet-mixed/README.md) | Mixed fleet on one Mac |

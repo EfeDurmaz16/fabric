@@ -6,6 +6,9 @@
 
 - [Install](start/install.md)
 - [First fleet](start/first-fleet.md)
+- [Test a fleet archive](zero-fleet-smoke.md)
+- [Compare outputs](fleet-diff.md)
+- [Route jobs](fleet-routing.md)
 - [First move](start/first-move.md)
 - [What moves and what does not](start/what-moves.md)
 

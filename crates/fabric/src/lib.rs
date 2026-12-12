@@ -69,9 +69,12 @@ mod codex_checkpoint;
 mod codex_handoff;
 mod codex_runner;
 mod codex_vm;
+mod connect;
 pub mod contract;
+mod doctor;
 mod gateway;
 mod gc;
+mod init;
 mod managed;
 mod psf;
 mod render;
@@ -88,12 +91,23 @@ pub(crate) struct Cli {
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 enum Command {
+    /// Prepare a private local fleet and check the harness.
+    Init(init::Args),
+    /// Check or pair a trusted worker by its verified identity.
+    Connect(connect::Args),
     /// Restore two independent workspace copies from one local checkpoint (offline).
     CheckpointFork(checkpoint_fork::Args),
-    /// Submit the goals in a fleet manifest to the managed queue.
+    /// List managed attempts or follow a batch.
+    Ps(managed::ps::Args),
+    /// Compare verified outputs from a direct batch.
+    Diff(managed::diff::Args),
+    /// Submit a fleet manifest or repeat --goal to run from a project.
     Run {
         /// Version 1 TOML manifest with a snapshot, harness, operation key and goals.
-        manifest: PathBuf,
+        #[arg(required_unless_present = "goals")]
+        manifest: Option<PathBuf>,
+        #[command(flatten)]
+        direct: managed::batch::Direct,
         /// Check routes and declared costs offline without starting jobs.
         #[arg(long, conflicts_with = "follow")]
         plan: bool,
@@ -127,6 +141,9 @@ enum Command {
     Audit(audit::AuditCommand),
     /// Print this node's facts, or compare them with a paired node's before a move.
     Doctor {
+        /// Check a Codex model against the local cache without making a model call.
+        #[arg(long, conflicts_with = "peer", value_name = "NAME", value_parser = fabric_harness::ModelName::parse)]
+        model: Option<fabric_harness::ModelName>,
         /// The node to compare with.
         #[arg(long, value_name = "NODE")]
         peer: Option<NodeId>,
@@ -690,20 +707,36 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
         .into());
     }
     if let Command::Run {
-        manifest,
+        manifest: Some(manifest),
         plan: true,
         ..
     } = &cli.command
     {
         return fleet_plan(manifest, run);
     }
+    dispatch(cli.command, run).await
+}
+
+async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
     let home = home()?;
     let state = state_dir(&home)?;
     let client = client(&state);
-    match cli.command {
+    match command {
         Command::Run {
-            manifest, follow, ..
+            manifest: Some(manifest),
+            follow,
+            ..
         } => managed::fleet::submit(&client, &manifest, run, follow).await,
+        Command::Run {
+            manifest: None,
+            direct,
+            plan,
+            follow,
+        } => Box::pin(managed::batch::direct(&client, direct, plan, follow, run)).await,
+        Command::Diff(args) => Box::pin(managed::diff::run(&client, args, run)).await,
+        Command::Ps(args) => Box::pin(managed::ps::run(&client, args, run)).await,
+        Command::Init(args) => Box::pin(init::run(args, run)).await,
+        Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,
         Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
         // Keep the server state machines off the stack of ordinary CLI calls.
         // Only the selected server command pays for its pinned allocation.
@@ -738,13 +771,14 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
             answer(run, &reply, None)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { peer, job } => {
+        Command::Doctor { peer, job, model } => {
             let request = Request::Doctor {
                 peer,
                 job,
                 env: Some(ClientEnv::current()?),
             };
-            let reply = ask(&client, &request, run.notes()).await?;
+            let mut reply = ask(&client, &request, run.notes()).await?;
+            doctor::add_hints(&mut reply, &home, model.as_ref());
             // The node reports; a row or a path that would stop a move
             // still fails the command, as a preflight does. In words the
             // rows print first; under `--json` they are the failure's data.
