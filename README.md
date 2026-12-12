@@ -4,7 +4,9 @@ Run coding agents in parallel on your own machines. Give them the same starting 
 
 ## Try two jobs
 
-[Install Fabric](docs/start/install.md) on macOS or Linux. Use a build that includes `fabric init`. Sign in to Codex and open a trusted Git project with a README.
+[Install Fabric](docs/start/install.md) on macOS or Linux. Check that `fabric init --help` works. Sign in to Codex and open the root of a trusted Git project with a committed README. Use a model your account can run. Model usage may cost money.
+
+Each Codex agent can edit its own copy of Git HEAD. Your checkout stays untouched. Add `--plan` to preview files without starting jobs.
 
 ```sh
 fabric init
@@ -19,7 +21,7 @@ fabric ps "$BATCH"
 fabric diff "$BATCH"
 ```
 
-Each agent edits its own copy of Git HEAD. Your checkout stays untouched. Add `--plan` to the run command to see the files before submitting. Model usage may cost money. No cloud account is required.
+The [two agent walkthrough](docs/evidence/two-codex/README.md) shows what the results look like. No cloud worker account is required.
 
 [First fleet](docs/start/first-fleet.md) · [Demo without a model](examples/first-placement/README.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Pi recovery](examples/pi-durable/README.md)
 

@@ -33,8 +33,8 @@ Before a release is published, the release smoke (`scripts/release-smoke.sh`) ch
 ## Needs
 
 - macOS or Linux. A move between machines has run on two real Macs once, on 2026-10-21, before M2 to M4 merged; Linux runs in CI.
-- A C compiler and `git`. On a Mac, the Xcode Command Line Tools give both: `xcode-select --install`. The store captures and restores git state with `git`, so it must be on the `PATH`.
-- `rustup`, which installs Rust. `rust-toolchain.toml` pins Rust 1.97.1, and `rustup` fetches that version on the first build. Without `rustup`, install it as [rustup.rs](https://rustup.rs) says, then open a new terminal so `cargo` is on the `PATH`:
+- Git at runtime and a C compiler for source builds. On a Mac, the Xcode Command Line Tools give both: `xcode-select --install`. The store captures and restores git state with `git`, so it must be on the `PATH`.
+- For source builds, use `rustup`, which installs Rust. `rust-toolchain.toml` pins Rust 1.97.1, and `rustup` fetches that version on the first build. Without `rustup`, install it as [rustup.rs](https://rustup.rs) says, then open a new terminal so `cargo` is on the `PATH`:
 
   ```sh
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -71,10 +71,25 @@ On the walks of `main` recorded in [the evidence](../evidence/usable-from-main/w
 
 ## Check it
 
-Every command but `serve` talks to a running node, so start one first. `FABRIC_HOME` names the node's state directory (`~/.fabric` without it). Keep its path short: the control socket `fabric.sock` lives there, and a Unix socket path has a small limit, which `serve` reports before it listens.
+For the [first fleet](first-fleet.md), check the installed binary and your Codex login.
 
 ```sh
-export FABRIC_HOME=/tmp/fabric-try
+fabric init --help
+codex login status
+fabric init
+```
+
+If the first command is missing, build a revision that contains it. For the unreleased fleet changes, use the [PR head](https://github.com/EfeDurmaz16/fabric/pull/177) in the source checkout before building. After merging, use main.
+
+A fresh `fabric init` starts a local daemon and checks Codex by default. It makes no model call. Check that your default Codex model is available to your account. An existing stopped node needs an explicit restart.
+
+## Optional foreground node
+
+Use this instead of automatic startup for a separate manual test.  `FABRIC_HOME` names the node's state directory (`~/.fabric` without it). Keep its path short: the control socket `fabric.sock` lives there, and a Unix socket path has a small limit, which `serve` reports before it listens.
+
+```sh
+export FABRIC_HOME="$(mktemp -d)"
+echo "$FABRIC_HOME"
 fabric serve --listen 127.0.0.1:7777     # leave it running; Ctrl-C stops it
 ```
 
