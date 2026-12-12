@@ -1,0 +1,293 @@
+// Real Fabric daemons, one trusted host callback broker. Never give cloud credentials to a runner.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+export async function runFabric({ start, resume }) {
+  assert.equal(typeof start, "function");
+  assert.equal(typeof resume, "function");
+  const fabric = resolve(
+    process.env.FABRIC_BIN ??
+      join(import.meta.dirname, "../../../target/debug/fabric"),
+  );
+  assert(existsSync(fabric), "Set FABRIC_BIN to the built fabric executable");
+  const root = mkdtempSync(join(tmpdir(), "pi-broker-"));
+  const nodes = [],
+    scope = randomUUID(),
+    times = { started: Date.now() };
+  const path = (name) => join(root, name);
+  const read = (name) => readFileSync(path(name), "utf8");
+  const publish = (name, data) => {
+    writeFileSync(path(name + ".tmp"), data, { flag: "wx", mode: 0o600 });
+    renameSync(path(name + ".tmp"), path(name));
+  };
+  const mark = (k) => {
+    times[k] = Date.now();
+  };
+  let stopping = false;
+  const stop = () => {
+    stopping = true;
+  };
+  for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, stop);
+  async function until(label, predicate) {
+    const deadline = Date.now() + 90000;
+    while (!stopping && Date.now() < deadline) {
+      if (existsSync(path("fault")))
+        throw Error("ACP agent failed " + read("fault"));
+      const value = predicate();
+      if (value) return value;
+      await delay(125);
+    }
+    throw Error("Interrupted or timed out waiting for " + label);
+  }
+  async function call(fn, arg) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 180000);
+    try {
+      // A timeout forbids reassignment. Never let an outstanding provider call race B.
+      const value = await fn(arg, { signal: controller.signal });
+      controller.signal.throwIfAborted();
+      assert(!stopping);
+      return value;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function node(name) {
+    const home = path(name + "/home"),
+      state = path(name + "/state");
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    mkdirSync(state, { mode: 0o700 });
+    const env = {
+      HOME: home,
+      FABRIC_HOME: state,
+      PATH: [
+        root,
+        dirname(process.execPath),
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/usr/bin",
+        "/bin",
+      ].join(":"),
+    };
+    const key = randomBytes(32).toString("hex");
+    if (name !== "authority") env.FABRIC_SECRET_PI_WORKSPACE = key;
+    writeFileSync(
+      join(state, "harness.toml"),
+      '[acp.pi-workspace]\nstate_dir = ".pi-workspace"\n',
+    );
+    const child = spawn(
+      fabric,
+      ["--json", "serve", "--listen", "127.0.0.1:0", "--wire", "tcp-tls"],
+      { env },
+    );
+    let failed = false,
+      out = "";
+    child.on("error", () => {
+      failed = true;
+    });
+    nodes.push(child);
+    child.stdout.on("data", (chunk) => {
+      if (!out.includes("\n")) out += chunk;
+    });
+    child.stderr.resume();
+    const info = await until(name, () => {
+      assert(
+        !failed && child.exitCode === null && child.signalCode === null,
+        "Node failed: " + name,
+      );
+      return out.includes("\n") && JSON.parse(out.split("\n")[0]).node;
+    });
+    function cli(...args) {
+      try {
+        const value = execFileSync(fabric, ["--json", ...args], {
+          env,
+          encoding: "utf8",
+          timeout: 20000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return value && JSON.parse(value);
+      } catch {
+        throw Error("Fabric command failed: " + args.slice(0, 2).join(" "));
+      }
+    }
+    return { ...info, child, cli, key };
+  }
+  let report;
+  try {
+    copyFileSync(join(import.meta.dirname, "worker.mjs"), path("pi-workspace"));
+    chmodSync(path("pi-workspace"), 0o700);
+    publish("scope", scope);
+    const authority = await node("authority"),
+      { cli } = authority;
+    async function pair(name) {
+      const runner = await node(name);
+      runner.cli("node", "add", authority.node);
+      cli("node", "add", runner.node, runner.listen);
+      return runner;
+    }
+    const first = await pair("first");
+    const job = cli(
+      "managed",
+      "create",
+      "--empty",
+      "--goal",
+      "Recover the synthetic Pi task",
+      "--harness",
+      "acp:pi-workspace",
+      "--secret",
+      "PI_WORKSPACE",
+      "--recovery",
+      "restart_from_acknowledged",
+      "--operation-key",
+      scope,
+    ).operation.job.job;
+    mark("created");
+    const inspect = () => {
+      const {
+        job: { attempts },
+        placements,
+      } = cli("managed", "inspect", job).job;
+      const status = attempts.at(-1)?.status;
+      assert(!["failed", "cancelled"].includes(status), "Attempt " + status);
+      return { attempts, placements };
+    };
+    const events = () =>
+      cli("audit", "export")
+        .records.filter((r) => r.type === "event")
+        .map((r) => r.kind);
+    function grant(runner, n) {
+      const { attempts, placements } = inspect(),
+        current = attempts.at(-1);
+      assert.equal(attempts.length, n);
+      assert.equal(current.generation, String(n));
+      assert.equal(current.status, "running");
+      assert.equal(current.assigned_runner, runner.node);
+      assert.equal(placements.at(-1).chosen, runner.node);
+      if (n === 2) {
+        assert(current.initial_checkpoint);
+        assert.equal(attempts[0].status, "superseded");
+        assert.equal(current.task, attempts[0].task);
+        const history = events();
+        for (const kind of [
+          "checkpoint_acknowledged",
+          "attempt_unavailable",
+          "grant_superseded",
+        ])
+          assert(history.includes(kind));
+      }
+    }
+    async function request(mode, runner, n) {
+      await until(
+        mode,
+        () =>
+          existsSync(path(mode + ".request")) &&
+          inspect().attempts[n - 1]?.status === "running",
+      );
+      grant(runner, n);
+      const { receipt, mac } = JSON.parse(read(mode + ".request"));
+      const expected = createHmac("sha256", runner.key)
+        .update(JSON.stringify([scope, mode, receipt]))
+        .digest("hex");
+      assert(mac === expected, "Unexpected runner request");
+      return receipt;
+    }
+    assert.equal(await request("start", first, 1), "");
+    mark("start");
+    const receipt = await call(start);
+    assert(
+      receipt && typeof receipt === "object",
+      "Need an acknowledged, non-secret receipt",
+    );
+    const text = JSON.stringify(receipt);
+    assert(Buffer.byteLength(text) <= 65536, "Receipt limit exceeded");
+    const digest = sha(text);
+    mark("receipt");
+    grant(first, 1);
+    publish("start.response", text);
+    await until("checkpoint file", () => existsSync(path("ready")));
+    assert.equal(read("ready"), digest);
+    cli("managed", "checkpoint", job, "--operation-key", scope + "-cut");
+    await until("checkpoint acknowledgement", () => {
+      const history = events();
+      assert(!history.includes("handoff_blocked"), "Checkpoint refused");
+      return history.includes("checkpoint_acknowledged");
+    });
+    mark("ack");
+    const second = await pair("second");
+    grant(first, 1);
+    mark("kill");
+    const exited = once(first.child, "exit");
+    assert(first.child.kill("SIGKILL"));
+    await exited;
+    assert.equal(first.child.signalCode, "SIGKILL");
+    publish("crash", "kill");
+    const restored = await request("resume", second, 2);
+    assert(sha(restored) === digest, "Restored checkpoint mismatch");
+    mark("resume");
+    const result = await call(resume, JSON.parse(restored));
+    mark("completed");
+    grant(second, 2);
+    publish("resume.response", "completed");
+    const { attempts } = await until("recovery", () => {
+      const current = inspect();
+      return current.attempts[1]?.status === "succeeded" && current;
+    });
+    assert.deepEqual(
+      attempts.map((r) => r.status),
+      ["superseded", "succeeded"],
+    );
+    assert.deepEqual(
+      attempts.map((r) => r.assigned_runner),
+      [first.node, second.node],
+    );
+    assert.notEqual(first.node, second.node);
+    assert.deepEqual(
+      attempts.map((r) => r.generation),
+      ["1", "2"],
+    );
+    mark("succeeded");
+    report = {
+      job,
+      nodes: nodes.length,
+      attempts,
+      events: events(),
+      times,
+      receiptSha256: digest,
+      runnerSignal: first.child.signalCode,
+      result,
+    };
+  } finally {
+    publish("stop", "stop");
+    await Promise.all(
+      nodes.map(async (child) => {
+        if (!child.pid || child.exitCode !== null || child.signalCode !== null)
+          return;
+        const closed = once(child, "close");
+        child.kill();
+        const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+        await closed;
+        clearTimeout(timer);
+      }),
+    );
+    for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, stop);
+    rmSync(root, { recursive: true, force: true });
+    mark("cleaned");
+  }
+  return { ...report, cleaned: true };
+}
