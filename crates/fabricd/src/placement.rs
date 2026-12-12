@@ -18,7 +18,7 @@ use fabric_client::api::{PlacementMeasurement, PlacementPlan, PlacementPlanCandi
 use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
-use fabric_core::managed::place::{Locality, place_with_locality};
+use fabric_core::managed::place::{Locality, place_with_runner_rates};
 use fabric_core::managed::placement::{
     Candidate, Capacity, CurrentPlacement, Exclusion, HarnessInventory, MAX_CANDIDATES,
     PROBE_BOUND_MS, PathLayout, PlacementInput, PlacementKind, Probe, Verdict, Warmth,
@@ -69,6 +69,12 @@ pub(crate) struct PlacementAsk {
     pub(crate) prewarmed_replacement: Option<NodeId>,
 }
 
+#[derive(Clone, Copy)]
+struct RouteEstimate<'a> {
+    model: Locality,
+    rates: &'a BTreeMap<NodeId, std::num::NonZeroU32>,
+}
+
 impl PlacementAsk {
     /// The primary task's initial placement request, if the source uses placement.
     pub(crate) fn initial(job: &ManagedJob) -> Option<Self> {
@@ -93,20 +99,21 @@ impl PlacementAsk {
         job: &ManagedJob,
         candidates: Vec<Probe>,
         now_ms: u64,
-        locality: Option<Locality>,
+        locality: Option<RouteEstimate<'_>>,
     ) -> PlacementDecision {
-        place_with_locality(
-            &PlacementInput {
-                job,
-                task: self.task,
-                kind: self.kind,
-                required_layout: self.required_layout.clone(),
-                current: self.current,
-                candidates,
-                now_ms,
-            },
-            locality,
-        )
+        let input = PlacementInput {
+            job,
+            task: self.task,
+            kind: self.kind,
+            required_layout: self.required_layout.clone(),
+            current: self.current,
+            candidates,
+            now_ms,
+        };
+        match locality {
+            Some(route) => place_with_runner_rates(&input, Some(route.model), route.rates),
+            None => fabric_core::managed::place::place(&input),
+        }
     }
 }
 
@@ -349,8 +356,8 @@ impl Node {
     /// Read only this authority's catalog. No peer learns a chunk identifier
     /// or answers an additional cache query. Size before probing so slow SQL
     /// cannot extend the lifetime of a fresh advert.
-    async fn locality_estimate(&self, ask: &PlacementAsk) -> Option<Locality> {
-        let config = self.locality?;
+    async fn locality_estimate(&self, ask: &PlacementAsk) -> Option<RouteEstimate<'_>> {
+        let config = self.locality.as_ref()?;
         let snapshot = ask.snapshot?;
         let cold_bytes =
             crate::transfer::with_store(&self.store, move |store| Ok(store.cold_bytes(snapshot)?))
@@ -359,10 +366,13 @@ impl Node {
                     tracing::warn!(%error, "could not estimate snapshot transfer cost");
                     None
                 })?;
-        Some(Locality {
-            cold_bytes,
-            transfer_mib_per_second: config.transfer_mib_per_second,
-            load_unit_ms: config.load_unit_ms,
+        Some(RouteEstimate {
+            model: Locality {
+                cold_bytes,
+                transfer_mib_per_second: config.transfer_mib_per_second,
+                load_unit_ms: config.load_unit_ms,
+            },
+            rates: &config.runner_mib_per_second,
         })
     }
 
@@ -489,7 +499,7 @@ fn preview(
     ask: &PlacementAsk,
     probes: Vec<Probe>,
     decided_at_ms: u64,
-    locality: Option<Locality>,
+    locality: Option<RouteEstimate<'_>>,
 ) -> PlacementPlan {
     let mut observations = BTreeMap::new();
     for probe in &probes {

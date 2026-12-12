@@ -545,3 +545,58 @@ fn locality_trades_load_for_bytes_without_overriding_eligibility_or_current() {
     });
     assert_eq!(plan(&request, u64::MAX).chosen, Some(node(1)));
 }
+
+#[test]
+fn locality_rates_follow_authenticated_runners_and_cannot_relax_filters() {
+    use fabric_core::managed::place::{Locality, place_with_locality, place_with_runner_rates};
+    use std::collections::BTreeMap;
+    let job = job(PlacementPolicy::DEFAULT);
+    // Node 1 claims node 2's identity, but only the true node 2 has a fast link.
+    let slow = Probe {
+        node: node(1),
+        ..probe(advert(2, 0, 1 << 40, COLD))
+    };
+    let fast = probe(advert(2, 1000, 1 << 40, COLD));
+    let excluded = probe(advert(3, 0, 0, COLD));
+    let mut request = input(&job, None, vec![slow, fast, excluded]);
+    let model = Locality {
+        cold_bytes: 10 << 20,
+        transfer_mib_per_second: 5_u32.try_into().unwrap(),
+        load_unit_ms: 500_u32.try_into().unwrap(),
+    };
+    let rates = BTreeMap::from([
+        (node(2), 100_u32.try_into().unwrap()),
+        (node(3), 1000_u32.try_into().unwrap()),
+    ]);
+    assert_eq!(
+        place_with_runner_rates(&request, None, &rates),
+        place(&request)
+    );
+    assert_eq!(
+        place_with_locality(&request, Some(model)).chosen,
+        Some(node(1))
+    );
+    let choose =
+        |request: &PlacementInput<'_>| place_with_runner_rates(request, Some(model), &rates);
+    let actual = choose(&request);
+    assert_eq!(actual.chosen, Some(node(2)));
+    assert!(
+        matches!(&actual.candidates[0].verdict, Verdict::Eligible {rank}
+        if rank[0] == (RankReason::Locality {transfer_ms:100, load_ms:Some(500)}))
+    );
+    assert!(
+        matches!(&actual.candidates[1].verdict, Verdict::Eligible {rank}
+        if rank[0] == (RankReason::Locality {transfer_ms:2000, load_ms:Some(0)}))
+    );
+    assert!(!reasons(&actual, 3).is_empty());
+    request.candidates.reverse();
+    assert_eq!(choose(&request), actual);
+    request.current = Some(CurrentPlacement {
+        node: node(1),
+        healthy: true,
+    });
+    assert_eq!(choose(&request).chosen, Some(node(1)));
+    request.current = None;
+    request.candidates.push(probe(advert(4, 0, 1 << 40, WARM)));
+    assert_eq!(choose(&request).chosen, Some(node(4)));
+}

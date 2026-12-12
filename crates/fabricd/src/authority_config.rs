@@ -1,6 +1,6 @@
 //! Startup-only policy for the managed authority.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Read};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
@@ -151,11 +151,31 @@ struct AuthorityConfig {
     workload_resources: HashMap<String, Compute>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LocalityConfig {
     pub(crate) transfer_mib_per_second: NonZeroU32,
     pub(crate) load_unit_ms: NonZeroU32,
+    #[serde(default, deserialize_with = "runner_rates")]
+    pub(crate) runner_mib_per_second: BTreeMap<NodeId, NonZeroU32>,
+}
+
+fn runner_rates<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<NodeId, NonZeroU32>, D::Error> {
+    use serde::de::Error;
+    BTreeMap::<String, NonZeroU32>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(key, rate)| {
+            let node = key.parse::<NodeId>().map_err(D::Error::custom)?;
+            if key != node.to_string() {
+                return Err(D::Error::custom(format!(
+                    "runner_mib_per_second requires canonical node ID {node}"
+                )));
+            }
+            Ok((node, rate))
+        })
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -314,6 +334,28 @@ mod tests {
         ] {
             fs::write(&path, format!("[locality]\n{body}")).unwrap();
             assert!(load(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn locality_runner_rates_require_canonical_ids_and_positive_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.toml");
+        let node = NodeId::from_bytes([1; 32]);
+        let body = "[locality]\ntransfer_mib_per_second = 5\nload_unit_ms = 200\n[locality.runner_mib_per_second]";
+        fs::write(&path, format!("{body}\n{node} = 100")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let policy = load(&path).unwrap().locality.unwrap();
+        assert_eq!(policy.runner_mib_per_second[&node].get(), 100);
+        assert_eq!(policy.transfer_mib_per_second.get(), 5);
+        for invalid in [
+            format!("{node} = 0"),
+            format!("fab1{} = 10", node.to_string()[4..].to_uppercase()),
+            "unknown = 10".into(),
+            format!("{node} = 10\n{node} = 20"),
+        ] {
+            fs::write(&path, format!("{body}\n{invalid}")).unwrap();
+            assert!(load(&path).is_err(), "accepted {invalid}");
         }
     }
 
