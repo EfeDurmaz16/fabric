@@ -2,7 +2,7 @@
 
 This opt-in test uses Fabric on branch `codex/pi-durable` and a built
 `@capsule-sdk/pi-durable` workspace from the matching Capsule branch. Run it
-from the Fabric root on macOS or Linux with Node 22.13+, pnpm, Rust and a
+from the Fabric root on macOS or Linux with Node 22.19+, pnpm, Rust and a
 local Docker engine. The package checkout supplies Pi Durable, Chord and
 Pi AI 1.10.0. No model credentials or cloud account are needed.
 
