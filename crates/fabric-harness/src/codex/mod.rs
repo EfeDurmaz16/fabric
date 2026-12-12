@@ -146,6 +146,7 @@ const HOME_VAR: &str = "CODEX_HOME";
 /// The Codex adapter for one `CODEX_HOME` under one home directory.
 #[derive(Debug, Clone)]
 pub struct Codex {
+    direct_snapshot: bool,
     home: AbsPath,
     store: PathBuf,
     binary: Option<PathBuf>,
@@ -349,6 +350,7 @@ impl Codex {
     #[must_use]
     pub fn new(home: AbsPath, path_var: OsString) -> Self {
         Codex {
+            direct_snapshot: false,
             store: pipeline::fs_path(&home).join(".codex"),
             home,
             binary: None,
@@ -358,6 +360,14 @@ impl Codex {
             installed_ahead: None,
             guard_ahead: None,
         }
+    }
+
+    /// Use for a fresh direct fleet edit on a trusted, isolated file snapshot.
+    /// The snapshot intentionally carries no repository metadata.
+    #[must_use]
+    pub fn for_direct_snapshot(mut self) -> Self {
+        self.direct_snapshot = true;
+        self
     }
 
     /// Starts asking the installed `codex` its version, from this
@@ -1063,7 +1073,10 @@ impl Codex {
             recorded.as_ref(),
             launch.is_headless(),
         );
-        let args = Self::args_for(&root, launch, &overrides)?;
+        let mut args = Self::args_for(&root, launch, &overrides)?;
+        if self.direct_snapshot && launch.is_headless() && launch.resume().is_none() {
+            args.insert(1, "--skip-git-repo-check".to_owned());
+        }
         let session = launch.resume().cloned();
         let spawned =
             process::spawn(&binary, &args, pipeline::fs_path(&root), env, launch.into()).await?;

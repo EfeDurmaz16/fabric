@@ -73,6 +73,7 @@ pub(crate) struct Prepared {
 /// What the harness task is started with (the launch path, step 4).
 #[derive(Debug, Clone)]
 pub(crate) struct HarnessPlan {
+    direct_snapshot: bool,
     /// The attempt.
     pub attempt: AttemptId,
     /// The harness.
@@ -85,6 +86,29 @@ pub(crate) struct HarnessPlan {
     pub prompt: String,
     /// The job's secrets, under their names. Held only until the launch.
     pub env: Vec<(String, String)>,
+}
+
+impl HarnessPlan {
+    fn adapter(
+        &self,
+        env: &crate::harnesses::HarnessEnv,
+    ) -> Result<Box<dyn fabric_harness::Harness>, String> {
+        use fabric_harness::codex::{
+            Codex,
+            overrides::{CodexOverrides, SandboxMode},
+        };
+        if self.direct_snapshot && self.harness == HarnessKind::Codex && self.resume.is_none() {
+            return Ok(Box::new(
+                Codex::new(env.home.clone(), env.path_var.clone())
+                    .for_direct_snapshot()
+                    .with_overrides(CodexOverrides {
+                        sandbox: Some(SandboxMode::WorkspaceWrite),
+                        ..Default::default()
+                    }),
+            ));
+        }
+        crate::harnesses::adapter(&self.harness, env, None).map_err(|e| e.to_string())
+    }
 }
 
 /// A harness process its adapter started held in a group of its own.
@@ -724,6 +748,7 @@ impl Runner {
                 }
             };
             let plan = HarnessPlan {
+                direct_snapshot: request.intent.acceptance.iter().any(|s| s == crate::launch::OUTPUT_CRITERION),
                 attempt,
                 harness: request.intent.harness.clone(),
                 root: prepared.root.clone(),
@@ -1763,8 +1788,7 @@ impl Host for NodeHost {
             let node = self.node()?;
             let tool_env = node.node_env();
             let harness_env = node.harness_env(&tool_env).map_err(|e| e.to_string())?;
-            let adapter = crate::harnesses::adapter(&plan.harness, &harness_env, None)
-                .map_err(|e| e.to_string())?;
+            let adapter = plan.adapter(&harness_env)?;
             // The daemon's environment, as a CLI run passes the user's,
             // without the node's secrets; the job's own under their names.
             let mut env: Vec<(fabric_core::env::EnvVarName, String)> = std::env::vars_os()

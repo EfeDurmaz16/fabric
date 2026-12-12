@@ -14,7 +14,16 @@ fn direct_batch_reconnects_and_compares_without_publishing() -> Fallible {
         "codex",
         r#"#!/bin/sh
 if [ "$1" = exec ]; then
-    for arg do last=$arg; done
+    # Real codex exec refuses a file snapshot without this flag, and
+    # needs workspace writes to produce the requested edits.
+    test ! -e .git || exit 41
+    test "$2" = --skip-git-repo-check || exit 42
+    edit=no
+    for arg do
+        last=$arg
+        if [ "$arg" = 'sandbox_mode="workspace-write"' ]; then edit=yes; fi
+    done
+    test "$edit" = yes || exit 43
     printf '%s\n' "$last" > hello.txt
 fi
 exec fixture-codex "$@"
