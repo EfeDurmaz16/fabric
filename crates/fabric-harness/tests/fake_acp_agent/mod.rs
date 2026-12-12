@@ -91,7 +91,13 @@ impl Agent {
 
     fn new_session(&mut self, params: &Value) -> std::io::Result<Reply> {
         self.counter += 1;
-        let session = format!("fake-{}", self.counter);
+        // Parallel fleet attempts share the fixture home, but each process
+        // starts its own counter at one. Keep older deterministic tests intact.
+        let session = if std::env::var_os("FAKE_PARALLEL_SESSIONS").is_some() {
+            format!("fake-{}-{}", std::process::id(), self.counter)
+        } else {
+            format!("fake-{}", self.counter)
+        };
         let cwd = params.get("cwd").cloned().unwrap_or(Value::Null);
         self.save_state(
             &session,

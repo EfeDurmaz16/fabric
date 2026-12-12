@@ -26,6 +26,8 @@ struct Manifest {
     harness: String,
     runners: Option<Vec<String>>,
     goals: Vec<String>,
+    max_capsule_goals: Option<usize>,
+    max_estimated_capsule_microusd: Option<u64>,
     #[serde(default)]
     capsule: Vec<CapsuleRoute>,
 }
@@ -34,8 +36,10 @@ struct Manifest {
 #[serde(deny_unknown_fields)]
 struct CapsuleRoute {
     goal_index: usize,
-    primary: String,
+    primary: Option<String>,
+    overflow: Option<bool>,
     replay_safe: bool,
+    estimated_cost_microusd: Option<u64>,
 }
 
 impl Manifest {
@@ -56,13 +60,50 @@ impl Manifest {
         Ok(file)
     }
 
+    // This only constrains explicit Capsule routes in this file. The
+    // authority still owns the lease limits. No estimate is a bill.
+    fn estimated_capsule_cost(&self) -> Result<Option<u64>> {
+        if let Some(limit) = self.max_capsule_goals {
+            ensure!(
+                self.capsule.len() <= limit,
+                "{} Capsule goals exceed max_capsule_goals = {limit}",
+                self.capsule.len()
+            );
+        }
+        let mut total = 0_u64;
+        let mut complete = true;
+        for route in &self.capsule {
+            if let Some(cost) = route.estimated_cost_microusd {
+                total = total
+                    .checked_add(cost)
+                    .context("Capsule estimate overflow")?;
+            } else {
+                ensure!(
+                    self.max_estimated_capsule_microusd.is_none(),
+                    "Capsule goal {} needs estimated_cost_microusd under a cost limit",
+                    route.goal_index
+                );
+                complete = false;
+            }
+        }
+        if let Some(limit) = self.max_estimated_capsule_microusd {
+            ensure!(
+                total <= limit,
+                "Capsule estimate {total} exceeds max_estimated_capsule_microusd = {limit}"
+            );
+        }
+        Ok(complete.then_some(total))
+    }
+
     fn requests(self) -> Result<(SnapshotId, impl Iterator<Item = Result<Request>>)> {
+        self.estimated_capsule_cost()?;
         let base = self
             .base
             .parse::<SnapshotId>()
             .context("invalid base snapshot")?;
         let harness = harness_arg(&self.harness).map_err(anyhow::Error::msg)?;
         let namespace = ChunkId::of(self.operation_key.as_str().as_bytes());
+        let automatic = self.runners.is_none();
         let pins = if let Some(ids) = self.runners {
             ensure!(!ids.is_empty(), "omit runners for automatic placement");
             let pins = ids
@@ -91,12 +132,22 @@ impl Manifest {
                 route.goal_index < self.goals.len(),
                 "unknown Capsule goal index"
             );
-            let primary = route.primary.parse::<NodeId>()?;
-            ensure!(
-                !pins.contains(&Some(primary)),
-                "keep Capsule primaries out of runners"
-            );
-            ensure!(primaries.insert(primary), "duplicate Capsule primary");
+            let primary = match (route.primary, route.overflow) {
+                (Some(id), None) => {
+                    let primary = id.parse::<NodeId>()?;
+                    ensure!(
+                        !pins.contains(&Some(primary)),
+                        "keep Capsule primaries out of runners"
+                    );
+                    ensure!(primaries.insert(primary), "duplicate Capsule primary");
+                    Some(primary)
+                }
+                (None, Some(true)) => {
+                    ensure!(automatic, "omit runners for Capsule overflow");
+                    None
+                }
+                _ => anyhow::bail!("set exactly one of primary or overflow = true"),
+            };
             ensure!(
                 routes.insert(route.goal_index, primary).is_none(),
                 "duplicate Capsule goal index"
@@ -108,7 +159,7 @@ impl Manifest {
             .zip(pins.into_iter().cycle())
             .enumerate()
             .map(move |(index, (goal, pin))| {
-                let primary = routes.get(&index).copied();
+                let route = routes.get(&index);
                 Ok(Request::ManagedSubmit {
                     operation_key: OperationKey::parse(&format!(
                         "managed-fleet-v1:{namespace}:{index}"
@@ -118,8 +169,8 @@ impl Manifest {
                     acceptance: Vec::new(),
                     source: ManagedSource::Snapshot { snapshot: base },
                     policy: PolicyArgs {
-                        pin: primary.or(pin),
-                        recovery: primary.map(|_| RecoveryName::RestartFromAcknowledged),
+                        pin: route.copied().flatten().or(pin),
+                        recovery: route.map(|_| RecoveryName::RestartFromAcknowledged),
                         ..Default::default()
                     }
                     .policy(),
@@ -129,14 +180,65 @@ impl Manifest {
     }
 }
 
-pub(crate) async fn submit(client: &Client, path: &Path, run: &contract::Run) -> Result<ExitCode> {
+fn read(path: &Path) -> Result<Manifest> {
     let mut text = String::new();
     let size = std::fs::File::open(path)
         .with_context(|| format!("open fleet manifest {}", path.display()))?
         .take(MAX_BYTES + 1)
         .read_to_string(&mut text)?;
     ensure!(size as u64 <= MAX_BYTES, "fleet manifest exceeds 4 MiB");
-    let file = Manifest::parse(&text)?;
+    Manifest::parse(&text)
+}
+
+/// Preview exactly the local requests without exposing goals or operation keys.
+pub(crate) fn plan(path: &Path) -> Result<serde_json::Value> {
+    let file = read(path)?;
+    let estimates: HashMap<_, _> = file
+        .capsule
+        .iter()
+        .map(|r| (r.goal_index, r.estimated_cost_microusd))
+        .collect();
+    let mut summary = serde_json::json!({
+        "base": file.base,
+        "harness": file.harness,
+        "goals": file.goals.len(),
+        "runners": file.runners.as_ref().map(Vec::len),
+        "capsule_goals": file.capsule.len(),
+        "max_capsule_goals": file.max_capsule_goals,
+        "estimated_capsule_microusd": file.estimated_capsule_cost()?,
+        "max_estimated_capsule_microusd": file.max_estimated_capsule_microusd,
+    });
+    let (_, requests) = file.requests()?;
+    let mut placements = Vec::new();
+    for (index, request) in requests.enumerate() {
+        let Request::ManagedSubmit { policy, .. } = request? else {
+            anyhow::bail!("unexpected fleet request");
+        };
+        let node = policy.and_then(|p| p.pin);
+        let mode = match (estimates.contains_key(&index), node.is_some()) {
+            (true, true) => "capsule",
+            (true, false) => "overflow",
+            (false, true) => "pin",
+            (false, false) => "automatic",
+        };
+        placements.push(serde_json::json!({
+            "goal_index": index,
+            "mode": mode,
+            "node": node.map(|id| id.to_string()),
+            "estimated_cost_microusd": estimates.get(&index),
+        }));
+    }
+    summary["placements"] = placements.into();
+    Ok(summary)
+}
+
+pub(crate) async fn submit(
+    client: &Client,
+    path: &Path,
+    run: &contract::Run,
+    follow: bool,
+) -> Result<ExitCode> {
+    let file = read(path)?;
     let key = file.operation_key.as_str().to_owned();
     let mut jobs = Vec::with_capacity(file.goals.len());
     let (base, requests) = file.requests()?;
@@ -152,6 +254,9 @@ pub(crate) async fn submit(client: &Client, path: &Path, run: &contract::Run) ->
                 .into());
             }
         }
+    }
+    if follow {
+        return super::follow::follow(client, &jobs, run).await;
     }
     if run.modes.json {
         contract::print_document(
@@ -307,6 +412,164 @@ primary = "{primary}"
                 "{bad}"
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn fleet() -> String {
+        format!(
+            r#"version = 1
+operation_key = "secret-key"
+base = "{}"
+harness = "codex"
+goals = ["private-goal", "build", "test"]
+max_capsule_goals = 2
+max_estimated_capsule_microusd = 30000
+
+[[capsule]]
+goal_index = 2
+primary = "{}"
+replay_safe = true
+estimated_cost_microusd = 20000
+
+[[capsule]]
+goal_index = 1
+primary = "{}"
+replay_safe = true
+estimated_cost_microusd = 10000
+"#,
+            "cd".repeat(32),
+            NodeId::from_bytes([1; 32]),
+            NodeId::from_bytes([2; 32])
+        )
+    }
+
+    #[test]
+    fn refuse_incomplete_excessive_and_overflowing_plans_before_iteration() {
+        let source = fleet();
+        for rejected in [
+            source.replace("goals = 2", "goals = 1"),
+            source.replace("30000", "29999"),
+            source.replace("estimated_cost_microusd = 10000", ""),
+            source.replace("20000", "-1"),
+            source.replace("20000", "0.1"),
+            source
+                .replace("20000", "9223372036854775807")
+                .replace("10000", "9223372036854775807")
+                .replace("30000", "9223372036854775807"),
+        ] {
+            assert!(
+                Manifest::parse(&rejected)
+                    .and_then(Manifest::requests)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn reject_an_overflow_instead_of_wrapping_to_a_small_total() -> Result<()> {
+        let mut file = Manifest::parse(&fleet())?;
+        file.capsule[0].estimated_cost_microusd = Some(u64::MAX);
+        assert!(
+            file.estimated_capsule_cost()
+                .unwrap_err()
+                .to_string()
+                .contains("overflow")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preview_uses_submission_pins_and_hides_goal_and_key() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let runner = NodeId::from_bytes([3; 32]);
+        let source = fleet().replace("goals = [", &format!("runners = [\"{runner}\"]\ngoals = ["));
+        std::fs::write(file.path(), &source)?;
+        let preview = plan(file.path())?;
+        assert_eq!(preview["estimated_capsule_microusd"], 30000);
+        assert_eq!(preview["capsule_goals"], 2);
+        assert_eq!(preview["placements"][0]["mode"], "pin");
+        assert_eq!(preview["placements"][2]["mode"], "capsule");
+        assert_eq!(preview["placements"][1]["estimated_cost_microusd"], 10000);
+        assert!(!preview.to_string().contains("private-goal"));
+        assert!(!preview.to_string().contains("secret-key"));
+        let (_, requests) = Manifest::parse(&source)?.requests()?;
+        for (i, req) in requests.enumerate() {
+            let Request::ManagedSubmit { policy, .. } = req? else {
+                panic!()
+            };
+            assert_eq!(
+                preview["placements"][i]["node"],
+                policy.unwrap().pin.unwrap().to_string()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_is_explicit_unpinned_and_counts_against_both_limits() -> Result<()> {
+        let primary = format!("primary = \"{}\"", NodeId::from_bytes([1; 32]));
+        let source = fleet().replace(&primary, "overflow = true");
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), &source)?;
+        let preview = plan(file.path())?;
+        assert_eq!(preview["placements"][2]["mode"], "overflow");
+        assert!(preview["placements"][2]["node"].is_null());
+        let (_, mut requests) = Manifest::parse(&source)?.requests()?;
+        let Request::ManagedSubmit {
+            policy: Some(policy),
+            operation_key,
+            ..
+        } = requests.nth(2).unwrap()?
+        else {
+            panic!()
+        };
+        assert_eq!(policy.pin, None);
+        assert_eq!(policy.recovery, Some(RecoveryName::RestartFromAcknowledged));
+        let (_, mut original) = Manifest::parse(&fleet())?.requests()?;
+        let Request::ManagedSubmit {
+            operation_key: old, ..
+        } = original.nth(2).unwrap()?
+        else {
+            panic!()
+        };
+        assert_eq!(operation_key, old);
+        for rejected in [
+            source.replace("goals = 2", "goals = 1"),
+            source.replace("30000", "29999"),
+            source.replace("overflow = true", "overflow = false"),
+            source.replace("overflow = true", &format!("overflow = true\n{primary}")),
+            source.replace(
+                "goals = [",
+                &format!("runners = [\"{}\"]\ngoals = [", NodeId::from_bytes([3; 32])),
+            ),
+            source.replacen("replay_safe = true", "replay_safe = false", 1),
+            source.replace("codex", "claude"),
+        ] {
+            assert!(
+                Manifest::parse(&rejected)
+                    .and_then(Manifest::requests)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_cost_is_not_free_and_automatic_placement_is_not_a_prediction() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let source = fleet()
+            .replace("max_estimated_capsule_microusd = 30000", "")
+            .replace("estimated_cost_microusd = 10000", "");
+        std::fs::write(file.path(), source)?;
+        let preview = plan(file.path())?;
+        assert!(preview["estimated_capsule_microusd"].is_null());
+        assert_eq!(preview["placements"][0]["mode"], "automatic");
+        assert!(preview["placements"][0]["node"].is_null());
         Ok(())
     }
 }

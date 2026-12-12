@@ -422,10 +422,17 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ),
     (
         "run",
-        &[(
-            "Submit every goal from a fleet manifest",
-            "fabric run <MANIFEST>",
-        )],
+        &[
+            ("Check routes offline", "fabric run <MANIFEST> --plan"),
+            (
+                "Submit every goal from a fleet manifest",
+                "fabric run <MANIFEST>",
+            ),
+            (
+                "Submit and follow the fleet",
+                "fabric run <MANIFEST> --follow",
+            ),
+        ],
     ),
     (
         "managed branch",

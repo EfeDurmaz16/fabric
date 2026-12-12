@@ -49,12 +49,19 @@ struct Config {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverflowConfig {
+    max_active_routes: Option<usize>,
+    #[serde(default)]
+    steady_wait_ms: u64,
+    burst_at: Option<usize>,
     primaries: Vec<String>,
     disk_bytes: u64,
 }
 
 #[derive(Debug)]
 struct Overflow {
+    max_active_routes: usize,
+    steady_wait: Duration,
+    burst_at: Option<usize>,
     primaries: Vec<NodeId>,
     disk_bytes: u64,
 }
@@ -82,7 +89,27 @@ impl OverflowConfig {
                 "overflow needs primary routes and positive disk_bytes",
             ));
         }
+        let max_active_routes = self.max_active_routes.unwrap_or(primaries.len());
+        if !(1..=primaries.len()).contains(&max_active_routes) {
+            return Err(invalid(
+                path,
+                "max_active_routes must be 1 through the number of primaries",
+            ));
+        }
+        if self.steady_wait_ms > 60_000
+            || self
+                .burst_at
+                .is_some_and(|n| n < 2 || self.steady_wait_ms == 0)
+        {
+            return Err(invalid(
+                path,
+                "steady_wait_ms cannot exceed 60000 and burst_at needs a positive wait and at least two jobs",
+            ));
+        }
         Ok(Overflow {
+            max_active_routes,
+            steady_wait: Duration::from_millis(self.steady_wait_ms),
+            burst_at: self.burst_at,
             primaries,
             disk_bytes: self.disk_bytes,
         })
@@ -322,6 +349,28 @@ impl Pool {
             .is_some_and(|policy| policy.disk_bytes >= disk_bytes)
     }
 
+    pub(crate) fn steady_wait(&self) -> Duration {
+        self.overflow
+            .as_ref()
+            .map_or(Duration::ZERO, |o| o.steady_wait)
+    }
+
+    pub(crate) fn burst_at(&self) -> Option<usize> {
+        self.overflow.as_ref()?.burst_at
+    }
+
+    /// Admission only. A pending create, running job or unconfirmed drain
+    /// holds its route until both intents are durably closed. Never interrupt
+    /// recovery or existing leases if the operator lowers the limit.
+    fn at_route_limit(&self, overflow: &Overflow, leases: &HashMap<NodeId, Lease>) -> bool {
+        overflow
+            .primaries
+            .iter()
+            .filter(|&&primary| !self.route_idle(leases, primary))
+            .nth(overflow.max_active_routes - 1)
+            .is_some()
+    }
+
     pub(crate) fn overflow_primaries(&self) -> &[NodeId] {
         self.overflow
             .as_ref()
@@ -375,12 +424,17 @@ impl Pool {
             if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
                 return Ok(!previous.intent.closed && !previous.intent.expired());
             }
-            overflow
+            let idle: Vec<_> = overflow
                 .primaries
                 .iter()
                 .copied()
                 .filter(|&node| self.route_idle(&leases, node))
-                .collect()
+                .collect();
+            if overflow.primaries.len() - idle.len() >= overflow.max_active_routes {
+                Vec::new()
+            } else {
+                idle
+            }
         };
         for &node in self.routes.keys() {
             if self
@@ -421,6 +475,9 @@ impl Pool {
         let mut leases = lock(&self.leases);
         if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
             return Ok(!previous.intent.closed && !previous.intent.expired());
+        }
+        if self.at_route_limit(overflow, &leases) {
+            return Ok(true);
         }
         if let Some(node) = idle
             .into_iter()

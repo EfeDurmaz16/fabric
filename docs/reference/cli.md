@@ -747,17 +747,27 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 ### `fabric run`
 
 ```text
-Usage: fabric run <MANIFEST>
+Usage: fabric run [OPTIONS] <MANIFEST>
 Submit the goals in a fleet manifest to the managed queue
 
 Arguments:
   <MANIFEST>  Version 1 TOML manifest with a snapshot, harness, operation key and goals
 
+Options:
+      --follow  Wait for all jobs and report progress. Interrupting leaves them running
+      --plan    Check routes and declared costs offline without starting jobs
+
 Global Options: See `fabric --help`
 
 Examples:
+  Check routes offline
+    fabric run <MANIFEST> --plan
+
   Submit every goal from a fleet manifest
     fabric run <MANIFEST>
+
+  Submit and follow the fleet
+    fabric run <MANIFEST> --follow
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-run
 ```

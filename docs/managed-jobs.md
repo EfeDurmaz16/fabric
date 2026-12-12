@@ -6,6 +6,10 @@ The spans a node exports for these operations, `fabric inspect --json` over the 
 
 ## Submit a fleet
 
+[Start with two jobs](start/first-fleet.md). Preview routes with
+`fabric run fleet.toml --plan`. Choose [optional Capsule limits](fleet-budget.md)
+and [overflow behavior](warm-capacity.md) before authorizing any paid work.
+
 Start the authority and pair trusted runners first. Publish a common base with
 `fabric managed import ./project` and put the printed snapshot ID in `fleet.toml`.
 Review the manifest before running it. Each goal authorizes a separate harness

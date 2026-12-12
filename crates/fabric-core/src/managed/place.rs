@@ -8,6 +8,7 @@
 //! probed in. No warmth, load or pin ever admits a node a filter excluded;
 //! a rank reason is only ever given to a node that passed every filter.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use super::placement::{
@@ -15,6 +16,7 @@ use super::placement::{
     PlacementDecision, PlacementInput, PlacementKind, Probe, RankReason, Verdict,
 };
 use crate::harness::HarnessKind;
+use crate::id::NodeId;
 
 /// Decides a placement from fresh probes: every exclusion of every node is
 /// listed, and a failover excludes the node of the attempt it replaces
@@ -78,6 +80,18 @@ pub fn place_with_locality(
     input: &PlacementInput<'_>,
     locality: Option<Locality>,
 ) -> PlacementDecision {
+    place_with_runner_rates(input, locality, &BTreeMap::new())
+}
+
+/// Estimate a snapshot transfer with the authority's calibrated rates for
+/// individual paths. Unlisted runners inherit the common payload rate.
+/// No rate takes effect when the snapshot size or locality policy is absent.
+#[must_use]
+pub fn place_with_runner_rates(
+    input: &PlacementInput<'_>,
+    locality: Option<Locality>,
+    rates: &BTreeMap<NodeId, NonZeroU32>,
+) -> PlacementDecision {
     let mut eligible: Vec<(Key, Candidate)> = Vec::new();
     let mut excluded: Vec<Candidate> = Vec::new();
     let mut seen: Vec<crate::id::NodeId> = Vec::new();
@@ -90,7 +104,13 @@ pub fn place_with_locality(
         if reasons.is_empty() {
             // `exclusions` is empty only when the advert answered.
             if let Some(advert) = &probe.advert {
-                let cost = locality.map(|model| model.estimate(advert));
+                let cost = locality.map(|mut model| {
+                    // Use the authenticated peer, never the identity in the advert.
+                    if let Some(rate) = rates.get(&probe.node) {
+                        model.transfer_mib_per_second = *rate;
+                    }
+                    model.estimate(advert)
+                });
                 let key = Key::of(input.current, probe.node, advert, cost);
                 eligible.push((
                     key,

@@ -142,12 +142,33 @@ goals = ["produce-a", "local"]
     );
     let manifest = format!(
         r#"{normal}
+max_capsule_goals = 1
+max_estimated_capsule_microusd = 70000
 [[capsule]]
+estimated_cost_microusd = 70000
 goal_index = 0
 primary = "{primary}"
 replay_safe = true
 "#
     );
+    fs::write(
+        &file,
+        manifest.replace("cost_microusd = 70000", "cost_microusd = 70001"),
+    )?;
+    assert!(
+        authority
+            .fails(&args)?
+            .contains("max_estimated_capsule_microusd")
+    );
+    assert!(client.managed_list(|_| {}).await?.jobs.is_empty());
+    assert!(!runner.state().join("requests").exists());
+    fs::write(&file, &manifest)?;
+    let preview: serde_json::Value =
+        serde_json::from_str(&authority.ok(&["run", args[1], "--plan", "--json"])?)?;
+    assert_eq!(preview["estimated_capsule_microusd"], 70000);
+    assert_eq!(preview["placements"][0]["node"], primary.as_str());
+    assert!(client.managed_list(|_| {}).await?.jobs.is_empty());
+    assert!(!runner.state().join("requests").exists());
     fs::write(&file, manifest.replace(primary, &spare.id))?;
     assert!(
         authority

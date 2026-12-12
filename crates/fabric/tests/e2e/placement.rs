@@ -1047,12 +1047,21 @@ async fn e2e_locality_ranks_snapshot_transfer_in_journal_and_preview() -> Fallib
         .create_new(true)
         .mode(0o600)
         .open(a.state().join("authority.toml"))?
-        .write_all(b"[locality]\ntransfer_mib_per_second = 1\nload_unit_ms = 200\n")?;
+        .write_all(
+            format!(
+                "[locality]\ntransfer_mib_per_second = 1000\nload_unit_ms = 200\n[locality.runner_mib_per_second]\n{} = 1\n",
+                b.id
+            )
+            .as_bytes(),
+        )?;
     a.start(None)?;
     b.ok(&["node", "ping", &a.id])?;
     let source = env.root.join("input");
     std::fs::create_dir(&source)?;
-    std::fs::write(source.join("input.txt"), "fixture")?;
+    // A small payload above 1 KiB compressed distinguishes B's slow route
+    // from the default rate, which rounds up to just one millisecond.
+    let payload: Vec<u8> = (0..16384_u32).flat_map(u32::to_le_bytes).collect();
+    std::fs::write(source.join("input.txt"), payload)?;
     let client = Client::new(a.state().join("fabric.sock"));
     let base = client
         .managed_import(
@@ -1089,7 +1098,7 @@ async fn e2e_locality_ranks_snapshot_transfer_in_journal_and_preview() -> Fallib
         .as_str()
         .ok_or("no transfer estimate")?
         .parse::<u64>()?;
-    assert!(penalty > 0, "{initial}");
+    assert!(penalty > 1, "{initial}");
     let preview = answer(&a.ok(&["--json", "managed", "placement-plan", job])?)?;
     let local = candidate(&preview["placement_plan"], &a.id)?;
     assert_eq!(
