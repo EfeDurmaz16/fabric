@@ -120,6 +120,9 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
             ];
             lines.extend(rows.iter().map(|row| row.line(run.modes.stdout_tty)));
             Notes::Stdout.print(&lines)?;
+            for hint in rows.iter().filter_map(|row| row.observation.guidance()) {
+                run.notes().print(&[hint])?;
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -354,3 +354,56 @@ max_capsule_goals = 0
     assert_eq!(sessions.len(), 2, "{sessions:?}");
     Ok(())
 }
+
+#[test]
+fn failed_fleet_reports_safe_guidance_on_follow_and_reconnect() -> Fallible {
+    let env = Env::new()?;
+    let mut owner = Node::new(&env, "owner", Wire::TcpTls)?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 'codex-cli 0.155.1' ;;
+  login) exit 0 ;;
+  exec) echo 'PRIVATE_TEXT' >&2; exit 1 ;;
+esac
+"#,
+    )?;
+    owner.start(None)?;
+    let root = env.root.join("project");
+    fs::create_dir(&root)?;
+    fs::write(root.join("file.txt"), "hello")?;
+    let args = [
+        "run",
+        "--repo",
+        root.to_str().ok_or("root")?,
+        "--include",
+        "file.txt",
+        "--goal",
+        "PRIVATE_GOAL",
+        "--follow",
+        "--json",
+    ];
+    let failure = owner.run(&args)?;
+    assert_eq!(failure.status.code(), Some(1));
+    assert!(failure.stdout.is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&failure.stderr)?;
+    assert!(!report.to_string().contains("PRIVATE"));
+    assert_eq!(report["reason"], "fleet_incomplete");
+    let data = &report["data"];
+    let diag = &data["outcomes"][0]["diagnostic"];
+    assert_eq!(diag["reason"], "harness_exited");
+    assert_eq!(diag["exit_code"], 1);
+    let batch = data["batch"].as_str().ok_or("batch")?;
+    let result = super::answer(&owner.ok(&["ps", batch, "--json"])?)?;
+    assert_eq!(&result["outcomes"][0]["diagnostic"], diag);
+    for message in [
+        owner.ok(&["ps", batch])?,
+        owner.fails(&["ps", batch, "--watch"])?,
+    ] {
+        assert!(message.contains("Exit 1."), "{message}");
+        assert!(message.contains("fabric doctor --model NAME"));
+        assert!(!message.contains("PRIVATE"));
+    }
+    Ok(())
+}
