@@ -159,3 +159,76 @@ cp "$HOME/answer" "$2"
     assert!(!node.state().join("plans").exists());
     Ok(())
 }
+
+#[test]
+fn configured_model_is_pinned_through_approval_and_rejection_never_fans_out() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    env.install_fake_codex()?;
+    fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = exec ] && [ "$2" = --sandbox ]; then
+    cat >/dev/null
+    while [ "$1" != --output-last-message ]; do shift; done
+    echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
+    if [ "$3" = - ]; then exit 0; fi
+    test "$3" = --model
+    if [ "$4" = rejected ]; then
+        echo do-not-copy >&2
+        echo do-not-copy > "$HOME/attempted"
+        exit 1
+    fi
+    test "$4" = planner-test
+    exit 0
+fi
+if [ "$1" = exec ]; then
+    selected=no
+    for arg do
+        if [ "$arg" = 'model="planner-test"' ]; then selected=yes; fi
+    done
+    test "$selected" = yes
+fi
+exec fixture-codex "$@"
+"#,
+    )?;
+    let config = env.home.join(".codex/config.toml");
+    fs::create_dir_all(env.home.join(".codex"))?;
+    fs::write(&config, "model = 'rejected'")?;
+    let args = &ARGS[..3];
+    cli(&env, &node, args, false)?;
+    assert!(env.home.join("attempted").exists());
+    assert!(!node.state().join("plans").exists());
+    fs::write(&config, "")?;
+    let unpinned = answer(&cli(&env, &node, args, true)?)?;
+    assert!(unpinned["model"].is_null());
+    fs::write(&config, "model = 'rejected'")?;
+    // An explicit model takes precedence. Selecting the same model via
+    // config must yield the same fingerprint and approved plan.
+    let explicit = answer(&cli(&env, &node, ARGS, true)?)?;
+    fs::write(&config, "model = 'planner-test'")?;
+    let preview = answer(&cli(&env, &node, args, true)?)?;
+    assert_eq!(preview["model"], "planner-test");
+    assert_eq!(preview, explicit);
+    fs::write(&config, "model = 'changed-since-preview'")?;
+    node.daemon_env("FAKE_CODEX_BURST_DELAY", "0.1".into());
+    node.start(None)?;
+    let stale = unpinned["digest"].as_str().ok_or("missing digest")?;
+    cli(&env, &node, &["--approve", stale], false)?;
+    let digest = preview["digest"].as_str().ok_or("missing digest")?;
+    fs::write(&config, "model_provider = 'other'")?;
+    cli(&env, &node, &["--approve", digest], false)?;
+    assert_eq!(
+        answer(&node.ok(&["ps", "--json"])?)?["jobs"],
+        serde_json::json!([])
+    );
+    fs::write(&config, "model = 'changed-since-preview'")?;
+    let submission = answer(&cli(&env, &node, &["--approve", digest], true)?)?;
+    let batch = submission["batch"].as_str().ok_or("batch")?;
+    let result = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(result["succeeded"], 2, "{result}");
+    Ok(())
+}

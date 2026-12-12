@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::{batch, source};
-use crate::{Notes, contract};
+use crate::{Notes, contract, doctor};
 
 const MAX_BYTES: u64 = 128 * 1024;
 
@@ -145,7 +145,7 @@ async fn propose(
     let status = child.wait().await?;
     ensure!(
         sent.is_ok() && status.success(),
-        "local Codex planning failed, check codex login status and model access"
+        "local Codex planning failed, no jobs submitted. Check codex login status and retry with --model NAME supported by your account"
     );
     let bytes = read(&output).context("read Codex proposal")?;
     let proposal: Proposal =
@@ -155,6 +155,14 @@ async fn propose(
         "expected {count} distinct single line goals of up to 2048 bytes each"
     );
     Ok(proposal.goals)
+}
+
+fn resolve_model(requested: Option<&ModelName>) -> Result<Option<ModelName>> {
+    ensure!(
+        std::env::var_os("OPENAI_BASE_URL").is_none_or(|url| url.is_empty()),
+        "local planning cannot use a custom OPENAI_BASE_URL. Use --goal for manual jobs"
+    );
+    doctor::planning_model(&doctor::codex_home(&crate::home()?), requested)
 }
 
 pub(crate) async fn preview(
@@ -175,6 +183,7 @@ pub(crate) async fn preview(
     let root = std::env::current_dir()?;
     let staged = source::stage(&root, &[])?;
     let dir = plans()?;
+    let model = resolve_model(model.as_ref())?;
     let goals = tokio::time::timeout(
         Duration::from_mins(2),
         propose(objective, count, model.as_ref(), &staged.files),
@@ -244,6 +253,10 @@ pub(crate) async fn approve(
         "preview does not match this project"
     );
     let model = plan.model.as_deref().map(ModelName::parse).transpose()?;
+    ensure!(
+        resolve_model(model.as_ref())? == model,
+        "a local model was configured after this plan. Preview again"
+    );
     let staged = source::stage(&root, &[])?;
     batch::approved(client, staged, plan.batch, plan.goals, model, follow, run).await
 }

@@ -422,6 +422,7 @@ fn e2e_doctor_reports_local_model_cache_and_slots_without_config_values() -> Fal
     node.start(None)?;
     let text = node.ok(&["doctor"])?;
     assert!(text.contains("codex.model_cache: not_listed"), "{text}");
+    assert!(text.contains("codex.model_access: unverified"), "{text}");
     assert!(
         text.contains("authority.estimated_available_slots: 1"),
         "{text}"
@@ -431,6 +432,7 @@ fn e2e_doctor_reports_local_model_cache_and_slots_without_config_values() -> Fal
     let data = node.ok(&["doctor", "--model", "example", "--json"])?;
     let doc: serde_json::Value = serde_json::from_str(&data)?;
     assert!(doc.to_string().contains("\"listed\""), "{doc}");
+    assert!(data.contains("codex.model_access") && data.contains("unverified"));
     assert!(!data.contains("do-not-print") && !data.contains("missing-private-model"));
     node.fails(&["doctor", "--model", "example", "--peer", &node.id])?;
     node.fails(&["doctor", "--model", "two words"])?;
