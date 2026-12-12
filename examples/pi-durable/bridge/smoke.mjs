@@ -9,6 +9,7 @@ const receipt = {
 let opened = 0,
   resumed = 0;
 const report = await runFabric({
+  verified: !process.argv.includes("--timer"),
   async start() {
     assert.equal(++opened, 1);
     return receipt;
