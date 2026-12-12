@@ -102,10 +102,10 @@ fn select(
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
-struct Version {
-    kind: &'static str,
-    mode: u32,
-    blake3: Option<String>,
+pub(super) struct Version {
+    pub(super) kind: &'static str,
+    pub(super) mode: u32,
+    pub(super) blake3: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -126,7 +126,7 @@ struct Edit {
 
 type Tree = BTreeMap<String, Version>;
 
-fn file_bytes(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn file_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::options()
         .read(true)
@@ -141,7 +141,7 @@ fn file_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn tree(root: &Path) -> Result<Tree> {
+pub(super) fn tree(root: &Path) -> Result<Tree> {
     ensure!(root.symlink_metadata()?.is_dir(), "invalid review root");
     let mut paths = Tree::new();
     let mut dirs = vec![root.to_owned()];
@@ -251,7 +251,7 @@ fn changes(root: &Path, budget: &mut usize) -> Result<Vec<Change>> {
     Ok(result)
 }
 
-async fn selection(
+pub(super) async fn selection(
     client: &Client,
     id: JobId,
     base: SnapshotId,
@@ -274,11 +274,11 @@ async fn selection(
     select(&report.inspection.job, &report.evidence, base)
 }
 
-async fn preview(
+pub(super) async fn with_preview<T>(
     client: &Client,
     expected: ManagedReviewPreviewRequest,
-    budget: &mut usize,
-) -> Result<Vec<Change>> {
+    read: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let parent = crate::state_dir(&crate::home()?)?.root().canonicalize()?;
     let request = Request::ManagedReviewPreview(Box::new(expected));
     let Reply::ManagedReviewPreview(reply) = client
@@ -317,7 +317,7 @@ async fn preview(
         "review selection changed"
     );
     let result = match reply.format {
-        ManagedReviewFormat::Plain => changes(root, budget),
+        ManagedReviewFormat::Plain => read(root),
         ManagedReviewFormat::Git => Err(anyhow::anyhow!(
             "use managed review-preview for native Git checkpoints"
         )),
@@ -380,7 +380,7 @@ fn render(base: SnapshotId, rows: &[Alternative], overlaps: &[&str]) -> Result<(
     Ok(())
 }
 
-fn confirm(
+pub(super) fn confirm(
     restored: ManagedConsumerSelection,
     current: Option<ManagedReviewPreviewRequest>,
 ) -> Result<()> {
@@ -400,7 +400,9 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
     for (index, job) in jobs.into_iter().enumerate() {
         let request = selection(client, job.parse()?, base, &args.batch, index).await?;
         let changes = match request {
-            Some(expected) => preview(client, expected, &mut budget).await?,
+            Some(expected) => {
+                with_preview(client, expected, |root| changes(root, &mut budget)).await?
+            }
             None => Vec::new(),
         };
         rows.push(Alternative {
