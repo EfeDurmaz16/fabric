@@ -1,8 +1,51 @@
-# Verified local Pi handoff
+# Recover a Pi Durable task after losing its sandbox
 
-Build Fabric with `cargo build --locked -p fabric` and use Node 22.23.2 or compatible on a Unix host. Set FABRIC_BIN to its absolute path if the binary is outside target/debug.
+What if a coding agent writes a file, then loses its sandbox before the tool returns? Can it finish the repair somewhere else without repeating the write?
+
+**All 24 main trials passed.** Each repair started in a Cloudflare Container and finished in a fresh sandbox on **Daytona, Modal or Vercel**. Each run left one journal entry. We replayed every patch in a clean directory and all three tests passed again.
+
+[Cloud results](#cloud-results) · [Run the local example](#run-the-local-example) · [How the bridge works](#how-the-bridge-works) · [Safety limits](#safety-limits)
+
+## What moved?
+
+| Component | Role during recovery |
+| --- | --- |
+| Pi Durable | Resumed the same conversation and submission. Its SQLite database stayed in a Cloudflare Durable Object. |
+| Fabric | Verified that the original runner stopped, revoked its authority and granted control to a replacement. Four daemons ran on one host. |
+| Capsule | Restored five checkpoint files in the destination sandbox and checked the file hashes. |
+| Workers AI | GLM-4.7-Flash chose from a fixed set of edits through Pi tools. |
+
+### One repair, step by step
+
+1. Introduce two controlled faults in [is-number](https://github.com/jonschlinkert/is-number/tree/98e8ff1da1a89f93d1397a24d7413ed15421c139) or [escape-html](https://github.com/component/escape-html/tree/b42947eefa79efff01b3fe988c4c7e7b051ec8d8). One of three tests passes.
+2. Apply the first fix, append one journal entry and save a checkpoint. Interrupt the Pi session inside the tool, remove the source sandbox and kill the original Fabric runner.
+3. Restore the workspace on another provider. Check the hashes, the single journal entry and the expected two passing tests.
+4. Finish the second fix. Verify the original upstream file byte for byte, then independently apply the patch and rerun all three tests.
+
+## Cloud results
+
+**A ready sandbox reduced median time to a verified workspace by 79%**, from 6.15 s to 1.27 s. This clock starts at runner termination, after checkpointing and source removal. It stops before the second fix.
+
+| Destination from Cloudflare | Cold | Prewarmed | Completed |
+| --- | ---: | ---: | ---: |
+| Daytona | 3.81 s | 0.70 s | 8/8 |
+| Modal | 6.15 s | 1.27 s | 8/8 |
+| Vercel | 12.22 s | 2.31 s | 8/8 |
+
+**Trade-off.** Prewarming moved work before submission. The median interval from provisioning through cleanup grew from 14.71 s to 17.95 s. We did not measure billing. Including setup, median time to completion fell from 19.94 s to 13.86 s. Model response times also varied.
+
+[Per-run timings in milliseconds](cloud-trials.csv) · 12 December 2026 · 2 modules × 3 providers × 2 capacity modes × 2 repetitions. Four observations per cell. The 24 main runs exclude three pilots. One pilot produced no valid repair decision, so the tool blocked the write. Including pilots, 26 of 27 jobs succeeded.
+
+The cloud experiment used Pi Durable 1.10.0, [Fabric](https://github.com/EfeDurmaz16/fabric/tree/b626fa82efe74a04637ec6be2a37f4e44924a1ea/examples/pi-durable/bridge) with additional grant checks, and [Capsule](https://github.com/EfeDurmaz16/capsule/commit/49fd1838abafb0e2c477f112dffb10485509f6bf). The cloud driver is separate from this example. The broker and Pi database survived. These trials do not establish recovery from a full provider outage.
+
+## Run the local example
+
+The local scripts exercise Fabric with a synthetic checkpoint receipt and an in-memory target. They need no cloud credentials or model access. They do not reproduce the cloud timings.
+
+Use Node 22.23.2 or compatible on Unix. From the repository root:
 
 ```sh
+cargo build --locked -p fabric
 cd examples/pi-durable/bridge
 node --test stop.test.mjs pool.test.mjs
 node pool-smoke.mjs
@@ -10,6 +53,17 @@ node reject.mjs
 node smoke.mjs --timer
 node smoke.mjs
 ```
+
+Set `FABRIC_BIN` to the absolute binary path if it is outside `target/debug`. Compare the last two commands to see how waiting for a timeout differs from verifying process exit.
+
+## How the bridge works
+
+- [run.mjs](run.mjs) connects the checkpoint and resume callbacks to Fabric.
+- [stop.mjs](stop.mjs) handles the lease-specific proof of process exit.
+- [pool.mjs](pool.mjs) reserves a private sandbox for one job, checks the replacement grant and confirms cleanup.
+
+<details>
+<summary>Checkpoint and resume callbacks</summary>
 
 The smoke test runs four real Fabric daemons on loopback TCP/TLS with a synthetic receipt. No model or provider account is needed. A trusted broker creates private temporary directories for the authority, a fixture checker and two distinct runners. The first managed branch verifies the shared fixture. The second uses an explicit Capsule route, an already connected replacement and restart_from_acknowledged. Each runner has a fresh local HMAC key outside the snapshot. The authority receives only the public half of the broker's ephemeral Ed25519 key.
 
@@ -35,9 +89,10 @@ The caller must independently verify provider ownership, source termination and 
 
 Compare times.kill to times.unavailable, times.granted and times.resume in milliseconds on one host. The last interval includes the restored worker callback and broker checks. Setup, checkpointing and spare preparation occur before kill. The timer control changes only verified stop handling.
 
-Only use this example with its trusted, fixed same-user workers. Local files and process IDs do not isolate hostile code running under the same UID. No remote machine death, network partition, process memory transfer, broker crash or exactly-once external effect is established. A real remote actuator must verify the exact provider session independently. Do not sign on a socket close, missing heartbeat or guest self-report.
+</details>
 
-## Optional single-use target pool
+<details>
+<summary>Optional single-use sandbox pool</summary>
 
 The trusted host can reserve one empty sandbox per Fabric job. Omit `target` to keep the original callbacks. The following sketch uses application-supplied provider and checkpoint functions.
 
@@ -72,7 +127,10 @@ The idle deadline starts at provisioning and ends at claim. Expired or failed sl
 
 Compare `times.prepared - times.preparing` for provisioning, `times.claimed - times.claim` for assignment including checks, and `times.removed - times.completed` for cleanup. Include prewarming when reporting end-to-end cost. `node pool-smoke.mjs` runs the real local authority and runners with an in-memory target fixture. It checks both modes, stale access, unconfirmed source stop, failed restore and uncertain deletion.
 
-## Local measurements
+</details>
+
+<details>
+<summary>Local timing results and methodology</summary>
 
 12 December 2026, Node 22.23.2, debug Fabric binary, one host, milliseconds, nearest-rank percentiles. Run five alternating pairs of `node smoke.mjs --timer` and `node smoke.mjs`, then fifteen more verified runs. For each run subtract times.kill from the indicated timestamp. The verified series includes the first five pairs.
 
@@ -85,3 +143,9 @@ Compare `times.prepared - times.preparing` for provisioning, `times.claimed - ti
 In the timer control the median time to unavailable was 11374 ms. From unavailable to grant the median was 10116 ms. In the verified series those medians were 26 and 34 ms. The remaining median grant-to-callback time was 174 ms. The five-sample p95 is the maximum. These small local samples do not predict cloud latency.
 
 An earlier Cloudflare to Daytona run with a live Pi model measured 23595 ms from runner kill to broker acceptance and 49398 ms from submission to observed completion (one observation, previous bridge). The local smoke test does not reproduce that cloud job or measure model latency.
+
+</details>
+
+## Safety limits
+
+Only use this example with its trusted, fixed same-user workers. Local files and process IDs do not isolate hostile code running under the same UID. No remote machine death, network partition, process memory transfer, broker crash or exactly-once external effect is established. A real remote actuator must verify the exact provider session independently. Do not sign on a socket close, missing heartbeat or guest self-report.
