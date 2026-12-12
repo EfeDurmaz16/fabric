@@ -39,15 +39,21 @@ impl Row {
         }
     }
 
-    fn line(&self) -> String {
+    fn line(&self, compact: bool) -> String {
         let row = &self.observation;
+        // Keep the complete job ID for inspection. Only the human overview
+        // abbreviates node IDs. Pairing must always use the complete identity.
+        let runner = row.runner.as_deref().unwrap_or("-");
+        let short;
+        let display = if compact && runner.len() > 13 {
+            short = format!("{runner:.11}..");
+            &short
+        } else {
+            runner
+        };
         format!(
             "{}  {:<12}  {:<12}  {:<9}  {}",
-            row.job,
-            self.harness,
-            row.state,
-            row.job_state,
-            row.runner.as_deref().unwrap_or("-")
+            row.job, self.harness, row.state, row.job_state, display
         )
     }
 }
@@ -112,7 +118,7 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
                 "JOB                         HARNESS       EXECUTION     JOB STATE  RUNNER"
                     .to_owned(),
             ];
-            lines.extend(rows.iter().map(Row::line));
+            lines.extend(rows.iter().map(|row| row.line(run.modes.stdout_tty)));
             Notes::Stdout.print(&lines)?;
         }
     }
@@ -142,8 +148,23 @@ mod tests {
         let row = Row::new(&job, Observation::from_job(&job, None)?);
         assert_eq!(row.observation.state, "pending");
         assert_eq!(row.harness, "acp");
-        assert!(!row.line().contains("private"));
+        assert!(!row.line(true).contains("private"));
         assert!(!serde_json::to_string(&row)?.contains("private"));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_output_fits_eighty_columns_without_losing_the_job_id() -> Result<()> {
+        let job = job()?;
+        let mut row = Row::new(&job, Observation::from_job(&job, None)?);
+        let id = "fab1".to_owned() + &"a".repeat(52);
+        row.observation.runner = Some(id.clone());
+        let line = row.line(true);
+        assert_eq!(line.len(), 80);
+        assert!(line.starts_with(&job.job.to_string()));
+        assert!(line.ends_with(".."));
+        assert!(row.line(false).ends_with(&id));
+        assert_eq!(serde_json::to_value(row)?["runner"], id);
         Ok(())
     }
 
