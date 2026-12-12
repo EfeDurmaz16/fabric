@@ -51,6 +51,8 @@ echo stopped > "$FABRIC_HOME/stopped"
         spare.addr(),
     ]);
     let primary = &runner.id;
+    let prewarmed = spare.daemon_pid().map(|_| spare.id.as_str());
+    let prewarmed = serde_json::to_string(prewarmed.as_slice())?;
     let spare = &spare.id;
     fs::write(
         authority.state().join("capsule-pool.toml"),
@@ -58,6 +60,7 @@ echo stopped > "$FABRIC_HOME/stopped"
             r#"
 command = {command}
 ttl_ms = 120000
+prewarmed_replacements = {prewarmed}
 [routes]
 "{primary}" = "{spare}"
 "#
@@ -68,6 +71,15 @@ ttl_ms = 120000
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fleet_capsule_recovers_the_same_job_on_its_configured_replacement() -> Fallible {
+    recover(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_capsule_dials_a_paired_prewarmed_spare_without_a_manual_ping() -> Fallible {
+    recover(true).await
+}
+
+async fn recover(prewarmed: bool) -> Fallible {
     let env = Env::new()?;
     let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
     let mut runner = Node::new(&env, "burst", Wire::TcpTls)?;
@@ -101,6 +113,11 @@ case "$prompt" in"#,
     authority.kill()?;
 
     let mut gate = producer_gate(&runner, "produce-a")?;
+    // Pairing persisted only the spare's address on the authority. Both
+    // daemons restarted, so no session survives and the spare cannot dial back.
+    if prewarmed {
+        spare.start(None)?;
+    }
     configure_actuator(&env, &authority, &runner, &spare)?;
     authority.start(None)?;
     let client = Client::new(authority.state().join("fabric.sock"));
@@ -247,41 +264,42 @@ async fn verify(
         .join("capsule-pool.leases")
         .join(format!("{}.{job}.released", spare.id));
     let start = std::time::Instant::now();
-    while !receipt.exists()
-        || !client
-            .managed_status(jobs[1], |_| {})
-            .await?
-            .attempts
-            .iter()
-            .any(|a| a.status == "succeeded")
-    {
+    let prewarmed = spare.daemon_pid().is_some();
+    let (status, local) = loop {
+        let status = client.managed_status(job, |_| {}).await?;
+        let local = client.managed_status(jobs[1], |_| {}).await?;
+        if (prewarmed || receipt.exists())
+            && status.attempts.iter().any(|a| a.status == "succeeded")
+            && local.attempts.iter().any(|a| a.status == "succeeded")
+        {
+            break (status, local);
+        }
         if start.elapsed() > Duration::from_mins(1) {
-            return Err(format!(
-                "no release: {:?}\n{}",
-                client.managed_status(job, |_| {}).await?,
-                authority.log()
-            )
-            .into());
+            return Err(format!("recovery incomplete: {status:?}\n{}", authority.log()).into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let local = client.managed_status(jobs[1], |_| {}).await?;
+    };
     assert_eq!(local.attempts.len(), 1);
     assert_eq!(
         local.attempts[0].assigned_runner,
         Some(authority.id.parse()?)
     );
-    let status = client.managed_status(job, |_| {}).await?;
     assert_eq!(status.attempts.len(), 2);
     assert_eq!(status.attempts[0].status, "superseded");
     assert_eq!(status.attempts[1].assigned_runner, Some(spare.id.parse()?));
     assert_eq!(status.attempts[1].initial_checkpoint, Some(checkpoint));
     assert!(spare.state().join("restored").exists());
-    assert!(spare.state().join("stopped").exists());
-    assert_eq!(
-        fs::read_to_string(spare.state().join("requests"))?,
-        format!("{} {job}\n", spare.id)
-    );
+    if prewarmed {
+        assert!(!spare.state().join("requests").exists());
+        assert!(!spare.state().join("stopped").exists());
+        assert!(!receipt.exists());
+    } else {
+        assert!(spare.state().join("stopped").exists());
+        assert_eq!(
+            fs::read_to_string(spare.state().join("requests"))?,
+            format!("{} {job}\n", spare.id)
+        );
+    }
     assert_eq!(status.attempts[0].assigned_runner, Some(primary.parse()?));
     assert_eq!(status.attempts[1].status, "succeeded", "{status:?}");
     assert_eq!(

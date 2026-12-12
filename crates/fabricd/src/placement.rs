@@ -65,7 +65,7 @@ pub(crate) struct PlacementAsk {
     pub(crate) snapshot: Option<SnapshotId>,
     /// A pool runner this specific job and placement operation leased.
     pub(crate) capsule_lease: Option<(NodeId, OperationId)>,
-    /// A separately managed, connected spare admitted only for this failover.
+    /// A separately managed, paired spare admitted only for this failover.
     pub(crate) prewarmed_replacement: Option<NodeId>,
 }
 
@@ -518,11 +518,9 @@ impl Node {
                 .map(|s| SecretNameText::truncated(s.name.as_str()))
                 .collect(),
         };
-        let peer_scope = if ask.prewarmed_replacement.is_some() {
-            ProbePeers::ExistingSessions
-        } else {
-            peer_scope
-        };
+        // Pin the spare without narrowing the caller's scope. Failover may
+        // reconnect that paired peer within the probe deadline. Preview and
+        // backfill still use existing sessions only.
         let pin = ask.prewarmed_replacement.or(match (peer_scope, ask.kind) {
             (ProbePeers::DialIfNeeded, PlacementKind::Initial) => job.policy.placement.pin,
             _ => None,
