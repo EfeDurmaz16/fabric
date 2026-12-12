@@ -84,6 +84,8 @@ pub(crate) struct Seen {
     /// Whether a load threshold may have narrowed a runner that refused a
     /// placement in the last pass.
     cooling: bool,
+    /// Delay paid creates until steady capacity has had a chance to clear.
+    overflow_wait: OverflowWait,
     /// Earliest fresh probe for each create waiting on a configured pin.
     probe_again: HashMap<(JobId, OperationId), Instant>,
 }
@@ -131,6 +133,7 @@ fn next_wake(seen: &mut Seen, leases: bool) -> Option<Instant> {
     seen.probe_again
         .values()
         .copied()
+        .chain(seen.overflow_wait.wake)
         .chain(wake)
         .chain(cooler)
         .min()
@@ -239,14 +242,7 @@ async fn pass_with_pool(
     match authority.pending().await {
         Ok(effects) => {
             seen.capacity_waiters.clear();
-            if !seen.probe_again.is_empty() {
-                let pending: HashSet<_> = effects
-                    .iter()
-                    .map(|effect| (effect.job, effect.operation))
-                    .collect();
-                seen.probe_again
-                    .retain(|effect, _| pending.contains(effect));
-            }
+            seen.begin_pass(&effects);
             // Once SQLite rejects a pinned create at capacity, a later create
             // for that same pin cannot use a fallback. Do not ask every peer
             // again in this pass. Releasing capacity commits to the journal
@@ -271,7 +267,8 @@ async fn pass_with_pool(
                         let placed = if effect.kind == CommandKind::Recover {
                             place_failover(authority, link, &effect, pool).await
                         } else {
-                            place_create(authority, link, &effect, pool).await
+                            place_create(authority, link, &effect, pool, &mut seen.overflow_wait)
+                                .await
                         };
                         if matches!(&placed, Ok(PlacementProgress::PendingWorker)) {
                             seen.probe_again.insert(key, Instant::now() + RETRY);
@@ -326,6 +323,9 @@ async fn pass_with_pool(
         Err(e) => {
             // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
             let next = Instant::now() + RETRY;
+            if let Some(at) = &mut seen.overflow_wait.wake {
+                *at = (*at).max(next);
+            }
             for retry_at in seen.probe_again.values_mut() {
                 *retry_at = (*retry_at).max(next);
             }
@@ -336,8 +336,66 @@ async fn pass_with_pool(
     launch_grants(authority, link, seen).await;
 }
 
+impl Seen {
+    fn begin_pass(&mut self, effects: &[PendingEffect]) {
+        self.overflow_wait.wake = None;
+        self.overflow_wait.waiting.clear();
+        if !self.probe_again.is_empty() || !self.overflow_wait.deadlines.is_empty() {
+            let pending: HashSet<_> = effects
+                .iter()
+                .map(|effect| (effect.job, effect.operation))
+                .collect();
+            self.probe_again
+                .retain(|effect, _| pending.contains(effect));
+            self.overflow_wait
+                .deadlines
+                .retain(|effect, _| pending.contains(effect));
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct OverflowWait {
+    deadlines: HashMap<(JobId, OperationId), Instant>,
+    waiting: Vec<(JobId, OperationId)>,
+    wake: Option<Instant>,
+}
+
+impl OverflowWait {
+    // Count only eligible jobs denied a steady grant in this pass. On a
+    // burst, wake dispatch immediately and try again in journal order.
+    // A restart can extend a grace period but cannot renew a paid lease.
+    fn defer(&mut self, effect: &PendingEffect, pool: &Pool, now: Instant) -> bool {
+        let key = (effect.job, effect.operation);
+        let deadline = *self
+            .deadlines
+            .entry(key)
+            .or_insert(now + pool.steady_wait());
+        if deadline <= now {
+            return false;
+        }
+        self.waiting.push(key);
+        if let Some(limit) = pool.burst_at()
+            && self.waiting.len() >= limit
+        {
+            if self.waiting.len() == limit {
+                for &waiting in &self.waiting {
+                    self.deadlines.insert(waiting, now);
+                }
+                self.wake = Some(now);
+            } else {
+                self.deadlines.insert(key, now);
+            }
+        } else {
+            self.wake = Some(self.wake.map_or(deadline, |at| at.min(deadline)));
+        }
+        true
+    }
+}
+
 enum PlacementProgress {
     Settled,
+    WaitingForSteady,
     PendingWorker,
 }
 
@@ -384,10 +442,13 @@ pub(crate) fn check_fleet_route(
     if policy.recovery != RecoveryPolicy::RestartFromAcknowledged || !fleet_key(key) {
         return Ok(());
     }
-    if policy
-        .placement
-        .pin
-        .is_some_and(|node| pool.is_some_and(|p| p.has_primary(node)))
+    let configured = pool.is_some_and(|p| match policy.placement.pin {
+        Some(node) => p.has_primary(node),
+        None => {
+            policy.placement.platform.is_none() && p.permits_overflow(policy.placement.disk_bytes)
+        }
+    });
+    if configured
         && intent.harness == fabric_core::harness::HarnessKind::Codex
         && matches!(source, fabric_core::managed::SourceBinding::Snapshot { .. })
         && policy.secrets.is_empty()
@@ -396,7 +457,7 @@ pub(crate) fn check_fleet_route(
         return Ok(());
     }
     Err(
-        "fleet recovery requires a configured Capsule primary and a Codex snapshot without secrets or export exceptions",
+        "fleet recovery requires a configured Capsule primary or compatible overflow pool and a Codex snapshot without secrets or export exceptions",
     )
 }
 
@@ -456,11 +517,12 @@ fn overflow_job(state: &ManagedState) -> bool {
         && job.intent.harness == fabric_core::harness::HarnessKind::Codex
         && state.operations.iter().any(|operation| {
             operation.kind == CommandKind::CreateJob
-                && operation
-                    .key
-                    .as_str()
-                    .strip_prefix("capsule-overflow-v1:")
-                    .is_some_and(|key| !key.is_empty())
+                && (fleet_key(operation.key.as_str())
+                    || operation
+                        .key
+                        .as_str()
+                        .strip_prefix("capsule-overflow-v1:")
+                        .is_some_and(|key| !key.is_empty()))
         })
 }
 
@@ -497,12 +559,39 @@ async fn park_route(
     Ok(PlacementProgress::Settled)
 }
 
+fn record_overflow_exclusions(
+    authority: &Authority,
+    pool: &Pool,
+    job: &fabric_core::managed::ManagedJob,
+    decision: &mut PlacementDecision,
+) {
+    // Preserve static exclusions even for offline identities. A final
+    // ordinary admission still waits if a steady runner is merely full.
+    for &node in pool.overflow_primaries() {
+        if let Some(reason) = authority.empty_exclusion(node, job) {
+            if let Some(candidate) = decision.candidates.iter_mut().find(|c| c.node == node) {
+                if let Verdict::Excluded { reasons } = &mut candidate.verdict {
+                    reasons.push(reason);
+                }
+            } else {
+                decision.candidates.push(Candidate {
+                    node,
+                    verdict: Verdict::Excluded {
+                        reasons: vec![reason],
+                    },
+                });
+            }
+        }
+    }
+}
+
 /// Places `effect`'s create once and records the decision.
 async fn place_create(
     authority: &Authority,
     link: &dyn Link,
     effect: &PendingEffect,
     pool: Option<&Pool>,
+    wait: &mut OverflowWait,
 ) -> Result<PlacementProgress, AuthorityError> {
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
@@ -568,27 +657,21 @@ async fn place_create(
                 Err(error) => return Err(error),
             }
         }
+        if !pool.steady_wait().is_zero()
+            && pool
+                .overflow_primaries()
+                .iter()
+                .any(|&node| authority.empty_exclusion(node, &job).is_none())
+            && wait.defer(effect, pool, Instant::now())
+        {
+            // The wait timer supplies its own wakeup. A commit in the
+            // meantime can immediately give this job a steady worker.
+            return Ok(PlacementProgress::WaitingForSteady);
+        }
         if pool.reserve_overflow(authority, effect, &job).await? {
             return Ok(PlacementProgress::PendingWorker);
         }
-        // Preserve static exclusions even for offline identities. A final
-        // ordinary admission still waits if a steady runner is merely full.
-        for &node in pool.overflow_primaries() {
-            if let Some(reason) = authority.empty_exclusion(node, &job) {
-                if let Some(candidate) = decision.candidates.iter_mut().find(|c| c.node == node) {
-                    if let Verdict::Excluded { reasons } = &mut candidate.verdict {
-                        reasons.push(reason);
-                    }
-                } else {
-                    decision.candidates.push(Candidate {
-                        node,
-                        verdict: Verdict::Excluded {
-                            reasons: vec![reason],
-                        },
-                    });
-                }
-            }
-        }
+        record_overflow_exclusions(authority, pool, &job, &mut decision);
     }
     let placed = authority
         .observe_authority(

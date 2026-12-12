@@ -129,9 +129,15 @@ async fn overflow_waits_for_release_and_reuses_the_original_intent() {
     let second = submit(&world.authority, "capsule-overflow-v1:second").await;
     for effect in [&first, &first, &second] {
         assert!(matches!(
-            place_create(&world.authority, &link, effect, Some(&pool))
-                .await
-                .unwrap(),
+            place_create(
+                &world.authority,
+                &link,
+                effect,
+                Some(&pool),
+                &mut OverflowWait::default()
+            )
+            .await
+            .unwrap(),
             PlacementProgress::PendingWorker
         ));
     }
@@ -142,9 +148,15 @@ async fn overflow_waits_for_release_and_reuses_the_original_intent() {
     drop(pool);
     let pool = Pool::load(&config).unwrap().unwrap();
     *link.place_on.lock().unwrap() = Some(REMOTE);
-    place_create(&world.authority, &link, &first, Some(&pool))
-        .await
-        .unwrap();
+    place_create(
+        &world.authority,
+        &link,
+        &first,
+        Some(&pool),
+        &mut OverflowWait::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(fs::read(record).unwrap(), original);
     assert_eq!(link.placed_pins.lock().unwrap().last(), Some(&Some(REMOTE)));
     let attempt = world.state(first.job).await.attempts.remove(0);
@@ -211,16 +223,28 @@ async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
     let first = submit(&authority, "capsule-overflow-v1:first").await;
     let second = submit(&authority, "capsule-overflow-v1:second").await;
     assert!(matches!(
-        place_create(&authority, &link, &first, Some(&pool))
-            .await
-            .unwrap(),
+        place_create(
+            &authority,
+            &link,
+            &first,
+            Some(&pool),
+            &mut OverflowWait::default()
+        )
+        .await
+        .unwrap(),
         PlacementProgress::Settled
     ));
     assert!(!pool.has_leases());
     assert!(matches!(
-        place_create(&authority, &link, &second, Some(&pool))
-            .await
-            .unwrap(),
+        place_create(
+            &authority,
+            &link,
+            &second,
+            Some(&pool),
+            &mut OverflowWait::default()
+        )
+        .await
+        .unwrap(),
         PlacementProgress::PendingWorker
     ));
     assert!(pool.owns(REMOTE, second.job, second.operation));
@@ -508,4 +532,142 @@ async fn a_refusal_under_a_load_threshold_is_probed_again_without_a_commit() {
         // A cooler host commits nothing, so only a timer can ask again.
         assert_eq!(next_wake(&mut seen, false).is_some(), adaptive);
     }
+}
+
+#[test]
+fn overflow_policy_requires_bounded_capacity_and_valid_hysteresis() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = pool_config(&dir);
+    let original = fs::read_to_string(&config).unwrap();
+    for invalid in [
+        "max_active_routes = 0",
+        "max_active_routes = 2",
+        "steady_wait_ms = 60001",
+        "burst_at = 2",
+        "steady_wait_ms = 500\nburst_at = 1",
+    ] {
+        fs::write(&config, format!("{original}{invalid}\n")).unwrap();
+        assert!(Pool::load(&config).is_err(), "{invalid}");
+    }
+}
+
+fn capped_pool(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    let config = pool_config(dir);
+    let extra = NodeId::from_bytes([31; 32]);
+    let spare = NodeId::from_bytes([32; 32]);
+    let contents = fs::read_to_string(&config)
+        .unwrap()
+        .replace(
+            "[overflow]",
+            &format!("\"{extra}\" = \"{spare}\"\n[overflow]\nsteady_wait_ms = 60000\nburst_at = 2\nmax_active_routes = 1"),
+        )
+        .replace(
+            &format!("[\"{REMOTE}\"]"),
+            &format!("[\"{REMOTE}\", \"{extra}\"]"),
+        );
+    fs::write(&config, contents).unwrap();
+    config
+}
+
+#[tokio::test]
+async fn fleet_overflow_rechecks_the_owner_key_route_and_snapshot() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    let key = format!("managed-fleet-v1:{}:0", ChunkId::of(b"fleet"));
+    let effect = submit(&world.authority, &key).await;
+    let mut state = world.state(effect.job).await;
+    assert!(check_pending_route(&state, None).is_err());
+    assert!(check_pending_route(&state, Some(&pool)).is_ok());
+    assert!(overflow_job(&state));
+    for bad in [format!("facade:agent:{key}"), format!("{key}0")] {
+        state.operations[0].key = OperationKey::parse(&bad).unwrap();
+        assert!(!overflow_job(&state));
+    }
+    state.operations[0].key = OperationKey::parse(&key).unwrap();
+    state.job.policy.placement.disk_bytes = 4_294_967_297;
+    assert!(check_pending_route(&state, Some(&pool)).is_err());
+    state.job.policy.placement.disk_bytes = 1;
+    state.job.source = SourceBinding::Empty;
+    assert!(check_pending_route(&state, Some(&pool)).is_err());
+    assert!(!overflow_job(&state));
+}
+
+#[tokio::test]
+async fn overflow_short_spike_can_finish_waiting_on_a_steady_runner() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&capped_pool(&dir)).unwrap().unwrap();
+    let link = FakeLink::new();
+    let mut seen = Seen::default();
+    let effect = submit(&world.authority, "capsule-overflow-v1:spike").await;
+    pass_with_pool(&world.authority, &link, &mut seen, Some(&pool)).await;
+    let wake = next_wake(&mut seen, false).unwrap();
+    assert!(wake > Instant::now() && !pool.has_leases());
+    pass_with_pool(&world.authority, &link, &mut seen, Some(&pool)).await;
+    assert_eq!(next_wake(&mut seen, false), Some(wake));
+    *link.place_on.lock().unwrap() = Some(OWN);
+    pass_with_pool(&world.authority, &link, &mut seen, Some(&pool)).await;
+    assert!(!pool.has_leases());
+    assert_eq!(world.state(effect.job).await.attempts.len(), 1);
+    assert!(seen.overflow_wait.wake.is_none());
+}
+
+#[tokio::test]
+async fn overflow_burst_bypasses_grace_and_one_pending_lease_survives_restart() {
+    let world = World::new();
+    let owner = &world.authority;
+    let dir = tempfile::tempdir().unwrap();
+    let config = capped_pool(&dir);
+    let pool = Pool::load(&config).unwrap().unwrap();
+    let link = FakeLink::new();
+    let mut seen = Seen::default();
+    let key = format!("managed-fleet-v1:{}:0", ChunkId::of(b"fleet"));
+    let a = submit(owner, &key).await;
+    let b = submit(owner, "capsule-overflow-v1:burst").await;
+    pass_with_pool(owner, &link, &mut seen, Some(&pool)).await;
+    assert!(next_wake(&mut seen, false).unwrap() <= Instant::now());
+    pass_with_pool(owner, &link, &mut seen, Some(&pool)).await;
+    let assigned = |pool: &Pool| {
+        [
+            pool.assigned(a.job, a.operation),
+            pool.assigned(b.job, b.operation),
+        ]
+    };
+    let before = assigned(&pool);
+    assert_eq!(before.iter().flatten().count(), 1);
+    drop(pool);
+    let pool = Pool::load(&config).unwrap().unwrap();
+    let (first, second) = tokio::join!(
+        pool.reserve_test_job(owner, &a),
+        pool.reserve_test_job(owner, &b)
+    );
+    assert!(first.unwrap() && second.unwrap());
+    assert_eq!(assigned(&pool), before);
+}
+
+#[tokio::test]
+async fn overflow_expired_grace_starts_once_even_when_creates_race() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&capped_pool(&dir)).unwrap().unwrap();
+    let link = FakeLink::new();
+    let mut seen = Seen::default();
+    let owner = &world.authority;
+    let a = submit(owner, "capsule-overflow-v1:waiting").await;
+    pass_with_pool(owner, &link, &mut seen, Some(&pool)).await;
+    assert!(!pool.has_leases());
+    seen.overflow_wait
+        .deadlines
+        .insert((a.job, a.operation), Instant::now());
+    let b = submit(owner, "capsule-overflow-v1:other").await;
+    let ((), other) = tokio::join!(
+        pass_with_pool(owner, &link, &mut seen, Some(&pool)),
+        pool.reserve_test_job(owner, &b),
+    );
+    assert!(other.unwrap());
+    assert_ne!(
+        pool.assigned(a.job, a.operation).is_some(),
+        pool.assigned(b.job, b.operation).is_some()
+    );
 }
