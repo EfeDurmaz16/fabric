@@ -47,6 +47,7 @@ mkdir "$bundle/licenses"
 cp dashboard/licenses/efe-mono.txt dashboard/licenses/efe-sans.txt dashboard/licenses/efe-serif.txt "$bundle/licenses/"
 install -m 755 scripts/fleet-ready.mjs "$bundle/fleet-ready.mjs"
 install -m 755 scripts/fleet-ready-bridge.sh "$bundle/fleet-ready-bridge.sh"
+cp scripts/fleet_forecast.py scripts/fleet_capacity.py scripts/fleet_usage.py "$bundle/"
 for part in worker guest transport stop_cadence stop_webhook; do
   cp "scripts/capsule_vercel_$part.mjs" "$bundle/"
 done
@@ -56,5 +57,17 @@ if [ "$profile" = release ]; then
   git diff --quiet HEAD --
 fi
 COPYFILE_DISABLE=1 tar -czf "$out/$name.tar.gz" -C "$work" "$name"
-cd "$out"
-shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+(cd "$out" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+
+# Build the portable runtime once on the same Linux runner as the guest.
+if [ -n "${FLEET_CAPSULE_CHECKOUT:-}" ]; then
+  [ "$host" = x86_64-unknown-linux-gnu ]
+  runtime=$work/runtime
+  mkdir -p "$runtime/linux"
+  cp "$bundle/fabric" "$bundle/REVISION" "$runtime/linux/"
+  shasum -a 256 < "$runtime/linux/fabric" | cut -d ' ' -f1 > "$runtime/linux/fabric.sha256"
+  sh scripts/package-fleet-bridge.sh "$FLEET_CAPSULE_CHECKOUT" "$runtime/capsule"
+  mkdir "$out/runtime"
+  tar -czf "$out/runtime/fleet-runtime.tar.gz" -C "$runtime" linux capsule
+  (cd "$out/runtime" && shasum -a 256 fleet-runtime.tar.gz > fleet-runtime.tar.gz.sha256)
+fi

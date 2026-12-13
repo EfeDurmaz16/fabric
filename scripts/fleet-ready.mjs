@@ -16,7 +16,7 @@ const binary = join(bundle, 'fabric');
 const ttl = 600_000;
 const ports = [17601, 17602];
 const names = ['primary', 'replacement'];
-let step = 'Use Node 22 or newer.';
+let step = 'Use Node 22.19 or newer.';
 function check(ok) {
   if (!ok) throw Error();
 }
@@ -89,14 +89,15 @@ function artifacts(config) {
     && bytes.readUInt16LE(18) === 62 && digest(bytes) === config.sha256);
 }
 
-function files(config, [authority, ...workers]) {
+function files(config, [authority, ...workers], forecast) {
   const [primary, replacement] = workers.map(worker => worker.id);
   const command = [process.execPath, join(bundle, 'capsule_vercel_worker.mjs'), join(home, 'workers.json')];
   const pool = [
     'command = ' + JSON.stringify(command), 'ttl_ms = ' + ttl, 'verified_provider_stop = true',
     '[routes]', primary + ' = "' + replacement + '"', '[overflow]',
     'primaries = ["' + primary + '"]', 'max_active_routes = 1', 'disk_bytes = 4294967296',
-    'steady_wait_ms = 500', '',
+    'steady_wait_ms = 500',
+    ...(forecast ? ['forecast_file = "forecast.json"'] : []), '',
   ];
   const slots = [authority.id, primary, replacement].map(id => id + ' = 1');
   return {
@@ -120,8 +121,23 @@ function checkCredentials(config) {
     && claims.exp * 1000 > Date.now() + ttl + 60_000);
 }
 
+// The preview includes a pinned bridge and a verified guest. Operators
+// building from source can still supply both paths and their own digest.
+function setupConfig(account, project, model) {
+  const entries = env.FABRIC_CAPSULE_ENTRIES ?? execFileSync(join(bundle, 'fleet-ready-bridge.sh'), [],
+    { ...io, env: { PATH: dirname(process.execPath) + ':/usr/bin:/bin' }, encoding: 'utf8' });
+  check((env.FABRIC_LINUX_BINARY === undefined) === (env.FABRIC_LINUX_SHA256 === undefined));
+  return {
+    ...JSON.parse(entries), account, project,
+    linuxBinary: env.FABRIC_LINUX_BINARY ?? join(bundle, 'linux/fabric'),
+    sha256: env.FABRIC_LINUX_SHA256 ?? owned(join(bundle, 'linux/fabric.sha256'), 128, 0o022).toString().trim(),
+    codex: { model, version: env.FABRIC_CODEX_VERSION },
+  };
+}
+
 async function run() {
-  check(Number(process.versions.node.split('.')[0]) >= 22);
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  check(major > 22 || (major === 22 && minor >= 19));
   const setup = process.argv[2] === '--setup';
   step = 'Usage: fleet-ready.mjs [--setup]';
   check(process.argv.length === (setup ? 3 : 2));
@@ -143,12 +159,12 @@ async function run() {
   step = 'Check FABRIC_HOME and its private route.json. Use --setup only for a new home.';
   if (!setup) privateDir(home);
   const route = setup ? null : JSON.parse(owned(join(home, 'route.json')));
-  step = 'Check the built bridge entries, Linux binary, digest and pinned Codex version.';
-  const config = setup ? {
-    ...JSON.parse(env.FABRIC_CAPSULE_ENTRIES), account, project,
-    linuxBinary: env.FABRIC_LINUX_BINARY, sha256: env.FABRIC_LINUX_SHA256,
-    codex: { model, version: env.FABRIC_CODEX_VERSION },
-  } : route.config;
+  step = 'Set FABRIC_FORECAST=1 only for a forecast route, or leave it unset.';
+  const forecast = setup ? env.FABRIC_FORECAST === '1' : route.forecast ?? false;
+  check(typeof forecast === 'boolean' && (env.FABRIC_FORECAST === undefined ||
+    (env.FABRIC_FORECAST === '1' && forecast)));
+  step = 'Check the bundled bridge, Linux binary, digest and pinned Codex version.';
+  const config = setup ? setupConfig(account, project, model) : route.config;
   check(isDeepStrictEqual(Object.keys(config).sort(),
     ['account', 'capsuleBridgeEntry', 'codex', 'linuxBinary', 'project', 'sandboxSdkEntry', 'sha256']));
   check(/^\d+\.\d+\.\d+$/.test(config.codex.version) && Object.keys(config.codex).length === 2);
@@ -166,8 +182,8 @@ async function run() {
     const nodes = [authority, ...workers];
     step = 'Incomplete setup. Inspect the new home and retry with a fresh path.';
     mkdirSync(join(home, 'adapter'), { mode: 0o700 });
-    save('route.json', JSON.stringify({ config, nodes }));
-    for (const [name, data] of Object.entries(files(config, nodes))) save(name, data);
+    save('route.json', JSON.stringify({ config, nodes, forecast }));
+    for (const [name, data] of Object.entries(files(config, nodes, forecast))) save(name, data);
     console.log('Prepared an offline route. The authority is stopped.');
     console.log('export FABRIC_DASHBOARD_CAPSULE_PRIMARY=' + workers[0].id);
     return;
@@ -190,7 +206,7 @@ async function run() {
       return peer === id && address === '127.0.0.1:' + ports[i]
         && /^(?:-|\d+)$/.test(seen) && rest.length === 0;
     })));
-  for (const [name, data] of Object.entries(files(config, nodes))) {
+  for (const [name, data] of Object.entries(files(config, nodes, forecast))) {
     check(owned(join(home, name)).toString() === data);
   }
   checkCredentials(config);

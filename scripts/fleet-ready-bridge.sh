@@ -1,19 +1,28 @@
 #!/bin/sh
 # Resolve the existing, trusted Capsule build without installing any package.
 set -eu
-test "$#" = 1 || { echo "usage: $0 BUILT_CAPSULE_CHECKOUT" >&2; exit 2; }
-cd "$1"
 pin=2de4a789614fd95c87a20404857ca8dfae684bb0
-if [ "$(git rev-parse HEAD)" != "$pin" ] || ! git diff --quiet HEAD --; then
-  echo "Expected clean Capsule revision $pin" >&2
-  exit 1
-fi
-cd packages/bridge-worker
-env -i PATH="$PATH" node --input-type=module <<'JS'
+case "$#" in
+  0)
+    cd "$(dirname "$0")/capsule"
+    test "$(cat REVISION)" = "$pin" || { echo "Expected bundled Capsule revision $pin" >&2; exit 1; }
+    ;;
+  1)
+    cd "$1"
+    if [ "$(git rev-parse HEAD)" != "$pin" ] || ! git diff --quiet HEAD --; then
+      echo "Expected clean Capsule revision $pin" >&2
+      exit 1
+    fi
+    cd packages/bridge-worker
+    ;;
+  *) echo "usage: $0 [BUILT_CAPSULE_CHECKOUT]" >&2; exit 2 ;;
+esac
+env -i PATH="$PATH" ARG_COUNT="$#" node --input-type=module <<'JS'
 import { fileURLToPath } from 'node:url';
 try {
   const bridge = import.meta.resolve('./dist/index.js');
   const sdk = import.meta.resolve('@vercel/sandbox');
+  if (process.env.ARG_COUNT === '0' && !fileURLToPath(sdk).startsWith(process.cwd() + '/node_modules/')) throw Error();
   if (typeof (await import(bridge)).vercelWorkerPool !== 'function'
       || typeof (await import(sdk)).Sandbox !== 'function') throw Error();
   console.log(JSON.stringify({

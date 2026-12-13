@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
   chmodSync, copyFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync,
-  statSync, symlinkSync, writeFileSync,
+  realpathSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -36,7 +36,7 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
   const elf = Buffer.alloc(64);
   elf.write('7f454c460201', 'hex');
   elf.writeUInt16LE(62, 18);
-  const linux = join(root, 'linux');
+  const linux = join(root, 'guest');
   const adapter = join(root, 'not-loaded.mjs');
   writeFileSync(linux, elf, { mode: 0o600 });
   writeFileSync(adapter, 'throw Error("unexpected import")', { mode: 0o600 });
@@ -59,6 +59,8 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
   const token = body => 'header.' + Buffer.from(JSON.stringify(body)).toString('base64url') + '.secret';
   const env = { ...route, FABRIC_DASHBOARD_CAPSULE_PRIMARY: primary, VERCEL_OIDC_TOKEN: token(claims) };
   const before = times(home);
+  assert.equal(run({ ...env, FABRIC_FORECAST: '1' }).status, 1);
+  assert.doesNotMatch(readFileSync(join(home, 'capsule-pool.toml'), 'utf8'), /forecast_file/);
   assert.equal(run(env, '--setup').status, 1);
   const result = run(env);
   assert.equal(result.status, 0, result.stderr);
@@ -74,6 +76,45 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
     assert.doesNotMatch(rejected.stdout + rejected.stderr, /secret|header\./);
   }
   assert.deepEqual(times(home), before);
+
+  // A relocated preview can prepare a separate, forecast-enabled route
+  // without referring to a Capsule checkout or inheriting the caller's token.
+  const bundled = { ...env, FABRIC_HOME: join(root, 'second'), FABRIC_FORECAST: '1',
+    FABRIC_LINUX_BINARY: undefined, FABRIC_LINUX_SHA256: undefined, FABRIC_CAPSULE_ENTRIES: undefined };
+  const resolver = join(root, 'fleet-ready-bridge.sh');
+  copyFileSync(join(import.meta.dirname, 'fleet-ready-bridge.sh'), resolver);
+  chmodSync(resolver, 0o755);
+  const capsule = join(root, 'capsule');
+  const sdk = join(capsule, 'node_modules/@vercel/sandbox');
+  mkdirSync(sdk, { recursive: true });
+  mkdirSync(join(capsule, 'dist'));
+  const entry = join(capsule, 'dist/index.js');
+  writeFileSync(entry, 'if (process.env.VERCEL_OIDC_TOKEN) throw Error(); export function vercelWorkerPool() {}');
+  writeFileSync(join(capsule, 'package.json'), '{"type":"module"}');
+  writeFileSync(join(sdk, 'package.json'), '{"type":"module","exports":"./index.js"}');
+  writeFileSync(join(sdk, 'index.js'), 'export class Sandbox {}');
+  mkdirSync(join(root, 'linux'));
+  writeFileSync(join(root, 'linux/fabric'), elf);
+  const hash = join(root, 'linux/fabric.sha256');
+  writeFileSync(hash, route.FABRIC_LINUX_SHA256);
+  writeFileSync(join(capsule, 'REVISION'), 'wrong');
+  assert.equal(run(bundled, '--setup').status, 1);
+  writeFileSync(join(capsule, 'REVISION'), '2de4a789614fd95c87a20404857ca8dfae684bb0');
+  assert.equal(run({ ...bundled, FABRIC_LINUX_BINARY: linux }, '--setup').status, 1);
+  assert.equal(run({ ...bundled, FABRIC_FORECAST: 'yes' }, '--setup').status, 1);
+  const ready = run(bundled, '--setup');
+  assert.equal(ready.status, 0, ready.stderr);
+  const pool = join(bundled.FABRIC_HOME, 'capsule-pool.toml');
+  const contents = readFileSync(pool, 'utf8');
+  assert.match(contents, /forecast_file = "forecast\.json"/);
+  const installed = JSON.parse(readFileSync(join(bundled.FABRIC_HOME, 'workers.json')));
+  assert.equal(installed.capsuleBridgeEntry, realpathSync(entry));
+  assert.equal(installed.linuxBinary, realpathSync(join(root, 'linux/fabric')));
+  bundled.FABRIC_DASHBOARD_CAPSULE_PRIMARY = ready.stdout.match(/PRIMARY=(fab1[a-z2-7]+)/)[1];
+  const checked = run({ ...bundled, FABRIC_FORECAST: undefined });
+  assert.equal(checked.status, 0, checked.stderr);
+  writeFileSync(pool, contents.replace('forecast.json', 'alternate.json'));
+  assert.equal(run(bundled).status, 1);
 
   // Real parser and peer book, no provider configuration in the environment.
   const daemon = spawn(binary, ['--json', 'serve', '--listen', '127.0.0.1:0', '--wire', 'tcp-tls'],

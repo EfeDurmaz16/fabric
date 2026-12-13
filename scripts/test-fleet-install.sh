@@ -15,8 +15,34 @@ if [ "$sum" != "$(cat "$archive.sha256")" ]; then
 fi
 work=$(mktemp -d /tmp/fleet.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
-tar -xzf "$archive" -C "$work"
-bundle=$work/${archive%.tar.gz}
+if [ -f install-fleet.sh ]; then
+  # Reject a different commit and altered archive even if the sidecar is replaced.
+  if HOME=$work sh install-fleet.sh wrong 2>/dev/null; then exit 1; fi
+  mkdir "$work/corrupt"
+  cp install-fleet.sh "$work/corrupt/"
+  (cd "$work/corrupt" && echo corrupt > "$archive" && shasum -a 256 "$archive" > "$archive.sha256")
+  if HOME=$work sh "$work/corrupt/install-fleet.sh" "$2" 2>/dev/null; then exit 1; fi
+  bundle=$(HOME=$work sh install-fleet.sh "$2")
+  # Pair real local nodes using the packaged bridge and guest. No credentials.
+  (
+    export HOME="$work"
+    git init -q "$work/route"
+    cd "$work/route"
+    git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture --allow-empty
+    env -i PATH="$PATH" HOME="$work" FABRIC_HOME="$work/authority" \
+      FABRIC_CODEX_VERSION=1.2.3 FABRIC_DASHBOARD_CAPSULE_MODEL=fixture \
+      VERCEL_ORG_ID=team_fixture VERCEL_PROJECT_ID=prj_fixture \
+      "$bundle/fleet-ready.mjs" --setup
+    test -s "$work/authority/workers.json"
+  )
+  python3 -B "$bundle/fleet_forecast.py" --help >/dev/null
+elif [ "${2%-dev}" != "$2" ] || [ "${FLEET_LOCAL_ONLY:-0}" = 1 ]; then
+  tar -xzf "$archive" -C "$work"
+  bundle=$work/${archive%.tar.gz}
+else
+  echo "Expected the assembled installer" >&2
+  exit 1
+fi
 if [ "$(cat "$bundle/REVISION")" != "$2" ]; then
   echo "Expected $2 in $archive" >&2
   exit 1

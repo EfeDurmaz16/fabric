@@ -1,16 +1,16 @@
 # Install the fleet preview
 
-The preview includes the Fabric CLI and its matching dashboard. Both run
-without a Fabric or Capsule checkout. You need Git and a signed-in Codex
-for local jobs. You can skip Capsule and Vercel setup. Keep the pair
-together in a directory only you can write.
+One download includes the CLI, dashboard, a matching Linux x86_64 guest,
+the pinned Capsule bridge and its Sandbox SDK. No checkout or package
+manager is needed. Local jobs need Git and a signed-in Codex. Cloud jobs
+also require Node 22.19 or newer and a separate approval.
 
 ## Choose a build
 
 Open [Fleet preview](https://github.com/EfeDurmaz16/fabric/actions/workflows/fleet-preview.yml)
 and choose a successful **main** run at a commit you trust. Download its
 artifact for your host and unzip it in an empty directory. The run page
-shows the commit. Ignore the test fixtures. These temporary Actions builds
+shows the commit. Ignore intermediate artifacts named `native-pair-*`, `fleet-runtime` and `fleet-test-fixtures`. These temporary Actions builds
 are unsigned and have no release attestation. The checksum detects damage
 during transfer. Do not install artifacts from an untrusted PR.
 
@@ -20,26 +20,21 @@ during transfer. Do not install artifacts from an untrusted PR.
 | Intel Mac | `fabric-fleet-x86_64-apple-darwin` |
 | Linux x86_64, glibc 2.35 or later | `fabric-fleet-x86_64-unknown-linux-gnu` |
 
-From the directory containing the archive and checksum, set `name` from
-the table and `revision` to the full 40-character commit ID from the run.
-The following creates a new directory for each install.
+From the unzipped directory, replace the placeholder with the full
+40-character commit ID from the trusted run. The installer checks the
+archive against the digest embedded at build time, checks both revisions
+and the Linux executable digest, then prints a new private directory.
+It does not edit your shell configuration or start any services.
 
 ```sh
-name=fabric-fleet-aarch64-apple-darwin
-revision=REPLACE_WITH_COMMIT_ID
-mkdir -p "$HOME/.local" &&
-  dest=$(mktemp -d "$HOME/.local/fleet.XXXXXXXX") &&
-  shasum -a 256 -c "$name.tar.gz.sha256" &&
-  tar -xzf "$name.tar.gz" -C "$dest" &&
-  test "$(cat "$dest/$name/REVISION")" = "$revision" &&
-  export PATH="$dest/$name:$PATH" &&
-  command -v fabric
+dest=$(sh install-fleet.sh REPLACE_WITH_COMMIT_ID) && export PATH="$dest:$PATH"
 ```
 
-Continue only if the printed path points inside the new directory. Add
-that directory to your shell's PATH to keep using this preview. The CLI
-version alone cannot distinguish different preview commits. On macOS,
-see [Gatekeeper](start/install.md#download-a-release) for browser downloads.
+Run `command -v fabric` to check that your shell finds this installation.
+Add that directory to your PATH to keep using it. Keep all files together.
+The installer and checksum share the artifact's trust boundary. Never run
+either from an untrusted source. On macOS, see
+[Gatekeeper](start/install.md#download-a-release) for browser downloads.
 Check both executables if macOS blocks them.
 
 ## Open a project
@@ -64,22 +59,27 @@ To reconnect, reuse the installation directory and the same `FABRIC_HOME`.
 
 [Plan and review local jobs](fleet-console.md) first. A preview can incur
 model charges. To [prepare a Capsule route](fleet-readiness.md), use a new
-home separate from the node above. The shipped scripts do not include
-cloud credentials or the Capsule SDK.
+home separate from the node above. The bundle includes no credentials.
 
 ## Reproduce the install test
 
-From a clean Fabric checkout with the pinned CLI toolchain, Rust 1.100.1
-for the dashboard and Bun 1.3.14, run the following with Python 3 and Git.
+For the full test use the Fleet preview workflow. Linux produces the guest
+and builds the pinned Capsule runtime once. Each consumer runner assembles
+its own host pair with that runtime, rejects mismatched commits and a
+modified archive, imports the SDK offline and exercises the installed
+dashboard. It uploads the final artifact only after the tests pass.
+
+For a local preview without the cloud runtime, use a clean Fabric checkout
+with the pinned CLI toolchain, Rust 1.100.1 for the dashboard, Bun 1.3.14,
+Python 3 and Git.
 
 ```sh
 out=$(mktemp -d)
 DASHBOARD_TOOLCHAIN=1.100.1 scripts/package-fleet.sh "$out"
-scripts/test-fleet-install.sh "$out"/*.tar.gz "$(git rev-parse HEAD)"
+FLEET_LOCAL_ONLY=1 scripts/test-fleet-install.sh "$out"/*.tar.gz "$(git rev-parse HEAD)"
 ```
 
-The workflow repeats the install on a separate runner with only the
-archive, checksum and test fixtures. It checks the commit ID and launches
+The local test checks the commit ID and launches
 `fabric dashboard` from a fresh Git project with an isolated home. It
 signs into the local HTTP API and runs two jobs. It verifies each edit
 separately, rejects a failing pair without touching the project, then

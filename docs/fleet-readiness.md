@@ -7,33 +7,22 @@ It does not change an existing node or submit work.
 
 ## Prepare the adapter
 
-Use Node 22 or newer, Git and a private directory outside your project.
-Keep the preview binaries and scripts together. Obtain the Linux x86-64
-preview from the same trusted build, verify its archive and revision as
-in the install guide, and keep the extracted executable. The guest needs
-a compatible Linux runtime. Pin the SHA-256 of the **executable**, not
-the archive.
-
-The preview ships the actuator, but you must supply a trusted local build
-of [Capsule at 2de4a789](https://github.com/EfeDurmaz16/capsule/tree/2de4a789614fd95c87a20404857ca8dfae684bb0).
-In a clean checkout of that revision, use the package manager pinned in
-its `package.json` (pnpm 10.32.1). Building can fetch dependencies. Keep
-the build and dependencies in place for the authority.
+Use Node 22.19 or newer, Git and a private installation outside the
+project. The [preview](fleet-install.md) includes the Linux x86_64 guest,
+its SHA-256 digest and the built
+[Capsule bridge](https://github.com/EfeDurmaz16/capsule/tree/2de4a789614fd95c87a20404857ca8dfae684bb0).
+Keep them together. In a fresh shell, check that the bundled bridge and
+Sandbox SDK load before supplying any credentials.
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm --filter "@capsule-sdk/bridge-worker..." run build
+fleet-ready-bridge.sh
 ```
 
-Before loading credentials, point `CAPSULE_DIR` at that checkout. Run
-the following from the root of the trusted Git project you want to work
-on. The resolver checks the tracked revision and imports the built bridge
-and SDK to find the required exports. It does not attest the build output.
-
-```sh
-FABRIC_CAPSULE_ENTRIES=$(fleet-ready-bridge.sh "$CAPSULE_DIR") &&
-  export FABRIC_CAPSULE_ENTRIES
-```
+For an existing manual installation, the original overrides still work.
+Set `FABRIC_CAPSULE_ENTRIES` from `fleet-ready-bridge.sh "$CAPSULE_DIR"`
+for a trusted build of the pinned checkout. To use a different compatible
+guest, set both `FABRIC_LINUX_BINARY` and `FABRIC_LINUX_SHA256` to its
+absolute path and verified executable digest.
 
 ## Create a dedicated home once
 
@@ -44,14 +33,15 @@ and Vercel AI Gateway. Keep secrets outside the project and shell history.
 
 ```sh
 export FABRIC_HOME="$HOME/.fleet-pair"
-export FABRIC_LINUX_BINARY=/absolute/path/to/linux/fabric
-export FABRIC_LINUX_SHA256=REPLACE_WITH_APPROVED_BINARY_DIGEST
 export FABRIC_CODEX_VERSION=0.172.0
 export VERCEL_ORG_ID=team_REPLACE
 export VERCEL_PROJECT_ID=prj_REPLACE
 export FABRIC_DASHBOARD_CAPSULE_MODEL=REPLACE
 fleet-ready.mjs --setup
 ```
+
+To opt into the [forecast decision rule](fleet-forecast.md), set
+`FABRIC_FORECAST=1` for the setup command and follow that guide.
 
 Setup uses short-lived loopback Fabric nodes to generate three identities
 and pair the authority with the two reserved ports. It writes the exact
