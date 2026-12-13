@@ -46,7 +46,13 @@ model selection. Other harnesses and TOML manifests reject this flag.
 fabric run --goal "Shorten the README opening" --goal "Add a README example" --follow
 ```
 
-Save the printed batch ID. With two free slots you can see both attempts
+Save the printed batch ID. In a terminal, Fabric shows a unique 12-character
+prefix when possible. Use it with `ps`, `diff`, or `accept` on this authority.
+Ambiguous prefixes are rejected. Use `--json` for full IDs. Short job and
+runner labels in watch output are for display only. A parked job appears
+after two seconds of continuous waiting. Use `fabric ps` for an immediate check.
+
+With two free slots you can see both attempts
 running at once. With one slot they can queue. Once submitted, interrupting
 the watcher leaves the jobs running. On the submitting machine, replace
 the value below with your batch ID.

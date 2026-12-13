@@ -201,7 +201,12 @@ impl Row {
     }
 }
 
-pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Result<ExitCode> {
+pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) -> Result<ExitCode> {
+    args.batch = args
+        .batch
+        .as_deref()
+        .map(super::batch::resolve_id)
+        .transpose()?;
     let mut rows = Vec::new();
     let mut left_out = 0;
     if let Some(batch) = &args.batch {

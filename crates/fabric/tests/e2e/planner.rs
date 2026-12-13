@@ -527,7 +527,7 @@ fn scoped_agent_cannot_add_an_unapproved_file_to_the_checkout() -> Fallible {
     let out = env
         .command(env.fabric(), node.state())
         .current_dir(&env.repo)
-        .args(["accept", batch, "--job", first, "--json"])
+        .args(["accept", &batch[..12], "--job", first, "--json"])
         .output()?;
     assert!(!out.status.success(), "{out:?}");
     let error = String::from_utf8(out.stderr)?;

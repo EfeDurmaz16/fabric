@@ -455,7 +455,8 @@ struct Review {
     hash: String,
 }
 
-pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Result<ExitCode> {
+pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) -> Result<ExitCode> {
+    args.batch = super::batch::resolve_id(&args.batch)?;
     let project = std::env::current_dir()?.canonicalize()?;
     let head = clean_head(&project)?;
     client.node_id(|_| {}).await.map_err(Refused::from_client)?;

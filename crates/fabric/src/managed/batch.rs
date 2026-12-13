@@ -270,6 +270,47 @@ fn directory() -> Result<PathBuf> {
     Ok(crate::state_dir(&crate::home()?)?.root().join("batches"))
 }
 
+const SHORT_ID: usize = 12;
+
+// Only resolve batch filenames. Lock files and temporary journals are not IDs.
+fn resolve_prefix(dir: &Path, prefix: &str) -> Result<String> {
+    ensure!(
+        (SHORT_ID..64).contains(&prefix.len())
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid batch ID"
+    );
+    let mut found = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(prefix)
+            && name.len() == 64
+            && name
+                .parse::<ChunkId>()
+                .is_ok_and(|id| id.to_string() == name)
+            && entry.file_type()?.is_file()
+        {
+            ensure!(
+                found.is_none(),
+                "ambiguous batch prefix, use the full batch ID"
+            );
+            found = Some(name.to_owned());
+        }
+    }
+    found.context("no matching local batch, check the ID on the submitting authority")
+}
+
+pub(super) fn resolve_id(batch: &str) -> Result<String> {
+    if batch.len() == 64 {
+        // The existing index reader validates canonical full IDs.
+        return Ok(batch.to_owned());
+    }
+    resolve_prefix(&directory()?, batch)
+}
+
 fn read(batch: &str) -> Result<Index> {
     ensure!(
         batch.parse::<ChunkId>()?.to_string() == batch,
@@ -689,7 +730,19 @@ async fn submit_staged(
     };
     drop(staged);
     let snapshot = index.base.parse::<SnapshotId>()?;
-    run.notes().print(&[format!("Batch {batch}")])?;
+    let label = if run.modes.rich
+        && run.modes.stdout_tty
+        && !run.modes.json
+        && !run.modes.debug
+        && resolve_prefix(&dir, &batch[..SHORT_ID])
+            .as_ref()
+            .is_ok_and(|id| id == batch)
+    {
+        &batch[..SHORT_ID]
+    } else {
+        batch
+    };
+    run.notes().print(&[format!("Batch {label}")])?;
     let count = goals.len();
     let mut ordered: Vec<_> = goals.into_iter().enumerate().collect();
     if identity.automatic.is_some() {
@@ -741,6 +794,24 @@ async fn submit_staged(
 #[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn batch_prefix_requires_one_canonical_match() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let id = "a".repeat(64);
+        let prefix = &id[..SHORT_ID];
+        fs::write(dir.join(format!("{id}.lock")), "")?;
+        assert!(resolve_prefix(dir, prefix).is_err());
+        fs::write(dir.join(&id), "")?;
+        assert_eq!(resolve_prefix(dir, prefix)?, id);
+        assert!(resolve_prefix(dir, &prefix[..11]).is_err());
+        assert!(resolve_prefix(dir, "../aaaaaaaaa").is_err());
+        fs::write(dir.join(format!("{prefix}{}", "b".repeat(52))), "")?;
+        assert!(resolve_prefix(dir, prefix).is_err());
+        assert_eq!(resolve_prefix(dir, &id[..13])?, id);
+        Ok(())
+    }
 
     #[test]
     fn never_guess_a_paid_route_or_echo_the_command() -> Result<()> {

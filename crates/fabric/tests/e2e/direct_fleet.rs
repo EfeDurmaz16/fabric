@@ -66,11 +66,14 @@ exec fixture-codex "$@"
     let admission = answer(&node.ok(&args)?)?;
     assert_eq!(admission["batch"], preview["batch"]);
     let batch = admission["batch"].as_str().ok_or("missing batch")?;
-    let result = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    let prefix = &batch[..12];
+    let result = answer(&node.ok(&["ps", prefix, "--watch", "--json"])?)?;
+    assert_eq!(result["batch"], batch);
     assert_eq!(result["succeeded"], 2, "{result}");
     assert_eq!(result["jobs"], admission["jobs"]);
     assert_eq!(admission, answer(&node.ok(&args)?)?);
     let diff = answer(&node.ok(&["diff", batch, "--json"])?)?;
+    assert_eq!(diff, answer(&node.ok(&["diff", prefix, "--json"])?)?);
     assert_eq!(diff["overlaps"], serde_json::json!(["hello.txt"]), "{diff}");
     for (i, expected) in ["first", "second"].iter().enumerate() {
         let row = &diff["alternatives"][i];
