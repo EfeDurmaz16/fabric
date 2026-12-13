@@ -5,6 +5,8 @@
 # Start here
 
 - [Install](start/install.md)
+- [Install the fleet preview](fleet-install.md)
+- [Prepare a Capsule route](fleet-readiness.md)
 - [First fleet](start/first-fleet.md)
 - [Test a fleet archive](zero-fleet-smoke.md)
 - [Compare outputs](fleet-diff.md)
@@ -36,6 +38,7 @@
 - [Queue overflow](warm-capacity.md)
 - [Checkpoint routing](checkpoint-routing.md)
 - [Warm capacity planning](fleet-capacity.md)
+- [Compare waiting and starting a worker](fleet-forecast.md)
 - [Fleet experiments](fleet-design-notes.md)
 - [Sync alone](guides/sync-alone.md)
 
