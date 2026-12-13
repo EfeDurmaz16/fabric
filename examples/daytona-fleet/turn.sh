@@ -23,6 +23,8 @@ if test -f "$HOME/primary"; then
     echo '{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}'
     exit 0
   fi
+  # No extra process in the task group when the checkpoint is taken.
+  echo $$ > "$HOME/task-pid"
   exec sleep 300
 fi
 test -f protected.bin

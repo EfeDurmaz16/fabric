@@ -149,7 +149,9 @@ setInterval(() => {
       return verified;
     };
     let verified;
-    if (early) {
+    if (primary.crash) {
+      assert.ok(early?.kind, 'No confirmed disconnect');
+    } else if (early) {
       await primary.stale();
       const running = await waitFor('B running while A is alive', async () => {
         const second = (await attempts())[1];
@@ -181,13 +183,18 @@ setInterval(() => {
     assert.equal(await spare.proof(true), digest);
     const phases = await spare.phases();
     if (early) {
-      assert.ok(next.granted_ms >= fault && next.first_running_ms < verified);
+      assert.ok(next.granted_ms >= fault);
+      if (primary.crash) assert.ok(next.granted_ms >= early.at);
+      else assert.ok(next.first_running_ms < verified);
       confirmCache(phases);
     } else assert.ok(next.first_running_ms >= verified && next.granted_ms >= verified);
     const result = { job, base, cut, digest, prev, next, phases_us: phases,
       submit_to_running_ms: first.first_running_ms - submitted,
       cut_to_ack_ms: ack.at_ms - requested,
-      ...(early ? { prefetch_ms:early.prefetch_ms, fence_ms:early.fenced - fault,
+      ...(primary.crash ? { prefetch_ms:early.prefetch_ms, loss_signal:early.kind,
+        detection_ms:early.at - fault, signal_to_fence_ms:early.fenced - early.at,
+        fence_to_grant_ms:next.granted_ms - early.fenced, signal_to_running_ms:next.first_running_ms - early.at }
+        : early ? { prefetch_ms:early.prefetch_ms, fence_ms:early.fenced - fault,
         fault_to_grant_ms:next.granted_ms - fault, running_before_absence_ms:verified - next.first_running_ms }
         : {deletion_check_ms:verified - fault, verified_to_grant_ms:next.granted_ms - verified,
           verified_to_running_ms:next.first_running_ms - verified}),

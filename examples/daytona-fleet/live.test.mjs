@@ -1,4 +1,5 @@
-import {confirmCache, fence} from './fence.mjs';
+import {distribution, summarize} from './loss-report.mjs';
+import {confirmCache, fence, recoverOnLoss} from './fence.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {verifyReleasedWorker} from './recover.mjs';
@@ -61,4 +62,29 @@ test('an old cut or wrong spare cannot authorize the fenced experiment', async (
       waitFor:(_label,check)=>{assert.equal(check(),undefined); throw Error('no exact prefetch');}
     }), /no exact prefetch/);
   } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
+test('loss requires a transport event and retries only the restricted operation', async () => {
+  const signal = Promise.withResolvers();
+  const binding = {job:'job', attempt:'first', operation:'placement', node:'A'};
+  let calls = 0;
+  const gate = {fenceDisconnected: async actual => {
+    assert.deepEqual(actual,binding);
+    return ++calls === 2;
+  }};
+  const receipt = recoverOnLoss(signal.promise,gate,binding);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,0);
+  signal.resolve({kind:'guest_eof',at:100});
+  assert.equal((await receipt).at,100);
+  assert.equal(calls,2);
+  await assert.rejects(recoverOnLoss(signal.promise,gate,binding),/Authority refused/);
+});
+
+test('report uses nearest rank and rejects partial and errored runs', () => {
+  assert.deepEqual(distribution(Array.from({length:30},(_,i)=>30-i)), {p50:15,p95:29,max:30});
+  assert.throws(()=>distribution([]));
+  assert.throws(()=>distribution([-2]));
+  assert.throws(()=>summarize([]));
+  assert.throws(()=>summarize([{event:'error'}]), /Run failed/);
 });

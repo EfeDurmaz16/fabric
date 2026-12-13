@@ -10,7 +10,8 @@ import { bootstrap, fixture, recover, verifyReleasedWorker, waitFor } from './re
 
 process.umask(0o077);
 const [flag, capsule, binaryPath, snapshotPath, out] = process.argv.slice(2);
-const early = flag === '--live-two-fenced';
+const loss = flag === '--live-two-loss';
+const early = loss || flag === '--live-two-fenced';
 assert.ok((early || flag === '--live-two') && out && process.env.DAYTONA_API_KEY,
   'Expected --live-two CAPSULE_DIR FABRIC_BIN SNAPSHOT_JSON NEW_RUN_DIR and DAYTONA_API_KEY');
 const root = resolve(out);
@@ -39,7 +40,7 @@ function reason(e) {
   return String(e.message).replaceAll(apiKey,'[secret]').replace(/https?:\/\/\S+/g,'[url]').slice(0,250);
 }
 
-async function prepare(role, prefetchFrom) {
+async function lease(role) {
   const request = {lease:randomUUID(),snapshot:snapshot.name,target:'eu',requestedAtMs:Date.now(),ttlMs:600000};
   writeFileSync(resolve(root, role+'.json'), JSON.stringify(request), {flag:'wx'});
   let bridge, released = false, worker;
@@ -86,69 +87,102 @@ async function prepare(role, prefetchFrom) {
   mark('verifiedImage',{role,check});
   // The fixture lives outside the snapshot. No job data is staged in B.
   await sandbox.fs.uploadFile(fixture, dir + '/codex', 15);
-  const pre = 'cd ' + dir + ' && export FABRIC_LOG=info FABRIC_HOME=' + dir + '/state HOME=' + dir +
-    ' PATH=' + dir + ':' + workerDir + ':/usr/local/bin:/usr/bin:/bin && ';
-  await shell(pre+'chmod 700 codex && mkdir -m 700 state' + (role==='A' ? ' && touch primary' : ''));
-  if (early && role === 'A') await shell(pre+'touch probe-stale');
-  if (early && role === 'B') {
-    assert.match(prefetchFrom, /^fab1[a-z2-7]{52}$/);
-    await shell(pre+'umask 077 && echo ' + prefetchFrom + ' > state/checkpoint-prefetch-from');
-  }
-  const session = 'run' + role;
-  await p.createSession(session);
-  await p.executeSessionCommand(session,{command:pre+
-    'exec fabric serve --listen 127.0.0.1:0 --wire tcp-tls >daemon.log 2>&1',runAsync:true});
-  const remote = await waitFor('guest ready',async () => {
-    const info = await shell(pre+'if test -S state/fabric.sock; then fabric --json node id; fi');
-    return info && JSON.parse(info).node;
-  },12000);
-  assert.match(remote.listen,/^127\.0\.0\.1:\d+$/);
-  bridge = await openDaytonaBridge({sandbox,guestScript:workerDir+'/relay.mjs',guestPort:Number(remote.listen.split(':')[1])});
-  mark('workerReady',{role,node:remote.node,elapsed_ms:Date.now()-start});
-  return {
-    id:remote.node, sandbox:worker.id, port:bridge.port, release,
-    pair:key=>shell(pre+'fabric node add '+key),
-    async proof(final) {
-      const name = final ? 'result.bin' : 'protected.bin';
-      return shell(pre+'if test -f work; then cd "$(cat work)" && test ! -e after-cut && sha256sum ' + name +
-        " | cut -d ' ' -f1; fi");
-    },
-    dirty:()=>shell(pre+'cd "$(cat work)" && printf lost > after-cut && test -s after-cut'),
-    async isolated() {
-      const current = await client.get(worker.id);
-      const blocked = current?.state === 'started' && current.networkBlockAll === true
-        && current.public === false && current.name === worker.name
-        && current.labels['capsule.worker-lease'] === worker.labels['capsule.worker-lease'];
-      mark('isolationReadback',{role,blocked});
-      return blocked;
-    },
-    stale:()=>shell(pre+"timeout 1 sh -c 'echo release > release'"),
-    async refusal(attempt) {
-      assert.match(attempt,/^[0-9A-Z]{26}$/);
-      const message = await waitFor('superseded report',()=>shell(pre+
-        "grep -F 'a report was refused attempt="+attempt+" reason=Superseded' daemon.log | tail -1"),5000);
-      mark('runnerRefusal',{role,attempt,message});
-      return true;
-    },
-    async phases() {
-      const lines = await shell(pre+"grep 'managed runner phase' daemon.log | tail -30");
-      const result = {};
-      for (const line of lines.split('\n')) {
-        const match = line.match(/generation=2 .*?phase="?([a-z_]+)"? elapsed_us=(\d+)/);
-        if (match) result[match[1]] = Number(match[2]);
-      }
-      return result;
+  const base = dir;
+  return async function prepare(index, prefetchFrom, dropSandbox) {
+    const roundStart = Date.now();
+    const dir = base + '/r' + index;
+    const pre = 'cd ' + dir + ' && export FABRIC_LOG=info FABRIC_HOME=' + dir + '/state HOME=' + dir +
+      ' PATH=' + dir + ':' + workerDir + ':/usr/local/bin:/usr/bin:/bin && ';
+    await shell('mkdir -m 700 '+dir+' && cp '+base+'/codex '+dir+'/codex && '+
+      pre+'chmod 700 codex && mkdir -m 700 state' + (role==='A' ? ' && touch primary' : ''));
+    if (early && !loss && role === 'A') await shell(pre+'touch probe-stale');
+    if (early && role === 'B') {
+      assert.match(prefetchFrom, /^fab1[a-z2-7]{52}$/);
+      await shell(pre+'umask 077 && echo ' + prefetchFrom + ' > state/checkpoint-prefetch-from');
     }
+    const session = 'run' + role + index;
+    await p.createSession(session);
+    await p.executeSessionCommand(session,{command:pre+
+      "sh -c 'echo $$ > pid && exec fabric serve --listen 127.0.0.1:0 --wire tcp-tls >daemon.log 2>&1'",runAsync:true});
+    const remote = await waitFor('guest ready',async () => {
+      const info = await shell(pre+'if test -S state/fabric.sock; then fabric --json node id; fi');
+      return info && JSON.parse(info).node;
+    },12000);
+    assert.match(remote.listen,/^127\.0\.0\.1:\d+$/);
+    bridge = await openDaytonaBridge({sandbox,guestScript:workerDir+'/relay.mjs',guestPort:Number(remote.listen.split(':')[1])});
+    mark('workerReady',{role,node:remote.node,elapsed_ms:Date.now()-(loss ? roundStart : start)});
+    const signal = sig => shell(pre + 'pid=$(cat pid) && test "$pid" -gt 1 && ' +
+      'test "$(readlink /proc/$pid/exe)" = ' + workerDir + '/fabric && ' +
+      'test "$(readlink /proc/$pid/cwd)" = ' + dir + ' && kill -' + sig + ' "$pid"');
+    return {
+      disconnected:bridge.disconnected,
+      ...(loss && role === 'A' && {crash:dropSandbox ? release : () => signal('KILL')}),
+      async finish() {
+        await bridge.close();
+        if (role === 'B') await signal('TERM');
+        else if (!dropSandbox) await shell(pre +
+          'task=$(cat task-pid) && test "$task" -gt 1 && ' +
+          'if kill -0 "$task" 2>/dev/null; then ' +
+          'test "$(readlink /proc/$task/exe)" = "$(readlink -f /bin/sleep)" && ' +
+          'test "$(readlink /proc/$task/cwd)" = "$(cat work)" && kill -TERM "$task"; fi');
+      },
+      id:remote.node, sandbox:worker.id, port:bridge.port, release,
+      pair:key=>shell(pre+'fabric node add '+key),
+      async proof(final) {
+        const name = final ? 'result.bin' : 'protected.bin';
+        return shell(pre+'if test -f work; then cd "$(cat work)" && test ! -e after-cut && sha256sum ' + name +
+          " | cut -d ' ' -f1; fi");
+      },
+      dirty:()=>shell(pre+'cd "$(cat work)" && printf lost > after-cut && test -s after-cut'),
+      async isolated() {
+        const current = await client.get(worker.id);
+        const blocked = current?.state === 'started' && current.networkBlockAll === true
+          && current.public === false && current.name === worker.name
+          && current.labels['capsule.worker-lease'] === worker.labels['capsule.worker-lease'];
+        mark('isolationReadback',{role,blocked});
+        return blocked;
+      },
+      stale:()=>shell(pre+"timeout 1 sh -c 'echo release > release'"),
+      async refusal(attempt) {
+        assert.match(attempt,/^[0-9A-Z]{26}$/);
+        const message = await waitFor('superseded report',()=>shell(pre+
+          "grep -F 'a report was refused attempt="+attempt+" reason=Superseded' daemon.log | tail -1"),5000);
+        mark('runnerRefusal',{role,attempt,message});
+        return true;
+      },
+      async phases() {
+        const lines = await shell(pre+"grep 'managed runner phase' daemon.log | tail -30");
+        const result = {};
+        for (const line of lines.split('\n')) {
+          const match = line.match(/generation=2 .*?phase="?([a-z_]+)"? elapsed_us=(\d+)/);
+          if (match) result[match[1]] = Number(match[2]);
+        }
+        return result;
+      }
+    };
   };
 }
 
 let failed = false;
 try {
-  const prefetchFrom = early && await bootstrap(root,binary);
-  const primary = await prepare('A');
-  const spare = await prepare('B',prefetchFrom);
-  assert.notEqual(primary.sandbox,spare.sandbox);
-  await recover({root,binary,primary,spare,mark,prefetchFrom});
+  const limit = Date.now() + 480000;
+  const getA = await lease('A');
+  const getB = await lease('B');
+  const count = loss ? 31 : 1;
+  for (let index = 1; index <= count; index++) {
+    assert.ok(Date.now() < limit, 'Reserve time for cleanup');
+    const drop = loss && index === count;
+    const run = loss ? resolve(root,'r' + index) : root;
+    const mode = drop ? 'sandbox' : loss ? 'process' : flag;
+    const log = (event,data) => mark(event,{index,mode,...data});
+    log('round',{});
+    const prefetchFrom = early && await bootstrap(run,binary);
+    const primary = await getA(index,prefetchFrom,drop);
+    const spare = await getB(index,prefetchFrom,false);
+    assert.notEqual(primary.sandbox,spare.sandbox);
+    await recover({root:run,binary,primary,spare,mark:log,prefetchFrom});
+    if (loss) await Promise.all([primary.finish(),spare.finish()]);
+  }
 } catch(e) {
   mark('error',{message:reason(e),where:e.stack?.split('\n').find(s=>s.includes('.mjs:'))?.trim()});
   failed=true;
