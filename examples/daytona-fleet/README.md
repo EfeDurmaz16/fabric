@@ -1,29 +1,68 @@
-# Recover two Fabric workers with a local Daytona emulator
+# Two Daytona sandboxes, one accepted result
 
-Run 100 scripted jobs, kill two workers after their checkpoints, and verify the
-outputs after replacement. The experiment uses real Fabric processes on one
-Unix host. The Daytona API and session stream run locally. No model account,
-provider key, or public endpoint is needed.
+A worker loses its connection but keeps running. A spare picks up the
+checkpoint. Both finish. Which result does the coordinator accept?
 
-## Run
+In 30 trials on two private Daytona sandboxes in the EU, Fabric rejected
+all 30 late completions. From the start of the interruption to the spare
+running, the median was **538 ms** and p95 was **725 ms**. The spare was
+warm with the checkpoint cached. The timer includes detection
+and excludes provisioning, prefetch and model inference. The workload was
+a script. This test covers Fabric outputs, not arbitrary external writes.
 
-Use adjacent Fabric and Capsule checkouts on the local `codex/daytona-proto`
-branches. The [sample run](sample.json) used Capsule commit
-`29ded4c2e9ece461e3a8956a77371aff929176f2`, Node 26.7, pnpm 10.32.1,
-Git and the Rust toolchain for this repository. From the Fabric root:
+[30 trials](trials.csv) · [300 healthy probes](healthy.csv) · [Live setup and results](LIVE.md) · [Capsule worker pool](https://github.com/EfeDurmaz16/capsule/pull/394)
+
+## Try the same failure locally
+
+Use macOS or Linux with Git, Node 24, rustup and the native Rust build
+tools. Start in an empty directory. No API key, model or paid resource
+is needed. The first build downloads Rust dependencies.
 
 ```sh
+git clone --single-branch -b codex/daytona-proto https://github.com/EfeDurmaz16/fabric.git
+cd fabric
+cargo build --locked -p fabric --bin fabric
+node examples/daytona-fleet/local-partition.mjs
+```
+
+The command starts three temporary Fabric processes on loopback. It pauses
+traffic without closing the connection, waits for the replacement to start,
+then lets the old worker submit a conflicting result. It checks the exact
+checkpoint, file digest, explicit rejection and unchanged winner before
+printing the job ID and deleting temporary state. The local fixture simulates
+the isolation signal. This checks the handoff logic without measuring Daytona.
+
+## Add Capsule
+
+From the Fabric root, install pnpm 10.32.1 and build the adjacent
+[Capsule checkout](https://github.com/EfeDurmaz16/capsule/pull/394).
+
+```sh
+git clone --single-branch -b codex/daytona-proto https://github.com/EfeDurmaz16/capsule.git ../capsule
 cd ../capsule
 pnpm install --frozen-lockfile --ignore-scripts
 pnpm --filter '@capsule-sdk/daytona...' --filter '@capsule-sdk/bridge-worker...' run build
 cd ../fabric
+```
+
+For the paid experiment, go directly to [Run with a test account](LIVE.md#run-with-a-test-account).
+The rest of this page covers a separate, free test.
+
+## Recover two workers with a local Daytona emulator
+
+Run 100 scripted jobs, kill two workers after their checkpoints and verify
+their outputs. The emulator runs on one host and simulates provider requests
+and session traffic. From the Fabric root with Capsule built above:
+
+```sh
 node --test examples/daytona-fleet/*.test.mjs
 node examples/daytona-fleet/prove.mjs > /tmp/daytona-report.json
 ```
 
-After setup, rerun just the last line. Optionally pass the absolute path to
-the Capsule checkout as the first argument to `prove.mjs`. Cargo compiles
-the test binary on the first run. A failed assertion exits with an error.
+The [sample run](sample.json) used Capsule commit
+`29ded4c2e9ece461e3a8956a77371aff929176f2`. Expect 100 verified outputs,
+two superseded attempts and zero residual sandboxes. To use another
+checkout pass its absolute path as the first argument to `prove.mjs`.
 
 ## What happens
 

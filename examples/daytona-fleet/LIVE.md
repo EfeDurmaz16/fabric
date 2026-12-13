@@ -1,6 +1,10 @@
 # Two live Daytona sandboxes
 
-One `fabric run` submits a job to A. Capsule owns two private, ephemeral
+To reproduce the **30 silent interruptions**, start at [setup](#run-with-a-test-account)
+and choose the adaptive command. Each alternative experiment below creates
+its own pair of billable workers.
+
+The initial deletion experiment uses two sandboxes. One `fabric run` submits a job to A. Capsule owns two private, ephemeral
 sandboxes from the same custom snapshot. B is already running and paired.
 A writes 256 KiB of randomness. The test requests a checkpoint and waits for
 the authority to acknowledge the exact attempt. A then writes a second file
@@ -14,24 +18,40 @@ SHA256 digest and reject any workspace containing the later file.
 
 ## Run with a test account
 
-Use a new private directory outside any tracked checkout. The CLI and Linux
-worker must be matching trusted builds. This example uses the worker pool in
-the local Capsule branch at `33ef838` and the Fabric fleet archive at revision
-`984481226b37fbf1271e6ab28622234315ee0868`. Build the two Capsule packages
-as in [local setup](README.md). The commands below assume a Unix machine,
-Node 22.23 or later, the Fabric repository root, and the following variables:
+Follow the [local setup through Add Capsule](README.md#add-capsule).
+Use the two PR branches together. The instructions target Fabric
+`98c655ec` and Capsule `68793763`. Historical revisions below identify
+earlier experiments. They may lack the current flags.
 
-* `CAPSULE` is the path to the Capsule checkout.
-* `FLEET` is the extracted fleet archive containing fabric and linux/fabric.
-* `DAYTONA_API_KEY` must be set locally. Use an isolated account with
-  sandbox creation and deletion permissions. Building the snapshot requires
-  snapshot write access. Never put the key in a manifest or guest.
+The simplest build uses a Linux amd64 host with Debian 12, Git, Node 24,
+rustup and build tools. The pinned snapshot uses Debian 12. A Linux binary
+linked against a newer glibc can fail at startup. From the Fabric root:
+
+```sh
+umask 077
+OUT=$(mktemp -d /tmp/fab.XXXXXX)
+FLEET="$OUT/fleet"
+CAPSULE=$(cd ../capsule && pwd -P)
+mkdir -p "$FLEET/linux"
+cargo build --locked --release -p fabric --bin fabric
+cp "${CARGO_TARGET_DIR:-target}/release/fabric" "$FLEET/fabric"
+cp "$FLEET/fabric" "$FLEET/linux/fabric"
+sha256sum < "$FLEET/linux/fabric" | cut -d' ' -f1 > "$FLEET/linux/fabric.sha256"
+```
+
+On macOS, use a native CLI in `$FLEET/fabric` and supply the Linux amd64
+executable and its bare SHA256 from the same revision under `$FLEET/linux`.
+Keep the private run directory short for Unix sockets.
+
+Set `DAYTONA_API_KEY` locally for a test account with sandbox creation and
+deletion, snapshot write access, EU capacity for two simultaneous workers
+and support for blocking outbound traffic. Never put the key in a manifest
+or guest. The adaptive test requires explicit network policy confirmation.
 
 The first command creates a persistent EU snapshot. Keep its receipt for
 subsequent runs. Check your account limits and storage charges. Run it once.
 
 ```sh
-OUT=$(mktemp -d)
 node scripts/daytona_snapshot.mjs "$CAPSULE" "$FLEET/linux/fabric" \
   "$(cat "$FLEET/linux/fabric.sha256")" > "$OUT/snapshot.json"
 ```
@@ -42,7 +62,26 @@ a pinned Node image, checks both hashes during build and reads back the
 snapshot state. Each guest repeats the checks before running Fabric. Node keys
 are generated separately after boot.
 
-The next command creates two billable workers. Each has a ten minute maximum
+### Run the adaptive test only
+
+This command uses two billable workers with ten minute lifetimes. The driver
+checks an eight minute budget between rounds. Use a fresh output directory.
+Inspect deletion and lease checks before retrying a failed run.
+
+```sh
+node examples/daytona-fleet/live.mjs --live-two-adaptive "$CAPSULE" "$FLEET/fabric" \
+  "$OUT/snapshot.json" "$OUT/adaptive"
+node examples/daytona-fleet/loss-report.mjs "$OUT/adaptive/events.jsonl"
+```
+
+Check `samples`, `stale_refusals`, `control` and `partition.fault_to_running_ms`.
+Read the [measured results](#adaptive-timeout-and-healthy-traffic).
+Stop here. The snapshot persists after worker cleanup. Remove it in the
+Daytona dashboard if you no longer need it. Keep run state private.
+
+### Optional deletion experiment
+
+The next command creates two additional billable workers. Each has a ten minute maximum
 lifetime and five minute idle stop. Use a fresh output directory for each
 experiment. Never reuse or publish the private state inside the run directory.
 
