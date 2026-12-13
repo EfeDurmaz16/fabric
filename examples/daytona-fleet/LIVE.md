@@ -262,3 +262,47 @@ Nearest rank is calculated separately per interval. The last row is a
 subsequent safety check. The stream stayed stalled for a median 2,932 ms.
 Background prefetch took 498 ms at p50 and 544 ms at p95 before injection.
 These are measurements on one warm pair, not a service level guarantee.
+
+## Adaptive timeout and healthy traffic
+
+This optional experiment starts two billable EU sandboxes. It reuses the
+existing snapshot and changes only the example monitor. The original
+partition command and Fabric daemon keep their existing defaults.
+
+```sh
+node examples/daytona-fleet/live.mjs --live-two-adaptive "$CAPSULE" "$FLEET/fabric" \
+  "$OUT/snapshot.json" "$OUT/adaptive"
+node examples/daytona-fleet/loss-report.mjs "$OUT/adaptive/events.jsonl"
+```
+
+Each of 30 trials begins with ten healthy probes spaced about 125 ms apart.
+The monitor learns from up to 32 recent successful probe durations on this
+pair, including relay and CLI time. It starts at 180 ms. After eight samples,
+the deadline is p95 plus the greater of 15 ms and twice the gap between
+p95 and p50, bounded to 110 through 350 ms. It freezes for each injected
+stall. Delayed replies from injected stalls never train the estimator.
+
+Both policies are scored on the same healthy traffic without revoking
+authority. A valid reply resets suspicion even if overdue. An alert requires
+three unanswered deadlines since the last reply. Recovery timings below
+compare separate sequential experiments on different pairs, each with a
+warm spare and a prefetched checkpoint. No model inference was used.
+
+### EU results, 13 December 2026
+
+All 30 trials resumed within a second. The authority rejected all 30 delayed
+results after reconnection and retained the winning digest.
+
+| Interval | p50 | p95 | Max |
+| --- | ---: | ---: | ---: |
+| Adaptive probe deadline at fault | 112 ms | 186 ms | 186 ms |
+| Stall to detection | 377 ms | 561 ms | 592 ms |
+| Detection to B running | 169 ms | 196 ms | 211 ms |
+| **Stall to B running** | **538 ms** | **725 ms** | **759 ms** |
+
+Three of 300 healthy probes missed their adaptive deadlines. None missed
+180 ms. Neither policy alerted in the 30 healthy windows. The slowest probe
+took 155 ms overall with a reported RTT of 62 ms. Background prefetch took
+496 ms at p50 and 515 ms at p95. Both sandboxes were removed and verified
+absent by ID and lease. This short control cannot establish a long term
+false alarm rate.
