@@ -1,11 +1,13 @@
 import json
+import os
 from pathlib import Path
+import time
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from fleet_forecast import observed, replay
+from fleet_forecast import forecast, observed, replay
 
 
 CASE = dict(schema=1, private_remaining_ms=50000, trusted_slot_ms=50000,
@@ -20,6 +22,52 @@ def timing(job, end):
 
 
 class ForecastTest(unittest.TestCase):
+    def setUp(self):
+        self.sample = dict(CASE, observed_at_ms=10000, valid_for_ms=5000, model="demo",
+                           estimated_cost_microusd=10, max_estimated_capsule_microusd=12)
+        self.plan = dict(submitted=False, model="demo", batch="a" * 64,
+                         goals=["private", "canary"], scope={"goals": [["a"], ["b"]]},
+                         automatic=dict(model="demo", goal_indices=[1], max_starts=1,
+                                        replay_safe=True))
+
+    def test_publish_specific_eligible_goal_only(self):
+        record = forecast(self.sample, self.plan, 2, 11000)
+        self.assertEqual(record["goal_index"], 2)
+        self.assertEqual(record["batch_id"], self.plan["batch"])
+        self.assertNotIn("canary", json.dumps(record))
+        self.assertNotIn("cloud_approved", record)
+        for change in (dict(comparable=False), dict(local_ms=[1, 1]), dict(model="other"),
+                       dict(estimated_cost_microusd=None), dict(cloud_approved=False),
+                       dict(valid_for_ms=60001), dict(min_savings_ms=0)):
+            with self.assertRaises(ValueError):
+                forecast(dict(self.sample, **change), self.plan, 2, 11000)
+        for goal, now in ((1, 10000), (0, 10000), (2, 9999), (2, 15000)):
+            with self.assertRaises(ValueError):
+                forecast(self.sample, self.plan, goal, now)
+
+    def test_publish_replaces_only_private_file_and_rejects_stale(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            sample, plan = home / "sample", home / "plan"
+            plan.write_text(json.dumps(self.plan))
+            dest = home / "forecast.json"
+            dest.symlink_to(plan)
+            env = dict(os.environ, FABRIC_HOME=folder)
+            cmd = [sys.executable, "-B", Path(__file__).with_name("fleet_forecast.py"),
+                   sample, "--publish-for", plan, "--goal", "2"]
+            for age, status in [(0, 0), (20000, 2)]:
+                self.sample["observed_at_ms"] = time.time_ns() // 1_000_000 - age
+                sample.write_text(json.dumps(self.sample))
+                result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertNotIn("canary", result.stdout + result.stderr)
+                self.assertFalse(dest.is_symlink())
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(plan.read_text()), self.plan)
+                if age == 0:
+                    approved = dest.read_bytes()
+                self.assertEqual(dest.read_bytes(), approved)
+
     def test_only_change_the_next_slot(self):
         short = replay(dict(CASE, trusted_slot_ms=5000))
         self.assertEqual(short["choice"], "local")

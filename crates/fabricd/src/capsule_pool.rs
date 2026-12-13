@@ -23,6 +23,8 @@ use crate::authority::{Authority, AuthorityError, PendingEffect, request_digest}
 use crate::error::NodeError;
 use crate::node::lock;
 
+mod forecast;
+
 const RETRY: Duration = Duration::from_secs(5);
 const VERIFIED_PROVIDER_STOP_EXIT: i32 = 42;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
@@ -53,6 +55,7 @@ struct OverflowConfig {
     #[serde(default)]
     steady_wait_ms: u64,
     burst_at: Option<usize>,
+    forecast_file: Option<String>,
     primaries: Vec<String>,
     disk_bytes: u64,
 }
@@ -62,6 +65,7 @@ struct Overflow {
     max_active_routes: usize,
     steady_wait: Duration,
     burst_at: Option<usize>,
+    forecast_file: Option<PathBuf>,
     primaries: Vec<NodeId>,
     disk_bytes: u64,
 }
@@ -110,6 +114,10 @@ impl OverflowConfig {
             max_active_routes,
             steady_wait: Duration::from_millis(self.steady_wait_ms),
             burst_at: self.burst_at,
+            forecast_file: self
+                .forecast_file
+                .map(|name| forecast::resolve(path, &name))
+                .transpose()?,
             primaries,
             disk_bytes: self.disk_bytes,
         })
@@ -410,6 +418,12 @@ impl Pool {
             .map_or(Duration::ZERO, |o| o.steady_wait)
     }
 
+    pub(crate) fn requires_forecast(&self) -> bool {
+        self.overflow
+            .as_ref()
+            .is_some_and(|o| o.forecast_file.is_some())
+    }
+
     pub(crate) fn burst_at(&self) -> Option<usize> {
         self.overflow.as_ref()?.burst_at
     }
@@ -558,23 +572,47 @@ impl Pool {
                 Ok(journal.idle_runners(eligible)?)
             })
             .await?;
+        Ok(self.admit_idle(authority, overflow, request, operation, idle))
+    }
+
+    fn admit_idle(
+        &self,
+        authority: &Authority,
+        overflow: &Overflow,
+        request: &ManagedState,
+        operation: OperationId,
+        idle: Vec<NodeId>,
+    ) -> bool {
+        let job = request.job.id;
+        let auto = request.automatic_placement();
         let mut leases = lock(&self.leases);
         if let Some(outcome) = self.prior_admission(&leases, request, operation) {
-            return Ok(outcome);
+            return outcome;
         }
         if self.at_route_limit(overflow, &leases) {
-            return Ok(true);
+            return true;
         }
-        if let Some(node) = idle
+        let Some(node) = idle
             .into_iter()
             .find(|&node| self.route_idle(&leases, node))
-            && let Err(error) =
-                self.start_lease(&mut leases, node, job, operation, auto.map(|a| a.batch))
+        else {
+            return true;
+        };
+        // Recheck near the durable spending point, after all awaits. This
+        // can only veto an otherwise eligible automatic start. A missing
+        // forecast cannot fall through to a legacy overflow reservation.
+        if let (Some(auto), Some(path)) = (auto, &overflow.forecast_file)
+            && !forecast::allows(path, authority, request, auto, self.ttl_ms)
+        {
+            return true;
+        }
+        if let Err(error) =
+            self.start_lease(&mut leases, node, job, operation, auto.map(|a| a.batch))
         {
             tracing::warn!(%node, %job, %error, "Capsule start reservation failed");
-            return Ok(auto.is_none());
+            return auto.is_none();
         }
-        Ok(true)
+        true
     }
 
     fn route_idle(&self, leases: &HashMap<NodeId, Lease>, primary: NodeId) -> bool {

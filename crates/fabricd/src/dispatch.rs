@@ -392,6 +392,25 @@ impl OverflowWait {
         }
         true
     }
+
+    fn after_reservation(
+        &mut self,
+        effect: &PendingEffect,
+        pool: &Pool,
+        automatic: bool,
+    ) -> PlacementProgress {
+        if automatic
+            && pool.requires_forecast()
+            && pool.assigned(effect.job, effect.operation).is_none()
+        {
+            // A refreshed estimate need not change the journal. A steady
+            // slot that opens first should still wake us immediately.
+            let at = Instant::now() + RETRY;
+            self.wake = Some(self.wake.map_or(at, |wake| wake.min(at)));
+            return PlacementProgress::WaitingForSteady;
+        }
+        PlacementProgress::PendingWorker
+    }
 }
 
 enum PlacementProgress {
@@ -705,7 +724,7 @@ async fn place_create(
             // meantime can immediately give this job a steady worker.
             return Ok(PlacementProgress::WaitingForSteady);
         } else if pool.reserve_overflow(authority, effect, &state).await? {
-            return Ok(PlacementProgress::PendingWorker);
+            return Ok(wait.after_reservation(effect, pool, automatic.is_some()));
         }
         record_overflow_exclusions(authority, primaries, job, &mut decision);
     }
