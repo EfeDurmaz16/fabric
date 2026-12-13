@@ -1319,6 +1319,7 @@ fn serve(
                     if fair_dispatch && let Holder::Open(journal) = &holder {
                         fair::order(journal, &mut jobs)?;
                     }
+                    fair::restricted_first(&mut jobs);
                     Ok(pending(&jobs))
                 }));
             }

@@ -15,7 +15,7 @@ impl Pool {
         effect: &PendingEffect,
     ) -> Result<bool, AuthorityError> {
         let state = authority.job(effect.job).await?.unwrap();
-        self.reserve_overflow(authority, effect, &state.job).await
+        self.reserve_overflow(authority, effect, &state).await
     }
 }
 
@@ -56,6 +56,16 @@ async fn submit_with_acceptance(
     let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
     policy.placement.pin = pin;
     policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+    submit_intent(authority, key, policy, acceptance).await
+}
+
+async fn submit_intent(
+    authority: &Authority,
+    key: &str,
+    policy: JobPolicy,
+    acceptance: Vec<String>,
+) -> PendingEffect {
+    let pin = policy.placement.pin;
     let answer = authority
         .submit(Envelope {
             key: OperationKey::parse(key).unwrap(),
@@ -211,13 +221,11 @@ async fn overflow_waits_for_release_and_reuses_the_original_intent() {
     );
 }
 
-#[tokio::test]
-async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
-    let dir = tempfile::tempdir().unwrap();
+fn single_slot(dir: &tempfile::TempDir) -> Authority {
     let state =
         crate::paths::StateDir::resolve(Some(dir.path().as_os_str()), std::path::Path::new("/"))
             .unwrap();
-    let authority = Authority::start_traced(
+    Authority::start_traced(
         &state,
         OWN,
         crate::otel::Tracer::off(),
@@ -225,7 +233,13 @@ async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
             HashMap::from([(OWN, NonZeroU16::MIN)]),
         ))),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = single_slot(&dir);
     let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
     let link = FakeLink::new();
     *link.place_on.lock().unwrap() = Some(OWN);
@@ -791,4 +805,146 @@ async fn routing_blocks_unpriced_starts_then_selects_the_only_priced_overflow() 
     owner.routing = Some(Arc::new(policy));
     assert!(pool.reserve_test_job(&owner, &effect).await.unwrap());
     assert_eq!(pool.assigned(effect.job, effect.operation), Some(priced));
+}
+
+async fn planned(authority: &Authority, index: usize, eligible: bool) -> PendingEffect {
+    let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
+    let mut acceptance = vec![format!("{DIRECT_CODEX_MODEL}provider/model")];
+    if eligible {
+        policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+        acceptance.push(format!("{DIRECT_CAPSULE_AUTO}{REMOTE}:1"));
+    }
+    let key = format!("direct-fleet-v1:{}:{index}", ChunkId::of(b"mixed"));
+    submit_intent(authority, &key, policy, acceptance).await
+}
+
+#[tokio::test]
+async fn automatic_placement_uses_the_approved_primary_in_either_goal_order() {
+    for eligible_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = single_slot(&dir);
+        let pool = Pool::load(&capped_pool(&dir)).unwrap().unwrap();
+        let first = planned(&owner, 0, eligible_first).await;
+        let second = planned(&owner, 1, !eligible_first).await;
+        let (public, private) = if eligible_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let link = FakeLink::new();
+        *link.place_on.lock().unwrap() = Some(OWN);
+        let mut seen = Seen::default();
+        pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+        assert!(!pool.has_leases());
+        assert_eq!(link.launches().len(), 1);
+        assert_eq!(link.launches()[0].1.token.job, private.job);
+        let waiting = (public.job, public.operation);
+        assert!(seen.overflow_wait.deadlines[&waiting] > Instant::now());
+        seen.overflow_wait.deadlines.insert(waiting, Instant::now());
+        pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+        assert!(pool.owns(REMOTE, public.job, public.operation));
+        assert_eq!(pool.assigned(private.job, private.operation), None);
+        *link.place_on.lock().unwrap() = Some(REMOTE);
+        seen.probe_again.clear();
+        pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+        let launches = link.launches();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(
+            (launches[1].0, launches[1].1.token.job),
+            (REMOTE, public.job)
+        );
+        for (_, launch) in launches {
+            assert_eq!(
+                launch.intent.acceptance[0],
+                format!("{DIRECT_CODEX_MODEL}provider/model")
+            );
+            assert!(
+                launch
+                    .intent
+                    .acceptance
+                    .iter()
+                    .any(|s| s == crate::launch::OUTPUT_CRITERION)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_placement_does_not_spend_if_a_steady_slot_opens_during_grace() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&capped_pool(&dir)).unwrap().unwrap();
+    let effect = planned(&world.authority, 0, true).await;
+    let link = FakeLink::new();
+    let mut seen = Seen::default();
+    pass_with_pool(&world.authority, &link, &mut seen, Some(&pool)).await;
+    assert!(seen.overflow_wait.wake.is_some());
+    *link.place_on.lock().unwrap() = Some(OWN);
+    pass_with_pool(&world.authority, &link, &mut seen, Some(&pool)).await;
+    assert_eq!(link.launches()[0].0, OWN);
+    assert!(!pool.has_leases());
+    assert!(!pool.batch_spent(&world.state(effect.job).await));
+}
+
+#[tokio::test]
+async fn automatic_placement_rechecks_the_owner_model_and_exact_primary() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    let effect = planned(&world.authority, 0, true).await;
+    let state = world.state(effect.job).await;
+    assert!(check_pending_route(&state, Some(&pool)).is_ok());
+    assert!(check_pending_route(&state, None).is_err());
+    let model = &state.job.intent.acceptance[0];
+    let marker = &state.job.intent.acceptance[1];
+    for criteria in [
+        vec![marker.clone()],
+        vec![model.clone(), format!("{DIRECT_CAPSULE_AUTO}{OTHER}:1")],
+        vec![model.clone(), format!("{DIRECT_CAPSULE_AUTO}{REMOTE}:2")],
+        vec![format!("{DIRECT_CODEX_MODEL}--bad"), marker.clone()],
+        vec![model.clone(), model.clone(), marker.clone()],
+    ] {
+        let mut bad = state.clone();
+        bad.job.intent.acceptance = criteria;
+        assert!(check_pending_route(&bad, Some(&pool)).is_err());
+    }
+    let mut bad = state.clone();
+    bad.job.policy.placement.pin = Some(REMOTE);
+    assert!(check_pending_route(&bad, Some(&pool)).is_err());
+    bad.job.policy.placement.pin = None;
+    bad.job.policy.placement.disk_bytes = u64::MAX;
+    assert!(check_pending_route(&bad, Some(&pool)).is_err());
+    let mut bad = state.clone();
+    bad.operations[0].key =
+        OperationKey::parse(&format!("facade:user:{}", state.operations[0].key)).unwrap();
+    assert!(check_pending_route(&bad, Some(&pool)).is_err());
+    assert!(!pool.has_leases());
+}
+
+#[tokio::test]
+async fn automatic_placement_never_spends_a_second_start_on_recovery() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    let effect = planned(&world.authority, 0, true).await;
+    assert!(
+        pool.reserve_test_job(&world.authority, &effect)
+            .await
+            .unwrap()
+    );
+    super::tests::recover_from_remote(&world, effect.job).await;
+    let state = world.state(effect.job).await;
+    assert!(pool.batch_spent(&state));
+    assert_eq!(
+        capsule_replacement(&pool, &state, state.job.primary, REMOTE),
+        None
+    );
+    let link = FakeLink::new();
+    *link.place_on.lock().unwrap() = Some(OTHER);
+    pass_with_pool(&world.authority, &link, &mut Seen::default(), Some(&pool)).await;
+    let history = decisions(&world.authority, effect.job).await;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].kind, PlacementKind::Failover);
+    assert_eq!(history[1].chosen, None);
+    assert!(link.launches().is_empty());
 }

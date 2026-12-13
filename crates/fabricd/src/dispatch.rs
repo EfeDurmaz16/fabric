@@ -31,8 +31,8 @@ use tokio::time::Instant;
 
 use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
 use fabric_core::managed::launch::{
-    AfterCut, InstructAnswer, InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal,
-    TaskLaunch, direct_fleet_key,
+    AfterCut, AutomaticPlacement, DIRECT_CAPSULE_AUTO, DIRECT_CODEX_MODEL, InstructAnswer,
+    InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal, TaskLaunch, direct_fleet_key,
 };
 use fabric_core::managed::placement::{
     Candidate, CurrentPlacement, Exclusion, PlacementDecision, PlacementKind, Verdict,
@@ -440,13 +440,31 @@ pub(crate) fn check_fleet_route(
     source: &fabric_core::managed::SourceBinding,
     pool: Option<&Pool>,
 ) -> Result<(), &'static str> {
+    if intent
+        .acceptance
+        .iter()
+        .any(|entry| entry.starts_with(DIRECT_CAPSULE_AUTO))
+    {
+        let auto = AutomaticPlacement::from_create(key, policy, intent, source)
+            .ok_or("automatic placement requires an owner Codex snapshot, one model, one primary and replay consent")?;
+        if intent
+            .acceptance
+            .first()
+            .and_then(|entry| entry.strip_prefix(DIRECT_CODEX_MODEL))
+            .is_none_or(|name| fabric_harness::ModelName::parse(name).is_err())
+        {
+            return Err("automatic placement requires a valid Codex model");
+        }
+        return pool.filter(|p| p.permits_primary_overflow(auto.primary, policy.placement.disk_bytes))
+            .map(|_| ())
+            .ok_or("automatic placement requires the approved primary in a compatible Capsule overflow pool");
+    }
     if policy.recovery != RecoveryPolicy::RestartFromAcknowledged
         || !(manifest_fleet_key(key) || direct_fleet_key(key))
     {
         return Ok(());
     }
-    // The dashboard can approve a named Capsule target only. A missing pin
-    // must never turn its explicit approval into an overflow reservation.
+    // A missing pin alone must never turn a fixed route into overflow.
     if policy.placement.pin.is_none() && direct_fleet_key(key) {
         return Err("direct fleet recovery requires a pinned Capsule primary");
     }
@@ -471,11 +489,10 @@ pub(crate) fn check_fleet_route(
 
 fn check_pending_route(state: &ManagedState, pool: Option<&Pool>) -> Result<(), AuthorityError> {
     let job = &state.job;
-    if job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged
-        && let Some(op) = state
-            .operations
-            .iter()
-            .find(|op| op.kind == CommandKind::CreateJob)
+    if let Some(op) = state
+        .operations
+        .iter()
+        .find(|op| op.kind == CommandKind::CreateJob)
     {
         check_fleet_route(op.key.as_str(), &job.policy, &job.intent, &job.source, pool)
             .map_err(|reason| AuthorityError::Unavailable(reason.into()))?;
@@ -570,13 +587,13 @@ async fn park_route(
 
 fn record_overflow_exclusions(
     authority: &Authority,
-    pool: &Pool,
+    primaries: &[NodeId],
     job: &fabric_core::managed::ManagedJob,
     decision: &mut PlacementDecision,
 ) {
     // Preserve static exclusions even for offline identities. A final
     // ordinary admission still waits if a steady runner is merely full.
-    for &node in pool.overflow_primaries() {
+    for &node in primaries {
         if let Some(reason) = authority.empty_exclusion(node, job) {
             if let Some(candidate) = decision.candidates.iter_mut().find(|c| c.node == node) {
                 if let Verdict::Excluded { reasons } = &mut candidate.verdict {
@@ -610,17 +627,21 @@ async fn place_create(
         return Ok(PlacementProgress::Settled);
     };
     let task = ask.task;
+    let automatic = state.automatic_placement();
     let overflow = pool.filter(|pool| {
-        pool.permits_overflow(state.job.policy.placement.disk_bytes) && overflow_job(&state)
+        automatic.is_some()
+            || (pool.permits_overflow(state.job.policy.placement.disk_bytes)
+                && overflow_job(&state))
     });
     let assigned = overflow.and_then(|pool| pool.assigned(effect.job, effect.operation));
     let cloud = pool
         .zip(state.job.policy.placement.pin)
         .filter(|(pool, pin)| pool.has_primary(*pin) && capsule_branch(&state))
         .or_else(|| overflow.zip(assigned));
-    let mut job = state.job;
+    let mut job = &state.job;
+    let mut pinned;
     if let Some((_, pin)) = cloud {
-        if let Some(reason) = authority.empty_exclusion(pin, &job) {
+        if let Some(reason) = authority.empty_exclusion(pin, job) {
             return park_route(authority, effect, &ask, pin, reason).await;
         }
         if !authority.runner_available_for(pin, effect.job).await? {
@@ -628,16 +649,18 @@ async fn place_create(
         }
     }
     if let Some((pool, pin)) = cloud
-        && pool.ensure(pin, effect.job, effect.operation)
+        && pool.ensure_for(pin, &state, effect.operation)
     {
         if !pool.owns(pin, effect.job, effect.operation) {
             return Ok(PlacementProgress::PendingWorker);
         }
-        job.policy.placement.pin = Some(pin);
+        pinned = job.clone();
+        pinned.policy.placement.pin = Some(pin);
+        job = &pinned;
         ask.capsule_lease = Some((pin, effect.operation));
     }
     crate::faults::hit(crate::faults::Point::BeforePlacement).await;
-    let mut decision = link.place(&job, &ask).await;
+    let mut decision = link.place(job, &ask).await;
     if let Some((pin, _)) = ask.capsule_lease
         && needs_capsule_worker(&decision, pin)
     {
@@ -666,21 +689,25 @@ async fn place_create(
                 Err(error) => return Err(error),
             }
         }
-        if !pool.steady_wait().is_zero()
-            && pool
-                .overflow_primaries()
+        let primaries = automatic.as_ref().map_or_else(
+            || pool.overflow_primaries(),
+            |auto| std::slice::from_ref(&auto.primary),
+        );
+        if pool.batch_spent(&state) {
+            tracing::warn!(job = %effect.job, "Capsule batch start limit exhausted, only steady capacity remains");
+        } else if !pool.steady_wait().is_zero()
+            && primaries
                 .iter()
-                .any(|&node| authority.empty_exclusion(node, &job).is_none())
+                .any(|&node| authority.empty_exclusion(node, job).is_none())
             && wait.defer(effect, pool, Instant::now())
         {
             // The wait timer supplies its own wakeup. A commit in the
             // meantime can immediately give this job a steady worker.
             return Ok(PlacementProgress::WaitingForSteady);
-        }
-        if pool.reserve_overflow(authority, effect, &job).await? {
+        } else if pool.reserve_overflow(authority, effect, &state).await? {
             return Ok(PlacementProgress::PendingWorker);
         }
-        record_overflow_exclusions(authority, pool, &job, &mut decision);
+        record_overflow_exclusions(authority, primaries, job, &mut decision);
     }
     let placed = authority
         .observe_authority(
@@ -703,6 +730,10 @@ pub(crate) fn capsule_replacement(
     task: TaskId,
     lost: NodeId,
 ) -> Option<NodeId> {
+    // The automatic grant never approves a second node, even a warm spare.
+    if state.automatic_placement().is_some() {
+        return None;
+    }
     let policy = &state.job.policy.placement;
     let dynamic = overflow_job(state)
         && *state.task_harness(task) == fabric_core::harness::HarnessKind::Codex
@@ -776,6 +807,12 @@ async fn place_failover(
         capsule_lease: None,
         prewarmed_replacement: None,
     };
+    if let Some(auto) = state.automatic_placement()
+        && lost == auto.primary
+    {
+        tracing::warn!(job = %effect.job, batch = %auto.batch, "Capsule batch start limit exhausted, no replacement approved");
+        return park_route(authority, effect, &ask, lost, Exclusion::Unavailable).await;
+    }
     let mut job = state.job.clone();
     job.intent.harness = state.task_harness(task).clone();
     if let Some((pool, replacement)) =
@@ -794,7 +831,7 @@ async fn place_failover(
         job.policy.placement.pin = Some(replacement);
         if pool.is_prewarmed(replacement) {
             ask.prewarmed_replacement = Some(replacement);
-        } else if pool.ensure(replacement, effect.job, effect.operation) {
+        } else if pool.ensure_for(replacement, &state, effect.operation) {
             if !pool.owns(replacement, effect.job, effect.operation) {
                 return Ok(PlacementProgress::PendingWorker);
             }

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use fabric_core::managed::launch::direct_fleet_batch;
 use fabric_core::managed::{CommandKind, ManagedState, OperationStatus, SourceBinding};
 use fabric_journal::{CommitError, Journal};
 
@@ -68,12 +69,46 @@ pub(super) fn order(journal: &Journal, jobs: &mut [ManagedState]) -> Result<(), 
     for ((_, _, from), &to) in turns.into_iter().zip(&slots) {
         destinations[from] = to;
     }
-    for i in slots {
+    permute(jobs, &mut destinations);
+    Ok(())
+}
+
+/// Equal creation times can scramble submission order on journal reload.
+/// Give a steady slot to the sibling that cannot burst. Only exchange
+/// siblings of one approved batch, preserving the actor's queue positions.
+pub(super) fn restricted_first(jobs: &mut [ManagedState]) {
+    let mut batches = HashMap::new();
+    for (index, job) in jobs.iter().enumerate().filter(|(_, job)| waiting(job)) {
+        if let Some(batch) = direct_fleet_batch(job.operations[0].key.as_str()) {
+            batches
+                .entry(batch)
+                .or_insert_with(Vec::new)
+                .push((job.automatic_placement().is_some(), index));
+        }
+    }
+    let mut destinations = Vec::new();
+    for mut siblings in batches.into_values() {
+        if siblings.is_sorted() {
+            continue;
+        }
+        if destinations.is_empty() {
+            destinations.extend(0..jobs.len());
+        }
+        let slots = siblings.clone();
+        siblings.sort_unstable();
+        for ((_, from), (_, to)) in siblings.into_iter().zip(slots) {
+            destinations[from] = to;
+        }
+    }
+    permute(jobs, &mut destinations);
+}
+
+fn permute(jobs: &mut [ManagedState], destinations: &mut [usize]) {
+    for i in 0..destinations.len() {
         while destinations[i] != i {
             let to = destinations[i];
             jobs.swap(i, to);
             destinations.swap(i, to);
         }
     }
-    Ok(())
 }
