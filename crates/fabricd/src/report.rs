@@ -122,7 +122,21 @@ impl Node {
                 report.observation,
                 Observation::Checkpointed { .. } | Observation::Captured { .. }
             );
+        let completion = match &report.observation {
+            Observation::Receipts { receipts, .. }
+                if receipts
+                    .iter()
+                    .any(fabric_core::managed::TaskReceipt::passed) =>
+            {
+                Some("receipts")
+            }
+            _ if output.is_some() => Some("snapshot"),
+            _ => None,
+        };
         let answer = accept(&self.authority, from, report).await;
+        if let (Some(kind), ReportAnswer::Refused { reason }) = (completion, &answer) {
+            tracing::info!(%job, attempt = %token.attempt, kind, ?reason, "completion report refused");
+        }
         if captures && matches!(answer, ReportAnswer::Recorded { .. }) {
             self.verifier.check(job);
             if let Some(snapshot) = output {

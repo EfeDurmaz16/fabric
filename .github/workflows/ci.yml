@@ -276,6 +276,12 @@ jobs:
         working-directory: .
         run: FABRIC_BIN="$PWD/target/debug/fabric" node --test scripts/fleet-ready.test.mjs scripts/test_vercel_strict_stop_cadence.mjs
 
+      - name: Test local Daytona recovery without cloud credentials
+        working-directory: .
+        run: |
+          node --test examples/daytona-fleet/*.test.mjs scripts/capsule_daytona_transport.test.mjs
+          node examples/daytona-fleet/local-partition.mjs
+
       - name: Test capability receipt routing
         working-directory: .
         run: |

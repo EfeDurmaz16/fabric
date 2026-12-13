@@ -40,17 +40,19 @@ test("IPC writes the Rust operations and fails closed on broad sockets and ambig
   reply = '{"ok":false}\n';
   assert.equal(await model.complete({ credentialHash: digest, requestId }), false);
   assert.equal(await model.fence(binding), false);
+  assert.equal(await model.fenceDisconnected(binding), false);
   assert.deepEqual(received, [
     { op: "model_gate_register", ...binding, digest },
     { op: "model_gate_admit", digest, request_id: requestId },
     { op: "model_gate_complete", digest, request_id: requestId },
     { op: "model_gate_fence", ...binding },
+    { op: "model_gate_fence", ...binding, require_disconnected: true },
   ]);
   reply = '{"ok":true}\n{"ok":true}\n';
   await assert.rejects(model.authorize({ credentialHash: digest, requestId }), /local model gate unavailable/);
   await chmod(path, 0o666);
   await assert.rejects(model.authorize({ credentialHash: digest, requestId }), /local model gate unavailable/);
-  assert.equal(received.length, 5);
+  assert.equal(received.length, 6);
 });
 
 test("public ingress authenticates the fixed host and exposes only the Codex request routes", async t => {

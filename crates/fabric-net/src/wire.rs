@@ -804,6 +804,8 @@ pub enum RequestBody {
     /// A node names every grant it runs to the authority; answered with
     /// `Heartbeat`. Protocol 4, unshipped.
     Heartbeat(Heartbeat),
+    /// Optional request for a paired spare to verify and cache one checkpoint.
+    WarmCheckpoint(SnapshotId),
 }
 
 impl RequestBody {
@@ -1032,6 +1034,8 @@ pub enum ResponseBody {
     Report(ReportAnswer),
     /// The authority's fence verdicts on the grants a heartbeat names.
     Heartbeat(HeartbeatAnswer),
+    /// The requested checkpoint is complete in the receiver's CAS.
+    CheckpointWarm,
 }
 
 /// The answer to a per-job message.

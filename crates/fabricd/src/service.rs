@@ -209,6 +209,14 @@ impl Service for Node {
         })
     }
 
+    fn warm_checkpoint(
+        &self,
+        peer: NodeId,
+        snapshot: SnapshotId,
+    ) -> BoxFuture<'_, Result<(), Fault>> {
+        Box::pin(async move { self.prefetch.fetch(self, peer, snapshot).await })
+    }
+
     fn advertise(&self, _peer: NodeId, ask: Advertise) -> BoxFuture<'_, Result<AdvertWire, Fault>> {
         // What this node offers for one job's placement, measured now
         // (ADR 0026): the asking authority is a paired peer, and the

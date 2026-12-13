@@ -571,6 +571,26 @@ fn overflow_job(state: &ManagedState) -> bool {
         })
 }
 
+/// Speculative checkpoint transfer only follows the same route as failover.
+pub(crate) fn prefetch_replacement(
+    state: &ManagedState,
+    source: &Attempt,
+    pool: &Pool,
+) -> Option<NodeId> {
+    let ResourceRef::Node { node } = source.resource;
+    let pin = state.job.policy.placement.pin;
+    let pinned = pin == Some(node) && capsule_branch(state);
+    let overflow = overflow_job(state)
+        && *state.task_harness(source.task) == fabric_core::harness::HarnessKind::Codex
+        && pool.overflow_primary(node)
+        && pool.permits_overflow(state.job.policy.placement.disk_bytes);
+    if !(pinned || overflow) || !pool.owns(node, source.job, source.granted_by) {
+        return None;
+    }
+    pool.replacement(node, node)
+        .filter(|&target| pool.is_prewarmed(target))
+}
+
 /// A pool identity outside the configured resource policy can never become
 /// usable by waiting or by paying to start its worker.
 async fn park_route(

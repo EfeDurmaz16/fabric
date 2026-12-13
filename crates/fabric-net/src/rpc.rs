@@ -385,6 +385,20 @@ pub trait Service: Send + Sync {
             )))
         })
     }
+    /// Caches an acknowledged checkpoint on this node, without obtaining a grant.
+    fn warm_checkpoint(
+        &self,
+        peer: NodeId,
+        snapshot: SnapshotId,
+    ) -> BoxFuture<'_, Result<(), Fault>> {
+        let _ = (peer, snapshot);
+        Box::pin(async {
+            Err(Fault::BadRequest(FaultText::truncated(
+                "this node does not accept checkpoint prefetch",
+            )))
+        })
+    }
+
     /// Answers `Heartbeat` from `peer`: the fence's verdict on each grant
     /// it names (ADR 0028). The default refuses.
     fn heartbeat(
@@ -519,6 +533,7 @@ fn kind_of(body: &ResponseBody) -> &'static str {
         ResponseBody::Launch(_) => "launch",
         ResponseBody::Instruct(_) => "instruct",
         ResponseBody::Report(_) => "report",
+        ResponseBody::CheckpointWarm => "checkpoint warm",
         ResponseBody::Heartbeat(_) => "heartbeat",
     }
 }
@@ -875,6 +890,21 @@ impl Session {
         {
             ResponseBody::Report(answer) => Ok(answer),
             other => Err(unexpected("report", &other)),
+        }
+    }
+
+    /// Requests best-effort CAS prefetch from an opted-in, paired spare.
+    pub async fn warm_checkpoint(
+        &self,
+        snapshot: SnapshotId,
+        deadline: Duration,
+    ) -> Result<(), RpcError> {
+        match self
+            .call(RequestBody::WarmCheckpoint(snapshot), deadline)
+            .await?
+        {
+            ResponseBody::CheckpointWarm => Ok(()),
+            other => Err(unexpected("checkpoint warm", &other)),
         }
     }
 
@@ -1434,15 +1464,16 @@ async fn handle(
             send.shutdown().await.map_err(FrameError::Io)?;
             return Ok(());
         }
+        RequestBody::WarmCheckpoint(snapshot) => {
+            timeout(budget, service.warm_checkpoint(peer, snapshot))
+                .await
+                .unwrap_or(Err(Fault::Deadline))
+                .map_or_else(ResponseBody::Fault, |()| ResponseBody::CheckpointWarm)
+        }
         RequestBody::WantChunks(batch) => {
             let Ok(Ok(_run)) = timeout(budget, limits.chunk_runs.acquire()).await else {
-                reply(
-                    &mut send,
-                    id,
-                    ResponseBody::Fault(Fault::Deadline),
-                    MAX_CONTROL_FRAME,
-                )
-                .await?;
+                let deadline = ResponseBody::Fault(Fault::Deadline);
+                reply(&mut send, id, deadline, MAX_CONTROL_FRAME).await?;
                 send.shutdown().await.map_err(FrameError::Io)?;
                 return Ok(());
             };
@@ -2157,6 +2188,22 @@ mod tests {
         assert_eq!(facts.get("harness"), Some("acp:some-agent --acp"));
         assert_eq!(facts.get("tools"), Some("git,node"));
         assert_eq!(session.facts(IDLE * 10).await.unwrap().get("harness"), None);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_optional_request_only_ends_its_stream() {
+        let (session, serving) = serving_pair(paired(), Arc::new(Nothing::default())).await;
+        let (mut send, mut recv) = session.connection.open().await.unwrap().split();
+        // Postcard request envelope: id, budget, then an unknown enum tag.
+        write_frame(&mut send, &[1, 100, 126], MAX_CONTROL_FRAME)
+            .await
+            .unwrap();
+        send.shutdown().await.unwrap();
+        let refused = timeout(IDLE * 10, read_frame(&mut recv, MAX_CONTROL_FRAME)).await;
+        assert!(matches!(refused, Ok(Err(_))));
+        session.ping(IDLE * 10).await.unwrap();
+        session.close();
+        serving.await.unwrap();
     }
 
     fn paired() -> Arc<Revocable> {

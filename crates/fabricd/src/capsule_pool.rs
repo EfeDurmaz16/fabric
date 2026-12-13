@@ -29,6 +29,12 @@ const RETRY: Duration = Duration::from_secs(5);
 const VERIFIED_PROVIDER_STOP_EXIT: i32 = 42;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Separate opt-in for sending checkpoint content to an idle paired spare.
+/// This does not alter the provider stop or model fence policy.
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+struct CheckpointPrefetch(bool);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -44,6 +50,8 @@ struct Config {
     routes: HashMap<String, String>,
     #[serde(default)]
     prewarmed_replacements: Vec<String>,
+    #[serde(default)]
+    prefetch_checkpoints: CheckpointPrefetch,
     #[serde(default)]
     overflow: Option<OverflowConfig>,
 }
@@ -266,6 +274,7 @@ pub(crate) struct Pool {
     model_gate: bool,
     routes: HashMap<NodeId, NodeId>,
     prewarmed_replacements: HashSet<NodeId>,
+    prefetch_checkpoints: CheckpointPrefetch,
     overflow: Option<Overflow>,
     directory: PathBuf,
     leases: Mutex<HashMap<NodeId, Lease>>,
@@ -364,6 +373,7 @@ impl Pool {
             ttl_ms: config.ttl_ms,
             checkpoint_before_expiry_ms: config.checkpoint_before_expiry_ms,
             verified_provider_stop: config.verified_provider_stop,
+            prefetch_checkpoints: config.prefetch_checkpoints,
             prestop_model_fence: config.prestop_model_fence,
             model_gate: config.model_gate || config.prestop_model_fence,
             routes,
@@ -638,6 +648,10 @@ impl Pool {
 
     pub(crate) fn is_prewarmed(&self, node: NodeId) -> bool {
         self.prewarmed_replacements.contains(&node)
+    }
+
+    pub(crate) fn prefetch_checkpoints(&self) -> bool {
+        self.prefetch_checkpoints.0
     }
 
     pub(crate) fn model_gate_enabled(&self) -> bool {
