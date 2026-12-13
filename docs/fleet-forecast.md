@@ -1,5 +1,43 @@
 # Would starting a worker change when both jobs finish?
 
+## Automatic estimates
+
+With one local slot, [automatic placement](fleet-console.md#let-a-selected-job-use-spare-capacity)
+can learn from completed jobs on the same authority. No forecast file or
+timing inputs are needed. This only postpones an approved paid start. It
+cannot select a new provider, raise a budget or override the start limit.
+
+After the normal grace period, if a sibling occupies the local slot,
+Fabric compares two estimates for finishing both jobs.
+
+| Choice | Estimated time from now |
+| --- | --- |
+| Wait for the local slot | Remaining sibling time plus local job time |
+| Start Capsule now | Greater of remaining sibling time and cloud job time |
+
+The local clock starts at grant. The cloud clock starts at the durable
+start request, including provisioning. Both stop at successful exit.
+The sibling estimate subtracts elapsed time since grant. Fabric waits
+when the cloud estimate ties or loses. It also waits when cloud duration
+alone reaches the lease limit, even if the sibling has overrun its estimate.
+
+Each duration uses the nearest rank p95 from at least three distinct
+batches. The authority checks up to 128 successful first attempts in the
+last seven days among its latest 1,024 grants. It matches direct Codex
+jobs by exact goal text, model and placement requirements. Cloud samples
+also need a matching primary and start record. The slowest matching
+sample per batch counts. No prompt is copied to a separate history file.
+
+Use stable goals across revisions. Reapproving an identical batch attaches
+to the old jobs. A goal that always ran remotely has no local baseline.
+Different projects on the same authority can share goal text and hardware
+settings, so use distinct goals for unrelated workloads. Missing samples
+or a sibling overrun leave the usual grace policy in place, subject to the
+lease check above. Fabric does not start extra workers to gather data.
+These estimates describe elapsed time. They do not establish a dollar saving.
+
+## Offline replay
+
 Replay one private job and one independent job eligible for either route.
 The default Python 3.9+ command works offline. It never submits jobs,
 starts workers or changes the [overflow policy](warm-capacity.md).
@@ -67,7 +105,8 @@ of another placement or when a verified combined patch was ready.
 Set `FABRIC_FORECAST=1` during [route setup](fleet-readiness.md) to require
 an observation for automatic starts. A custom pool can instead set
 `forecast_file = "forecast.json"` in `[overflow]`. Without this setting,
-the usual grace and capacity rules still apply. Fixed routes are separate.
+automatic estimates apply when enough history exists. A configured file
+takes precedence, even when stale or missing. Fixed routes are separate.
 
 Save the **routed** preview from [the CLI](fleet-console.md#let-a-selected-job-use-spare-capacity)
 with `--json` as `plan.json` in a private directory outside your project.

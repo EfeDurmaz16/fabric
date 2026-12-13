@@ -140,8 +140,8 @@ single start allowance for the entire batch before invoking Capsule. A lost
 reply or a replacement request does not reset it. A crash after reservation
 can spend the allowance even if the VM never starts. This limit counts starts,
 not model calls, VM duration or dollars. Keep the authority state intact.
-An optional [forecast](fleet-forecast.md) can keep work local when starting
-a worker would save too little time. [Compare verified runs](fleet-usage.md)
+With one local slot, [past runs](fleet-forecast.md#automatic-estimates) can
+keep work local when a new worker would not finish the pair sooner. [Compare verified runs](fleet-usage.md)
 before drawing conclusions about speed or cost.
 
 ## Apply a selection

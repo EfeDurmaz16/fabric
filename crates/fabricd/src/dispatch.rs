@@ -399,10 +399,7 @@ impl OverflowWait {
         pool: &Pool,
         automatic: bool,
     ) -> PlacementProgress {
-        if automatic
-            && pool.requires_forecast()
-            && pool.assigned(effect.job, effect.operation).is_none()
-        {
+        if automatic && pool.assigned(effect.job, effect.operation).is_none() {
             // A refreshed estimate need not change the journal. A steady
             // slot that opens first should still wake us immediately.
             let at = Instant::now() + RETRY;

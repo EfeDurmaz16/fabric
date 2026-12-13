@@ -29,7 +29,8 @@ absolute path and verified executable digest.
 Use a new, short, absolute path with an existing parent. Reserve loopback
 ports 17601 and 17602 for the worker relays. Replace the example values.
 Use an exact Codex version and a model name supported by both local Codex
-and Vercel AI Gateway. Keep secrets outside the project and shell history.
+and the project’s Vercel Codex gateway. Check the Codex model catalog,
+which can differ from the general AI Gateway catalog. Keep secrets outside the project and shell history.
 
 ```sh
 export FABRIC_HOME="$HOME/.fleet-pair"
@@ -40,7 +41,8 @@ export FABRIC_DASHBOARD_CAPSULE_MODEL=REPLACE
 fleet-ready.mjs --setup
 ```
 
-To opt into the [forecast decision rule](fleet-forecast.md), set
+The default uses [past runs](fleet-forecast.md#automatic-estimates) when available.
+To require an [operator forecast](fleet-forecast.md#use-a-forecast-on-the-authority), set
 `FABRIC_FORECAST=1` for the setup command and follow that guide.
 
 Setup uses short-lived loopback Fabric nodes to generate three identities

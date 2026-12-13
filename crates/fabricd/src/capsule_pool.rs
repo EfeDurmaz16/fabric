@@ -24,6 +24,7 @@ use crate::error::NodeError;
 use crate::node::lock;
 
 mod forecast;
+mod history;
 
 const RETRY: Duration = Duration::from_secs(5);
 const VERIFIED_PROVIDER_STOP_EXIT: i32 = 42;
@@ -418,12 +419,6 @@ impl Pool {
             .map_or(Duration::ZERO, |o| o.steady_wait)
     }
 
-    pub(crate) fn requires_forecast(&self) -> bool {
-        self.overflow
-            .as_ref()
-            .is_some_and(|o| o.forecast_file.is_some())
-    }
-
     pub(crate) fn burst_at(&self) -> Option<usize> {
         self.overflow.as_ref()?.burst_at
     }
@@ -547,6 +542,11 @@ impl Pool {
         if candidates.is_empty() {
             return Ok(true);
         }
+        // Forecast files remain authoritative when supplied. Otherwise learn
+        // only for opted-in automatic jobs. Never read history under the lease lock.
+        let learn = auto
+            .filter(|_| overflow.forecast_file.is_none())
+            .map(|route| (route.primary, self.ttl_ms, self.directory.clone()));
         let idle = authority
             .read_journal(move |journal| {
                 let Some(journal) = journal else {
@@ -569,7 +569,14 @@ impl Pool {
                     .into_iter()
                     .filter(|node| journal.fits_empty_runner(*node, &state))
                     .collect();
-                Ok(journal.idle_runners(eligible)?)
+                let idle = journal.idle_runners(eligible)?;
+                if let Some((primary, ttl, path)) = learn
+                    && idle.contains(&primary)
+                    && !history::allows(journal, job, primary, crate::clock::now_ms(), ttl, &path)
+                {
+                    return Ok(Vec::new());
+                }
+                Ok(idle)
             })
             .await?;
         Ok(self.admit_idle(authority, overflow, request, operation, idle))
