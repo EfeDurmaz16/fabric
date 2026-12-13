@@ -20,7 +20,8 @@ const automatic = {
   max_starts: 1,
   replay_safe: true,
 }
-const routed = { ...plan, automatic, digest: "routed" }
+const scope = { goals: [["api.ts"], ["api.ts"]] }
+const routed = { ...plan, automatic, scope, digest: "routed" }
 
 test("initial previews cannot grant extra capacity or hide source files", () => {
   const fixed = {
@@ -45,6 +46,31 @@ test("only the chosen jobs can gain the approved route in either order", () => {
   }
   expect(matchesPlacement(plan, routed, [], pool)).toBe(false)
   expect(matchesPlacement(plan, routed, [0], undefined)).toBe(false)
+})
+
+test("automatic placement requires one valid file list per job", () => {
+  for (const invalid of [
+    null,
+    { goals: [["api.ts"]] },
+    { goals: [[], ["api.ts"]] },
+    { goals: [["api.ts", "api.ts"], ["api.ts"]] },
+    { goals: [["secret"], ["api.ts"]] },
+  ]) {
+    const bound = { ...routed, scope: invalid }
+    expect(matchesPlacement(plan, bound, [0], pool)).toBe(false)
+    if (invalid)
+      expect(matchesPreview({ ...plan, scope: invalid }, "existing", 2)).toBe(
+        false,
+      )
+  }
+  const files = ["api.ts", "private.ts"]
+  const initial = { ...plan, files, scope }
+  const rebinding = { ...routed, files }
+  expect(matchesPlacement(initial, rebinding, [0], pool)).toBe(true)
+  const changed = { goals: [["private.ts"], ["api.ts"]] }
+  expect(
+    matchesPlacement(initial, { ...rebinding, scope: changed }, [0], pool),
+  ).toBe(false)
 })
 
 test("a second preview cannot alter the plan, pool or allowance", () => {

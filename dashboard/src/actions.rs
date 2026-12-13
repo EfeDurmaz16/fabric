@@ -2,7 +2,12 @@
 //! The sole local browser session can approve only what it previewed.
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, path::Path, process::Stdio, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{io::AsyncReadExt, process::Command, sync::Mutex, time::timeout};
 
 use crate::fleet::batch_id;
@@ -126,6 +131,31 @@ fn job_id(name: &str) -> bool {
             .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
 }
 
+// Never project unknown fields (including CLI diagnostics) into a plan. A
+// scoped preview must enumerate the actual input to every goal.
+fn valid_scope(data: &Value, goals: usize, files: &[Value]) -> Option<()> {
+    let scope = data["scope"].as_object()?;
+    let groups = scope.get("goals")?.as_array()?;
+    if scope.len() != 1 || groups.len() != goals {
+        return None;
+    }
+    let staged: HashSet<_> = files.iter().filter_map(Value::as_str).collect();
+    for group in groups {
+        let paths = group.as_array()?;
+        let mut seen = HashSet::new();
+        if paths.is_empty() {
+            return None;
+        }
+        for path in paths {
+            let name = path.as_str()?;
+            if !staged.contains(name) || !seen.insert(name) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 fn parse(route: &str, data: &[u8]) -> Option<Action> {
     parse_with(route, data, Capsule::configured())
 }
@@ -240,11 +270,18 @@ fn parse_with(route: &str, data: &[u8], configured: Option<Capsule>) -> Option<A
 }
 
 impl Action {
-    fn binding(&self, data: &Value) -> String {
+    fn binding(&self, data: &Value, include_scope: bool) -> String {
         let fields: &[&Value] = match self {
-            Self::Plan { .. } | Self::Automatic { .. } => {
-                &[&data["goals"], &data["files"], &data["model"]]
-            }
+            Self::Plan { .. } | Self::Automatic { .. } => &[
+                &data["goals"],
+                &data["files"],
+                &data["model"],
+                if include_scope {
+                    &data["scope"]
+                } else {
+                    &Value::Null
+                },
+            ],
             Self::Review { .. } => &[
                 &data["verification"]["script_digest"],
                 &data["head"],
@@ -356,10 +393,10 @@ impl Action {
     fn failure(&self) -> &'static str {
         match self {
             Self::Plan { .. } => {
-                "No jobs started. Check codex login status and the Git project. Choose a model your account can run, then preview again. For custom providers use fabric run --goal."
+                "No jobs started. Check codex login status, your model and the Git project. If .git/fabric-scope.json exists, check the file list for each job."
             }
             Self::Automatic { .. } => {
-                "Cannot enable automatic placement. Preview the current project again with the configured model."
+                "No jobs started. Check .git/fabric-scope.json for one list of exact Git paths per job and retry. If the source or an existing scope changed, preview the plan again."
             }
             Self::Run { .. } => {
                 "Could not confirm submission. Check fabric ps before retrying the same plan."
@@ -394,6 +431,9 @@ impl Action {
                         .all(|goal| goal.as_str().is_some_and(|s| !s.trim().is_empty()))
                 {
                     return None;
+                }
+                if matches!(self, Self::Automatic { .. }) || !data["scope"].is_null() {
+                    valid_scope(data, goals.len(), files)?;
                 }
                 let matches_plan = match self {
                     Self::Plan {
@@ -431,6 +471,7 @@ impl Action {
                     "batch",
                     "capsule",
                     "automatic",
+                    "scope",
                     "files",
                 ]
             }
@@ -568,7 +609,11 @@ pub async fn execute(route: &str, project: &Path, binary: &Path, body: &[u8]) ->
             return (StatusCode::OK, data);
         }
         if let Some(index) = original
-            && previews[index].binding != action.binding(&data)
+            && previews[index].binding != action.binding(&data, true)
+            // An unscoped draft can gain explicit file lists on the second
+            // preview. Never let an already scoped draft change its lists.
+            && !(matches!(action, Action::Automatic { .. })
+                && previews[index].binding == action.binding(&data, false))
         {
             return error(
                 StatusCode::CONFLICT,
@@ -596,7 +641,7 @@ pub async fn execute(route: &str, project: &Path, binary: &Path, body: &[u8]) ->
             approval.permit = Permit::Verify;
         }
         let binding = match approval.permit {
-            Permit::Existing | Permit::Verify => action.binding(&data),
+            Permit::Existing | Permit::Verify => action.binding(&data, true),
             _ => String::new(),
         };
         let submission = data["goals"].as_array().and_then(|goals| {
@@ -759,9 +804,22 @@ mod tests {
         let digest = "a".repeat(64);
         let preview = json!({
             "batch":"b".repeat(64), "goals":["A","B","C"], "files":["lib.rs"], "model":"cloud", "submitted":false, "digest":digest,
+            "scope":{"goals":[["lib.rs"],["lib.rs"],["lib.rs"]]},
             "automatic":{"primary":primary,"model":"cloud","goal_indices":[0,2],"max_starts":1,"replay_safe":true}
         });
-        assert!(auto.project(&preview).is_some());
+        assert_eq!(auto.project(&preview).unwrap()["scope"], preview["scope"]);
+        for scope in [
+            Value::Null,
+            json!({"goals":[["lib.rs"]]}),
+            json!({"goals":[["lib.rs"],[],["lib.rs"]]}),
+            json!({"goals":[["lib.rs"],["secret"],["lib.rs"]]}),
+            json!({"goals":[["lib.rs"],["lib.rs","lib.rs"],["lib.rs"]]}),
+            json!({"goals":preview["scope"]["goals"],"unexpected":true}),
+        ] {
+            let mut bad = preview.clone();
+            bad["scope"] = scope;
+            assert!(auto.project(&bad).is_none());
+        }
         for (field, value) in [
             ("primary", json!("other")),
             ("model", json!("other")),

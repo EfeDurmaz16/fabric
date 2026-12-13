@@ -160,6 +160,16 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
         assert plan["model"] == "fixture-model"
         assert plan["goals"] == ["first", "second"] and not plan["submitted"]
         assert sorted(plan["files"]) == ["example.txt", "hello.txt"]
+        # The owner can add a policy to a draft before approving it. The browser
+        # cannot provide the policy or silently override a missing file.
+        scope = {"goals": [["hello.txt"], ["example.txt"]]}
+        policy = project / ".git/fabric-scope.json"
+        if capsule:
+            draft = {"from_plan": plan["digest"], "eligible_goals": [1]}
+            request("/api/plan", 400, action, json.dumps({**draft, "scope": scope}))
+            _, denied = request("/api/plan", 409, action, json.dumps(draft))
+            assert b"fabric-scope.json" in denied and not fab("ps")["jobs"]
+            policy.write_text(json.dumps(scope))
         # Rebind both orders on a real local CLI. Never submit a paid preview.
         for index in ((0, 1) if capsule else ()):
             rebind = {"from_plan": plan["digest"], "eligible_goals": [index]}
@@ -167,6 +177,7 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
             request("/api/plan", 409, action, json.dumps({**rebind, "from_plan": "e" * 64}))
             _, body = request("/api/plan", 200, action, json.dumps(rebind))
             auto = json.loads(body)
+            assert auto["scope"] == scope
             assert auto["digest"] != plan["digest"]
             assert auto["files"] == plan["files"] and auto["goals"] == plan["goals"]
             assert auto["automatic"] == {
@@ -175,6 +186,8 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
             }
             for consent, status in [({}, 409), ({"replay_safe": True}, 409), ({"automatic": True}, 400)]:
                 request("/api/run", status, action, json.dumps({"digest": auto["digest"], **consent}))
+        if capsule:
+            policy.unlink()
         assert not fab("ps")["jobs"]
         _, batch = request(
             "/api/run", 200, action, json.dumps({"digest": plan["digest"]})

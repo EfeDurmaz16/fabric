@@ -8,28 +8,46 @@ import {
   type Plan,
 } from "./approvals"
 
+function FileList({ files, name }: { files: string[]; name: string }) {
+  return (
+    <pre className="job-files" tabIndex={0} aria-label={name}>
+      {files
+        .map((file) =>
+          JSON.stringify(file).replace(
+            /[\p{Cf}\u2028\u2029]/gu,
+            (c) => "\\u{" + c.codePointAt(0)!.toString(16) + "}",
+          ),
+        )
+        .join("\n")}
+    </pre>
+  )
+}
+
 function PlanScope({
   plan,
   busy,
   replaySafe,
+  choosing,
   consent,
 }: {
   plan: Plan
   busy: boolean
   replaySafe: boolean
+  choosing: boolean
   consent: (value: boolean) => void
 }) {
   return (
     <>
-      <details>
-        <summary>
-          Git HEAD · {plan.files.length}{" "}
-          {plan.files.length === 1 ? "file" : "files"} per job
-        </summary>
-        <pre tabIndex={0} aria-label="Staged files">
-          {plan.files.map((file) => JSON.stringify(file)).join("\n")}
-        </pre>
-      </details>
+      {!plan.scope && (
+        <details>
+          <summary>
+            Git HEAD · {plan.files.length}{" "}
+            {plan.files.length === 1 ? "file" : "files"}{" "}
+            {choosing ? "available" : "per job"}
+          </summary>
+          <FileList files={plan.files} name="Staged files" />
+        </details>
+      )}
       <p className="muted">
         {plan.model ? (
           <>
@@ -48,20 +66,18 @@ function PlanScope({
           {plan.automatic ? (
             <>
               <p>
-                Capsule can receive the selected prompts and all listed files if
-                no runner is free. The whole batch allows one paid start
-                attempt. A failed start counts.
+                If runners are busy, Capsule may receive a selected job’s prompt
+                and listed files. One paid start is allowed for this batch, even
+                if it fails.
               </p>
               <p>
                 Capsule primary <code>{plan.automatic.primary}</code>
-                <br />
-                Model <code>{plan.automatic.model}</code>
               </p>
             </>
           ) : (
             plan.capsule && (
               <p>
-                Job {plan.capsule.goal_index + 1} sends all listed files to a
+                Job {plan.capsule.goal_index + 1} sends its listed files to a
                 Capsule cloud worker on <code>{plan.capsule.primary}</code>{" "}
                 using <code>{plan.capsule.model}</code>. Fabric may retry this
                 job after an interruption and incur extra charges.
@@ -175,30 +191,49 @@ export function NewRun({
             <fieldset disabled={busy}>
               <legend>Allow Capsule for these jobs</legend>
               <p className="muted">
-                Choose at least one job. Every runner receives all listed files.
-                Leave jobs that require a trusted runner unchecked.
+                Choose at least one job. Leave private jobs unchecked.
               </p>
+              {!plan.scope && (
+                <p>
+                  Add <code>.git/fabric-scope.json</code> with one list of exact
+                  Git paths per job. Replace these sample paths and review
+                  without planning again.
+                  <code className="scope-example">
+                    {JSON.stringify({
+                      goals: plan.goals.map((_, i) => [`file${i + 1}.ts`]),
+                    })}
+                  </code>
+                </p>
+              )}
               {plan.goals.map((goal, index) => (
-                <label className="capsule-option" key={goal}>
-                  <input
-                    type="checkbox"
-                    checked={chosen.has(index)}
-                    onChange={(event) => {
-                      setEligible(
-                        event.target.checked
-                          ? [...eligible, index].sort((a, b) => a - b)
-                          : eligible.filter((i) => i !== index),
-                      )
-                    }}
-                  />
-                  {goal}
-                </label>
+                <div key={index}>
+                  <label className="capsule-option">
+                    <input
+                      type="checkbox"
+                      checked={chosen.has(index)}
+                      onChange={(event) => {
+                        setEligible(
+                          event.target.checked
+                            ? [...eligible, index].sort((a, b) => a - b)
+                            : eligible.filter((i) => i !== index),
+                        )
+                      }}
+                    />
+                    {index + 1}. {goal}
+                  </label>
+                  {plan.scope && (
+                    <FileList
+                      files={plan.scope.goals[index]}
+                      name={`Job ${index + 1} files`}
+                    />
+                  )}
+                </div>
               ))}
             </fieldset>
           ) : (
             <ol>
               {plan.goals.map((goal, index) => (
-                <li key={goal}>
+                <li key={index}>
                   {goal}
                   {plan.automatic && (
                     <div className="muted">
@@ -207,11 +242,18 @@ export function NewRun({
                         : "Existing runners only"}
                     </div>
                   )}
+                  {plan.scope && (
+                    <FileList
+                      files={plan.scope.goals[index]}
+                      name={`Job ${index + 1} files`}
+                    />
+                  )}
                 </li>
               ))}
             </ol>
           )}
           <PlanScope
+            choosing={choosing}
             plan={plan}
             busy={busy}
             replaySafe={replaySafe}
@@ -282,7 +324,7 @@ export function NewRun({
               {placement !== "existing" && (
                 <p className="muted">
                   {automatic
-                    ? "Choose jobs after planning. All jobs use the same model."
+                    ? "Choose jobs after planning. Set file access per job in .git/fabric-scope.json before review."
                     : `The last job uses ${capsule.model} on Capsule.`}{" "}
                   Compute and model charges may apply.
                 </p>

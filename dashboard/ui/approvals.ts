@@ -5,6 +5,7 @@ export type Plan = {
   files: string[]
   digest: string
   model: string | null
+  scope?: { goals: string[][] } | null
   capsule?: (Capsule & { goal_index: number; replay_safe: true }) | null
   automatic?:
     | (Capsule & {
@@ -30,6 +31,22 @@ export type Receipt = {
 const same = (left: unknown[], right: unknown[]) =>
   left.length === right.length && left.every((entry, i) => entry === right[i])
 
+function validScope(plan: Plan) {
+  const groups = plan.scope?.goals
+  const files = new Set(plan.files)
+  return (
+    Array.isArray(groups) &&
+    groups.length === plan.goals.length &&
+    groups.every(
+      (group) =>
+        Array.isArray(group) &&
+        group.length > 0 &&
+        group.length === new Set(group).size &&
+        group.every((file) => files.has(file)),
+    )
+  )
+}
+
 export function matchesPreview(
   plan: Plan,
   placement: string,
@@ -38,6 +55,7 @@ export function matchesPreview(
 ) {
   if (plan.automatic || !plan.files?.length || plan.goals.length !== agents)
     return false
+  if (plan.scope != null && !validScope(plan)) return false
   if (placement === "existing") return !plan.capsule
   if (!capsule) return false
   if (placement === "automatic")
@@ -74,7 +92,10 @@ export function matchesPlacement(
     bound.model === route.model &&
     bound.digest !== plan.digest &&
     same(bound.goals, plan.goals) &&
-    same(bound.files, plan.files)
+    same(bound.files, plan.files) &&
+    validScope(bound) &&
+    (!plan.scope ||
+      plan.scope.goals.every((group, i) => same(group, bound.scope!.goals[i])))
   )
 }
 
