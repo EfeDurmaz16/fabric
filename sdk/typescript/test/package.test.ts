@@ -81,6 +81,10 @@ describe("the package", () => {
   test("imports under plain Node from node_modules, as JavaScript, and runs", () => {
     const script = `
       import { API_VERSION, FabricJobs, Hello, JobId, NodeId, NoDaemonError, SDK_VERSION } from "@fabric-jobs/client";
+      import { fleet, FleetError } from "@fabric-jobs/client/fleet";
+      const owner = fleet({ cwd: process.cwd(), binary: "/fabric-missing-binary" });
+      const missing = await owner.inspect("a".repeat(64)).catch(e => e);
+      if (!(missing instanceof FleetError) || missing.code !== "ENOENT") throw missing;
       let error;
       try {
         const jobs = new FabricJobs({
@@ -123,6 +127,12 @@ describe("the package", () => {
       join(app, "consumer.ts"),
       [
         `import { API_VERSION, FabricClient, FabricJobs, JobId, NodeId, type Inspection, type Welcome } from "@fabric-jobs/client";`,
+        `import { fleet } from "@fabric-jobs/client/fleet";`,
+        `const owner = fleet({ cwd: "." });`,
+        `// @ts-expect-error Submitting a batch requires an explicit digest.`,
+        `owner.run();`,
+        `// @ts-expect-error Requesting overflow requires affirmative replay consent.`,
+        `owner.route("digest", { primary: "worker", eligibleGoals: [2] });`,
         `const client: FabricClient = new FabricClient({ socketPath: "/nowhere/fabric.sock" });`,
         `declare const jobs: FabricJobs, id: JobId, authority: NodeId;`,
         `export const inspection: Promise<Inspection> = jobs.inspect(id);`,

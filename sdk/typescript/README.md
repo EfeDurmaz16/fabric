@@ -110,3 +110,56 @@ The script submits and inspects a parked job, exercises watch, checkpoint and
 move, then cancels it. It checks that the checkpoint is refused because the
 parked job has no live attempt. The move assertion checks acceptance by the
 authority. Store the token file with owner-only permissions.
+
+## Run a fleet from an owner process
+
+The optional `@fabric-jobs/client/fleet` entry point requires a matching
+Fabric CLI and local daemon. It invokes the installed CLI without a shell.
+Use it from a trusted Node or Bun process at the root of a clean Git
+checkout. It has the owner's privileges. Give remote agents the scoped
+`FabricJobs` client instead.
+
+```ts
+import { fleet } from "@fabric-jobs/client/fleet";
+
+const owner = fleet({ cwd: process.cwd() });
+const plan = await owner.plan("Update the parser and its public example", {
+  agents: 2, model: "your-installed-model",
+});
+console.log(plan.goals, plan.scope, plan.files, plan.digest);
+```
+
+Planning calls local Codex and may incur model charges. Review the goal
+order, files and model before submitting. A plan alone starts no workers.
+For optional Capsule capacity, configure the authority first. Set a private
+`fabric-scope.json` inside the Git directory (`git rev-parse --absolute-git-dir`)
+with exact tracked paths per goal, for example
+`{"goals":[["src/parser.ts"],["examples/parser.ts"]]}`. Use mode 0600.
+After checking that goal 2 may leave your pool and safely restart, call
+`owner.route(plan.digest, { primary, eligibleGoals: [2], replaySafe: true })`
+with a configured worker ID or omit `primary` to use the only overflow
+worker in the pool. Goal numbers start at 1. Inspect the returned
+scope and approve the **new** digest for up to one paid start. Approving
+the original digest keeps ordinary placement.
+
+[The example](examples/fleet.mjs) takes one explicit action per invocation.
+Build the SDK first. Point `EXAMPLE` at the absolute path of that file and
+run these steps individually from your project.
+
+```sh
+node "$EXAMPLE" plan "Update the parser and its public example"
+node "$EXAMPLE" run "$PLAN_DIGEST"
+node "$EXAMPLE" inspect "$BATCH"
+node "$EXAMPLE" preview "$BATCH" "$JOB_1" "$JOB_2"
+node "$EXAMPLE" verify "$BATCH" "$PREVIEW_DIGEST" "$JOB_1" "$JOB_2"
+node "$EXAMPLE" apply "$BATCH" "$VERIFIED_DIGEST" "$JOB_1" "$JOB_2"
+```
+
+Inspect until both jobs succeed. Review the patch and the owner script
+`fabric-verify` in the Git directory before verification. It runs as your
+user with host access, even though the checkout is temporary. Without this
+script, omit verification and pass the preview digest to apply. Applying
+edits the checkout without committing. A missing reply does not prove
+nothing happened. Repeat the same run approval to reconnect and inspect
+the checkout before retrying an edit. `FleetError.code` carries the exit
+code or system error when available.
