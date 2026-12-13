@@ -3086,17 +3086,11 @@ impl Node {
         });
         // This journal view is local only. Never transmit claims or capacity
         // to a peer. A failed read must not imply an empty queue.
-        let free = match self
+        let free = self
             .managed_drain(self.id, fabric_client::api::DrainAction::Status)
             .await
-        {
-            Ok(report) if report.cordoned => Some(0),
-            Ok(report) => limit.map(|n| {
-                usize::from(n.get())
-                    .saturating_sub(report.blockers.len() + report.left_out as usize)
-            }),
-            Err(_) => None,
-        };
+            .ok()
+            .and_then(|report| report.estimated_available_slots());
         facts.push(Fact {
             name: "authority.estimated_available_slots".into(),
             value: free.map_or_else(|| "unknown".into(), |n| n.to_string()),

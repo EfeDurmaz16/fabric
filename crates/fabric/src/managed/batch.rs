@@ -3,11 +3,12 @@ use std::fs::{self, File};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use fabric_client::{
     Client,
-    api::{ManagedPolicy, ManagedSource, RecoveryName, Request},
+    api::{DrainAction, DrainReport, ManagedPolicy, ManagedSource, RecoveryName, Request},
 };
 use fabric_core::{
     id::{ChunkId, JobId, NodeId, SnapshotId},
@@ -411,14 +412,70 @@ pub(super) fn fingerprint(
     Ok(base)
 }
 
-fn offline_plan(
+// A snapshot of local pressure for a fresh batch, never a reservation or a
+// forecast of peer placement. Keep it out of the batch fingerprint.
+#[derive(Serialize)]
+struct Capacity {
+    requested: usize,
+    local_slot_ceiling: Option<usize>,
+    estimated_available_local_slots: Option<usize>,
+    local_queue_lower_bound: Option<usize>,
+}
+
+impl Capacity {
+    fn estimate(requested: usize, report: Option<&DrainReport>) -> Self {
+        let free = report.and_then(DrainReport::estimated_available_slots);
+        Self {
+            requested,
+            local_slot_ceiling: report
+                .and_then(|r| r.configured_slots)
+                .map(|n| usize::from(n.get())),
+            estimated_available_local_slots: free,
+            local_queue_lower_bound: free.map(|n| requested.saturating_sub(n)),
+        }
+    }
+
+    fn summary(&self) -> String {
+        let Some(free) = self.estimated_available_local_slots else {
+            return "Local slots and queue estimate unknown.".into();
+        };
+        let ceiling = self
+            .local_slot_ceiling
+            .map_or_else(|| "unknown".into(), |v| v.to_string());
+        let queue = match self.local_queue_lower_bound {
+            Some(n) if n > 0 => format!("At least {n} would wait if all run locally."),
+            _ => "All fit by slot count.".into(),
+        };
+        format!("Local slots: {free} free (estimate), ceiling {ceiling}. {queue}")
+    }
+}
+
+async fn manual_plan(
+    client: &Client,
     run: &contract::Run,
     args: &Direct,
     staged: &source::Staged,
     batch: &str,
     scope: Option<&Scope>,
 ) -> Result<ExitCode> {
-    let mut doc = json!({"batch":batch,"files":staged.files,"goals":args.goals.len(),"mode":"automatic","submitted":false});
+    // Only read the local control socket. A missing or unresponsive daemon
+    // must not prevent file preview or trigger any harness or login probes.
+    let report = tokio::time::timeout(Duration::from_secs(1), async {
+        let node = client.hello().await.ok()?.node;
+        let report = client
+            .managed_drain(node, DrainAction::Status, |_| {})
+            .await
+            .ok()?;
+        (report.node == node).then_some(report)
+    })
+    .await
+    .ok()
+    .flatten();
+    let capacity = Capacity::estimate(args.goals.len(), report.as_ref());
+    let mut doc = json!({
+        "batch":batch, "files":staged.files, "goals":args.goals.len(),
+        "mode":"automatic", "submitted":false, "capacity":capacity,
+    });
     if let Some(scope) = scope {
         doc["scope"] = json!(scope);
     }
@@ -428,11 +485,14 @@ fn offline_plan(
     if run.modes.json {
         contract::print_document(run.modes, &doc)?;
     } else {
-        Notes::Stdout.print(&[format!(
-            "Offline plan for {} jobs, {} files. Nothing submitted.",
-            args.goals.len(),
-            staged.files.len()
-        )])?;
+        Notes::Stdout.print(&[
+            format!(
+                "Plan for {} jobs, {} files. Nothing submitted.",
+                args.goals.len(),
+                staged.files.len()
+            ),
+            capacity.summary(),
+        ])?;
         if let Some(model) = &args.model {
             Notes::Stdout.print(&[format!("Codex model: {}", model.as_str())])?;
         }
@@ -508,7 +568,7 @@ pub(crate) async fn direct(
         |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
     );
     if plan {
-        return offline_plan(run, &args, &staged, &batch, scope.as_ref());
+        return manual_plan(client, run, &args, &staged, &batch, scope.as_ref()).await;
     }
     submit_staged(
         client,
@@ -794,6 +854,57 @@ async fn submit_staged(
 #[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn missing_capacity_never_implies_free_slots() {
+        let capacity = Capacity::estimate(3, None);
+        assert_eq!(
+            json!(capacity),
+            json!({
+                "requested": 3,
+                "local_slot_ceiling": null,
+                "estimated_available_local_slots": null,
+                "local_queue_lower_bound": null,
+            })
+        );
+        assert!(capacity.summary().contains("unknown"));
+    }
+
+    #[test]
+    fn local_queue_counts_truncated_claims_and_cordons() -> Result<()> {
+        let mut report: DrainReport = serde_json::from_value(json!({
+            "node": NodeId::from_bytes([1; 32]).to_string(),
+            "cordoned": false,
+            "blockers": [{
+                "job": "01JABCDEFGHJKMNPQRSTVWXYZ1", "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ4",
+                "reason": "private-canary",
+            }],
+            "left_out": 0,
+        }))?;
+        // Older nodes omit the ceiling.
+        assert_eq!(
+            Capacity::estimate(3, Some(&report)).local_queue_lower_bound,
+            None
+        );
+        report.configured_slots = std::num::NonZeroU16::new(2);
+        assert_eq!(
+            Capacity::estimate(3, Some(&report)).local_queue_lower_bound,
+            Some(2)
+        );
+        report.left_out = 1;
+        let full = Capacity::estimate(3, Some(&report));
+        assert_eq!(full.estimated_available_local_slots, Some(0));
+        assert_eq!(full.local_queue_lower_bound, Some(3));
+        assert!(full.summary().contains("At least 3"));
+        assert!(!json!(full).to_string().contains("private-canary"));
+        report.left_out = 0;
+        report.cordoned = true;
+        assert_eq!(
+            Capacity::estimate(3, Some(&report)).local_queue_lower_bound,
+            Some(3)
+        );
+        Ok(())
+    }
 
     #[test]
     fn batch_prefix_requires_one_canonical_match() -> Result<()> {

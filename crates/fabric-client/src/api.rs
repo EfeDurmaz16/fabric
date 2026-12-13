@@ -13,7 +13,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -2284,6 +2284,9 @@ pub struct DrainReport {
     pub node: NodeId,
     /// Whether new grants are blocked.
     pub cordoned: bool,
+    /// Static slot ceiling on this authority, absent if unset or on older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_slots: Option<NonZeroU16>,
     /// The first blocking attempts.
     pub blockers: Vec<DrainBlocker>,
     /// Further blockers that did not fit.
@@ -2295,6 +2298,22 @@ pub struct DrainReport {
         with = "text::option"
     )]
     pub requested: Option<JobId>,
+}
+
+impl DrainReport {
+    /// Open slots before load, resource and eligibility checks. Pending
+    /// claims count even when the list of blockers is truncated.
+    pub fn estimated_available_slots(&self) -> Option<usize> {
+        if self.cordoned {
+            return Some(0);
+        }
+        let slots = usize::from(self.configured_slots?.get());
+        Some(
+            slots
+                .saturating_sub(self.blockers.len())
+                .saturating_sub(self.left_out as usize),
+        )
+    }
 }
 
 /// A managed job as the client API shows it (ADR 0019).
