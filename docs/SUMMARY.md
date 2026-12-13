@@ -34,6 +34,7 @@
 - [Headless turns](guides/headless.md)
 - [Modal VM checkpoint](guides/modal-handoff.md)
 - [Managed jobs](guides/managed-jobs.md)
+- [Compare verified runs](fleet-usage.md)
 - [Fleet limits](fleet-budget.md)
 - [Queue overflow](warm-capacity.md)
 - [Checkpoint routing](checkpoint-routing.md)
