@@ -431,11 +431,14 @@ fn check_missing_pool(env: &Env, node: &mut Node, digest: &str, batch: &str) -> 
     assert_eq!(index["jobs"].as_array().ok_or("jobs")?.len(), 2);
     assert!(index["jobs"][0].is_null());
     assert!(index["jobs"][1].is_string());
-    let result = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
-    assert_eq!(result["succeeded"], 1, "{result}");
-    assert!(
-        node.fails(&["diff", batch])?
-            .contains("batch admission incomplete")
-    );
+    let all = answer(&node.ok(&["ps", "--json"])?)?;
+    assert_eq!(all["jobs"], serde_json::json!([index["jobs"][1]]));
+    for args in [
+        &["ps", batch][..],
+        &["ps", batch, "--watch"],
+        &["diff", batch],
+    ] {
+        assert!(node.fails(args)?.contains("batch admission incomplete"));
+    }
     Ok(())
 }

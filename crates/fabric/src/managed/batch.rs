@@ -199,7 +199,10 @@ fn read(batch: &str) -> Result<Index> {
 }
 
 pub(crate) fn batch_jobs(batch: &str) -> Result<Vec<String>> {
-    let jobs = read(batch)?.acknowledged();
+    // Watch and review use positions as goal numbers. Compressing a gap
+    // would mislabel siblings and could report success after a lost reply.
+    let jobs: Vec<String> = read(batch)?.jobs.into_iter().collect::<Option<_>>()
+        .context("batch admission incomplete, use fabric ps to inspect known jobs and retry the original submission")?;
     ensure!(
         !jobs.is_empty(),
         "no acknowledged jobs yet, retry the original submission"
