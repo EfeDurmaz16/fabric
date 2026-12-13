@@ -1,7 +1,7 @@
 //! Durable leases for an operator's Capsule actuator.
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Duration;
 
-use fabric_core::id::{JobId, NodeId};
+use fabric_core::id::{ChunkId, JobId, NodeId};
 use fabric_core::managed::{
     AttemptStatus, Command as ManagedCommand, CommandKind, Envelope, JobState, ManagedState,
     OperationId, OperationKey, OperationStatus, RecoveryPolicy, ResourceRef, StoredResult,
@@ -120,6 +120,10 @@ impl OverflowConfig {
 struct Intent {
     job: JobId,
     operation: OperationId,
+    /// Auto placement spends the batch's only start before writing the intent.
+    /// A recovered intent must never run another create-capable actuator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<ChunkId>,
     requested_at_ms: u64,
     ttl_ms: u64,
     closed: bool,
@@ -211,6 +215,13 @@ struct Lease {
 }
 
 impl Lease {
+    fn usable(&self) -> bool {
+        !self.intent.closed
+            && !self.intent.expired()
+            && self.draining_since.is_none()
+            && (self.intent.batch.is_none() || self.child.is_some())
+    }
+
     fn new(intent: Intent) -> Self {
         Self {
             intent,
@@ -349,6 +360,38 @@ impl Pool {
             .is_some_and(|policy| policy.disk_bytes >= disk_bytes)
     }
 
+    pub(crate) fn permits_primary_overflow(&self, node: NodeId, disk_bytes: u64) -> bool {
+        self.overflow_primary(node) && self.permits_overflow(disk_bytes)
+    }
+
+    fn start_receipt(&self, batch: ChunkId) -> PathBuf {
+        self.directory.join(format!("{batch}.start"))
+    }
+
+    /// Any entry, including a torn write, spends the allowance. Never refund
+    /// on release, expiry, actuator failure or an uncertain provider response.
+    pub(crate) fn batch_spent(&self, state: &ManagedState) -> bool {
+        state.automatic_placement().is_some_and(|auto| {
+            auto.max_starts != 1
+                || !matches!(fs::symlink_metadata(self.start_receipt(auto.batch)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound)
+        })
+    }
+
+    /// Exclusive creation is the admission decision, even across pool reloads.
+    /// Sync the receipt and its name before publishing a recoverable intent.
+    fn spend_start(&self, batch: ChunkId, node: NodeId, intent: Intent) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct StartReceipt {
+            node: NodeId,
+            intent: Intent,
+        }
+        let mut file = File::create_new(self.start_receipt(batch))?;
+        file.write_all(&serde_json::to_vec(&StartReceipt { node, intent })?)?;
+        crate::durable::full_sync(&file)?;
+        crate::durable::sync_dir(&self.directory)
+    }
+
     pub(crate) fn steady_wait(&self) -> Duration {
         self.overflow
             .as_ref()
@@ -383,17 +426,30 @@ impl Pool {
             .is_some_and(|policy| policy.primaries.contains(&node))
     }
 
-    /// Never forget an in-flight assignment on restart, even if the operator
-    /// reordered the list of routes. Expired attempts cannot gain a second TTL.
+    /// A recovered automatic intent can only drain. Legacy assignments
+    /// retain their original route and TTL across restarts.
     pub(crate) fn assigned(&self, job: JobId, operation: OperationId) -> Option<NodeId> {
         lock(&self.leases).iter().find_map(|(&node, lease)| {
             (lease.intent.job == job
                 && lease.intent.operation == operation
-                && !lease.intent.closed
-                && !lease.intent.expired()
+                && lease.usable()
                 && self.overflow_primary(node))
             .then_some(node)
         })
+    }
+
+    /// Recheck both the operation and batch under the lease lock after any
+    /// journal await. An active assignment can use its own spent start.
+    fn prior_admission(
+        &self,
+        leases: &HashMap<NodeId, Lease>,
+        state: &ManagedState,
+        operation: OperationId,
+    ) -> Option<bool> {
+        if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
+            return Some(previous.intent.job == state.job.id && previous.usable());
+        }
+        self.batch_spent(state).then_some(false)
     }
 
     /// Queue until this job owns a route, or until a steady runner frees up.
@@ -402,29 +458,42 @@ impl Pool {
         &self,
         authority: &Authority,
         effect: &PendingEffect,
-        request: &fabric_core::managed::ManagedJob,
+        request: &ManagedState,
     ) -> Result<bool, AuthorityError> {
         let Some(overflow) = &self.overflow else {
             return Ok(false);
         };
+        let auto = request.automatic_placement();
+        let (job, operation) = (effect.job, effect.operation);
+        if request.job.id != job
+            || auto.is_some_and(|a| {
+                a.max_starts != 1
+                    || !self.permits_primary_overflow(
+                        a.primary,
+                        request.job.policy.placement.disk_bytes,
+                    )
+            })
+        {
+            return Ok(false);
+        }
+        let approved = |node| auto.is_none_or(|a| a.primary == node);
         // Count even occupied routes for static fit. A busy fitting route
         // beside an idle undersized one must keep the job pending.
         if overflow
             .primaries
             .iter()
-            .all(|node| authority.empty_exclusion(*node, request).is_some())
+            .all(|&node| !approved(node) || authority.empty_exclusion(node, &request.job).is_some())
         {
             return Ok(false);
         }
-        let (job, operation) = (effect.job, effect.operation);
         // Skip the journal scan when all routes are occupied. Recheck
         // leases under the lock after any asynchronous journal read.
         let mut candidates: Vec<_> = {
             let leases = lock(&self.leases);
-            if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
-                return Ok(!previous.intent.closed && !previous.intent.expired());
+            if let Some(outcome) = self.prior_admission(&leases, request, operation) {
+                return Ok(outcome);
             }
-            let idle: Vec<_> = overflow
+            let mut idle: Vec<_> = overflow
                 .primaries
                 .iter()
                 .copied()
@@ -433,6 +502,7 @@ impl Pool {
             if overflow.primaries.len() - idle.len() >= overflow.max_active_routes {
                 Vec::new()
             } else {
+                idle.retain(|&node| approved(node));
                 idle
             }
         };
@@ -462,9 +532,10 @@ impl Pool {
                     return Ok(Vec::new());
                 };
                 if state.job.state != JobState::Active
-                    || !state
-                        .operation(operation)
-                        .is_some_and(|op| op.status == OperationStatus::Accepted)
+                    || state.automatic_placement() != auto
+                    || !state.operation(operation).is_some_and(|op| {
+                        op.kind == CommandKind::CreateJob && op.status == OperationStatus::Accepted
+                    })
                 {
                     return Ok(Vec::new());
                 }
@@ -476,8 +547,8 @@ impl Pool {
             })
             .await?;
         let mut leases = lock(&self.leases);
-        if let Some(previous) = leases.values().find(|l| l.intent.operation == operation) {
-            return Ok(!previous.intent.closed && !previous.intent.expired());
+        if let Some(outcome) = self.prior_admission(&leases, request, operation) {
+            return Ok(outcome);
         }
         if self.at_route_limit(overflow, &leases) {
             return Ok(true);
@@ -485,8 +556,11 @@ impl Pool {
         if let Some(node) = idle
             .into_iter()
             .find(|&node| self.route_idle(&leases, node))
+            && let Err(error) =
+                self.start_lease(&mut leases, node, job, operation, auto.map(|a| a.batch))
         {
-            self.start_lease(&mut leases, node, job, operation);
+            tracing::warn!(%node, %job, %error, "Capsule start reservation failed");
+            return Ok(auto.is_none());
         }
         Ok(true)
     }
@@ -574,7 +648,23 @@ impl Pool {
 
     /// Persist before a provider effect. Wait for verified release before
     /// reusing a slot for another operation.
-    pub(crate) fn ensure(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
+    pub(crate) fn ensure_for(
+        &self,
+        node: NodeId,
+        state: &ManagedState,
+        operation: OperationId,
+    ) -> bool {
+        // Automatic jobs can only use the original overflow admission. Neither
+        // an explicit pin nor recovery may spend a fresh start on their behalf.
+        if let Some(auto) = state.automatic_placement() {
+            return auto.primary == node
+                && auto.max_starts == 1
+                && self.owns(node, state.job.id, operation);
+        }
+        self.ensure(node, state.job.id, operation)
+    }
+
+    fn ensure(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
         if !self.contains(node) || self.is_prewarmed(node) {
             return false;
         }
@@ -591,7 +681,9 @@ impl Pool {
                 return true;
             }
         }
-        self.start_lease(&mut leases, node, job, operation);
+        if let Err(error) = self.start_lease(&mut leases, node, job, operation, None) {
+            tracing::warn!(%node, %job, %error, "Capsule lease intent could not be persisted");
+        }
         true
     }
 
@@ -601,30 +693,31 @@ impl Pool {
         node: NodeId,
         job: JobId,
         operation: OperationId,
-    ) {
+        batch: Option<ChunkId>,
+    ) -> io::Result<()> {
         let intent = Intent {
             job,
             operation,
+            batch,
             requested_at_ms: crate::clock::now_ms(),
             ttl_ms: self.ttl_ms,
             closed: false,
         };
-        if let Err(error) = self.persist(node, intent) {
-            tracing::warn!(%node, %job, %error, "Capsule lease intent could not be persisted");
-            return;
+        if let Some(batch) = batch {
+            self.spend_start(batch, node, intent)?;
         }
+        self.persist(node, intent)?;
         let mut lease = Lease::new(intent);
-        self.advance(node, &mut lease, false);
+        if !intent.expired() {
+            self.spawn(node, &mut lease, false);
+        }
         leases.insert(node, lease);
+        Ok(())
     }
 
     pub(crate) fn owns(&self, node: NodeId, job: JobId, operation: OperationId) -> bool {
         lock(&self.leases).get(&node).is_some_and(|lease| {
-            lease.intent.job == job
-                && lease.intent.operation == operation
-                && !lease.intent.closed
-                && !lease.intent.expired()
-                && lease.draining_since.is_none()
+            lease.intent.job == job && lease.intent.operation == operation && lease.usable()
         })
     }
 
@@ -715,7 +808,12 @@ impl Pool {
                 else {
                     continue;
                 };
-                self.advance(node, lease, !claimed && (intent.expired() || !pending));
+                let abandoned = intent.batch.is_some() && lease.child.is_none();
+                self.advance(
+                    node,
+                    lease,
+                    !claimed && (intent.expired() || !pending || abandoned),
+                );
                 if !lease.verified_stop {
                     continue;
                 }
@@ -803,9 +901,18 @@ impl Pool {
                 }
             }
         }
-        if now < lease.retry_at || (!drain && lease.intent.expired()) {
+        // A lost response or daemon restart cannot distinguish "never sent"
+        // from "created". Only the original key's drain may be retried.
+        if now < lease.retry_at
+            || (!drain && (lease.intent.expired() || lease.intent.batch.is_some()))
+        {
             return;
         }
+        self.spawn(node, lease, drain);
+    }
+
+    fn spawn(&self, node: NodeId, lease: &mut Lease, drain: bool) {
+        let now = Instant::now();
         let mut command = Command::new(&self.command[0]);
         command
             .args(&self.command[1..])
@@ -960,6 +1067,9 @@ fn invalid(path: &Path, reason: impl Into<String>) -> NodeError {
 }
 
 #[cfg(test)]
+mod automatic_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1081,6 +1191,7 @@ mod tests {
         let intent = Intent {
             job,
             operation: grant.granted_by,
+            batch: None,
             requested_at_ms: start,
             ttl_ms: 120_000,
             closed: false,
