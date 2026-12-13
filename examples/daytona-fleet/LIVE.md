@@ -142,3 +142,63 @@ The earlier trial measured a release through verified deletion. This one
 measures a planned grant change with the data already available. The images
 also differ. Neither measures unexpected failure detection, cold provisioning,
 inference or a percentile.
+
+## Unannounced loss with a warm checkpoint
+
+Use the same builds, restricted account, snapshot and isolation conditions as
+the planned handoff. This command creates two billable private workers. Keep
+the output directory private. The report can be recomputed without credentials.
+
+```sh
+node examples/daytona-fleet/live.mjs --live-two-loss "$CAPSULE" "$FLEET/fabric" \
+  "$OUT/snapshot.json" "$OUT/loss"
+node examples/daytona-fleet/loss-report.mjs "$OUT/loss/events.jsonl"
+```
+
+The first 30 trials reuse the same two sandboxes. Each gets fresh daemons,
+identities, job, state directories and random 256 KiB input. After the
+acknowledged cut reaches B, the injector sends SIGKILL to the verified
+Fabric daemon on A. The final trial deletes sandbox A through Capsule.
+The authority receives no advance notice of either fault. No watcher
+reports a verified provider stop to the scheduler in this mode.
+
+The bridge signals guest EOF or PTY closure. The operator requests a
+disconnected fence over private IPC. Rust independently checks that A has
+no remaining session, B is ready and the exact grant has no active model
+request. The driver checks that the restricted call is refused before the
+fault and that A cannot start another model request afterward. It requires
+a successful second generation using the acknowledged cut, a cache hit,
+the original file digest and no file written after the checkpoint.
+
+The clock starts immediately before issuing the fault request on the
+operator machine, including network delivery, and stops at the authority's
+first running record for B. The last trial includes the lease ownership
+check before deletion. Both timestamps use the same machine. Detection
+here includes fault delivery and notification, not just time inside Fabric.
+The report uses nearest rank on complete process trials only. The full
+sandbox loss is a separate observation. The fixture does not measure a
+silent network partition, cold workers, an unfinished prefetch or inference.
+The disconnect handler is wired by this driver. Running an arbitrary
+Fabric job without the bridge and gate does not opt it into early takeover.
+
+### Live EU measurements on 13 December 2026
+
+| Interval | Process p50 | Process p95 | Sandbox deletion, one trial |
+| --- | ---: | ---: | ---: |
+| Fault request to transport signal | 78 ms | 86 ms | 684 ms |
+| Signal to fence response | 11 ms | 15 ms | 13 ms |
+| Fence response to grant | 67 ms | 75 ms | 66 ms |
+| Grant to B running | 89 ms | 122 ms | 87 ms |
+| **Fault request to B running** | **248 ms** | **278 ms** | **850 ms** |
+
+All 30 daemon crashes recovered in less than a second. The slowest took
+380 ms. Percentiles use the 15th and 29th ordered samples of each interval
+separately. Do not sum the percentile columns. Background prefetch took
+503 ms at p50 and 648 ms at p95 before the crashes. The median restore on B
+took 2.173 ms. The replacement readiness probe alone took 65.616 ms at p50.
+
+Full sandbox deletion was verified after 3,508 ms. The authority observed B
+running 2,658 ms earlier. One sample cannot establish a sandbox deletion
+percentile. A separate initial pair had a fixture child blocking checkpoint
+capture before any crash. That setup was discarded, the fixture switched to
+a single process and both pairs were confirmed absent by ID and lease.
