@@ -1083,11 +1083,90 @@ pub(crate) enum Parsed {
     Exit(std::process::ExitCode),
 }
 
+/// Frequent client operations need only a job id and sometimes one value.
+/// Avoid faulting in the command tree for these unambiguous forms. Leave
+/// global options, overrides, ambiguous values and all diagnostics to clap.
+fn simple_job(words: &[OsString]) -> Option<crate::JobCommand> {
+    use crate::JobCommand as Job;
+    let [_, group, action, args @ ..] = words else {
+        return None;
+    };
+    if group != "job" {
+        return None;
+    }
+    let action = action.to_str()?;
+    if action == "ls" && args.is_empty() {
+        return Some(Job::Ls);
+    }
+    let (id, args) = args.split_first()?;
+    let job = id.to_str()?.parse().ok()?;
+    let value = |flag: &str| match args {
+        [key, text] if key == flag => text.to_str().filter(|s| !s.starts_with('-')),
+        _ => None,
+    };
+    Some(match action {
+        "status" if args.is_empty() => Job::Status { job },
+        "log" if args.is_empty() => Job::Log { job },
+        "repair" if args.is_empty() => Job::Repair { job },
+        "suspend" if args.is_empty() => Job::Suspend { job },
+        "move" => Job::Move {
+            job,
+            to: value("--to")?.parse().ok()?,
+            force: false,
+        },
+        "approve" | "reject" => {
+            let note = if args.is_empty() {
+                String::new()
+            } else {
+                value("--note")?.to_owned()
+            };
+            if action == "approve" {
+                Job::Approve { job, note }
+            } else {
+                Job::Reject { job, note }
+            }
+        }
+        "run" | "resume" => {
+            let (headless, fields) = match args {
+                [key, rest @ ..] if key == "--headless" => (true, rest),
+                [rest @ .., key] if key == "--headless" => (true, rest),
+                _ => (false, args),
+            };
+            let prompt = match fields {
+                [] if !headless => None,
+                [key, text] if key == "--prompt" && !text.as_encoded_bytes().starts_with(b"-") => {
+                    Some(text.to_str()?.to_owned())
+                }
+                _ => return None,
+            };
+            if action == "run" {
+                Job::Run {
+                    job,
+                    prompt,
+                    headless,
+                    yes: false,
+                }
+            } else {
+                Job::Resume {
+                    job,
+                    prompt,
+                    headless,
+                    on: None,
+                    harness: None,
+                    force: false,
+                    yes: false,
+                }
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// Parses `argv` under the contract: help and version print and exit 0, a
 /// usage error prints in the run's format and exits 2.
 ///
-/// A standalone version flag needs no command tree. Other runs build it
-/// without its help layout ([`parsing_command`]) and parses once, as a
+/// The version flag and simple jobs need no command tree. Other runs build it
+/// without its help layout ([`parsing_command`]) and parse once, as a
 /// plain `Cli::parse` does. Help, a usage error or a command that needs
 /// [`command`] starts again on the whole tree ([`parse_and_render`]), which
 /// accepts and refuses the same arguments, so those answer as before.
@@ -1098,6 +1177,18 @@ pub(crate) fn parse(argv: Vec<OsString>) -> Parsed {
         && matches!(flag.to_str(), Some("--version" | "-v"))
     {
         return Parsed::Exit(version(Modes::resolve(Globals::default(), &process_env)));
+    }
+    if let Some(job) = simple_job(&argv) {
+        let force = matches!(
+            job,
+            crate::JobCommand::Move { .. } | crate::JobCommand::Resume { .. }
+        );
+        return Parsed::Run(
+            Box::new(Cli {
+                command: crate::Command::Job(job),
+            }),
+            Run::of(Globals::default(), argv, force),
+        );
     }
     let mut cmd = parsing_command(&argv);
     let mut matches = match cmd.try_get_matches_from_mut(&argv) {
@@ -1938,6 +2029,73 @@ mod tests {
                     Globals::from_matches(&matches)
                 )
             }
+        }
+    }
+
+    #[test]
+    fn simple_jobs_match_the_full_command_and_force_policy() {
+        use clap::FromArgMatches;
+        let id = "01H00000000000000000000000";
+        let node = crate::NodeId::from_bytes([9; 32]).to_string();
+        for tail in [
+            "ls",
+            "suspend ID",
+            "repair ID",
+            "status ID",
+            "log ID",
+            "approve ID",
+            "reject ID",
+            "approve ID --note good",
+            "reject ID --note no",
+            "move ID --to NODE",
+            "run ID",
+            "resume ID",
+            "run ID --prompt first",
+            "resume ID --prompt next",
+            "run ID --headless --prompt first",
+            "resume ID --prompt follow-up --headless",
+        ] {
+            let argv: Vec<_> = format!("fabric job {tail}")
+                .replace("ID", id)
+                .replace("NODE", &node)
+                .split_whitespace()
+                .map(OsString::from)
+                .collect();
+            let mut cmd = command();
+            let matches = cmd.try_get_matches_from_mut(&argv).unwrap();
+            let expected = Cli::from_arg_matches(&matches).unwrap();
+            assert!(simple_job(&argv).is_some(), "{tail}");
+            let Parsed::Run(cli, run) = parse(argv) else {
+                panic!("refused {tail}")
+            };
+            assert_eq!(format!("{cli:?}"), format!("{expected:?}"), "{tail}");
+            assert_eq!(run.force, takes_force(&cmd, &matches), "{tail}");
+        }
+    }
+
+    #[test]
+    fn simple_jobs_defer_options_and_errors_to_clap() {
+        for tail in [
+            "job status invalid",
+            "job --json ls",
+            "--json job ls",
+            "job log ID --help",
+            "job move ID --to invalid",
+            "job resume ID --force",
+            "job run ID --headless",
+            "job run ID --prompt --yes",
+            "job approve ID --note -x",
+            "job run ID --prompt a --prompt b",
+            "job resume ID --headless --prompt --help",
+            "job ls extra",
+            "node ls",
+        ] {
+            let argv: Vec<_> = format!("fabric {tail}")
+                .replace("ID", "01H00000000000000000000000")
+                .split_whitespace()
+                .map(OsString::from)
+                .collect();
+            assert!(simple_job(&argv).is_none(), "{tail}");
         }
     }
 
