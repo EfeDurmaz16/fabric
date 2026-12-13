@@ -47,6 +47,7 @@ pub mod otel;
 mod package;
 pub mod paths;
 mod placement;
+mod prefetch;
 mod psf;
 mod recovery;
 mod report;

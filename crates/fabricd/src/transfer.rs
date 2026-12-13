@@ -71,7 +71,7 @@ pub async fn fetch_snapshot(
     session: &Session,
     snapshot: SnapshotId,
 ) -> Result<(), NodeError> {
-    fetch_snapshot_inner(store, session, snapshot, None).await
+    fetch_snapshot_inner(store, session, snapshot, None, None).await
 }
 
 pub(crate) async fn fetch_recovery_snapshot(
@@ -80,7 +80,17 @@ pub(crate) async fn fetch_recovery_snapshot(
     snapshot: SnapshotId,
     token: GrantToken,
 ) -> Result<(), NodeError> {
-    fetch_snapshot_inner(store, session, snapshot, Some(token)).await
+    fetch_snapshot_inner(store, session, snapshot, Some(token), None).await
+}
+
+/// Fetches one snapshot with a shared budget for manifests and missing data.
+pub(crate) async fn fetch_bounded_snapshot(
+    store: &Store,
+    session: &Session,
+    snapshot: SnapshotId,
+    limit: u64,
+) -> Result<(), NodeError> {
+    fetch_snapshot_inner(store, session, snapshot, None, Some(limit)).await
 }
 
 pub(crate) fn log_transfer_phase(token: Option<GrantToken>, phase: &'static str, start: Instant) {
@@ -134,6 +144,7 @@ async fn fetch_snapshot_inner(
     session: &Session,
     snapshot: SnapshotId,
     trace: Option<GrantToken>,
+    mut remaining: Option<u64>,
 ) -> Result<(), NodeError> {
     let fail = |reason: String| NodeError::Fetch {
         snapshot,
@@ -150,7 +161,7 @@ async fn fetch_snapshot_inner(
         if manifests.len() >= MAX_CHAIN {
             return Err(fail(format!("the bundle chain is longer than {MAX_CHAIN}")));
         }
-        let manifest = fetch_manifest(store, session, next, trace).await?;
+        let manifest = fetch_manifest(store, session, next, trace, &mut remaining).await?;
         if let Some(base) = manifest.git.as_ref().and_then(|git| git.bundle_base) {
             pending.push(base);
         }
@@ -165,7 +176,7 @@ async fn fetch_snapshot_inner(
             session,
             Store::data_chunks(&manifest),
             true,
-            None,
+            remaining,
             timing.as_mut(),
         )
         .await;
@@ -175,7 +186,10 @@ async fn fetch_snapshot_inner(
         if let Some((token, timing)) = trace.zip(timing) {
             timing.log(token, id, fetched.is_ok());
         }
-        fetched?;
+        let bytes = fetched?;
+        if let Some(room) = &mut remaining {
+            *room -= bytes;
+        }
         let publish_start = Instant::now();
         let published = with_store(store, move |store| Ok(store.publish(&manifest)?)).await?;
         log_transfer_phase(trace, "checkpoint_publish", publish_start);
@@ -192,6 +206,7 @@ async fn fetch_manifest(
     session: &Session,
     snapshot: SnapshotId,
     trace: Option<GrantToken>,
+    remaining: &mut Option<u64>,
 ) -> Result<SnapshotManifest, NodeError> {
     let fail = |reason: String| NodeError::Fetch {
         snapshot,
@@ -206,6 +221,11 @@ async fn fetch_manifest(
     log_transfer_phase(trace, "checkpoint_manifest_list", list_start);
     let ids = listed.ids().to_vec();
     let len = listed.byte_len();
+    if let Some(room) = remaining {
+        *room = room
+            .checked_sub(len)
+            .ok_or_else(|| fail("checkpoint exceeds the prefetch byte budget".into()))?;
+    }
     // The ids are the peer's word until the joined bytes hash to the
     // snapshot id, so what they hold is bounded by the declared length.
     let fetch_start = Instant::now();
@@ -250,7 +270,7 @@ async fn fetch_chunks(
     data: bool,
     limit: Option<u64>,
     mut timing: Option<&mut DataFetchTiming>,
-) -> Result<(), NodeError> {
+) -> Result<u64, NodeError> {
     let lookup_start = timing.as_ref().map(|_| Instant::now());
     let lookup = with_store(store, move |store| {
         let mut missing = Vec::new();
@@ -308,7 +328,7 @@ async fn fetch_chunks(
             }
         }
     }
-    Ok(())
+    Ok(limit.zip(room).map_or(0, |(limit, room)| limit - room))
 }
 
 /// The chunks `peer` listed for a manifest hold more than the `len` bytes it declared.

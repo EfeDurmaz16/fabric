@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
-    Attempt, AttemptId, AttemptStatus, CheckpointAck, CutDigest, Generation, ResourceRef,
+    Attempt, AttemptId, AttemptStatus, CheckpointAck, CutDigest, Generation, ManagedEvent,
+    ResourceRef,
 };
 use fabric_store::store::Store;
 
@@ -272,8 +273,20 @@ impl Verifier {
                     let outcome = verify(&verifying, &found, snapshot, cut).await;
                     match outcome {
                         Ok(ack) => match verifying.authority.acknowledge(job, ack).await {
-                            Ok(_) => {
+                            Ok(transition) => {
                                 tracing::info!(%job, %attempt, %snapshot, "acknowledged a checkpoint");
+                                if transition.events.iter().any(|event| {
+                                    matches!(event, ManagedEvent::CheckpointAcknowledged { .. })
+                                }) && verifying
+                                    .capsule_pool
+                                    .as_ref()
+                                    .is_some_and(crate::capsule_pool::Pool::prefetch_checkpoints)
+                                {
+                                    let authority = Arc::clone(&verifying);
+                                    tokio::spawn(async move {
+                                        crate::prefetch::offer(&authority, &found, snapshot).await;
+                                    });
+                                }
                             }
                             Err(e) => {
                                 tracing::info!(%job, %attempt, %snapshot, error = %e, "a verified checkpoint was not acknowledged");
