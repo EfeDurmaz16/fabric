@@ -808,7 +808,7 @@ Arguments:
 Options:
       --agents <N>                     Preview N goals for Git HEAD using local Codex (may incur model costs)
       --approve <DIGEST>               Submit an unchanged preview from this project without replanning
-      --capsule-auto <NODE>            Prefer existing runners. Allow one paid Capsule start for selected goals
+      --capsule-auto [<NODE>]          Allow one paid start. Omit NODE to use the sole configured overflow primary
       --capsule-last <NODE>            Assign the last of at least two planned goals to a paid Capsule primary
       --capsule-model <NAME>           Codex model on the Capsule worker for the final goal
       --eligible-goal <N>              Goal number eligible for Capsule, starting at 1. Repeat to select more

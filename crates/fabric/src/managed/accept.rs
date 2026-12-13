@@ -126,18 +126,31 @@ fn check_new(project: &Path, name: &str, policy: &IgnorePolicy) -> Result<()> {
     anyhow::bail!("output collides with a directory: {name:?}")
 }
 
-// Never merge overlapping files implicitly. Each agent started from the same
-// base, so applying one after another could silently discard an earlier edit.
+// Never merge overlapping files implicitly, even for overlapping projections
+// of the same source. A later edit could silently discard an earlier one.
 fn collect(
     review: &Path,
     project: &Path,
     stage: &Path,
     changed: &mut BTreeSet<String>,
+    scope: Option<&[String]>,
 ) -> Result<source::Staged> {
     let base = review.join("target");
     let child = review.join("child");
     let before = files(&base)?;
     let after = files(&child)?;
+    if let Some(names) = scope {
+        // Scopes list existing files only. Deletion is allowed, but a
+        // newly created path can never be part of this approved input.
+        ensure!(
+            before.keys().eq(names.iter()),
+            "review input differs from the approved goal scope"
+        );
+        ensure!(
+            after.keys().all(|name| before.contains_key(name)),
+            "output outside the approved goal scope"
+        );
+    }
     let names = before.keys().map(PathBuf::from).collect::<Vec<_>>();
     ensure!(!names.is_empty(), "empty batch source");
     let local =
@@ -166,6 +179,17 @@ fn collect(
         }
     }
     Ok(local)
+}
+
+fn patch_directory() -> Result<tempfile::TempDir> {
+    let stage = tempfile::Builder::new()
+        .prefix("fabric-accept-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    for dir in ["old", "new"] {
+        fs::create_dir(stage.path().join(dir))?;
+    }
+    Ok(stage)
 }
 
 fn patch(stage: &Path) -> Result<PathBuf> {
@@ -209,7 +233,7 @@ fn apply(root: &Path, patch: &Path, check: bool) -> Result<()> {
 
 // The owner installs a shell script in Git metadata, outside the staged source.
 // Neither a checkout file nor a job's proposed edits can nominate a command.
-fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match fs::File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -225,18 +249,18 @@ fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
             && meta.uid() == rustix::process::geteuid().as_raw()
             && meta.mode() & 0o022 == 0
             && meta.nlink() == 1,
-        "verification requires an owner-controlled regular file without links or group/public writes"
+        "Git-local policy requires an owner-controlled regular file without links or group/public writes"
     );
     let mut bytes = Vec::new();
     file.take(65_537).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= 65_536 && !bytes.contains(&0) && !bytes.trim_ascii().is_empty(),
-        "expected a nonempty verification file up to 64 KiB"
+        "expected a nonempty owner file up to 64 KiB"
     );
     Ok(Some(bytes))
 }
 
-fn owner_script(project: &Path) -> Result<Option<Vec<u8>>> {
+pub(super) fn git_dir(project: &Path) -> Result<PathBuf> {
     let dir = git(project)?
         .args(["rev-parse", "--absolute-git-dir"])
         .output()?;
@@ -249,9 +273,13 @@ fn owner_script(project: &Path) -> Result<Option<Vec<u8>>> {
     .canonicalize()?;
     ensure!(
         dir == project.join(".git") || !dir.starts_with(project),
-        "verification requires Git metadata outside the source tree"
+        "Git-local policy requires Git metadata outside the source tree"
     );
-    read_owned(&dir.join("fabric-verify")).context("read Git-local fabric-verify")
+    Ok(dir)
+}
+
+fn owner_script(project: &Path) -> Result<Option<Vec<u8>>> {
+    read_owned(&git_dir(project)?.join("fabric-verify")).context("read Git-local fabric-verify")
 }
 
 // The receipt is local evidence of a successful execution. A preview can
@@ -385,6 +413,40 @@ impl Check {
     }
 }
 
+// A new policy cannot retroactively authorize jobs that saw the whole tree.
+// Keep this gate local to accept so those jobs can still be inspected.
+fn require_unscoped(project: &Path) -> Result<()> {
+    let path = git_dir(project)?.join("fabric-scope.json");
+    ensure!(
+        read_owned(&path)?.is_none(),
+        "scope changed since admission, resubmit this unscoped batch"
+    );
+    Ok(())
+}
+
+fn review_sources(project: &Path, batch: &str, count: usize) -> Result<diff::Sources> {
+    let sources = diff::Sources::load(batch, count)?;
+    if !sources.scoped() {
+        require_unscoped(project)?;
+    }
+    Ok(sources)
+}
+
+fn scoped_checkout(
+    project: &Path,
+    batch: &str,
+    sources: &diff::Sources,
+) -> Result<Option<source::Staged>> {
+    // The verifier runs locally on the entire approved project. A scoped
+    // job's partial input would omit siblings and unrelated test fixtures.
+    if !sources.scoped() {
+        return Ok(None);
+    }
+    let full = source::stage(project, &[])?;
+    super::batch::check_scoped_base(batch, &full)?;
+    Ok(Some(full))
+}
+
 struct Review {
     project: PathBuf,
     head: String,
@@ -398,32 +460,27 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
     let head = clean_head(&project)?;
     client.node_id(|_| {}).await.map_err(Refused::from_client)?;
     let jobs = fleet::batch_jobs(&args.batch)?;
-    let base = fleet::batch_base(&args.batch)?;
-    let stage = tempfile::Builder::new()
-        .prefix("fabric-accept-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()?;
-    for dir in ["old", "new"] {
-        fs::create_dir(stage.path().join(dir))?;
-    }
+    let sources = review_sources(&project, &args.batch, jobs.len())?;
+    let stage = patch_directory()?;
     let mut files = BTreeSet::new();
     let mut requests = Vec::new();
     let mut selected = BTreeSet::new();
-    let mut checkout = None;
+    let mut checkout = scoped_checkout(&project, &args.batch, &sources)?;
     for job in &args.jobs {
         let index = jobs
             .iter()
             .position(|j| j == job)
             .context("job is outside the selected batch")?;
         ensure!(selected.insert(index), "duplicate job");
+        let (base, scope) = sources.goal(index)?;
         let request = diff::selection(client, job.parse()?, base, &args.batch, index)
             .await?
             .context("job has no verified output")?;
         let local = diff::with_preview(client, request, |root| {
-            collect(root, &project, stage.path(), &mut files)
+            collect(root, &project, stage.path(), &mut files, scope)
         })
         .await?;
-        if args.verify.is_some() {
+        if args.verify.is_some() && checkout.is_none() {
             checkout = Some(local);
         }
         requests.push((index, request));
@@ -448,11 +505,14 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
         .transpose()?;
     let confirm = async || -> Result<()> {
         for &(index, request) in &requests {
-            diff::confirm(
-                request.input,
-                diff::selection(client, request.input.job, base, &args.batch, index).await?,
-            )?;
+            let job = request.input.job;
+            let fresh = diff::selection(client, job, request.target, &args.batch, index).await?;
+            diff::confirm(request.input, fresh)?;
         }
+        ensure!(
+            review_sources(&project, &args.batch, jobs.len())? == sources,
+            "goal scopes changed during review"
+        );
         ensure!(
             clean_head(&project)? == head
                 && owner_script(&project)?.as_ref() == check.as_ref().map(|c| &c.script),
@@ -599,6 +659,60 @@ mod tests {
         write_patch(&mut out, &patch)?;
         let text = String::from_utf8(out)?;
         assert!(text.contains("+final edit") && !text.contains('\x1b'));
+        Ok(())
+    }
+
+    #[test]
+    fn goal_scope_rejects_unapproved_results_before_writing_a_patch() -> Result<()> {
+        let review = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        let stage = tempfile::tempdir()?;
+        for dir in ["target", "child"] {
+            fs::create_dir(review.path().join(dir))?;
+        }
+        for dir in [project.path().to_owned(), review.path().join("target")] {
+            fs::write(dir.join("in"), "start")?;
+        }
+        let revision = review.path().join("child");
+        fs::write(revision.join("in"), "edit")?;
+        fs::write(revision.join("other"), "unapproved")?;
+        let mut changed = BTreeSet::new();
+        let mut attempt = |name: &str| {
+            collect(
+                review.path(),
+                project.path(),
+                stage.path(),
+                &mut changed,
+                Some(&[name.to_owned()]),
+            )
+        };
+        assert!(attempt("other").is_err());
+        assert!(attempt("in").is_err());
+        assert!(!stage.path().join("old").exists());
+        fs::remove_file(revision.join("other"))?;
+        attempt("in")?;
+        assert_eq!(fs::read(stage.path().join("new/in"))?, b"edit");
+        assert_eq!(changed.into_iter().collect::<Vec<_>>(), ["in"]);
+        Ok(())
+    }
+
+    #[test]
+    fn unscoped_review_refuses_a_later_policy_even_when_malformed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        ensure!(
+            git(&root)?.args(["init", "-q"]).status()?.success(),
+            "Git fixture failed"
+        );
+        require_unscoped(&root)?;
+        let policy = root.join(".git/fabric-scope.json");
+        for content in [r#"{"goals":[["README.md"]]}"#, "{", ""] {
+            fs::write(&policy, content)?;
+            assert!(require_unscoped(&root).is_err());
+        }
+        fs::remove_file(&policy)?;
+        std::os::unix::fs::symlink("missing", &policy)?;
+        assert!(require_unscoped(&root).is_err());
         Ok(())
     }
 

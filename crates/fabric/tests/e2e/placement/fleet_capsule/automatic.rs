@@ -2,12 +2,13 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use super::{install_mixed_harness, mixed_pool, project_cli};
 use crate::checkpoint_producers::producer_gate;
+use crate::partition::workspace;
 use crate::placement::write_authority_config;
 use crate::world::{Env, Fallible, Node, wait_for};
 
@@ -40,32 +41,19 @@ steady_wait_ms = 500
 disk_bytes = 4294967296"#,
         runner.id
     )?;
+    if eligible == 0 {
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(authority.state().join("capsule-pool.toml"))?,
+            r#"forecast_file = "forecast.json""#
+        )?;
+        authority.daemon_env("FABRIC_LOG", "info".into());
+    }
     authority.start(None)?;
 
     let cli = |args: &[&str]| project_cli(&env, &authority, args);
-    let original = cli(&[
-        "run",
-        "Improve greetings",
-        "--agents",
-        "2",
-        "--model",
-        "local",
-        "--json",
-    ])?;
-    let plan = cli(&[
-        "run",
-        "--from-plan",
-        original["digest"].as_str().ok_or("original plan")?,
-        "--capsule-auto",
-        &runner.id,
-        "--eligible-goal",
-        &(eligible + 1).to_string(),
-        "--replay-safe",
-        "--json",
-    ])?;
-    assert_eq!(plan["goals"], json!(goals));
-    assert_eq!(plan["automatic"]["goal_indices"], json!([eligible]));
-    assert_eq!(plan["automatic"]["max_starts"], 1);
+    let plan = preview(&env, &runner, goals, eligible, cli)?;
     let batch = plan["batch"].as_str().ok_or("batch")?;
     let leases = authority.state().join("capsule-pool.leases");
     let receipt = leases.join(format!("{batch}.start"));
@@ -82,6 +70,9 @@ disk_bytes = 4294967296"#,
         "--json",
     ];
     let submitted = cli(&approve)?;
+    if eligible == 0 {
+        await_forecast_gate(&authority, batch, &requests, &receipt)?;
+    }
     assert_eq!(submitted["batch"], batch);
     let jobs = &submitted["jobs"];
     let public = jobs[eligible].as_str().ok_or("public job")?;
@@ -92,6 +83,8 @@ disk_bytes = 4294967296"#,
     // A process can reach its gate before the authority observes Running.
     // Keep both agents alive until that observation exists for both grants.
     wait_until_running(&env, &authority, batch)?;
+    let private = jobs[1 - eligible].as_str().ok_or("private job")?;
+    check_exports(&env, &authority, &runner, private, public)?;
     let reservation = fs::read(&receipt)?;
     assert_eq!(cli(&approve)?, submitted);
     private_gate.write_all(b"release\n")?;
@@ -125,6 +118,117 @@ disk_bytes = 4294967296"#,
     review(&env, &authority, batch, jobs, eligible)
 }
 
+// The first goal's fixture mirrors scripts/fleet_forecast.py without a
+// Python runtime. Missing observations must not spend the only lease. A
+// matching refresh should wake the same job without another submission.
+fn await_forecast_gate(
+    authority: &Node,
+    batch: &str,
+    requests: &std::path::Path,
+    receipt: &std::path::Path,
+) -> Fallible {
+    let start = Instant::now();
+    while !authority.log().contains("missing_or_invalid") {
+        if start.elapsed() > Duration::from_secs(30) {
+            return Err(format!("expected forecast gate: {}", authority.log()).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!requests.exists() && !receipt.exists());
+    let forecast = json!({
+        "schema": 1, "batch_id": batch, "goal_index": 1, "model": "local",
+        "observed_at_ms": SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+        "valid_for_ms": 60_000, "comparable": true, "min_savings_ms": 1_000,
+        "trusted_slot_ms": 30_000, "private_remaining_ms": 30_000,
+        "local_ms": [18_000, 19_000, 20_000], "cloud_ms": [9_000, 10_000, 11_000],
+        "estimated_cost_microusd": 4_000, "max_estimated_capsule_microusd": 5_000
+    });
+    let mut tmp = tempfile::NamedTempFile::new_in(authority.state())?;
+    tmp.write_all(&serde_json::to_vec(&forecast)?)?;
+    tmp.persist(authority.state().join("forecast.json"))?;
+    Ok(())
+}
+
+fn preview(
+    env: &Env,
+    runner: &Node,
+    goals: [&str; 2],
+    eligible: usize,
+    cli: impl Fn(&[&str]) -> Fallible<Value>,
+) -> Fallible<Value> {
+    let original = cli(&[
+        "run",
+        "Improve greetings",
+        "--agents",
+        "2",
+        "--model",
+        "local",
+        "--json",
+    ])?;
+    // Narrow an existing preview without calling the planner again. Exercise
+    // both a pool-selected route and an explicit primary.
+    let scope = crate::planner::scoped_inputs(env, eligible)?;
+    let mut args = vec![
+        "run",
+        "--from-plan",
+        original["digest"].as_str().ok_or("original plan")?,
+        "--capsule-auto",
+    ];
+    if eligible == 1 {
+        args.push(&runner.id);
+    }
+    let number = (eligible + 1).to_string();
+    args.extend([
+        "--eligible-goal",
+        number.as_str(),
+        "--replay-safe",
+        "--json",
+    ]);
+    let plan = cli(&args)?;
+    assert_eq!(plan["automatic"]["primary"], runner.id);
+    assert_eq!(plan["goals"], json!(goals));
+    assert_eq!(plan["scope"], scope);
+    assert_eq!(plan["automatic"]["goal_indices"], json!([eligible]));
+    assert_eq!(plan["automatic"]["max_starts"], 1);
+    Ok(plan)
+}
+
+// Probe the real workspaces before either agent exits. A sparse checkout
+// would hide the canary from ls but still expose the original Git blob.
+fn check_exports(
+    env: &Env,
+    authority: &Node,
+    runner: &Node,
+    private: &str,
+    public: &str,
+) -> Fallible {
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        env.command("git", authority.state())
+            .current_dir(dir)
+            .args(args)
+            .output()
+    };
+    let canary = git(&env.repo, &["rev-parse", "HEAD:package.json"])?;
+    assert!(canary.status.success());
+    let oid = String::from_utf8(canary.stdout)?;
+    let lookup = ["cat-file", "-e", oid.trim()];
+    assert!(git(&env.repo, &lookup)?.status.success());
+    for (dir, allowed, forbidden) in [
+        (env.work(private), "src/greet.txt", "README.md"),
+        (
+            workspace(runner, public.parse()?),
+            "README.md",
+            "src/greet.txt",
+        ),
+    ] {
+        assert!(dir.join(allowed).is_file(), "{}", dir.display());
+        assert!(!dir.join(forbidden).try_exists()?);
+        assert!(!dir.join("package.json").try_exists()?);
+        assert!(!git(&dir, &lookup)?.status.success(), "{}", dir.display());
+    }
+    Ok(())
+}
+
 fn wait_until_running(env: &Env, authority: &Node, batch: &str) -> Fallible {
     let start = Instant::now();
     loop {
@@ -143,6 +247,10 @@ fn review(env: &Env, authority: &Node, batch: &str, jobs: &Value, eligible: usiz
     let cli = |args: &[&str]| project_cli(env, authority, args);
     let diff = cli(&["diff", batch, "--json"])?;
     assert_eq!(diff["overlaps"], json!([]));
+    assert_ne!(
+        diff["alternatives"][0]["base"],
+        diff["alternatives"][1]["base"]
+    );
     for (index, path, added) in [
         (eligible, "README.md", "Document greetings\n"),
         (1 - eligible, "src/greet.txt", "Write greetings\n"),
@@ -162,7 +270,8 @@ fn review(env: &Env, authority: &Node, batch: &str, jobs: &Value, eligible: usiz
         .mode(0o600)
         .open(env.repo.join(".git/fabric-verify"))?
         .write_all(
-            br#"test "$(cat src/greet.txt)" = "Write greetings" &&
+            br#"test "$(cat package.json)" = '{"name": "fixture", "version": "1.0.0"}' &&
+test "$(cat src/greet.txt)" = "Write greetings" &&
 test "$(cat README.md)" = "Document greetings"
 "#,
         )?;
@@ -179,7 +288,18 @@ test "$(cat README.md)" = "Document greetings"
     );
     assert_eq!(fs::read_to_string(env.repo.join("README.md"))?, "hello\n");
     let passed = checked["digest"].as_str().ok_or("checked digest")?;
-    let applied = cli(&[&accept[..], &["--apply", passed]].concat())?;
+    let apply = [&accept[..], &["--apply", passed]].concat();
+    fs::remove_file(env.repo.join(".git/fabric-scope.json"))?;
+    let stale = env
+        .command(env.fabric(), authority.state())
+        .current_dir(&env.repo)
+        .args(&apply)
+        .output()?;
+    assert!(!stale.status.success(), "{stale:?}");
+    assert!(String::from_utf8(stale.stderr)?.contains("scope"));
+    assert_eq!(fs::read_to_string(env.repo.join("README.md"))?, "hello\n");
+    crate::planner::scoped_inputs(env, eligible)?;
+    let applied = cli(&apply)?;
     assert_eq!(applied["applied"], true);
     assert_eq!(
         fs::read_to_string(env.repo.join("src/greet.txt"))?,

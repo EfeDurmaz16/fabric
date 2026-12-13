@@ -22,6 +22,7 @@ pub(crate) mod fleet;
 pub(crate) mod follow;
 pub(crate) mod planner;
 pub(crate) mod ps;
+mod scope;
 pub(crate) mod source;
 
 use std::{path::PathBuf, process::ExitCode};

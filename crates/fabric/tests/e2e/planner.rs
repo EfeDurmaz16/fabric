@@ -18,7 +18,7 @@ fn cli(env: &Env, node: &Node, args: &[&str], success: bool) -> Fallible<String>
     let stderr = String::from_utf8(out.stderr)?;
     assert_eq!(out.status.success(), success, "{stdout} {stderr}");
     assert!(!format!("{stdout}{stderr}").contains("do-not-copy"));
-    Ok(stdout)
+    Ok(if success { stdout } else { stderr })
 }
 
 const ARGS: &[&str] = &[
@@ -308,13 +308,28 @@ echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
     Ok(())
 }
 
+pub(super) fn scoped_inputs(env: &Env, docs_index: usize) -> Fallible<serde_json::Value> {
+    let file = env.repo.join(".git/fabric-scope.json");
+    let mut paths = [["src/greet.txt"], ["README.md"]];
+    paths.swap(docs_index, 1);
+    let scope = serde_json::json!({"goals": paths});
+    fs::write(&file, serde_json::to_vec(&scope)?)?;
+    fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+    Ok(scope)
+}
+
 fn install_single_preview(env: &Env) -> Fallible {
     env.install_fake_codex()?;
     fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
     env.install(
         "codex",
         r#"#!/bin/sh
-if [ "$2" != "--sandbox" ]; then exec fixture-codex "$@"; fi
+if [ "$2" != "--sandbox" ]; then
+    if [ "$1" = exec ] && [ -f "$HOME/escape" ]; then
+        printf 'outside scope' > extra.txt || exit 1
+    fi
+    exec fixture-codex "$@"
+fi
 set -eu
 cat >/dev/null
 test ! -e "$HOME/no-replan"
@@ -332,6 +347,7 @@ fn automatic_placement_binds_an_exact_goal_set_without_replanning() -> Fallible 
     let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
     fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
     install_single_preview(&env)?;
+    scoped_inputs(&env, 1)?;
     let primary = NodeId::from_bytes([1; 32]).to_string();
     let other = NodeId::from_bytes([2; 32]).to_string();
     let route = [
@@ -440,5 +456,82 @@ fn check_missing_pool(env: &Env, node: &mut Node, digest: &str, batch: &str) -> 
     ] {
         assert!(node.fails(args)?.contains("batch admission incomplete"));
     }
+    Ok(())
+}
+
+#[test]
+fn automatic_scope_is_required_and_cannot_be_widened_after_preview() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    install_single_preview(&env)?;
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    let primary = fabric_core::id::NodeId::from_bytes([1; 32]).to_string();
+    let route = [
+        "--capsule-auto",
+        &primary,
+        "--eligible-goal",
+        "2",
+        "--replay-safe",
+    ];
+    let args = [ARGS, &route].concat();
+    let denied = cli(&env, &node, &args, false)?;
+    assert!(denied.contains("scope"), "{denied}");
+    scoped_inputs(&env, 1)?;
+    let policy = env.repo.join(".git/fabric-scope.json");
+    for invalid in [
+        r#"{"goals":[["README.md"]]}"#,
+        r#"{"goals":[["src/greet.txt"],["../private"]]}"#,
+        r#"{"goals":[["src/greet.txt"],["README.md","README.md"]]}"#,
+        r#"{"goals":[["src/greet.txt"],["missing.txt"]]}"#,
+    ] {
+        fs::write(&policy, invalid)?;
+        cli(&env, &node, &args, false)?;
+    }
+    scoped_inputs(&env, 1)?;
+    let preview = answer(&cli(&env, &node, &args, true)?)?;
+    let digest = preview["digest"].as_str().ok_or("approval")?;
+    fs::write(
+        &policy,
+        r#"{"goals":[["src/greet.txt"],["README.md","package.json"]]}"#,
+    )?;
+    let revised = answer(&cli(&env, &node, &args, true)?)?;
+    assert_ne!(preview["batch"], revised["batch"]);
+    assert_ne!(preview["digest"], revised["digest"]);
+    node.start(None)?;
+    let denied = cli(&env, &node, &["--approve", digest], false)?;
+    assert!(denied.contains("scope changed"), "{denied}");
+    assert_eq!(
+        answer(&node.ok(&["ps", "--json"])?)?["jobs"],
+        serde_json::json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_agent_cannot_add_an_unapproved_file_to_the_checkout() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    install_single_preview(&env)?;
+    scoped_inputs(&env, 1)?;
+    fs::write(env.home.join("escape"), "")?;
+    node.daemon_env("FAKE_CODEX_BURST_DELAY", "0.1".into());
+    node.start(None)?;
+    let plan = answer(&cli(&env, &node, ARGS, true)?)?;
+    let digest = plan["digest"].as_str().ok_or("digest")?;
+    let submitted = answer(&cli(&env, &node, &["--approve", digest], true)?)?;
+    let batch = submitted["batch"].as_str().ok_or("batch")?;
+    let first = submitted["jobs"][0].as_str().ok_or("job")?;
+    let result = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(result["succeeded"], 2, "{result}");
+    let out = env
+        .command(env.fabric(), node.state())
+        .current_dir(&env.repo)
+        .args(["accept", batch, "--job", first, "--json"])
+        .output()?;
+    assert!(!out.status.success(), "{out:?}");
+    let error = String::from_utf8(out.stderr)?;
+    assert!(error.contains("outside the approved goal scope"), "{error}");
+    assert!(!env.repo.join("extra.txt").try_exists()?);
     Ok(())
 }

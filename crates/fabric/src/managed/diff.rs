@@ -70,7 +70,7 @@ fn select(
         .initial_checkpoint
         .context("missing initial checkpoint")?;
     // On recovery the preview API checks the latest grant against its own
-    // initial snapshot. Trace each earlier handoff to the common batch base.
+    // initial snapshot. Trace each earlier handoff to the original goal input.
     let mut from = initial;
     let mut generation = last.generation;
     for old in primary.rev() {
@@ -327,8 +327,42 @@ pub(super) async fn with_preview<T>(
     result
 }
 
+// Each scoped job starts from its own projection, even on retry. Only
+// unscoped batches may fall back to the full source for ancestry checks.
+#[derive(Eq, PartialEq)]
+pub(super) struct Sources {
+    base: SnapshotId,
+    scopes: Option<super::batch::JobScopes>,
+}
+
+impl Sources {
+    pub(super) fn load(batch: &str, count: usize) -> Result<Self> {
+        let base = super::fleet::batch_base(batch)?;
+        let scopes = super::batch::batch_scopes(batch)?;
+        ensure!(
+            scopes.as_ref().is_none_or(|rows| rows.len() == count),
+            "goal scope count differs from batch"
+        );
+        Ok(Self { base, scopes })
+    }
+
+    pub(super) fn scoped(&self) -> bool {
+        self.scopes.is_some()
+    }
+
+    pub(super) fn goal(&self, index: usize) -> Result<(SnapshotId, Option<&[String]>)> {
+        let Some(rows) = &self.scopes else {
+            return Ok((self.base, None));
+        };
+        let (base, names) = rows.get(index).context("missing goal scope")?;
+        ensure!(!names.is_empty(), "empty goal scope");
+        Ok((*base, Some(names)))
+    }
+}
+
 #[derive(Serialize)]
 struct Alternative {
+    base: SnapshotId,
     job: String,
     input: Option<ManagedConsumerSelection>,
     changes: Vec<Change>,
@@ -338,6 +372,9 @@ fn render(base: SnapshotId, rows: &[Alternative], overlaps: &[&str]) -> Result<(
     let mut out = std::io::stdout().lock();
     writeln!(out, "Base {base}")?;
     for (index, row) in rows.iter().enumerate() {
+        if row.base != base {
+            writeln!(out, "[{index}] scoped base {}", row.base)?;
+        }
         let Some(input) = row.input else {
             writeln!(out, "[{index}] {} no verified output yet", row.job)?;
             continue;
@@ -394,11 +431,13 @@ pub(super) fn confirm(
 pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Result<ExitCode> {
     client.node_id(|_| {}).await.map_err(Refused::from_client)?;
     let jobs = super::fleet::batch_jobs(&args.batch)?;
-    let base = super::fleet::batch_base(&args.batch)?;
+    let sources = Sources::load(&args.batch, jobs.len())?;
+    let base = sources.base;
     let mut rows = Vec::new();
     let mut budget = 1024 * 1024;
     for (index, job) in jobs.into_iter().enumerate() {
-        let request = selection(client, job.parse()?, base, &args.batch, index).await?;
+        let (goal_base, _) = sources.goal(index)?;
+        let request = selection(client, job.parse()?, goal_base, &args.batch, index).await?;
         let changes = match request {
             Some(expected) => {
                 with_preview(client, expected, |root| changes(root, &mut budget)).await?
@@ -406,6 +445,7 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
             None => Vec::new(),
         };
         rows.push(Alternative {
+            base: goal_base,
             job,
             input: request.map(|r| r.input),
             changes,
@@ -417,7 +457,7 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
         if let Some(input) = row.input {
             confirm(
                 input,
-                selection(client, input.job, base, &args.batch, index).await?,
+                selection(client, input.job, row.base, &args.batch, index).await?,
             )?;
         }
         for change in &row.changes {
@@ -445,6 +485,25 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
 mod tests {
     use super::*;
     use fabric_core::managed::{AttemptId, Generation, TaskId};
+
+    #[test]
+    fn scoped_goals_do_not_fall_back_to_the_full_batch() -> Result<()> {
+        let base = SnapshotId::from_bytes([1; 32]);
+        let first = SnapshotId::from_bytes([2; 32]);
+        let second = SnapshotId::from_bytes([3; 32]);
+        let mut sources = Sources { base, scopes: None };
+        assert_eq!(sources.goal(0)?, (base, None));
+        sources.scopes = Some(vec![
+            (first, vec!["one".into()]),
+            (second, vec!["two".into()]),
+        ]);
+        assert_eq!(sources.goal(0)?.0, first);
+        let (id, paths) = sources.goal(1)?;
+        assert_eq!(id, second);
+        assert_eq!(paths.unwrap(), ["two"]);
+        assert!(sources.goal(2).is_err());
+        Ok(())
+    }
 
     #[test]
     fn separate_edits_and_binary_hashes() -> Result<()> {

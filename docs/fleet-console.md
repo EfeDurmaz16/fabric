@@ -36,6 +36,32 @@ edits are excluded. Each job can incur model and worker costs. Repeating
 the same approval reconnects to the same batch. If the staged input changed,
 preview again. Keep the plan files in your private Fabric home.
 
+## Limit each job to named files
+
+Automatic cloud placement requires a file list for each goal. Prepare it
+before planning to limit the filenames shown to the planner, or add it
+when routing an existing local preview. This example assumes two existing
+files at Git HEAD. Check the order against the goals before approval.
+
+```sh
+policy="$(git rev-parse --absolute-git-dir)/fabric-scope.json"
+(umask 077 && set -C && printf '%s\n' '{"goals":[["src/parser.rs"],["examples/demo.rs"]]}' > "$policy")
+```
+
+The file stays on the owner machine. Use a private, regular file, no
+links. Each list must be nonempty and contain distinct, exact paths.
+Remove the policy when finished to return to ordinary full source jobs.
+Changing it invalidates pending approvals and acceptance checks. It does
+not cancel queued jobs. Cancel those separately before changing the policy. An existing policy also applies to local jobs. Do not combine it with
+`--include`. This version accepts edits or deletions of listed files only.
+Add fixtures and dependencies explicitly if the job needs them.
+
+Each job receives only its listed files. The trusted authority still stages
+the full input for verification. The planner can see names across the
+selected lists, and the objective and generated goals may mention private
+data. Review the text too. File selection limits the input and accepted
+patch. It does not isolate an agent from its host or control network access.
+
 ## Send the last job to Capsule
 
 This is optional and can incur compute and model charges. Configure a
@@ -81,9 +107,9 @@ pool.
 
 1. In **New run**, allow Capsule for selected jobs. Preview the goals.
 2. Select only work that can leave the trusted pool and safely restart.
-   Review the full file list, primary, model and one start limit. Every
-   selected job receives the **whole staged source**. Keep private fixtures
-   and credentials outside it. Do not approve if any file is unsuitable.
+   Review each file list, the primary, the model and the one start limit.
+   Keep credentials out of all jobs. Check that the approved file list
+   matches the goal even if the planner changed the order.
 3. Confirm replay consent and run. Return to the batch to see placement,
    queue time, latest attempt time and release status where available.
    Missing billing information means unknown cost.
@@ -94,11 +120,13 @@ your preview, starting at 1.
 
 ```sh
 fabric run "Update the parser and its example separately" --agents 2 --model "$WORKER_MODEL"
-fabric run --from-plan "$PLAN_DIGEST" --capsule-auto "$PRIMARY_NODE_ID" \
+fabric run --from-plan "$PLAN_DIGEST" --capsule-auto \
   --eligible-goal 2 --replay-safe
 fabric run --approve "$ROUTED_DIGEST" --follow
 ```
 
+With a single configured overflow primary, Fabric finds its ID at preview.
+If the pool contains several, pass `--capsule-auto NODE` explicitly.
 The second command prints a new digest. Approving the original digest still
 uses ordinary placement. A different source, primary, model or selection
 requires a new preview. The primary identifies a worker, not the billing
@@ -112,7 +140,9 @@ single start allowance for the entire batch before invoking Capsule. A lost
 reply or a replacement request does not reset it. A crash after reservation
 can spend the allowance even if the VM never starts. This limit counts starts,
 not model calls, VM duration or dollars. Keep the authority state intact.
-Use [offline replay](fleet-forecast.md) to compare alternative waits.
+An optional [forecast](fleet-forecast.md) can keep work local when starting
+a worker would save too little time. [Compare verified runs](fleet-usage.md)
+before drawing conclusions about speed or cost.
 
 ## Apply a selection
 

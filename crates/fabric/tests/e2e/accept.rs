@@ -210,6 +210,17 @@ touch build-artifact
     fs::write(&script, "true")?;
     pair(&["--apply", passed], false)?;
     fs::write(&script, check)?;
+    // A newly installed policy also invalidates a previously verified
+    // unscoped batch. Its third job would otherwise add an unapproved file.
+    let policy = project.join(".git/fabric-scope.json");
+    fs::write(
+        &policy,
+        r#"{"goals":[["hello.txt"],["hello.txt"],["hello.txt"]]}"#,
+    )?;
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o600))?;
+    pair(&["--apply", passed], false)?;
+    assert!(!project.join("sub").exists());
+    fs::remove_file(policy)?;
     let applied = answer(&pair(&["--apply", passed], true)?)?;
     assert_eq!(applied["verification"]["status"], "passed");
     assert_eq!(applied["digest"], passed);
