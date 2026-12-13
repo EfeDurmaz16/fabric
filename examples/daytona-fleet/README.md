@@ -66,11 +66,10 @@ replacement's first running journal event on the same host. The total excludes
 compilation and pairing. The region names are labels. These timings measure
 the local fixture only. Provider cost is unknown and recorded as `null`.
 
-## What still needs a live test
+## Live proof
 
-The client only accepts a loopback emulator. The next step is to run a single
-worker from a pinned Linux snapshot through the real [Daytona session
-API](https://www.daytona.io/docs/en/typescript-sdk/process/), check bidirectional
-streaming under load and disconnect, and confirm deletion by sandbox ID.
-Real snapshot startup, network restrictions, warm spares, regional capacity,
-model execution and billing all remain untested.
+See [two live Daytona sandboxes](LIVE.md) for the separate paid experiment.
+That path uses a custom Linux snapshot, real PTY sessions, one test job
+and a prewarmed replacement. It checks the exact checkpoint identity, file
+contents and absence of both resources. The local emulator remains the
+default. No paid calls occur in the test suite.
