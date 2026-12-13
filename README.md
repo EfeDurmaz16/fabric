@@ -26,6 +26,6 @@ fabric diff "$BATCH"
 
 The [two agent walkthrough](docs/evidence/two-codex/README.md) shows what the results look like. No cloud worker account is required.
 
-[Planning and dashboard (source build)](docs/fleet-console.md) · [First fleet](docs/start/first-fleet.md) · [Demo without a model](examples/first-placement/README.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Pi recovery](examples/pi-durable/README.md)
+[CLI and dashboard preview](docs/fleet-install.md) · [Plan and verify changes](docs/fleet-console.md) · [First fleet](docs/start/first-fleet.md) · [Demo without a model](examples/first-placement/README.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Pi recovery](examples/pi-durable/README.md)
 
 [Docs](docs/README.md) · [CLI](docs/reference/cli.md) · [Node SDK](sdk/typescript/README.md) · [Python SDK](sdk/python/README.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)

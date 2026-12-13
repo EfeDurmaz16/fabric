@@ -1,6 +1,6 @@
 # Plan, run and accept
 
-These commands require a checkout of this feature and a matching CLI build.
+Use the [matching CLI and dashboard preview](fleet-install.md) or build from source.
 They are not in v0.2.0. Work at the root of a trusted Git repository. Run
 `fabric init` and `fabric doctor` first. The dashboard is optional.
 
@@ -64,13 +64,55 @@ fabric run "Implement the parser and document its API separately" --agents 2 \
 Preview can call the planner but cannot start a worker. Approval pins the
 last job to the named route. If needed, the authority asks Capsule to start
 the worker. Earlier jobs use ordinary placement. To keep the first job on
-your Mac, make it the only eligible steady runner. For automatic overflow
-or limits on estimated costs, use a [fleet manifest](fleet-budget.md).
+your Mac, make it the only eligible steady runner. For limits on estimated costs, use a [fleet manifest](fleet-budget.md).
 
 Approval covers one routed goal. Recovery can use a replacement and incur
 further charges. Jobs are admitted in order, so an earlier job can start
 before a later one is refused. Check the batch before retrying and reuse
 the same approval digest to avoid duplicating work.
+
+## Let a selected job use spare capacity
+
+[Check the worker setup](fleet-readiness.md) first. Start with one trusted
+runner and one configured Capsule overflow primary. Use the same explicit
+model on both. The dashboard needs the primary and model variables shown
+above. A regular runner can be remote. Put only trusted machines in that
+pool.
+
+1. In **New run**, allow Capsule for selected jobs. Preview the goals.
+2. Select only work that can leave the trusted pool and safely restart.
+   Review the full file list, primary, model and one start limit. Every
+   selected job receives the **whole staged source**. Keep private fixtures
+   and credentials outside it. Do not approve if any file is unsuitable.
+3. Confirm replay consent and run. Return to the batch to see placement,
+   queue time, latest attempt time and release status where available.
+   Missing billing information means unknown cost.
+
+The CLI can rebind a saved preview without a second planning call. Here the
+user checked that goal 2 describes the public example. Use the number in
+your preview, starting at 1.
+
+```sh
+fabric run "Update the parser and its example separately" --agents 2 --model "$WORKER_MODEL"
+fabric run --from-plan "$PLAN_DIGEST" --capsule-auto "$PRIMARY_NODE_ID" \
+  --eligible-goal 2 --replay-safe
+fabric run --approve "$ROUTED_DIGEST" --follow
+```
+
+The second command prints a new digest. Approving the original digest still
+uses ordinary placement. A different source, primary, model or selection
+requires a new preview. The primary identifies a worker, not the billing
+account behind its credentials. The operator must check that account.
+
+The authority gives ordinary siblings first access to existing slots and
+uses the configured [overflow policy](warm-capacity.md) for eligible jobs.
+Set a nonzero `steady_wait_ms` to absorb short queues and check the burst
+threshold. An immediate burst can skip the wait. The authority records a
+single start allowance for the entire batch before invoking Capsule. A lost
+reply or a replacement request does not reset it. A crash after reservation
+can spend the allowance even if the VM never starts. This limit counts starts,
+not model calls, VM duration or dollars. Keep the authority state intact.
+Use [offline replay](fleet-forecast.md) to compare alternative waits.
 
 ## Apply a selection
 
@@ -100,9 +142,36 @@ The approval binds the destination, HEAD and patch. No commit or staging
 occurs. Check new files with git status because git diff omits untracked
 files. Avoid concurrent edits during application.
 
+## Check the edits together
+
+An optional owner supplied check runs the selected edits together on a
+temporary copy. For a trusted project, put a shell script in
+`$(git rev-parse --absolute-git-dir)/fabric-verify`. Keep it private and
+outside the tracked source. For example, if the project uses Python's
+standard test runner the script can contain `python3 -m unittest tests.test_api`.
+The copy contains only staged paths and the selected edits. Check that
+filters such as `.fabricignore` did not exclude the tests or their fixtures.
+
+Only run checks on trusted changes. The check runs as your user on this
+host with filesystem and network access. It has a temporary home and a
+minimal environment with `PATH=/usr/bin:/bin`. This is **not a sandbox**.
+Inspect the script and both patches before choosing **Verify selection**.
+The shell runs with `-e` and a two minute timeout. There is no Git history.
+
+```sh
+fabric accept "$BATCH" --job "$A" --job "$B"
+fabric accept "$BATCH" --job "$A" --job "$B" --verify "$PREVIEW_DIGEST"
+fabric accept "$BATCH" --job "$A" --job "$B" --apply "$VERIFIED_DIGEST"
+```
+
+A failed check leaves the checkout untouched. A passing check returns a
+separate digest for application. If the script, selection or base changes,
+preview and verify again. Without a configured script the ordinary preview
+and application flow remains available.
+
 ## Use the dashboard
 
-Build the matching Fabric CLI in the repository root. Installation needs
+If building from source, start in the repository root. This needs
 Bun 1.3.14 and a stable Rust toolchain at least 1.99 for the separate server.
 The CLI keeps its own pinned toolchain.
 
@@ -124,7 +193,7 @@ leaving submitted jobs with the daemon.
 * **New run** previews a plan. **Approve and run** submits it.
 * **Review** opens the batch. Expand files, select jobs, preview changes and
   check the destination before applying. Only the launch checkout is writable.
-  Return to the CLI to see a batch outside the recent job window.
+  Reload a batch link to revisit its specific jobs.
 
 The dashboard uses Laravel Rust and Inertia with React. Its assets ship inside
 the optional binary. It binds to loopback and requires a session cookie and
