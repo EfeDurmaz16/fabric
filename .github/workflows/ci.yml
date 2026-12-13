@@ -218,6 +218,7 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --no-self-update
           bun install --frozen-lockfile
           bun run build
+          bun test ui/approvals.test.mjs
           cargo +1.100.1 fmt --check
           cargo +1.100.1 clippy --locked --all-targets -- -D warnings
           cargo +1.100.1 test --locked
@@ -271,6 +272,10 @@ jobs:
         working-directory: .
         run: cargo build -p fabric --locked --features fixtures --bin fabric --bin fabric-fake-agent
 
+      - name: Check offline worker setup
+        working-directory: .
+        run: FABRIC_BIN="$PWD/target/debug/fabric" node --test scripts/fleet-ready.test.mjs
+
       - name: Test capability receipt routing
         working-directory: .
         run: |
@@ -288,7 +293,7 @@ jobs:
       - name: Test attempt usage accounting
         if: runner.os == 'Linux'
         working-directory: .
-        run: python3 -m unittest discover -s scripts -p test_fleet_usage.py
+        run: python3 -m unittest discover -s scripts -p 'test_fleet_*.py'
 
       - name: Test the durable Docker pool dispatch loop
         if: runner.os == 'Linux'
