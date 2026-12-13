@@ -68,6 +68,8 @@ test('fresh PTYs carry fragmented binary records through the real guest on paral
     await Promise.all([roundtrip(), roundtrip()]);
     await roundtrip();
     await Promise.all([bridge.close(), bridge.close()]);
+    const closedLocally = await Promise.race([bridge.disconnected, Promise.resolve(null)]);
+    assert.equal(closedLocally,null);
     assert.equal(sessions.size, 3);
     assert.deepEqual(detached, sessions);
     assert.deepEqual(killed, sessions);
@@ -88,7 +90,7 @@ test('reject invalid provider, shell syntax and invalid ports before binding', a
 
 for (const [label, frame] of [
   ['invalid base64', 'D/a==\n'], ['oversize', 'D' + 'A'.repeat(10925)],
-  ['duplicate hello', 'R\n'], ['bad frame', 'X\n'], ['remote disconnect', null],
+  ['duplicate hello', 'R\n'], ['bad frame', 'X\n'], ['remote disconnect', null], ['guest EOF', 'E\n'],
 ]) {
   test('close on ' + label, { timeout: 3000 }, async t => {
     let cleaned = 0;
@@ -114,7 +116,8 @@ for (const [label, frame] of [
     socket.resume();
     await once(socket, 'close');
     await bridge.close();
-    assert.equal(bridge.stats.failures, 1);
+    assert.equal((await bridge.disconnected).kind,frame === 'E\n' ? 'guest_eof' : 'pty_closed');
+    assert.equal(bridge.stats.failures, frame === 'E\n' ? 0 : 1);
     assert.equal(bridge.stats.down, 0);
     assert.equal(cleaned, 2);
   });

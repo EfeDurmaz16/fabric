@@ -19,11 +19,17 @@ export async function openDaytonaBridge({ sandbox, guestScript, guestPort, liste
   }
   const command = "stty raw -echo && printf '\\n' && exec node " + guestScript + ' ' + guestPort + '\n';
   const stats = { up: 0, down: 0, connections: 0, failures: 0 };
+  // One authenticated Fabric peer per bridge in the recovery experiment.
+  // This is a wakeup only. The authority must confirm session loss itself.
+  const loss = Promise.withResolvers();
+  function notify(kind) {
+    if (!closing) loss.resolve({kind, at:Date.now()});
+  }
   const active = new Map();
   const server = net.createServer({ pauseOnConnect: true }, socket => {
     if (active.size >= MAX_SESSIONS) return socket.destroy();
     socket.setNoDelay(true);
-    const task = forward(socket, sandbox.process, command, stats)
+    const task = forward(socket, sandbox.process, command, stats, notify)
       .finally(() => active.delete(socket));
     active.set(socket, task);
   });
@@ -46,12 +52,15 @@ export async function openDaytonaBridge({ sandbox, guestScript, guestPort, liste
       clearTimeout(timer);
     }
   }
-  return { port: server.address().port, stats, close: () => closing ??= close() };
+  return { port: server.address().port, stats, disconnected:loss.promise, close: () => closing ??= close() };
 }
 
-async function forward(socket, provider, command, stats) {
+async function forward(socket, provider, command, stats, notify) {
   const fail = () => {
-    if (!socket.destroyed) stats.failures++;
+    if (!socket.destroyed) {
+      stats.failures++;
+      if (ready && !ended) notify('pty_closed');
+    }
     socket.destroy();
   };
   socket.on('error', fail);
@@ -87,6 +96,7 @@ async function forward(socket, provider, command, stats) {
       } else if (line === 'E') {
         ended = true;
         socket.end();
+        notify('guest_eof');
         return;
       } else {
         if (ended || line[0] !== 'D') return fail();

@@ -68,6 +68,9 @@ export function createModelGateIpc({
       if (!isDigest(digest)) throw unauthorized();
       return rpc({ op: "model_gate_register", job, attempt, operation, node, digest });
     },
+    fenceDisconnected({ job, attempt, operation, node }) {
+      return rpc({ op: "model_gate_fence", job, attempt, operation, node, require_disconnected: true });
+    },
     fence({ job, attempt, operation, node }) {
       return rpc({ op: "model_gate_fence", job, attempt, operation, node });
     },
