@@ -21,6 +21,18 @@ struct Preview {
     // Compare only immutable fields across rebind and verification. Limit cache
     // size by keeping a compact encoding instead of cloning each JSON tree.
     binding: String,
+    submission: Option<(String, usize)>,
+}
+
+impl Preview {
+    fn matches_submission(&self, data: &Value) -> bool {
+        self.submission.as_ref().is_some_and(|(batch, count)| {
+            data["batch"].as_str() == Some(batch)
+                && data["jobs"]
+                    .as_array()
+                    .is_some_and(|jobs| jobs.len() == *count)
+        })
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -372,6 +384,7 @@ impl Action {
                 let goals = data["goals"].as_array()?;
                 let files = data["files"].as_array()?;
                 if data["submitted"] != false
+                    || !batch_id(data["batch"].as_str()?)
                     || files.is_empty()
                     || !files
                         .iter()
@@ -424,8 +437,11 @@ impl Action {
             Self::Run { .. } => {
                 let ids = data["jobs"].as_array()?;
                 if !batch_id(data["batch"].as_str()?)
-                    || ids.is_empty()
-                    || !ids.iter().all(|id| id.as_str().is_some_and(job_id))
+                    || !(1..=10).contains(&ids.len())
+                    || !ids
+                        .iter()
+                        .enumerate()
+                        .all(|(i, id)| id.as_str().is_some_and(job_id) && !ids[..i].contains(id))
                 {
                     return None;
                 }
@@ -543,6 +559,11 @@ pub async fn execute(route: &str, project: &Path, binary: &Path, body: &[u8]) ->
         let Ok(Some(data)) = result else {
             return error(StatusCode::CONFLICT, action.failure());
         };
+        if matches!(action, Action::Run { .. })
+            && !original.is_some_and(|index| previews[index].matches_submission(&data))
+        {
+            return error(StatusCode::CONFLICT, action.failure());
+        }
         if !action.expects_preview() {
             return (StatusCode::OK, data);
         }
@@ -578,7 +599,10 @@ pub async fn execute(route: &str, project: &Path, binary: &Path, body: &[u8]) ->
             Permit::Existing | Permit::Verify => action.binding(&data),
             _ => String::new(),
         };
-        previews.push_back(Preview { approval, binding });
+        let submission = data["goals"].as_array().and_then(|goals| {
+            Some((data["batch"].as_str()?.to_owned(), goals.len()))
+        });
+        previews.push_back(Preview { approval, binding, submission });
         (StatusCode::OK, data)
     })
     .await
@@ -665,7 +689,7 @@ mod tests {
         assert!(local != plan.approval(&digest));
         assert!(paid == plan.approval(&digest));
         assert!(paid != plain.approval(&digest));
-        let mut preview = json!({"goals":["A","B"], "submitted":false, "files":["src/lib.rs"]});
+        let mut preview = json!({"batch":"b".repeat(64), "goals":["A","B"], "submitted":false, "files":["src/lib.rs"]});
         assert!(plain.project(&preview).is_some());
         assert!(plan.project(&preview).is_none());
         preview["capsule"] =
@@ -734,7 +758,7 @@ mod tests {
         );
         let digest = "a".repeat(64);
         let preview = json!({
-            "goals":["A","B","C"], "files":["lib.rs"], "model":"cloud", "submitted":false, "digest":digest,
+            "batch":"b".repeat(64), "goals":["A","B","C"], "files":["lib.rs"], "model":"cloud", "submitted":false, "digest":digest,
             "automatic":{"primary":primary,"model":"cloud","goal_indices":[0,2],"max_starts":1,"replay_safe":true}
         });
         assert!(auto.project(&preview).is_some());
@@ -760,6 +784,26 @@ mod tests {
             json!({"digest":digest,"automatic":true,"replay_safe":true}),
         );
         assert!(submit.required().unwrap() == auto.approval(&digest));
+    }
+
+    #[test]
+    fn submission_must_match_preview_batch_and_distinct_job_count() {
+        let digest = "d".repeat(64);
+        let batch = "b".repeat(64);
+        let run = action("run", json!({"digest":digest}));
+        let preview = Preview {
+            approval: run.required().unwrap(),
+            binding: String::new(),
+            submission: Some((batch.clone(), 2)),
+        };
+        let valid = json!({"batch":batch, "jobs":[JOB,"01J123456789ABCDEFGHJKMNPR"]});
+        assert!(preview.matches_submission(&run.project(&valid).unwrap()));
+        assert!(!preview.matches_submission(&json!({"batch":digest,"jobs":valid["jobs"]})));
+        assert!(!preview.matches_submission(&json!({"batch":batch,"jobs":[JOB]})));
+        assert!(
+            run.project(&json!({"batch":batch,"jobs":[JOB,JOB]}))
+                .is_none()
+        );
     }
 
     #[test]

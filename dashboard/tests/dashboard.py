@@ -211,6 +211,7 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
   exit 1
 fi
 """)
+        script.chmod(0o600)
         for job in batch["jobs"]:
             one = {**selected, "jobs": [job]}
             _, single = request("/api/preview", 200, action, json.dumps(one))
@@ -337,7 +338,7 @@ if [ "$1" = run ] && [ "$2" = --approve ]; then
 fi
 if [ "$1" = run ]; then
   test "$*" = "run --agents 2 --capsule-last $FABRIC_DASHBOARD_CAPSULE_PRIMARY --capsule-model cloud --replay-safe --json -- test" || exit 1
-  printf '{"digest":"%064d","goals":["one","two"],"files":["hello.txt"],"submitted":false,"capsule":{"primary":"%s","model":"cloud","goal_index":1,"replay_safe":true}}' 0 "$FABRIC_DASHBOARD_CAPSULE_PRIMARY"
+  printf '{"batch":"%064d","digest":"%064d","goals":["one","two"],"files":["hello.txt"],"submitted":false,"capsule":{"primary":"%s","model":"cloud","goal_index":1,"replay_safe":true}}' 0 0 "$FABRIC_DASHBOARD_CAPSULE_PRIMARY"
   exit 0
 fi
 test "$*" = "ps --json" || exit 1
