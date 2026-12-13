@@ -202,3 +202,63 @@ running 2,658 ms earlier. One sample cannot establish a sandbox deletion
 percentile. A separate initial pair had a fixture child blocking checkpoint
 capture before any crash. That setup was discarded, the fixture switched to
 a single process and both pairs were confirmed absent by ID and lease.
+
+## Silent partition and delayed completion
+
+Use the local authority with refusal logging (f0ee2162 or later) and the
+same prefetch capable Linux image as the disconnect experiment. This command
+creates two billable private Daytona sandboxes and uses them for 30 trials.
+
+```sh
+node examples/daytona-fleet/live.mjs --live-two-partition "$CAPSULE" "$FLEET/fabric" \
+  "$OUT/snapshot.json" "$OUT/partition"
+node examples/daytona-fleet/loss-report.mjs "$OUT/partition/events.jsonl"
+```
+
+1. Start with fresh identities, a new job and 256 KiB of random data. Wait
+   for B to prefetch the exact acknowledged checkpoint. Confirm that an
+   outstanding model reservation blocks retirement and that the original
+   session is still connected.
+2. A local relay stalls the encrypted stream both ways, buffering at most
+   1 MiB per direction. No FIN, reset or transport failure is sent. The
+   Daytona management channel stays available for injecting and inspecting
+   the workload. Only Fabric traffic is affected.
+3. A separate monitor probes A with authenticated Fabric pings. Healthy
+   probes start 125 ms apart. Each missed probe gets 180 ms before the
+   next starts. The first stall is offset across rounds. Three unanswered
+   probes trigger an operator request to retire the isolated grant.
+   The authority checks ownership, idle model gate and available spare.
+   Timing starts at the stall and ends at B's first running record.
+4. After B starts, check that A is alive and have A produce a conflicting
+   local result. Keep the link stalled until B succeeds. Release buffered
+   bytes on the original connection. All three outstanding probes must
+   return, the authority must reject A's completion as superseded and the
+   recorded winner and B's output digest must remain unchanged.
+
+The monitor is part of this experiment. Normal Fabric heartbeat deadlines
+are unchanged. Short probe deadlines can also expire during congestion or
+scheduler stalls. This measures a warm takeover on an isolated workload.
+The test does not fence arbitrary third party writes or measure false
+positives on a production network. The harness is a deterministic program,
+with synthetic gate requests and no inference.
+
+### EU results, 13 December 2026
+
+All 30 trials completed in under a second from the start of the stall to B
+running. Each trial used fresh identities, state and a different 256 KiB file.
+All 30 delayed success reports were refused as superseded. In every trial
+the successful generation and digest were unchanged after healing.
+
+| Interval | p50 | p95 | Max |
+| --- | ---: | ---: | ---: |
+| Stall to three outstanding probes | 529 ms | 591 ms | 593 ms |
+| Detection to fence response | 13 ms | 20 ms | 48 ms |
+| Fence response to new grant | 67 ms | 70 ms | 71 ms |
+| Grant to B running | 89 ms | 206 ms | 258 ms |
+| **Stall to B running** | **710 ms** | **799 ms** | **926 ms** |
+| Resume traffic to refusal logged | 6 ms | 8 ms | 9 ms |
+
+Nearest rank is calculated separately per interval. The last row is a
+subsequent safety check. The stream stayed stalled for a median 2,932 ms.
+Background prefetch took 498 ms at p50 and 544 ms at p95 before injection.
+These are measurements on one warm pair, not a service level guarantee.
