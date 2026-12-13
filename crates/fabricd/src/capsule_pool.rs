@@ -156,7 +156,12 @@ impl Intent {
                 if self.expired()
                     || current.job.state != JobState::Active
                     || current.job.policy.recovery != RecoveryPolicy::RestartFromAcknowledged
-                    || current.job.policy.placement.pin != Some(node)
+                    || !match self.batch {
+                        Some(batch) => current
+                            .automatic_placement()
+                            .is_some_and(|auto| auto.batch == batch && auto.primary == node),
+                        None => current.job.policy.placement.pin == Some(node),
+                    }
                     || attempt.granted_by != self.operation
                     || attempt.resource != (ResourceRef::Node { node })
                     || attempt.status != AttemptStatus::Running
@@ -200,6 +205,13 @@ impl Intent {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseAction {
+    Maintain,
+    Drain,
+    DrainExpiredClaim,
 }
 
 #[derive(Debug)]
@@ -674,7 +686,7 @@ impl Pool {
                 if lease.intent.closed || lease.intent.expired() {
                     return false;
                 }
-                self.advance(node, lease, false);
+                self.advance(node, lease, LeaseAction::Maintain);
                 return true;
             }
             if !lease.intent.closed {
@@ -709,7 +721,7 @@ impl Pool {
         self.persist(node, intent)?;
         let mut lease = Lease::new(intent);
         if !intent.expired() {
-            self.spawn(node, &mut lease, false);
+            self.spawn(node, &mut lease, LeaseAction::Maintain);
         }
         leases.insert(node, lease);
         Ok(())
@@ -809,12 +821,19 @@ impl Pool {
                     continue;
                 };
                 let abandoned = intent.batch.is_some() && lease.child.is_none();
-                self.advance(
-                    node,
-                    lease,
-                    !claimed && (intent.expired() || !pending || abandoned),
-                );
-                if !lease.verified_stop {
+                // Unknown can remain a live claim forever without a checkpoint.
+                // TTL authorizes cleanup of the abandoned VM, never a fence.
+                let action = if claimed && abandoned && intent.expired() {
+                    LeaseAction::DrainExpiredClaim
+                } else if !claimed && (intent.expired() || !pending || abandoned) {
+                    LeaseAction::Drain
+                } else {
+                    LeaseAction::Maintain
+                };
+                self.advance(node, lease, action);
+                if !lease.verified_stop
+                    || (claimed && intent.batch.is_some() && !lease.provider_stopped)
+                {
                     continue;
                 }
                 lease.provider_stopped
@@ -854,10 +873,11 @@ impl Pool {
         released
     }
 
-    fn advance(&self, node: NodeId, lease: &mut Lease, drain: bool) {
+    fn advance(&self, node: NodeId, lease: &mut Lease, action: LeaseAction) {
         if lease.verified_stop {
             return;
         }
+        let drain = action != LeaseAction::Maintain;
         let now = Instant::now();
         if let Some(child) = &mut lease.child {
             if drain && lease.draining_since.is_none() {
@@ -908,10 +928,11 @@ impl Pool {
         {
             return;
         }
-        self.spawn(node, lease, drain);
+        self.spawn(node, lease, action);
     }
 
-    fn spawn(&self, node: NodeId, lease: &mut Lease, drain: bool) {
+    fn spawn(&self, node: NodeId, lease: &mut Lease, action: LeaseAction) {
+        let drain = action != LeaseAction::Maintain;
         let now = Instant::now();
         let mut command = Command::new(&self.command[0]);
         command
@@ -933,9 +954,13 @@ impl Pool {
                 },
             )
             .env_remove(crate::model_gate::SOCKET_ENV)
+            .env_remove("FABRIC_CAPSULE_REQUIRE_STOP_PROOF")
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        if self.verified_provider_stop && action == LeaseAction::DrainExpiredClaim {
+            command.env("FABRIC_CAPSULE_REQUIRE_STOP_PROOF", "1");
+        }
         if self.model_gate_primary(node) && !drain {
             let root = self.directory.parent().unwrap_or(Path::new("."));
             command.env(crate::model_gate::SOCKET_ENV, crate::model_gate::path(root));
@@ -1119,7 +1144,7 @@ mod tests {
             let mut leases = lock(&pool.leases);
             let lease = leases.get_mut(&primary).unwrap();
             assert!(lease.exit_observed.is_some());
-            pool.advance(primary, lease, false);
+            pool.advance(primary, lease, LeaseAction::Maintain);
             assert_eq!(lease.verified_stop, enabled);
             assert_eq!(lease.provider_stopped, enabled);
         }
@@ -1151,14 +1176,14 @@ mod tests {
             let mut leases = lock(&pool.leases);
             let lease = leases.get_mut(&primary).unwrap();
             assert!(lease.stdin.is_some());
-            pool.advance(primary, lease, true);
+            pool.advance(primary, lease, LeaseAction::Drain);
         }
         tokio::time::timeout(Duration::from_secs(2), pool.wait_for_exit())
             .await
             .unwrap();
         let mut leases = lock(&pool.leases);
         let lease = leases.get_mut(&primary).unwrap();
-        pool.advance(primary, lease, true);
+        pool.advance(primary, lease, LeaseAction::Drain);
         assert!(lease.verified_stop);
         assert!(!lease.provider_stopped);
     }
