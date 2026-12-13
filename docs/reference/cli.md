@@ -808,16 +808,19 @@ Arguments:
 Options:
       --agents <N>                     Preview N goals for Git HEAD using local Codex (may incur model costs)
       --approve <DIGEST>               Submit an unchanged preview from this project without replanning
+      --capsule-auto [<NODE>]          Allow one paid start. Omit NODE to use the sole configured overflow primary
       --capsule-last <NODE>            Assign the last of at least two planned goals to a paid Capsule primary
       --capsule-model <NAME>           Codex model on the Capsule worker for the final goal
+      --eligible-goal <N>              Goal number eligible for Capsule, starting at 1. Repeat to select more
       --follow                         Wait for all jobs and report progress. Interrupting leaves them running
+      --from-plan <DIGEST>             Select goals in a saved preview without calling the planner again
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
       --harness <HARNESS>              Harness to launch for every goal. Defaults to codex
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
-      --model <NAME>                   Codex model for planning and regular jobs. Capsule uses --capsule-model
+      --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
       --plan                           Check routes and declared costs offline without starting jobs
-      --replay-safe                    Confirm the Capsule goal can restart from an acknowledged checkpoint
+      --replay-safe                    Confirm selected goals can restart from an acknowledged checkpoint
       --repo <REPO>                    Project root. Defaults to the current directory
 
 Global Options: See `fabric --help`
@@ -896,8 +899,9 @@ Arguments:
   <BATCH>  Batch ID from fabric run
 
 Options:
-      --apply <DIGEST>  Apply only the exact digest from a previous preview
-      --job <JOB>       Verified job to include. Repeat for disjoint edits
+      --apply <DIGEST>   Apply only the exact digest from a previous preview
+      --job <JOB>        Verified job to include. Repeat for disjoint edits
+      --verify <DIGEST>  Run the owner's Git-local fabric-verify script on the previewed changes. Only verify trusted code. The disposable copy is not a sandbox
 
 Global Options: See `fabric --help`
 

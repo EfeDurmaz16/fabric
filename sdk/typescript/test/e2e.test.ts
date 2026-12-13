@@ -7,10 +7,11 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 
+import { fleet, FleetError } from "../src/fleet.ts";
 import {
   API_VERSION,
   ClientEnv,
@@ -138,6 +139,34 @@ async function waitForHello(client: FabricClient, daemon: ChildProcess, output: 
   }
 }
 
+function installCodex(home: string): void {
+  // Prepend a private fixture. Neither the planner nor the worker uses a model.
+  writeFileSync(join(home, "codex"), `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo "codex-cli 0.155.1"; exit; fi
+test "$1" = exec
+if [ "$2" = --sandbox ]; then
+  cat >/dev/null
+  while [ "$1" != --output-last-message ]; do shift; done
+  echo '{"goals":["Change greeting","Document greeting"]}' > "$2"
+  exit
+fi
+while [ "$1" != -- ]; do shift; done
+case "$2" in
+  "Change greeting") echo updated >src/greet.txt ;;
+  "Document greeting") echo documented >README.md ;;
+  *) exit 2 ;;
+esac
+id=$(basename "$(dirname "$(pwd -P)")")
+d="$HOME/.codex/sessions/2026/10/21"
+mkdir -p "$d"
+printf '{"type":"session_meta","payload":{"id":"%s","cwd":"%s","cli_version":"0.155.1"}}\\n' "$id" "$(pwd -P)" >"$d/rollout-2026-10-21T10-00-00-$id.jsonl"
+printf '{"type":"thread.started","thread_id":"%s"}\\n' "$id"
+echo '{"type":"turn.started"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}'
+`, { mode: 0o700 });
+}
+
 describe.skipIf(BIN === "")("against a real fabric daemon", () => {
   beforeAll(async () => {
     // Under /tmp, resolved, so the socket path stays within the 104 bytes a
@@ -150,8 +179,9 @@ describe.skipIf(BIN === "")("against a real fabric daemon", () => {
     mkdirSync(home, { mode: 0o700 });
     mkdirSync(state, { mode: 0o700 });
     makeRepo(repo);
+    installCodex(home);
     const port = await freePort();
-    const env: Record<string, string> = { HOME: home, FABRIC_HOME: state, PATH: daemonPath() };
+    const env: Record<string, string> = { HOME: home, FABRIC_HOME: state, PATH: home + delimiter + daemonPath() };
     const level = process.env["FABRIC_LOG"];
     if (level !== undefined) {
       env["FABRIC_LOG"] = level;
@@ -419,6 +449,49 @@ describe.skipIf(BIN === "")("against a real fabric daemon", () => {
     expect((await connect().inspect(job)).job.revision).not.toBe(epoch.job.revision);
     await client.facadeRevoke(grant.token_id);
     await expect(connect().inspect(job)).rejects.toMatchObject({ refusal: { code: "unauthorized", reason: "revoked" } });
+  });
+
+  test("fleet owner reviews a batch, verifies in a copy and applies with a second digest", async () => {
+    const { client, home, repo, socketPath } = the();
+    // Restore the fixture path after the doctor test changed the node's cached environment.
+    await client.doctor({ env: ClientEnv.parse({ path: [home, ...daemonPath().split(delimiter)], roots: {} }) });
+    writeFileSync(join(repo, ".git/fabric-scope.json"),
+      JSON.stringify({ goals: [["src/greet.txt"], ["README.md"]] }), { mode: 0o600 });
+    const f = fleet({
+      cwd: repo, binary: BIN,
+      env: { HOME: home, FABRIC_HOME: dirname(socketPath), PATH: home + delimiter + daemonPath() },
+    });
+    const plan = await f.plan("--approve x; touch injected", { agents: 2, model: "test-model" });
+    expect(plan.goals).toEqual(["Change greeting", "Document greeting"]);
+    expect(existsSync(join(repo, "injected"))).toBe(false);
+    const route = await f.route(plan.digest, {
+      primary: "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq", eligibleGoals: [2], replaySafe: true,
+    });
+    expect(route.scope?.goals).toEqual([["src/greet.txt"], ["README.md"]]);
+    expect(route.automatic?.goal_indices).toEqual([1]);
+    // Deliberately approve only the ordinary plan. No provider is configured.
+    const batch = await f.run({ approve: plan.digest });
+    expect(batch.jobs).toHaveLength(2);
+    expect(await f.run({ approve: plan.digest })).toEqual(batch);
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const { outcomes } = await f.inspect(batch.batch);
+      if (outcomes.every(row => row.state === "succeeded")) break;
+      if (Date.now() > deadline || outcomes.some(row => row.state === "failed" || row.diagnostic?.reason === "harness_unavailable")) {
+        throw new Error(JSON.stringify(outcomes));
+      }
+      await Bun.sleep(150);
+    }
+    const file = join(repo, ".git/fabric-verify");
+    writeFileSync(file, "grep -q updated src/greet.txt && grep -q documented README.md\n", { mode: 0o600 });
+    const preview = await f.preview(batch);
+    expect(preview.patch).toContain("documented");
+    await expect(f.apply(batch, { approve: preview.digest })).rejects.toBeInstanceOf(FleetError);
+    const verified = await f.verify(batch, { approve: preview.digest });
+    expect(verified.verification?.status).toBe("passed");
+    expect(readFileSync(join(repo, "README.md"), "utf8")).toBe("hello\n");
+    expect((await f.apply(batch, { approve: verified.digest })).applied).toBe(true);
+    expect(readFileSync(join(repo, "README.md"), "utf8")).toBe("documented\n");
   });
 
   test("a hello of another api version is answered incompatible", async () => {

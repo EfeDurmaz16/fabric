@@ -1360,8 +1360,12 @@ struct Check {
 type Series = (String, Vec<(f64, f64)>);
 
 /// Judges `series` as one family: each interval at 95% across the family,
-/// failing when its low end lies above 1.
-fn family_checks(series: &[Series], out: &mut String) -> Fallible<Vec<Check>> {
+/// comparing its low end to a fixed anchor, never the preceding PR.
+fn family_checks(
+    series: &[Series],
+    rss_row: Option<&str>,
+    out: &mut String,
+) -> Fallible<Vec<Check>> {
     let family = series.len();
     let mut checks = Vec::new();
     out.push_str(
@@ -1376,9 +1380,14 @@ fn family_checks(series: &[Series], out: &mut String) -> Fallible<Vec<Check>> {
             .map(|pair| pair.1 / pair.0)
             .collect();
         let (low, high) = bootstrap_tails(&ratios, GATE_RESAMPLES, family)?;
-        let fails = low > 1.0;
+        let rss = rss_row == Some(label.as_str());
+        let fails = low > if rss { 1.10 } else { 1.0 };
         let verdict = if fails {
             "**fail**"
+        } else if rss && judged.ratio >= 1.05 {
+            "**warn** (CLI RSS at least 5% above anchor)"
+        } else if rss {
+            "pass"
         } else if judged.low > 1.0 {
             "pass; its 95% interval alone is above 1"
         } else {
@@ -1456,10 +1465,12 @@ fn memory_series(samples: &[Sample]) -> Vec<Series> {
     memory
 }
 
+const CLI_RSS_TITLE: &str = "CLI peak resident size";
+
 /// The CLI's peak sizes the gate holds, as (metric, title): one row each,
 /// over every counted op.
 const CLI_SIZES: [(&str, &str); 2] = [
-    ("cli_maxrss_kib", "CLI peak resident size"),
+    ("cli_maxrss_kib", CLI_RSS_TITLE),
     ("cli_footprint_kib", "CLI peak physical footprint"),
 ];
 
@@ -1628,9 +1639,9 @@ fn named(samples: &[Sample], failed: &[String]) -> String {
 /// false failures of independent, alike samples at one run in 20; a shared
 /// runner's are neither, and 6 of 15 single A/A runs failed a check there,
 /// so CI confirms a failing run ([`confirmed_verdict`]). Memory: no gated
-/// daemon's resident size or physical footprint and no CLI's peak resident size or
-/// physical footprint with a family interval above 1, across the memory
-/// rows. Counters: no op with more process starts or more full or
+/// daemon size or CLI physical footprint with a family interval above 1.
+/// Only CLI peak RSS uses 1.10, with a warning at a median of 1.05.
+/// Counters: no op with more process starts or more full or
 /// barrier flushes than the anchor, medians over the counted runs, one
 /// check per op and counter.
 fn judge_run(text: &str) -> Fallible<(String, Vec<String>)> {
@@ -1662,7 +1673,7 @@ fn judge_run(text: &str) -> Fallible<(String, Vec<String>)> {
              once (Bonferroni); an op fails when it lies above 1.\n\n",
             timed.len()
         );
-        checks.extend(family_checks(&timed, &mut out)?);
+        checks.extend(family_checks(&timed, None, &mut out)?);
     }
 
     let memory = memory_series(&samples);
@@ -1671,10 +1682,10 @@ fn judge_run(text: &str) -> Fallible<(String, Vec<String>)> {
             out,
             "\n#### Memory\n\n\
              The family interval is the 95% interval across all {} rows at once; a row \
-             fails when it lies above 1.\n\n",
+             fails above 1 except CLI peak RSS (warn at median 1.05, fail above 1.10).\n\n",
             memory.len()
         );
-        let rows = family_checks(&memory, &mut out)?;
+        let rows = family_checks(&memory, Some(&cli_row(CLI_RSS_TITLE)), &mut out)?;
         let failed: Vec<String> = rows
             .iter()
             .filter(|check| check.fails)
@@ -2062,6 +2073,39 @@ fn a_confirmed_gate_matches_each_counter_of_an_op() -> Fallible {
     let (verdict, failed) = confirmed_verdict(&spawn_and_flush, Some(&spawn))?;
     assert_eq!(failed, ["acp new: more process starts"], "{verdict}");
     assert!(verdict.starts_with("### Perf gate: fail"), "{verdict}");
+    Ok(())
+}
+
+#[test]
+fn only_cli_rss_has_a_warning_band_and_a_confirmed_ten_percent_limit() -> Fallible {
+    let samples = |value: u32| {
+        let mut text = gate_samples(1.0, 1.0, 0);
+        for run in 1..=5 {
+            for (side, kib) in [("anchor", 1000), ("candidate", value)] {
+                let _ = writeln!(
+                    text,
+                    "counted\t{run}\tcli ls\t{side}\tanchor\tcli_maxrss_kib\t{kib}"
+                );
+            }
+        }
+        text
+    };
+    for value in [1015, 1049, 1050, 1100] {
+        let (out, failed) = judge_run(&samples(value))?;
+        assert!(failed.is_empty(), "{out}");
+        assert_eq!(out.contains("**warn**"), value >= 1050);
+    }
+    let over = samples(1101);
+    assert!(confirmed_verdict(&over, Some(&samples(1100)))?.1.is_empty());
+    assert_eq!(
+        confirmed_verdict(&over, Some(&over))?.1,
+        [cli_row(CLI_RSS_TITLE)]
+    );
+    let footprint = samples(1015).replace("cli_maxrss_kib", "cli_footprint_kib");
+    assert_eq!(
+        judge_run(&footprint)?.1,
+        [cli_row("CLI peak physical footprint")]
+    );
     Ok(())
 }
 

@@ -25,13 +25,15 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
     env.pop("FABRIC_DASHBOARD_CAPSULE_MODEL", None)
     if capsule:
         env["FABRIC_DASHBOARD_CAPSULE_PRIMARY"] = PRIMARY
-        env["FABRIC_DASHBOARD_CAPSULE_MODEL"] = "cloud"
+        env["FABRIC_DASHBOARD_CAPSULE_MODEL"] = "fixture-model" if fab else "cloud"
     if writable:
         env["FABRIC_PROJECT"] = str(project)
     binary = (
         Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/fabric-dashboard"
     )
-    proc = subprocess.Popen([binary], env=env, text=True, stdout=subprocess.PIPE)
+    bundled = fab is not None and (Path(exe).parent / "fabric-dashboard").is_file()
+    cmd = [exe, "dashboard"] if bundled else [binary.resolve()]
+    proc = subprocess.Popen(cmd, cwd=project, env=env, text=True, stdout=subprocess.PIPE)
     try:
         entry = urlsplit(proc.stdout.readline().strip())
         assert entry.hostname == "127.0.0.1"
@@ -84,7 +86,7 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
             "Content-Type": "application/json",
             "X-Fabric-Action": "1",
         }
-        for route in ["/api/plan", "/api/run", "/api/preview", "/api/accept"]:
+        for route in ["/api/plan", "/api/run", "/api/preview", "/api/verify", "/api/accept"]:
             for key in action:
                 incomplete = action.copy()
                 del incomplete[key]
@@ -117,6 +119,8 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
         assert fleet["error"] is None and fleet["writable"] == writable
         if writable:
             assert fleet["project"] == project.name
+            request("/api/fleet?batch=invalid", 400, auth)
+        if writable and fab is None:
             _, reply = request(
                 "/api/plan",
                 200 if capsule else 400,
@@ -155,36 +159,115 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
         plan = json.loads(plan)
         assert plan["model"] == "fixture-model"
         assert plan["goals"] == ["first", "second"] and not plan["submitted"]
+        assert sorted(plan["files"]) == ["example.txt", "hello.txt"]
+        # The owner can add a policy to a draft before approving it. The browser
+        # cannot provide the policy or silently override a missing file.
+        scope = {"goals": [["hello.txt"], ["example.txt"]]}
+        policy = project / ".git/fabric-scope.json"
+        if capsule:
+            draft = {"from_plan": plan["digest"], "eligible_goals": [1]}
+            request("/api/plan", 400, action, json.dumps({**draft, "scope": scope}))
+            _, denied = request("/api/plan", 409, action, json.dumps(draft))
+            assert b"fabric-scope.json" in denied and not fab("ps")["jobs"]
+            policy.write_text(json.dumps(scope))
+        # Rebind both orders on a real local CLI. Never submit a paid preview.
+        for index in ((0, 1) if capsule else ()):
+            rebind = {"from_plan": plan["digest"], "eligible_goals": [index]}
+            request("/api/plan", 400, action, json.dumps({**rebind, "primary": PRIMARY}))
+            request("/api/plan", 409, action, json.dumps({**rebind, "from_plan": "e" * 64}))
+            _, body = request("/api/plan", 200, action, json.dumps(rebind))
+            auto = json.loads(body)
+            assert auto["scope"] == scope
+            assert auto["digest"] != plan["digest"]
+            assert auto["files"] == plan["files"] and auto["goals"] == plan["goals"]
+            assert auto["automatic"] == {
+                **fleet["capsule"], "goal_indices": [index], "max_starts": 1,
+                "replay_safe": True,
+            }
+            for consent, status in [({}, 409), ({"replay_safe": True}, 409), ({"automatic": True}, 400)]:
+                request("/api/run", status, action, json.dumps({"digest": auto["digest"], **consent}))
+        if capsule:
+            policy.unlink()
+        assert not fab("ps")["jobs"]
         _, batch = request(
             "/api/run", 200, action, json.dumps({"digest": plan["digest"]})
         )
         batch = json.loads(batch)
         assert fab("ps", batch["batch"], "--watch")["succeeded"] == 2
-        _, results = request("/api/fleet", 200, auth)
+        _, overview = request("/api/fleet", 200, auth)
+        assert len(json.loads(overview)["fleet"]["outcomes"]) == 2
+        _, results = request("/api/fleet?batch=" + batch["batch"], 200, auth)
         rows = json.loads(results)["fleet"]["outcomes"]
         assert len(rows) == 2 and all(o["batch"] == batch["batch"] for o in rows)
+        for row in rows:
+            assert row["runner"] and row["route_reason"]
+            assert row["queue_ms"] >= 0
+            assert row["active_ms"] is None or row["active_ms"] >= 0
+            assert row["cleanup"] is None and row["cost_usd"] is None
         _, shell = request("/", 200, {**cookie, "X-Inertia": "true"})
         assert not json.loads(shell)["props"]["fleet"]["jobs"]
         _, diff = request("/api/batches/" + batch["batch"] + "/diff", 200, auth)
         assert len(json.loads(diff)["alternatives"]) == 2
-        selected = {"batch": batch["batch"], "jobs": batch["jobs"][:1]}
+        selected = {"batch": batch["batch"], "jobs": batch["jobs"]}
         _, preview = request("/api/preview", 200, action, json.dumps(selected))
         data = json.loads(preview)
-        assert not data["applied"] and data["files"] == ["hello.txt"]
+        assert not data["applied"] and sorted(data["files"]) == ["example.txt", "hello.txt"]
         assert data["project"] == project.name and data["head"]
         assert "+first" in data["patch"]
-        selected["digest"] = data["digest"]
+        assert data["verification"] is None
+        request("/api/verify", 409, action, json.dumps({**selected, "digest": data["digest"]}))
+
+        # Both edits work separately but this owner-installed check rejects the pair.
+        script = project / ".git" / "fabric-verify"
+        script.write_text("""if [ "$(cat hello.txt)" = first ] && [ "$(cat example.txt)" = second ]; then
+  echo private-diagnostic >&2
+  exit 1
+fi
+""")
+        script.chmod(0o600)
+        for job in batch["jobs"]:
+            one = {**selected, "jobs": [job]}
+            _, single = request("/api/preview", 200, action, json.dumps(one))
+            one["digest"] = json.loads(single)["digest"]
+            _, checked = request("/api/verify", 200, action, json.dumps(one))
+            assert json.loads(checked)["verification"]["status"] == "passed"
+        _, pending = request("/api/preview", 200, action, json.dumps(selected))
+        pending = json.loads(pending)
+        assert pending["verification"]["status"] == "pending"
+        verify = {**selected, "digest": pending["digest"]}
+        request("/api/accept", 409, action, json.dumps(verify))
+        request("/api/accept", 409, action, json.dumps({**selected, "digest": data["digest"]}))
+        request("/api/verify", 400, action, json.dumps({**verify, "script": "true"}))
+        _, failed = request("/api/verify", 409, action, json.dumps(verify))
+        assert b"private-diagnostic" not in failed
+        assert (project / "hello.txt").read_text() == "original\n"
+        assert (project / "example.txt").read_text() == "original\n"
+        script.write_text('test "$(cat hello.txt)" = first\ntest "$(cat example.txt)" = second\n')
+        request("/api/verify", 409, action, json.dumps(verify))
+        _, pending = request("/api/preview", 200, action, json.dumps(selected))
+        pending = json.loads(pending)
+        verify["digest"] = pending["digest"]
+        _, passed = request("/api/verify", 200, action, json.dumps(verify))
+        passed = json.loads(passed)
+        assert passed["verification"]["status"] == "passed"
+        assert passed["digest"] != pending["digest"] and passed["patch"] == data["patch"]
+        assert (project / "hello.txt").read_text() == "original\n"
+        selected["digest"] = passed["digest"]
+        wrong = {**selected, "jobs": batch["jobs"][1:]}
+        request("/api/accept", 409, action, json.dumps(wrong))
         _, applied = request("/api/accept", 200, action, json.dumps(selected))
         assert json.loads(applied)["applied"]
         assert (project / "hello.txt").read_text() == "first\n"
-        print("HTTP plan, run, diff, preview and apply passed with scripted Codex")
+        assert (project / "example.txt").read_text() == "second\n"
+        preview = "automatic" if capsule else "local"
+        print(f"HTTP {preview} preview, local run, diff, verification and apply passed with scripted Codex")
         return fleet
     finally:
         proc.terminate()
         proc.wait(timeout=10)
 
 
-def real_fabric(binary, root):
+def real_fabric(binary, root, capsule=True):
     """Exercise a disposable daemon, Git checkout and scripted Codex without inference."""
     script = Path(__file__).resolve().parents[2] / "scripts" / "zero-fleet-smoke.py"
     home, project, tools = [root / name for name in ("home", "repo", "bin")]
@@ -198,7 +281,14 @@ def real_fabric(binary, root):
     codex = tools / "codex"
     codex.write_text("""#!/bin/sh
 set -eu
-if [ "${2:-}" != "--sandbox" ]; then exec fixture-codex "$@"; fi
+if [ "${2:-}" != "--sandbox" ]; then
+  fixture-codex "$@"
+  if [ "$1" = exec ] && [ "$(cat hello.txt)" = second ]; then
+    cp hello.txt example.txt
+    echo original > hello.txt
+  fi
+  exit 0
+fi
 cat >/dev/null
 while [ "$1" != "--output-schema" ]; do shift; done
 echo '{"goals":["first","second"]}' >"$4"
@@ -220,8 +310,9 @@ echo '{"goals":["first","second"]}' >"$4"
         return json.loads(call(str(binary), *args, "--json"))
 
     (project / "hello.txt").write_text("original\n")
+    (project / "example.txt").write_text("original\n")
     call("git", "init", "-q")
-    call("git", "add", "hello.txt")
+    call("git", "add", "hello.txt", "example.txt")
     call(
         "git",
         "-c",
@@ -236,7 +327,7 @@ echo '{"goals":["first","second"]}' >"$4"
     init = fabric("init")
     assert init["started"] and init["pid"] > 1
     try:
-        test(binary, home / ".fabric", project, env, fabric)
+        test(binary, home / ".fabric", project, env, fabric, capsule=capsule)
     finally:
         try:
             os.kill(init["pid"], signal.SIGTERM)
@@ -260,7 +351,7 @@ if [ "$1" = run ] && [ "$2" = --approve ]; then
 fi
 if [ "$1" = run ]; then
   test "$*" = "run --agents 2 --capsule-last $FABRIC_DASHBOARD_CAPSULE_PRIMARY --capsule-model cloud --replay-safe --json -- test" || exit 1
-  printf '{"digest":"%064d","goals":["one","two"],"submitted":false,"capsule":{"primary":"%s","model":"cloud","goal_index":1,"replay_safe":true}}' 0 "$FABRIC_DASHBOARD_CAPSULE_PRIMARY"
+  printf '{"batch":"%064d","digest":"%064d","goals":["one","two"],"files":["hello.txt"],"submitted":false,"capsule":{"primary":"%s","model":"cloud","goal_index":1,"replay_safe":true}}' 0 0 "$FABRIC_DASHBOARD_CAPSULE_PRIMARY"
   exit 0
 fi
 test "$*" = "ps --json" || exit 1

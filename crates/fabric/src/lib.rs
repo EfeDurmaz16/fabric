@@ -109,10 +109,10 @@ enum Command {
     /// Run a manifest, repeat --goal or preview an objective with --agents.
     Run {
         /// Version 1 TOML manifest, or an objective with --agents.
-        #[arg(required_unless_present_any = ["goals", "approve"])]
+        #[arg(required_unless_present_any = ["goals", "approve", "from_plan"])]
         manifest: Option<PathBuf>,
         /// Preview N goals for Git HEAD using local Codex (may incur model costs).
-        #[arg(long, group = "goal_source", requires = "manifest", conflicts_with_all = ["plan", "follow", "approve"], value_parser = clap::value_parser!(u8).range(1..=10), value_name = "N")]
+        #[arg(long, groups = ["goal_source", "plan_source"], requires = "manifest", conflicts_with_all = ["plan", "follow", "approve"], value_parser = clap::value_parser!(u8).range(1..=10), value_name = "N")]
         agents: Option<u8>,
         #[command(flatten)]
         direct: managed::batch::Direct,

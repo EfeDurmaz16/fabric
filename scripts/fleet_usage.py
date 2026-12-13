@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from pathlib import Path
 import sys
 
 
@@ -113,13 +114,125 @@ def read(path):
         return json.load(source, object_pairs_hook=unique)
 
 
+def worker_usage(export, jobs):
+    """A complete allocation export can count one VM shared by many attempts."""
+    workers = export.get("workers") if export is not None else None
+    if workers is None:
+        return dict(paid_starts=None, vm_ms=None, unconfirmed_cleanup=None)
+    require(isinstance(workers, list), "expected a list of worker allocations")
+    seen, unconfirmed, total = set(), 0, 0
+    for worker in workers:
+        allocation = worker["allocation"]
+        require(isinstance(allocation, str) and allocation.strip() and allocation not in seen,
+                "missing or duplicate allocation")
+        seen.add(allocation)
+        require(worker["job"] in jobs, "worker belongs to another run")
+        cleanup = worker.get("cleanup")
+        require(cleanup in ("confirmed", "pending", "failed", None), "bad worker cleanup")
+        unconfirmed += int(cleanup != "confirmed")
+        measured = worker.get("vm_ms")
+        if measured is not None:
+            count(measured)
+        total = None if total is None or measured is None else total + measured
+    return dict(paid_starts=len(workers), vm_ms=None if unconfirmed else total,
+                unconfirmed_cleanup=unconfirmed)
+
+
+def measured_run(folder):
+    """Bind the externally timed approval window to CLI output, not log text."""
+    plan = read(folder / "plan.json")
+    submitted = read(folder / "submitted.json")
+    verified = read(folder / "verified.json")
+    window = read(folder / "elapsed.json")
+    usage = folder / "usage.json"
+    export = None
+    if usage.exists():
+        export = read(usage)
+        require(isinstance(export, dict), "expected usage object")
+    batch, jobs = submitted["batch"], submitted["jobs"]
+    require(all(doc["batch"] == batch for doc in (plan, verified, window))
+            and (export is None or export["batch"] == batch), "mixed batches")
+    require(isinstance(jobs, list) and jobs and verified["jobs"] == jobs == window["jobs"],
+            "timer and verification must cover all jobs in order")
+    goals, files, model = plan["goals"], plan["files"], plan["model"]
+    require(isinstance(goals, list) and len(goals) == len(jobs)
+            and isinstance(files, list) and files, "incomplete plan")
+    check = verified["verification"]
+    require(verified["applied"] is False and check and check["status"] == "passed",
+            "expected a passing combined verification before apply")
+    require(all(isinstance(s, str) and s.strip() for s in [
+        batch, model, check["script_digest"], verified["patch_digest"], verified["head"],
+        *goals, *files]), "expected explicit model, files and verification digests")
+    for route in ("capsule", "automatic"):
+        if plan.get(route) is not None:
+            require(plan[route]["model"] == model, "model override differs from plan")
+    elapsed = count(window["elapsed_ms"])
+    require(elapsed > 0, "missing elapsed time")
+
+    documents, starts, ends = [], [], []
+    for index, job in enumerate(jobs, 1):
+        document = read(folder / f"timing-{index}.json")
+        timing = document["timings"]
+        require(timing["job"] == job and timing["attempts"], "missing job timing")
+        previous = count(timing["created_ms"])
+        starts.append(previous)
+        for generation, row in enumerate(timing["attempts"], 1):
+            require(row["generation"] == generation, "expected unfiltered timings")
+            end = count(row["ended_ms"])
+            require(previous <= count(row["granted_ms"]) <= end, "inconsistent clock")
+            previous = end
+        ends.append(previous)
+        documents.append(document)
+    observed = max(ends) - min(starts)
+    require(elapsed + 1 >= observed, "timer shorter than authority work")
+    report = reconcile(documents, export)
+    totals = report["totals"]
+    mismatch = report["provider_bill_minus_rows_microusd"]
+    workload = (verified["head"], files, goals, plan.get("scope"), model, check["script_digest"])
+    metrics = dict(
+        approval_to_verified_ms=elapsed, authority_span_ms=observed,
+        retries=len(report["attempts"]) - len(jobs), **worker_usage(export, jobs),
+        provider_microusd=totals["provider_microusd"], model_microusd=totals["model_microusd"],
+        provider_bill_minus_rows_microusd=mismatch,
+        total_microusd=totals["total_microusd"] if mismatch in (None, 0) else None)
+    return workload, set(jobs), verified["patch_digest"], metrics
+
+
+def compare(baseline, candidate):
+    """Return aggregate observations only. Do not include goals, patches or IDs."""
+    inputs, jobs, patch, before = measured_run(baseline)
+    other, new_jobs, result, after = measured_run(candidate)
+    require(inputs == other, "different workload, model, file scope or verification")
+    require(jobs.isdisjoint(new_jobs), "reused jobs are not a second run")
+    delta = {key: None if None in (value, after[key]) else after[key] - value
+             for key, value in before.items() if key != "provider_bill_minus_rows_microusd"}
+    return dict(schema=1, jobs=len(jobs), same_patch=patch == result,
+                baseline=before, candidate=after, candidate_minus_baseline=delta)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("timings", nargs="+", help="fabric inspect JOB --timings --json files")
+    parser.add_argument("timings", nargs="*", help="fabric inspect JOB --timings --json files")
     parser.add_argument("--usage", help="normalized attempt usage JSON")
     parser.add_argument("--check-bill", action="store_true",
                         help="exit 1 on unknown or mismatched provider total")
+    parser.add_argument("--compare", type=Path, nargs=2, metavar=("BASELINE", "CANDIDATE"),
+                        help="compare two verified run directories, see docs/fleet-usage.md")
     args = parser.parse_args()
+    if args.compare:
+        if args.timings or args.usage or args.check_bill:
+            parser.error("--compare reads its own timing and usage files")
+        try:
+            report = compare(*args.compare)
+        except (KeyError, TypeError, OSError, AttributeError, RecursionError, UnicodeError,
+                json.JSONDecodeError):
+            parser.error("malformed or missing comparison input, see docs/fleet-usage.md")
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps(report, indent=2))
+        return 0
+    if not args.timings:
+        parser.error("supply timing files or --compare BASELINE CANDIDATE")
     try:
         report = reconcile((read(path) for path in args.timings),
                            read(args.usage) if args.usage else None)

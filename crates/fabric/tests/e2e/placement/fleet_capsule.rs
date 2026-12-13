@@ -310,26 +310,31 @@ async fn verify(
     Ok(())
 }
 
+mod automatic;
 mod dual_loss;
 
-fn install_mixed_harness(env: &Env) -> Fallible {
+fn install_mixed_harness(env: &Env, goals: [&str; 2], burst_model: &str) -> Fallible {
     env.install_fake_codex()?;
     fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
+    fs::write(
+        env.home.join("goals"),
+        serde_json::to_vec(&serde_json::json!({"goals":goals}))?,
+    )?;
     env.install(
         "codex",
-        r#"#!/bin/sh
+        &r#"#!/bin/sh
 set -e
 if [ "$1" = exec ] && [ "$2" = --sandbox ]; then
     cat >/dev/null
     while [ "$1" != --output-last-message ]; do shift; done
-    echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
+    cat "$HOME/goals" > "$2"
     exit 0
 fi
 if [ "$1" = exec ]; then
     for arg do goal=$arg; done
     case "$FABRIC_HOME/$goal" in
         */authority/Write\ greetings) file=src/greet.txt; model=local ;;
-        */burst/Document\ greetings) file=README.md; model=cloud ;;
+        */burst/Document\ greetings) file=README.md; model=BURST_MODEL ;;
         *) exit 1 ;;
     esac
     printf '%s\n' "$@" | grep -Fxq "model=\"$model\""
@@ -339,17 +344,15 @@ if [ "$1" = exec ]; then
     export FAKE_CODEX_BURST_DELAY=0
 fi
 exec fixture-codex "$@"
-"#,
+"#
+        .replace("BURST_MODEL", burst_model),
     )
 }
 
-#[test]
-fn approved_plan_leases_only_the_last_goal_and_accepts_both_outputs() -> Fallible {
-    let env = Env::new()?;
-    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
-    let mut runner = Node::new(&env, "burst", Wire::TcpTls)?;
-    let mut spare = Node::new(&env, "spare", Wire::TcpTls)?;
-    install_mixed_harness(&env)?;
+fn mixed_pool(env: &std::sync::Arc<Env>) -> Fallible<(Node, Node, Node)> {
+    let mut authority = Node::new(env, "authority", Wire::TcpTls)?;
+    let mut runner = Node::new(env, "burst", Wire::TcpTls)?;
+    let mut spare = Node::new(env, "spare", Wire::TcpTls)?;
     authority.start(None)?;
     for peer in [&mut runner, &mut spare] {
         let home = isolated_home(peer);
@@ -360,18 +363,28 @@ fn approved_plan_leases_only_the_last_goal_and_accepts_both_outputs() -> Fallibl
         peer.kill()?;
     }
     authority.kill()?;
-    configure_actuator(&env, &authority, &runner, &spare)?;
+    configure_actuator(env, &authority, &runner, &spare)?;
+    Ok((authority, runner, spare))
+}
+
+fn project_cli(env: &Env, authority: &Node, args: &[&str]) -> Fallible<serde_json::Value> {
+    let out = env
+        .command(env.fabric(), authority.state())
+        .current_dir(&env.repo)
+        .args(args)
+        .output()?;
+    assert!(out.status.success(), "{out:?}\n{}", authority.log());
+    super::answer(&String::from_utf8(out.stdout)?)
+}
+
+#[test]
+fn approved_plan_leases_only_the_last_goal_and_accepts_both_outputs() -> Fallible {
+    let env = Env::new()?;
+    install_mixed_harness(&env, ["Write greetings", "Document greetings"], "cloud")?;
+    let (mut authority, runner, spare) = mixed_pool(&env)?;
     authority.start(None)?;
 
-    let cli = |args: &[&str]| -> Fallible<serde_json::Value> {
-        let out = env
-            .command(env.fabric(), authority.state())
-            .current_dir(&env.repo)
-            .args(args)
-            .output()?;
-        assert!(out.status.success(), "{out:?}\n{}", authority.log());
-        super::answer(&String::from_utf8(out.stdout)?)
-    };
+    let cli = |args: &[&str]| project_cli(&env, &authority, args);
     let plan = cli(&[
         "run",
         "--agents",

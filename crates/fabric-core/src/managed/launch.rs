@@ -25,13 +25,63 @@ use super::package::{AllowedFidelity, PACKAGE_MAX_BYTES, WorkPackage};
 use super::secret_ref::SecretName;
 use crate::env::EnvVarName;
 use crate::harness::HarnessKind;
-use crate::id::{JobId, NodeId, SnapshotId};
+use crate::id::{ChunkId, JobId, NodeId, SnapshotId};
 use crate::path::RelPath;
 
 /// A direct fleet selection carried in the job's existing acceptance list.
 /// Only a fresh Codex launch with an authority issued direct output marker
 /// may use this entry. Both ends validate the name before using it.
 pub const DIRECT_CODEX_MODEL: &str = "fabric.direct-fleet.codex-model.v1:";
+
+/// Owner approval for a direct job to use one named overflow primary.
+/// The suffix is the canonical node ID and the batch start limit, separated by ':'.
+pub const DIRECT_CAPSULE_AUTO: &str = "fabric.direct-fleet.capsule-auto.v1:";
+
+/// The bounded overflow grant for an otherwise unpinned direct job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutomaticPlacement {
+    /// Shared identity of the approved plan.
+    pub batch: ChunkId,
+    /// Only this Capsule primary can receive a lease.
+    pub primary: NodeId,
+    /// Total paid starts for this batch. Version one admits exactly one.
+    pub max_starts: u16,
+}
+
+impl AutomaticPlacement {
+    /// Decode a complete owner approval, never an isolated marker. The single
+    /// model criterion applies unchanged to both steady and overflow launches.
+    #[must_use]
+    pub fn from_create(
+        key: &str,
+        policy: &JobPolicy,
+        intent: &Intent,
+        source: &SourceBinding,
+    ) -> Option<Self> {
+        let [model, marker] = intent.acceptance.as_slice() else {
+            return None;
+        };
+        if model.strip_prefix(DIRECT_CODEX_MODEL)?.is_empty()
+            || policy.placement.pin.is_some()
+            || policy.placement.platform.is_some()
+            || policy.recovery != super::RecoveryPolicy::RestartFromAcknowledged
+            || !policy.secrets.is_empty()
+            || !policy.export_allowlist.is_empty()
+            || intent.harness != HarnessKind::Codex
+            || !matches!(source, SourceBinding::Snapshot { .. })
+        {
+            return None;
+        }
+        let primary = marker
+            .strip_prefix(DIRECT_CAPSULE_AUTO)?
+            .strip_suffix(":1")?;
+        Some(Self {
+            batch: direct_fleet_batch(key)?,
+            primary: primary.parse().ok()?,
+            max_starts: 1,
+        })
+    }
+}
 
 /// The most arguments a program names, the command included.
 pub const MAX_ARGV: usize = 64;
@@ -226,6 +276,21 @@ impl GrantToken {
 }
 
 impl super::ManagedState {
+    /// Recover the initial automatic placement approval from the journal.
+    #[must_use]
+    pub fn automatic_placement(&self) -> Option<AutomaticPlacement> {
+        let op = self
+            .operations
+            .iter()
+            .find(|op| op.kind == super::CommandKind::CreateJob)?;
+        AutomaticPlacement::from_create(
+            op.key.as_str(),
+            &self.job.policy,
+            &self.job.intent,
+            &self.job.source,
+        )
+    }
+
     /// Only an owner submission with a canonical direct fleet key can
     /// request automatic export of its primary workspace. Facade calls
     /// have a principal prefix and therefore cannot enable it.
@@ -245,18 +310,16 @@ impl super::ManagedState {
 /// both the Capsule route and the verified final workspace.
 #[must_use]
 pub fn direct_fleet_key(key: &str) -> bool {
-    let Some((digest, index)) = key
-        .strip_prefix("direct-fleet-v1:")
-        .and_then(|v| v.split_once(':'))
-    else {
-        return false;
-    };
-    digest
-        .parse::<crate::id::ChunkId>()
-        .is_ok_and(|id| id.to_string() == digest)
-        && index
-            .parse::<usize>()
-            .is_ok_and(|n| n < 1000 && n.to_string() == index)
+    direct_fleet_batch(key).is_some()
+}
+
+/// The batch of a canonical direct owner key, for ordering siblings only.
+#[must_use]
+pub fn direct_fleet_batch(key: &str) -> Option<ChunkId> {
+    let (digest, index) = key.strip_prefix("direct-fleet-v1:")?.split_once(':')?;
+    let id = digest.parse::<ChunkId>().ok()?;
+    let n = index.parse::<usize>().ok()?;
+    (id.to_string() == digest && n < 1000 && n.to_string() == index).then_some(id)
 }
 
 impl LaunchRequest {

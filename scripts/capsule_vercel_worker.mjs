@@ -486,7 +486,15 @@ async function main(args, token) {
   }
 
   if (process.env.FABRIC_CAPSULE_DRAIN === '1') {
-    await release({ allowMissingLease: true });
+    // An expired grant can still own a writer. A missing local ownership
+    // claim alone must never fence it or authorize reuse.
+    if (process.env.FABRIC_CAPSULE_REQUIRE_STOP_PROOF === '1') {
+      requireValue(fastStop, 'An expired grant requires verified provider stop');
+      await release({ providerStopped: true });
+      process.exitCode = VERIFIED_PROVIDER_STOP_EXIT;
+    } else {
+      await release({ allowMissingLease: true });
+    }
     return;
   }
 

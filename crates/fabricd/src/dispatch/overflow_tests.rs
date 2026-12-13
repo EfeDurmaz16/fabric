@@ -15,7 +15,7 @@ impl Pool {
         effect: &PendingEffect,
     ) -> Result<bool, AuthorityError> {
         let state = authority.job(effect.job).await?.unwrap();
-        self.reserve_overflow(authority, effect, &state.job).await
+        self.reserve_overflow(authority, effect, &state).await
     }
 }
 
@@ -56,6 +56,16 @@ async fn submit_with_acceptance(
     let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
     policy.placement.pin = pin;
     policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+    submit_intent(authority, key, policy, acceptance).await
+}
+
+async fn submit_intent(
+    authority: &Authority,
+    key: &str,
+    policy: JobPolicy,
+    acceptance: Vec<String>,
+) -> PendingEffect {
+    let pin = policy.placement.pin;
     let answer = authority
         .submit(Envelope {
             key: OperationKey::parse(key).unwrap(),
@@ -211,13 +221,11 @@ async fn overflow_waits_for_release_and_reuses_the_original_intent() {
     );
 }
 
-#[tokio::test]
-async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
-    let dir = tempfile::tempdir().unwrap();
+fn single_slot(dir: &tempfile::TempDir) -> Authority {
     let state =
         crate::paths::StateDir::resolve(Some(dir.path().as_os_str()), std::path::Path::new("/"))
             .unwrap();
-    let authority = Authority::start_traced(
+    Authority::start_traced(
         &state,
         OWN,
         crate::otel::Tracer::off(),
@@ -225,7 +233,13 @@ async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
             HashMap::from([(OWN, NonZeroU16::MIN)]),
         ))),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = single_slot(&dir);
     let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
     let link = FakeLink::new();
     *link.place_on.lock().unwrap() = Some(OWN);
@@ -791,4 +805,309 @@ async fn routing_blocks_unpriced_starts_then_selects_the_only_priced_overflow() 
     owner.routing = Some(Arc::new(policy));
     assert!(pool.reserve_test_job(&owner, &effect).await.unwrap());
     assert_eq!(pool.assigned(effect.job, effect.operation), Some(priced));
+}
+
+async fn planned(authority: &Authority, index: usize, eligible: bool) -> PendingEffect {
+    let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
+    let mut acceptance = vec![format!("{DIRECT_CODEX_MODEL}provider/model")];
+    if eligible {
+        policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+        acceptance.push(format!("{DIRECT_CAPSULE_AUTO}{REMOTE}:1"));
+    }
+    let key = format!("direct-fleet-v1:{}:{index}", ChunkId::of(b"mixed"));
+    submit_intent(authority, &key, policy, acceptance).await
+}
+
+#[tokio::test]
+async fn automatic_placement_uses_the_approved_primary_in_either_goal_order() {
+    for eligible_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = single_slot(&dir);
+        let pool = Pool::load(&capped_pool(&dir)).unwrap().unwrap();
+        let first = planned(&owner, 0, eligible_first).await;
+        let second = planned(&owner, 1, !eligible_first).await;
+        let (public, private) = if eligible_first {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let link = FakeLink::new();
+        *link.place_on.lock().unwrap() = Some(OWN);
+        let mut seen = Seen::default();
+        pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+        assert!(!pool.has_leases());
+        assert_eq!(link.launches().len(), 1);
+        assert_eq!(link.launches()[0].1.token.job, private.job);
+        let waiting = (public.job, public.operation);
+        assert!(seen.overflow_wait.deadlines[&waiting] > Instant::now());
+        seen.overflow_wait.deadlines.insert(waiting, Instant::now());
+        pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+        assert!(pool.owns(REMOTE, public.job, public.operation));
+        assert_eq!(pool.assigned(private.job, private.operation), None);
+        *link.place_on.lock().unwrap() = Some(REMOTE);
+        seen.probe_again.clear();
+        pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+        let launches = link.launches();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(
+            (launches[1].0, launches[1].1.token.job),
+            (REMOTE, public.job)
+        );
+        for (_, launch) in launches {
+            assert_eq!(
+                launch.intent.acceptance[0],
+                format!("{DIRECT_CODEX_MODEL}provider/model")
+            );
+            assert!(
+                launch
+                    .intent
+                    .acceptance
+                    .iter()
+                    .any(|s| s == crate::launch::OUTPUT_CRITERION)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_placement_does_not_spend_if_a_steady_slot_opens_during_grace() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&capped_pool(&dir)).unwrap().unwrap();
+    let effect = planned(&world.authority, 0, true).await;
+    let link = FakeLink::new();
+    let mut seen = Seen::default();
+    pass_with_pool(&world.authority, &link, &mut seen, Some(&pool)).await;
+    assert!(seen.overflow_wait.wake.is_some());
+    *link.place_on.lock().unwrap() = Some(OWN);
+    pass_with_pool(&world.authority, &link, &mut seen, Some(&pool)).await;
+    assert_eq!(link.launches()[0].0, OWN);
+    assert!(!pool.has_leases());
+    assert!(!pool.batch_spent(&world.state(effect.job).await));
+}
+
+#[tokio::test]
+async fn automatic_placement_rechecks_the_owner_model_and_exact_primary() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    let effect = planned(&world.authority, 0, true).await;
+    let state = world.state(effect.job).await;
+    assert!(check_pending_route(&state, Some(&pool)).is_ok());
+    assert!(check_pending_route(&state, None).is_err());
+    let model = &state.job.intent.acceptance[0];
+    let marker = &state.job.intent.acceptance[1];
+    for criteria in [
+        vec![marker.clone()],
+        vec![model.clone(), format!("{DIRECT_CAPSULE_AUTO}{OTHER}:1")],
+        vec![model.clone(), format!("{DIRECT_CAPSULE_AUTO}{REMOTE}:2")],
+        vec![format!("{DIRECT_CODEX_MODEL}--bad"), marker.clone()],
+        vec![model.clone(), model.clone(), marker.clone()],
+    ] {
+        let mut bad = state.clone();
+        bad.job.intent.acceptance = criteria;
+        assert!(check_pending_route(&bad, Some(&pool)).is_err());
+    }
+    let mut bad = state.clone();
+    bad.job.policy.placement.pin = Some(REMOTE);
+    assert!(check_pending_route(&bad, Some(&pool)).is_err());
+    bad.job.policy.placement.pin = None;
+    bad.job.policy.placement.disk_bytes = u64::MAX;
+    assert!(check_pending_route(&bad, Some(&pool)).is_err());
+    let mut bad = state.clone();
+    bad.operations[0].key =
+        OperationKey::parse(&format!("facade:user:{}", state.operations[0].key)).unwrap();
+    assert!(check_pending_route(&bad, Some(&pool)).is_err());
+    assert!(!pool.has_leases());
+}
+
+#[tokio::test]
+async fn automatic_placement_never_spends_a_second_start_on_recovery() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    let effect = planned(&world.authority, 0, true).await;
+    assert!(
+        pool.reserve_test_job(&world.authority, &effect)
+            .await
+            .unwrap()
+    );
+    super::tests::recover_from_remote(&world, effect.job).await;
+    let state = world.state(effect.job).await;
+    assert!(pool.batch_spent(&state));
+    assert_eq!(
+        capsule_replacement(&pool, &state, state.job.primary, REMOTE),
+        None
+    );
+    let link = FakeLink::new();
+    *link.place_on.lock().unwrap() = Some(OTHER);
+    pass_with_pool(&world.authority, &link, &mut Seen::default(), Some(&pool)).await;
+    let history = decisions(&world.authority, effect.job).await;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].kind, PlacementKind::Failover);
+    assert_eq!(history[1].chosen, None);
+    assert!(link.launches().is_empty());
+}
+
+fn forecast_pool(dir: &tempfile::TempDir) -> Pool {
+    let pool = pool_config(dir);
+    let original = fs::read_to_string(&pool).unwrap();
+    for invalid in ["", ".", "/tmp/evidence", "../estimate", "data/file", "foo/"] {
+        fs::write(&pool, format!("{original}forecast_file = \"{invalid}\"\n")).unwrap();
+        assert!(Pool::load(&pool).is_err(), "{invalid}");
+    }
+    fs::write(
+        &pool,
+        format!("{original}forecast_file = \"forecast.json\"\n"),
+    )
+    .unwrap();
+    Pool::load(&pool).unwrap().unwrap()
+}
+
+fn observation() -> serde_json::Value {
+    serde_json::json!({
+        "schema": 1, "batch_id": ChunkId::of(b"mixed").to_string(),
+        "goal_index": 2, "model": "provider/model", "comparable": true,
+        "observed_at_ms": crate::clock::now_ms(), "valid_for_ms": 60_000,
+        "private_remaining_ms": 50_000, "trusted_slot_ms": 50_000,
+        "local_ms": [14_000,15_000,14_000], "cloud_ms": [28_000,26_000,27_000],
+        "estimated_cost_microusd": 500, "max_estimated_capsule_microusd": 500
+    })
+}
+
+fn update(dir: &tempfile::TempDir, input: &serde_json::Value) {
+    let path = dir.path().join("next.json");
+    fs::write(&path, serde_json::to_vec(input).unwrap()).unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    fs::rename(path, dir.path().join("forecast.json")).unwrap();
+}
+
+#[tokio::test]
+async fn forecast_waits_for_a_short_queue_then_spends_once_for_a_later_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = single_slot(&dir);
+    let pool = forecast_pool(&dir);
+    let link = FakeLink::new();
+    *link.place_on.lock().unwrap() = Some(OWN);
+    let mut seen = Seen::default();
+    let private = planned(&owner, 0, false).await;
+    let public = planned(&owner, 1, true).await;
+    // A quick local grant would leave the pair waiting on the private job
+    // either way. No evidence and a predicted tie both keep the queue local.
+    pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+    assert_eq!(link.launches()[0].1.token.job, private.job);
+    assert!(!pool.has_leases());
+    assert!(next_wake(&mut seen, false).is_some());
+    let mut input = observation();
+    input["trusted_slot_ms"] = 5000.into();
+    update(&dir, &input);
+    pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+    assert!(!pool.has_leases());
+    assert!(seen.probe_again.is_empty());
+    // A delayed slot pushes the pair to 65 seconds. A 50 second cloud
+    // finish saves 15 seconds, so no deadline is necessary to justify it.
+    update(&dir, &observation());
+    pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+    assert!(pool.owns(REMOTE, public.job, public.operation));
+    let sibling = planned(&owner, 2, true).await;
+    let other = owner.job(sibling.job).await.unwrap().unwrap();
+    assert!(pool.batch_spent(&other));
+}
+
+#[tokio::test]
+async fn forecast_never_overrides_a_stricter_price_and_rechecks_steady_slots() {
+    use fabric_core::managed::place::{Routing, RunnerRoute};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut owner = single_slot(&dir);
+    let pool = forecast_pool(&dir);
+    let effect = planned(&owner, 1, true).await;
+    update(&dir, &observation());
+    let mut policy = Routing {
+        strict_price: true,
+        ..Routing::default()
+    };
+    owner.routing = Some(Arc::new(policy));
+    assert!(!pool.reserve_test_job(&owner, &effect).await.unwrap());
+    assert!(!pool.has_leases());
+    policy = Arc::try_unwrap(owner.routing.take().unwrap()).unwrap();
+    policy.runners.insert(
+        REMOTE,
+        RunnerRoute {
+            estimated_cost_microusd: Some(501),
+            ..RunnerRoute::default()
+        },
+    );
+    owner.routing = Some(Arc::new(policy));
+    let link = FakeLink::new();
+    let mut seen = Seen::default();
+    pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+    assert!(!pool.has_leases());
+    assert!(seen.overflow_wait.wake.is_some());
+    owner.routing = None;
+    *link.place_on.lock().unwrap() = Some(OWN);
+    pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+    assert_eq!(link.launches()[0].0, OWN);
+    assert!(!pool.has_leases());
+}
+
+#[tokio::test]
+async fn forecast_rejects_untrusted_or_mismatched_inputs_without_spending() {
+    use serde_json::json;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let owner = single_slot(&dir);
+    let pool = forecast_pool(&dir);
+    let job = planned(&owner, 1, true).await;
+    let path = dir.path().join("forecast.json");
+    for (field, value) in [
+        ("schema", json!(2)),
+        ("goal_index", json!(1)),
+        ("batch_id", json!("wrong")),
+        ("model", json!("wrong")),
+        ("comparable", json!(false)),
+        ("extra", json!(true)),
+        ("observed_at_ms", json!(0)),
+        ("observed_at_ms", json!(u64::MAX)),
+        ("valid_for_ms", json!(60_001)),
+        ("valid_for_ms", json!(0)),
+        ("local_ms", json!([10, 20])),
+        ("cloud_ms", json!([10, 20, 0])),
+        ("cloud_ms", json!([10, 20, 120_000])),
+        ("cloud_ms", json!(vec![1; 1025])),
+        ("estimated_cost_microusd", json!(501)),
+        ("estimated_cost_microusd", json!(null)),
+        ("max_estimated_capsule_microusd", json!(null)),
+        ("min_savings_ms", json!(15_001)),
+        ("min_savings_ms", json!(0)),
+        ("deadline_ms", json!(null)),
+        ("deadline_ms", json!(65_000)),
+        ("deadline_ms", json!(49_999)),
+    ] {
+        let mut input = observation();
+        input[field] = value;
+        update(&dir, &input);
+        assert!(
+            pool.reserve_test_job(&owner, &job).await.unwrap(),
+            "{field}"
+        );
+        assert!(!pool.has_leases(), "{field}");
+    }
+    update(&dir, &observation());
+    let other = dir.path().join("other");
+    fs::rename(&path, &other).unwrap();
+    symlink(&other, &path).unwrap();
+    assert!(pool.reserve_test_job(&owner, &job).await.unwrap());
+    assert!(!pool.has_leases());
+    update(&dir, &observation());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(pool.reserve_test_job(&owner, &job).await.unwrap());
+    assert!(!pool.has_leases());
+    let mut input = observation();
+    input["min_savings_ms"] = 15_000.into();
+    input["deadline_ms"] = 55_000.into();
+    update(&dir, &input);
+    assert!(pool.reserve_test_job(&owner, &job).await.unwrap());
+    assert!(pool.owns(REMOTE, job.job, job.operation));
 }

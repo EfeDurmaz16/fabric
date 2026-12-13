@@ -1,3 +1,4 @@
+use axum::{Json, extract::Query, http::StatusCode};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap, env, ffi::OsString, path::PathBuf, process::Stdio, time::Duration,
@@ -86,6 +87,12 @@ fn project(ps: &Value, groups: &HashMap<String, String>) -> Option<Value> {
             "attempt": row["attempt"].as_str(),
             "runner": row["runner"].as_str(),
             "batch": groups.get(job),
+            "queue_ms": row["queue_ms"].as_u64(),
+            "active_ms": row["active_ms"].as_u64(),
+            "route_reason": row["route_reason"].as_str(),
+            "cleanup": row["cleanup"].as_str(),
+            // No provider invoice is available in a Fabric inspection.
+            "cost_usd": null,
         });
         if let (Some(reason),Some(hint))=(row["diagnostic"]["reason"].as_str(),row["diagnostic"]["hint"].as_str()) {
             result["reason"]=json!(reason);
@@ -98,8 +105,14 @@ fn project(ps: &Value, groups: &HashMap<String, String>) -> Option<Value> {
     Some(json!({"jobs":jobs,"outcomes":rows,"left_out":ps["left_out"].as_u64()?}))
 }
 
-pub async fn snapshot() -> Value {
-    let mut doc = read_status().await;
+pub async fn snapshot(
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, StatusCode> {
+    let batch = query.get("batch").map(String::as_str);
+    if batch.is_some_and(|id| !batch_id(id)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut doc = read_status(batch).await;
     let project = env::var_os("FABRIC_PROJECT").map(PathBuf::from);
     let name = project
         .as_ref()
@@ -113,10 +126,34 @@ pub async fn snapshot() -> Value {
     {
         doc["capsule"] = route.info();
     }
-    doc
+    Ok(Json(doc))
 }
 
-async fn read_status() -> Value {
+fn project_batch(ps: &Value, batch: &str) -> Option<Value> {
+    if ps["batch"].as_str()? != batch || ps["left_out"] != 0 {
+        return None;
+    }
+    let mut fleet = project(ps, &HashMap::new())?;
+    if fleet["jobs"] != ps["jobs"] {
+        return None;
+    }
+    for row in fleet["outcomes"].as_array_mut()? {
+        row["batch"] = json!(batch);
+    }
+    Some(fleet)
+}
+
+async fn read_status(batch: Option<&str>) -> Value {
+    // Ask for the exact batch even after it leaves the authority's list
+    // window. A failed lookup must never fall back to unrelated jobs.
+    if let Some(batch) = batch {
+        if let Some(ps) = command(&["ps", batch]).await
+            && let Some(fleet) = project_batch(&ps, batch)
+        {
+            return json!({"fleet":fleet,"error":null});
+        }
+        return json!({"fleet":{"jobs":[],"outcomes":[],"left_out":0},"error":"Cannot read this batch. Check its ID and the Fabric home used by this dashboard."});
+    }
     let home = env::var_os("FABRIC_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".fabric")));
@@ -156,6 +193,33 @@ mod tests {
         ] {
             assert!(!batch_id(value));
         }
+    }
+
+    #[test]
+    fn exact_batch_requires_consistent_rows_and_does_not_infer_cost() {
+        let batch = "a".repeat(64);
+        let mut ps = json!({
+            "batch": batch, "jobs": ["A", "B"], "left_out": 0, "outcomes": [
+                {"job":"A","state":"running","job_state":"active","harness":"codex",
+                 "queue_ms":0,"active_ms":25,"route_reason":"Available runner",
+                 "estimated_cost_microusd":5000,"cost_usd":0,"lease":"private"},
+                {"job":"B","state":"parked","job_state":"active","harness":"codex",
+                 "active_ms":-1,"cleanup":"Release unconfirmed"}
+            ]
+        });
+        let fleet = project_batch(&ps, &batch).unwrap();
+        let rows = &fleet["outcomes"];
+        assert_eq!(rows[0]["batch"], batch);
+        assert_eq!(rows[0]["queue_ms"], 0);
+        assert_eq!(rows[0]["active_ms"], 25);
+        assert_eq!(rows[0]["route_reason"], "Available runner");
+        assert!(rows[0]["cost_usd"].is_null());
+        assert!(rows[1]["active_ms"].is_null());
+        assert_eq!(rows[1]["cleanup"], "Release unconfirmed");
+        assert!(!fleet.to_string().contains("private"));
+        assert!(project_batch(&ps, &"b".repeat(64)).is_none());
+        ps["jobs"] = json!(["B", "A"]);
+        assert!(project_batch(&ps, &batch).is_none());
     }
 
     #[test]

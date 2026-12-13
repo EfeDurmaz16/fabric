@@ -21,6 +21,7 @@ use fabric_client::facade::{Refusal, RefusalCode, Submit};
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::JobId;
 use fabric_core::managed::facade::{JobScope, ResourceScope};
+use fabric_core::managed::launch::AutomaticPlacement;
 use fabric_core::managed::{
     Command, Envelope, Note, OperationKey, RestartPolicy, SourceBinding, TaskId, TaskKind,
 };
@@ -485,15 +486,22 @@ impl Node {
             intent,
             source,
         } = &body
-        {
-            crate::dispatch::check_fleet_route(
+            && let Err(reason) = crate::dispatch::check_fleet_route(
                 key.as_str(),
                 policy,
                 intent,
                 source,
                 self.capsule_pool.as_ref(),
             )
-            .map_err(|reason| refused(Reason::BadRequest, reason))?;
+        {
+            // The pool may have been removed after a committed automatic
+            // submit lost its reply. Operation keys are permanent. Only an
+            // existing key can proceed to the journal's full digest check.
+            if AutomaticPlacement::from_create(key.as_str(), policy, intent, source).is_none()
+                || !self.recorded_operation(key.clone()).await?
+            {
+                return Err(refused(Reason::BadRequest, reason));
+            }
         }
         self.managed_submit(Envelope {
             key,
@@ -502,6 +510,18 @@ impl Node {
             body,
         })
         .await
+    }
+
+    async fn recorded_operation(&self, key: OperationKey) -> Result<bool, NodeError> {
+        Ok(self
+            .authority
+            .read_journal(move |journal| {
+                let Some(journal) = journal else {
+                    return Ok(false);
+                };
+                Ok(journal.operation(&key)?.is_some())
+            })
+            .await?)
     }
 
     /// Captures `path` into a snapshot through the existing capture path
@@ -565,4 +585,100 @@ fn unknown_or_named(
                 "the job has no live attempt",
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::fixture::{OTHER, REMOTE, World};
+    use fabric_client::api::RecoveryName;
+    use fabric_core::id::{ChunkId, SnapshotId};
+    use fabric_core::managed::launch::{DIRECT_CAPSULE_AUTO, DIRECT_CODEX_MODEL};
+    use fabric_core::managed::{ExitOutcome, Observation};
+
+    #[tokio::test]
+    async fn removed_pool_permits_only_identical_automatic_replays() {
+        let (_dir, node) = crate::ops::tests::node();
+        let cfg = node.cfg.clone();
+        drop(node);
+        let path = cfg.state.root().join("capsule-pool.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+command = ["/usr/bin/false"]
+ttl_ms = 120000
+[routes]
+"{REMOTE}" = "{OTHER}"
+[overflow]
+primaries = ["{REMOTE}"]
+disk_bytes = 4294967296
+"#
+            ),
+        )
+        .unwrap();
+        let node = Node::start(cfg.clone()).unwrap();
+        let request = |index, goal: &str| Request::ManagedSubmit {
+            operation_key: OperationKey::parse(&format!(
+                "direct-fleet-v1:{}:{index}",
+                ChunkId::of(b"plan")
+            ))
+            .unwrap(),
+            goal: goal.to_owned(),
+            harness: HarnessKind::Codex,
+            acceptance: vec![
+                format!("{DIRECT_CODEX_MODEL}provider/model"),
+                format!("{DIRECT_CAPSULE_AUTO}{REMOTE}:1"),
+            ],
+            source: ManagedSource::Snapshot {
+                snapshot: SnapshotId::of(b"source"),
+            },
+            policy: Some(ManagedPolicy {
+                recovery: Some(RecoveryName::RestartFromAcknowledged),
+                ..Default::default()
+            }),
+        };
+        let Reply::ManagedSubmit(original) = node.managed_m5(request(0, "job")).await.unwrap()
+        else {
+            panic!("missing create result");
+        };
+        let mut world = World::new();
+        world.authority = node.authority.clone();
+        let job = original.job.job;
+        let attempt = world.granted(job, node.id).await;
+        world.started(job, attempt).await;
+        node.authority
+            .observe_authority(
+                job,
+                Observation::Exited {
+                    attempt,
+                    generation: original.job.generation,
+                    outcome: ExitOutcome::Failed { code: Some(1) },
+                },
+            )
+            .await
+            .unwrap();
+        drop(world);
+        drop(node);
+        std::fs::remove_file(path).unwrap();
+        let node = Node::start(cfg).unwrap();
+        let Reply::ManagedSubmit(replayed) = node.managed_m5(request(0, "job")).await.unwrap()
+        else {
+            panic!("missing replay");
+        };
+        assert!(replayed.replayed);
+        assert_eq!(replayed.operation, original.operation);
+        assert_eq!(replayed.job.job, original.job.job);
+        assert_eq!(replayed.job.attempts.len(), 1);
+        assert!(matches!(
+            node.managed_m5(request(0, "changed")).await,
+            Err(NodeError::Managed { reason, .. }) if matches!(*reason, Reason::OperationConflict { .. })
+        ));
+        assert!(matches!(
+            node.managed_m5(request(1, "new")).await,
+            Err(NodeError::Managed { reason, .. }) if matches!(*reason, Reason::BadRequest)
+        ));
+        assert_eq!(node.authority.list().await.unwrap().len(), 1);
+        assert!(node.authority.pending().await.unwrap().is_empty());
+    }
 }

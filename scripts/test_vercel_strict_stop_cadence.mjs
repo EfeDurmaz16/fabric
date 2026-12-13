@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,7 +35,8 @@ async function runFake(t, variant) {
   const { port } = reserved.address();
   await new Promise(resolve => reserved.close(resolve));
 
-  const requestedAt = Date.now() - 100;
+  const expired = variant.startsWith('expired-');
+  const requestedAt = Date.now() - 100 - (expired ? ttl : 0);
   const expiresAtMs = requestedAt + ttl;
   const binary = file('fabric-fixture', 'fixture');
   const key = file('fixture.key', 'fixture');
@@ -58,9 +59,10 @@ async function runFake(t, variant) {
     }
     export function vercelWorkerPool({ fetch }) {
       return {
-        async reconcile() { return { status: 'observed', id: providerName, expiresAtMs }; },
+        async reconcile() { log('reconcile'); return { status: 'observed', id: providerName, expiresAtMs }; },
         async observe() {
           log('capsule_observe', { read: ++reads });
+          if (variant.endsWith('unowned')) throw new Error('No durable Vercel worker ownership claim.');
           if (slow || repeatedTimeout) await fetch('https://fixture.invalid/stop');
           return { status: 'pending', id: providerName, expiresAtMs };
         },
@@ -120,7 +122,9 @@ async function runFake(t, variant) {
     environment: 'development', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
   const child = spawn(process.execPath, [worker, config, node, job, operation, String(requestedAt), String(ttl)], {
     env: { ...process.env, VERCEL_OIDC_TOKEN: 'fixture.' + claims + '.fixture',
-      FABRIC_CAPSULE_VERIFIED_STOP: '1', FABRIC_CAPSULE_STOP_CADENCE: '1', FABRIC_CAPSULE_DRAIN: '0' },
+      FABRIC_CAPSULE_VERIFIED_STOP: '1', FABRIC_CAPSULE_STOP_CADENCE: '1',
+      FABRIC_CAPSULE_DRAIN: expired ? '1' : '0',
+      FABRIC_CAPSULE_REQUIRE_STOP_PROOF: expired && !variant.includes('legacy') ? '1' : '0' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   t.after(() => child.kill());
@@ -137,9 +141,23 @@ async function runFake(t, variant) {
   });
   t.after(() => socket?.destroy());
   const [status] = await once(child, 'close');
-  const receipt = JSON.parse(readFileSync(join(root, sha(operation) + '.json'), 'utf8'));
+  const filePath = join(root, sha(operation) + '.json');
+  const receipt = existsSync(filePath) ? JSON.parse(readFileSync(filePath, 'utf8')) : null;
   return { logs, status, stderr, receipt };
 }
+
+test('expired grant drain needs exact ownership and independent absence, with no reconcile', async t => {
+  for (const [variant, expected] of [
+    ['expired-owned', 42], ['expired-unowned', 1], ['expired-no-404', 1], ['expired-legacy-unowned', 0],
+  ]) {
+    const { status, logs, receipt, stderr } = await runFake(t, variant);
+    assert.equal(status, expected, stderr);
+    assert.equal(logs.some(value => value.fixture === 'reconcile'), false);
+    assert.equal(receipt?.verifiedProviderStop === true, expected === 42);
+    if (expected === 42) assert.equal(receipt.providerHttpStatus, 404);
+    if (expected === 0) assert.equal(receipt.reason, 'no_prior_lease');
+  }
+});
 
 test('established relay loss starts a bounded watch until Capsule and independent 404 confirm stop', { timeout: 4000 }, async t => {
   const { status, logs, stderr, receipt } = await runFake(t, 'verified');

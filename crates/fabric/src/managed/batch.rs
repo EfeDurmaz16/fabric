@@ -11,13 +11,20 @@ use fabric_client::{
 };
 use fabric_core::{
     id::{ChunkId, JobId, NodeId, SnapshotId},
-    managed::{OperationKey, launch::DIRECT_CODEX_MODEL},
+    managed::{
+        OperationKey,
+        launch::{DIRECT_CAPSULE_AUTO, DIRECT_CODEX_MODEL},
+    },
 };
 use fabric_harness::ModelName;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{AdmissionFailure, PolicyArgs, Submitted, source, submit_one};
+use super::{
+    AdmissionFailure, PolicyArgs, Submitted,
+    scope::{self, Scope},
+    source, submit_one,
+};
 use crate::{Notes, contract, harness_arg};
 
 #[derive(Debug, clap::Args)]
@@ -42,17 +49,26 @@ pub(crate) struct Direct {
     /// Harness to launch for every goal. Defaults to codex.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     harness: Option<String>,
-    /// Codex model for planning and regular jobs. Capsule uses --capsule-model.
+    /// Codex model for planning and all jobs except a fixed --capsule-last goal.
     #[arg(long, requires = "goal_source", value_name = "NAME", value_parser = ModelName::parse)]
     pub(super) model: Option<ModelName>,
     /// Assign the last of at least two planned goals to a paid Capsule primary.
-    #[arg(long, requires_all = ["agents", "capsule_model", "replay_safe"], value_name = "NODE")]
+    #[arg(long, group = "capacity", requires_all = ["agents", "capsule_model", "replay_safe"], value_name = "NODE")]
     capsule_last: Option<NodeId>,
     /// Codex model on the Capsule worker for the final goal.
     #[arg(long, requires = "capsule_last", value_name = "NAME", value_parser = ModelName::parse)]
     capsule_model: Option<ModelName>,
-    /// Confirm the Capsule goal can restart from an acknowledged checkpoint.
-    #[arg(long, requires = "capsule_last")]
+    /// Select goals in a saved preview without calling the planner again.
+    #[arg(long, group = "plan_source", requires = "capsule_auto", conflicts_with_all = ["manifest", "goals", "approve", "plan", "follow"], value_name = "DIGEST")]
+    from_plan: Option<String>,
+    /// Allow one paid start. Omit NODE to use the sole configured overflow primary.
+    #[arg(long, group = "capacity", requires_all = ["plan_source", "eligible_goal", "replay_safe"], num_args = 0..=1, default_missing_value = "pool", value_name = "NODE")]
+    capsule_auto: Option<Primary>,
+    /// Goal number eligible for Capsule, starting at 1. Repeat to select more.
+    #[arg(long, requires = "capsule_auto", value_name = "N", value_parser = clap::value_parser!(u8).range(1..=10))]
+    eligible_goal: Vec<u8>,
+    /// Confirm selected goals can restart from an acknowledged checkpoint.
+    #[arg(long, requires = "capacity")]
     replay_safe: bool,
     /// Set an explicit replay key. Change it for a fresh batch.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
@@ -70,7 +86,117 @@ pub(super) struct Capsule {
     replay_safe: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Automatic {
+    pub(super) primary: String,
+    pub(super) model: String,
+    pub(super) goal_indices: Vec<usize>,
+    pub(super) max_starts: u16,
+    replay_safe: bool,
+}
+
+impl Automatic {
+    pub(super) fn bind(&self, base: &str) -> Result<String> {
+        let routed = serde_json::to_vec(&("direct-automatic-v1", base, self))?;
+        Ok(ChunkId::of(&routed).to_string())
+    }
+
+    fn validate(&self, count: usize, model: Option<&ModelName>) -> Result<()> {
+        let primary = self.primary.parse::<NodeId>()?;
+        ensure!(
+            primary.to_string() == self.primary
+                && self.max_starts == 1
+                && self.replay_safe
+                && model.is_some_and(|name| name.as_str() == self.model),
+            "automatic placement requires a single primary, the same Codex model and replay consent"
+        );
+        ensure!(
+            self.goal_indices.last().is_some_and(|i| *i < count)
+                && self.goal_indices.windows(2).all(|pair| pair[0] < pair[1]),
+            "choose distinct --eligible-goal numbers from 1 to {count}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Primary {
+    Pool,
+    Pinned(NodeId),
+}
+
+impl std::str::FromStr for Primary {
+    type Err = <NodeId as std::str::FromStr>::Err;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "pool" => Ok(Self::Pool),
+            _ => value.parse().map(Self::Pinned),
+        }
+    }
+}
+
+// Resolve at preview only. Approval reuses the pinned identity, never a new
+// primary from a changed pool. A pool with multiple routes is ambiguous.
+fn pool_primary(path: &Path) -> Result<NodeId> {
+    #[derive(Deserialize)]
+    struct Pool {
+        overflow: Overflow,
+    }
+    #[derive(Deserialize)]
+    struct Overflow {
+        primaries: Vec<String>,
+    }
+    let bytes = super::accept::read_owned(path)?
+        .context("configure a Capsule pool or specify --capsule-auto NODE")?;
+    // The parse error may quote local command arguments. Keep it private.
+    let pool: Pool = toml::from_str(std::str::from_utf8(&bytes)?)
+        .ok()
+        .context("expected [overflow] primaries in capsule-pool.toml")?;
+    let [id] = pool.overflow.primaries.as_slice() else {
+        anyhow::bail!("expected exactly one overflow primary, specify --capsule-auto NODE");
+    };
+    Ok(id.parse()?)
+}
+
 impl Direct {
+    pub(super) fn automatic(
+        &self,
+        count: usize,
+        model: Option<&ModelName>,
+    ) -> Result<Option<Automatic>> {
+        let Some(primary) = self.capsule_auto else {
+            return Ok(None);
+        };
+        let primary = match primary {
+            Primary::Pinned(node) => node,
+            Primary::Pool => pool_primary(
+                &crate::state_dir(&crate::home()?)?
+                    .root()
+                    .join("capsule-pool.toml"),
+            )?,
+        };
+        let mut goal_indices: Vec<_> = self
+            .eligible_goal
+            .iter()
+            .map(|n| usize::from(n - 1))
+            .collect();
+        goal_indices.sort_unstable();
+        let route = Automatic {
+            primary: primary.to_string(),
+            model: model
+                .context("preview with --model NAME before using --capsule-auto")?
+                .as_str()
+                .to_owned(),
+            goal_indices,
+            max_starts: 1,
+            replay_safe: self.replay_safe,
+        };
+        route.validate(count, model)?;
+        Ok(Some(route))
+    }
+
     pub(super) fn capsule(&self, count: u8) -> Result<Option<Capsule>> {
         let Some(primary) = self.capsule_last else {
             return Ok(None);
@@ -94,7 +220,50 @@ impl Direct {
 struct Index {
     fingerprint: String,
     base: String,
-    jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scoped: Option<ScopedIndex>,
+    // An earlier goal can still be pending while a later, restricted goal runs.
+    jobs: Vec<Option<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ScopedIndex {
+    scope: Scope,
+    source: ChunkId,
+    bases: Vec<SnapshotId>,
+}
+
+pub(super) type JobScopes = Vec<(SnapshotId, Vec<String>)>;
+
+pub(super) fn batch_scopes(batch: &str) -> Result<Option<JobScopes>> {
+    let index = read(batch)?;
+    let Some(scoped) = index.scoped else {
+        return Ok(None);
+    };
+    ensure!(
+        scoped.bases.len() == index.jobs.len()
+            && Scope::load(&std::env::current_dir()?, index.jobs.len())?.as_ref()
+                == Some(&scoped.scope),
+        "scope changed since admission"
+    );
+    Ok(Some(
+        scoped.bases.into_iter().zip(scoped.scope.goals).collect(),
+    ))
+}
+
+pub(super) fn check_scoped_base(batch: &str, staged: &source::Staged) -> Result<()> {
+    let scoped = read(batch)?.scoped.context("missing scoped batch")?;
+    ensure!(
+        scoped.source == source_digest(staged)?,
+        "checkout differs from scoped batch source"
+    );
+    Ok(())
+}
+
+impl Index {
+    fn acknowledged(self) -> Vec<String> {
+        self.jobs.into_iter().flatten().collect()
+    }
 }
 
 fn directory() -> Result<PathBuf> {
@@ -111,14 +280,17 @@ fn read(batch: &str) -> Result<Index> {
         &fs::read(path).context("read local batch on the submitting authority")?,
     )?;
     ensure!(index.jobs.len() <= 1000, "invalid batch size");
-    for job in &index.jobs {
+    for job in index.jobs.iter().flatten() {
         job.parse::<JobId>()?;
     }
     Ok(index)
 }
 
 pub(crate) fn batch_jobs(batch: &str) -> Result<Vec<String>> {
-    let jobs = read(batch)?.jobs;
+    // Watch and review use positions as goal numbers. Compressing a gap
+    // would mislabel siblings and could report success after a lost reply.
+    let jobs: Vec<String> = read(batch)?.jobs.into_iter().collect::<Option<_>>()
+        .context("batch admission incomplete, use fabric ps to inspect known jobs and retry the original submission")?;
     ensure!(
         !jobs.is_empty(),
         "no acknowledged jobs yet, retry the original submission"
@@ -127,7 +299,12 @@ pub(crate) fn batch_jobs(batch: &str) -> Result<Vec<String>> {
 }
 
 pub(crate) fn batch_base(batch: &str) -> Result<SnapshotId> {
-    Ok(read(batch)?.base.parse()?)
+    let index = read(batch)?;
+    ensure!(
+        index.jobs.iter().all(Option::is_some),
+        "batch admission incomplete, retry the original submission before review"
+    );
+    Ok(index.base.parse()?)
 }
 
 fn persist(path: &Path, index: &Index) -> Result<()> {
@@ -140,31 +317,95 @@ fn persist(path: &Path, index: &Index) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn fingerprint(
-    staged: &source::Staged,
-    harness: &str,
-    goals: &[String],
-    model: Option<&ModelName>,
-    capsule: Option<&Capsule>,
-) -> Result<String> {
+fn entries(staged: &source::Staged) -> Result<Vec<(&String, bool, String)>> {
     let mut entries = Vec::new();
     for name in &staged.files {
         let path = staged.path().join(name);
         let executable = fs::metadata(&path)?.permissions().mode() & 0o111 != 0;
         entries.push((name, executable, ChunkId::of(&fs::read(path)?).to_string()));
     }
+    Ok(entries)
+}
+
+fn source_digest(staged: &source::Staged) -> Result<ChunkId> {
+    Ok(ChunkId::of(&serde_json::to_vec(&entries(staged)?)?))
+}
+
+pub(super) fn scoped_key(base: &str, scope: &Scope) -> Result<String> {
+    Ok(ChunkId::of(&serde_json::to_vec(&("direct-scope-v1", base, scope))?).to_string())
+}
+
+pub(super) fn fingerprint(
+    staged: &source::Staged,
+    harness: &str,
+    goals: &[String],
+    model: Option<&ModelName>,
+    capsule: Option<&Capsule>,
+    automatic: Option<&Automatic>,
+    scope: Option<&Scope>,
+) -> Result<String> {
+    ensure!(
+        capsule.is_none() || automatic.is_none(),
+        "conflicting Capsule routes"
+    );
+    let entries = entries(staged)?;
     // Existing submissions must keep their key when no override was requested.
     let input = ("direct-v1", harness, goals, entries);
     let bytes = match model {
         None => serde_json::to_vec(&input)?,
         Some(name) => serde_json::to_vec(&("codex-model-v1", name.as_str(), input))?,
     };
-    let base = ChunkId::of(&bytes).to_string();
+    let mut base = ChunkId::of(&bytes).to_string();
+    if let Some(scope) = scope {
+        base = scoped_key(&base, scope)?;
+    }
+    if let Some(route) = automatic {
+        route.validate(goals.len(), model)?;
+        return route.bind(&base);
+    }
     if let Some(route) = capsule {
         let routed = serde_json::to_vec(&("direct-capsule-v1", base, route))?;
         return Ok(ChunkId::of(&routed).to_string());
     }
     Ok(base)
+}
+
+fn offline_plan(
+    run: &contract::Run,
+    args: &Direct,
+    staged: &source::Staged,
+    batch: &str,
+    scope: Option<&Scope>,
+) -> Result<ExitCode> {
+    let mut doc = json!({"batch":batch,"files":staged.files,"goals":args.goals.len(),"mode":"automatic","submitted":false});
+    if let Some(scope) = scope {
+        doc["scope"] = json!(scope);
+    }
+    if let Some(model) = &args.model {
+        doc["model"] = json!(model.as_str());
+    }
+    if run.modes.json {
+        contract::print_document(run.modes, &doc)?;
+    } else {
+        Notes::Stdout.print(&[format!(
+            "Offline plan for {} jobs, {} files. Nothing submitted.",
+            args.goals.len(),
+            staged.files.len()
+        )])?;
+        if let Some(model) = &args.model {
+            Notes::Stdout.print(&[format!("Codex model: {}", model.as_str())])?;
+        }
+        if let Some(scope) = scope {
+            for (i, names) in scope.goals.iter().enumerate() {
+                Notes::Stdout.print(&[format!("  Goal {}: {names:?}", i + 1)])?;
+            }
+        } else {
+            for name in &staged.files {
+                Notes::Stdout.print(&[format!("  {name:?}")])?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) async fn direct(
@@ -174,6 +415,9 @@ pub(crate) async fn direct(
     follow: bool,
     run: &contract::Run,
 ) -> Result<ExitCode> {
+    if let Some(digest) = &args.from_plan {
+        return super::planner::select(digest, &args, run);
+    }
     if let Some(digest) = args.approve {
         return super::planner::approve(client, &digest, follow, run).await;
     }
@@ -204,32 +448,26 @@ pub(crate) async fn direct(
         .unwrap_or(Path::new("."))
         .canonicalize()?;
     let staged = source::stage(&root, &args.include)?;
-    let fingerprint = fingerprint(&staged, harness, &args.goals, args.model.as_ref(), None)?;
+    let scope = scope::policy(&root, args.goals.len(), false, &staged)?;
+    ensure!(
+        scope.is_none() || args.include.is_empty(),
+        "use Git HEAD with a scope policy"
+    );
+    let fingerprint = fingerprint(
+        &staged,
+        harness,
+        &args.goals,
+        args.model.as_ref(),
+        None,
+        None,
+        scope.as_ref(),
+    )?;
     let batch = key.map_or_else(
         || fingerprint.clone(),
         |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
     );
     if plan {
-        let mut doc = json!({"batch":batch,"files":staged.files,"goals":args.goals.len(),"mode":"automatic","submitted":false});
-        if let Some(model) = &args.model {
-            doc["model"] = json!(model.as_str());
-        }
-        if run.modes.json {
-            contract::print_document(run.modes, &doc)?;
-        } else {
-            Notes::Stdout.print(&[format!(
-                "Offline plan for {} jobs, {} files. Nothing submitted.",
-                args.goals.len(),
-                staged.files.len()
-            )])?;
-            if let Some(model) = &args.model {
-                Notes::Stdout.print(&[format!("Codex model: {}", model.as_str())])?;
-            }
-            for name in &staged.files {
-                Notes::Stdout.print(&[format!("  {name:?}")])?;
-            }
-        }
-        return Ok(ExitCode::SUCCESS);
+        return offline_plan(run, &args, &staged, &batch, scope.as_ref());
     }
     submit_staged(
         client,
@@ -241,6 +479,8 @@ pub(crate) async fn direct(
             fingerprint,
             model: args.model,
             capsule: None,
+            automatic: None,
+            scope,
         },
         run,
         follow,
@@ -258,16 +498,13 @@ pub(super) async fn approved(
 ) -> Result<ExitCode> {
     // Pass precisely the staged tree we checked, even if HEAD changes during admission.
     let super::planner::Plan {
-        batch: expected,
+        batch,
         goals,
         capsule,
+        automatic,
+        scope,
         ..
     } = plan;
-    let fingerprint = fingerprint(&staged, "codex", &goals, model.as_ref(), capsule.as_ref())?;
-    ensure!(
-        fingerprint == expected,
-        "project inputs changed, preview the objective again"
-    );
     // Validate the saved route before admitting even the first ordinary job.
     let capsule = if let Some(route) = capsule {
         ensure!(
@@ -287,10 +524,12 @@ pub(super) async fn approved(
         goals,
         fabric_core::harness::HarnessKind::Codex,
         BatchIdentity {
-            batch: expected,
-            fingerprint,
+            fingerprint: batch.clone(),
+            batch,
             model,
             capsule,
+            automatic,
+            scope,
         },
         run,
         follow,
@@ -303,15 +542,101 @@ struct BatchIdentity {
     fingerprint: String,
     model: Option<ModelName>,
     capsule: Option<(NodeId, ModelName)>,
+    automatic: Option<Automatic>,
+    scope: Option<Scope>,
 }
 
-fn capsule_policy(primary: NodeId) -> Option<ManagedPolicy> {
+impl BatchIdentity {
+    fn eligible(&self, index: usize) -> Option<&Automatic> {
+        self.automatic
+            .as_ref()
+            .filter(|route| route.goal_indices.contains(&index))
+    }
+
+    fn request(
+        &self,
+        index: usize,
+        count: usize,
+        goal: String,
+        harness: fabric_core::harness::HarnessKind,
+        snapshot: SnapshotId,
+    ) -> Result<Request> {
+        let fixed = self.capsule.as_ref().filter(|_| index + 1 == count);
+        let selected = fixed.map(|(_, remote)| remote).or(self.model.as_ref());
+        let mut acceptance: Vec<_> = selected
+            .into_iter()
+            .map(|name| format!("{DIRECT_CODEX_MODEL}{}", name.as_str()))
+            .collect();
+        let policy = if let Some(auto) = self.eligible(index) {
+            acceptance.push(format!(
+                "{DIRECT_CAPSULE_AUTO}{}:{}",
+                auto.primary, auto.max_starts
+            ));
+            capsule_policy(None)
+        } else {
+            fixed.and_then(|(primary, _)| capsule_policy(Some(*primary)))
+        };
+        Ok(Request::ManagedSubmit {
+            operation_key: OperationKey::parse(&format!("direct-fleet-v1:{}:{index}", self.batch))?,
+            goal,
+            harness,
+            acceptance,
+            source: ManagedSource::Snapshot { snapshot },
+            policy,
+        })
+    }
+}
+
+fn capsule_policy(pin: Option<NodeId>) -> Option<ManagedPolicy> {
     PolicyArgs {
-        pin: Some(primary),
+        pin,
         recovery: Some(RecoveryName::RestartFromAcknowledged),
         ..Default::default()
     }
     .policy()
+}
+
+async fn import(client: &Client, staged: &source::Staged) -> Result<SnapshotId> {
+    Ok(client
+        .managed_import(
+            crate::system_path(&staged.path().canonicalize()?)?,
+            Vec::new(),
+            |_| {},
+        )
+        .await
+        .map_err(crate::Refused::from_client)?
+        .snapshot)
+}
+
+async fn new_index(
+    client: &Client,
+    staged: &source::Staged,
+    fingerprint: &str,
+    scope: Option<Scope>,
+) -> Result<Index> {
+    // Keep the common base on the authority. Import all projections before
+    // admitting the first job so a failed copy cannot start a partial batch.
+    let base = import(client, staged).await?;
+    let scoped = if let Some(scope) = scope {
+        let mut bases = Vec::with_capacity(scope.goals.len());
+        for paths in &scope.goals {
+            let subset = Scope::project(staged, paths)?;
+            bases.push(import(client, &subset).await?);
+        }
+        Some(ScopedIndex {
+            scope,
+            source: source_digest(staged)?,
+            bases,
+        })
+    } else {
+        None
+    };
+    Ok(Index {
+        fingerprint: fingerprint.to_owned(),
+        base: base.to_string(),
+        scoped,
+        jobs: Vec::new(),
+    })
 }
 
 async fn submit_staged(
@@ -319,16 +644,11 @@ async fn submit_staged(
     staged: source::Staged,
     goals: Vec<String>,
     kind: fabric_core::harness::HarnessKind,
-    identity: BatchIdentity,
+    mut identity: BatchIdentity,
     run: &contract::Run,
     follow: bool,
 ) -> Result<ExitCode> {
-    let BatchIdentity {
-        batch,
-        fingerprint,
-        model,
-        capsule,
-    } = identity;
+    let batch = &identity.batch;
     let dir = directory()?;
     if !dir.is_dir() {
         fs::DirBuilder::new()
@@ -336,7 +656,7 @@ async fn submit_staged(
             .recursive(true)
             .create(&dir)?;
     }
-    let path = dir.join(&batch);
+    let path = dir.join(batch);
     let lock = File::options()
         .create(true)
         .truncate(false)
@@ -345,27 +665,25 @@ async fn submit_staged(
     lock.try_lock()
         .context("batch submission in progress, retry the same command")?;
     let mut index = if path.try_exists()? {
-        let index = read(&batch)?;
+        let index = read(batch)?;
         ensure!(
-            index.fingerprint == fingerprint,
+            index.fingerprint == identity.fingerprint
+                && index.scoped.as_ref().map(|s| &s.scope) == identity.scope.as_ref()
+                && index
+                    .scoped
+                    .as_ref()
+                    .is_none_or(|s| s.bases.len() == goals.len()),
             "operation key already used with different inputs"
         );
         index
     } else {
-        let snapshot = client
-            .managed_import(
-                crate::system_path(&staged.path().canonicalize()?)?,
-                Vec::new(),
-                |_| {},
-            )
-            .await
-            .map_err(crate::Refused::from_client)?
-            .snapshot;
-        let index = Index {
-            fingerprint,
-            base: snapshot.to_string(),
-            jobs: Vec::new(),
-        };
+        let index = new_index(
+            client,
+            &staged,
+            &identity.fingerprint,
+            identity.scope.take(),
+        )
+        .await?;
         persist(&path, &index)?;
         index
     };
@@ -373,49 +691,71 @@ async fn submit_staged(
     let snapshot = index.base.parse::<SnapshotId>()?;
     run.notes().print(&[format!("Batch {batch}")])?;
     let count = goals.len();
-    for (i, goal) in goals.into_iter().enumerate() {
-        let route = capsule.as_ref().filter(|_| i + 1 == count);
-        let selected = route.map(|(_, remote)| remote).or(model.as_ref());
-        let request = Request::ManagedSubmit {
-            operation_key: OperationKey::parse(&format!("direct-fleet-v1:{batch}:{i}"))?,
-            goal,
-            harness: kind.clone(),
-            acceptance: selected
-                .into_iter()
-                .map(|name| format!("{DIRECT_CODEX_MODEL}{}", name.as_str()))
-                .collect(),
-            source: ManagedSource::Snapshot { snapshot },
-            policy: route.and_then(|(primary, _)| capsule_policy(*primary)),
-        };
+    let mut ordered: Vec<_> = goals.into_iter().enumerate().collect();
+    if identity.automatic.is_some() {
+        // Let restricted work claim existing slots first, retaining each goal's
+        // original position in operation keys, partial retries and review.
+        ordered.sort_by_key(|(i, _)| identity.eligible(*i).is_some());
+        ensure!(index.jobs.len() <= count, "invalid batch size");
+        index.jobs.resize(count, None);
+    }
+    for (i, goal) in ordered {
+        let base = index.scoped.as_ref().map_or(snapshot, |s| s.bases[i]);
+        let request = identity.request(i, count, goal, kind.clone(), base)?;
         let id = match submit_one(client, &request, run).await {
             Ok(id) => id.to_string(),
             Err(error) => {
                 return Err(AdmissionFailure {
-                    key: batch,
-                    submitted: Submitted::Direct(index.jobs),
+                    key: identity.batch,
+                    submitted: Submitted::Direct(index.acknowledged()),
                     error,
                 }
                 .into());
             }
         };
-        if let Some(previous) = index.jobs.get(i) {
+        if let Some(Some(previous)) = index.jobs.get(i) {
             ensure!(previous == &id, "authority changed a job ID");
         } else {
-            index.jobs.push(id);
+            if i == index.jobs.len() {
+                index.jobs.push(Some(id));
+            } else {
+                index.jobs[i] = Some(id);
+            }
             persist(&path, &index)?;
         }
     }
     drop(lock);
+    let base = index.base.clone();
+    let jobs = index.acknowledged();
     if follow {
-        return super::follow::follow_batch(client, &index.jobs, run, &batch).await;
+        return super::follow::follow_batch(client, &jobs, run, batch).await;
     }
     if run.modes.json {
-        contract::print_document(
-            run.modes,
-            &json!({"batch":batch,"base":index.base,"jobs":index.jobs}),
-        )?;
+        contract::print_document(run.modes, &json!({"batch":batch,"base":base,"jobs":jobs}))?;
     } else {
-        Notes::Stdout.print(&index.jobs)?;
+        Notes::Stdout.print(&jobs)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod primary_tests {
+    use super::*;
+
+    #[test]
+    fn never_guess_a_paid_route_or_echo_the_command() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let pool = temp.path().join("pool");
+        assert!(pool_primary(&pool).is_err());
+        for config in [
+            "command = ['private-canary'",
+            "[overflow]\nprimaries = []",
+            "[overflow]\nprimaries = ['a', 'b']",
+        ] {
+            fs::write(&pool, config)?;
+            let err = pool_primary(&pool).unwrap_err();
+            assert!(!format!("{err:#}").contains("private-canary"));
+        }
+        Ok(())
+    }
 }
