@@ -1,4 +1,6 @@
 //! Read a fleet without admitting new work or disclosing job instructions.
+mod usage;
+
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -209,6 +211,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         .transpose()?;
     let mut rows = Vec::new();
     let mut left_out = 0;
+    let mut usage = usage::Batch::new();
     if let Some(batch) = &args.batch {
         let jobs = super::fleet::batch_jobs(batch)?;
         if args.watch {
@@ -227,22 +230,18 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
             let id = job.parse()?;
             // One authority snapshot per job. Older nodes and oversized
             // reports can still serve the narrower status projection.
-            if run.modes.json
-                && let Ok(report) = client.inspect(id, None).await
-            {
+            if let Ok(report) = client.inspect(id, None).await {
                 let observation = Observation::read(id, &report.inspection)?;
-                let mut row = Row::new(&report.inspection.job, observation);
+                let job = &report.inspection.job;
+                let mut row = Row::new(job, observation);
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .ok()
                     .and_then(|v| u64::try_from(v.as_millis()).ok());
-                row.details = Some(Details::read(
-                    &report,
-                    row.observation.state,
-                    now,
-                    &leases,
-                    start.as_ref(),
-                ));
+                usage.observe(job, row.observation.state, Some(&report), now);
+                row.details = run.modes.json.then(|| {
+                    Details::read(&report, row.observation.state, now, &leases, start.as_ref())
+                });
                 rows.push(row);
                 continue;
             }
@@ -250,10 +249,9 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
                 .managed_inspect(id, |_| {})
                 .await
                 .map_err(Refused::from_client)?;
-            rows.push(Row::new(
-                &inspection.job,
-                Observation::read(id, &inspection)?,
-            ));
+            let observation = Observation::read(id, &inspection)?;
+            usage.observe(&inspection.job, observation.state, None, None);
+            rows.push(Row::new(&inspection.job, observation));
         }
     } else {
         let listing = client
@@ -279,6 +277,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         let mut doc = json!({"jobs":ids, "outcomes":rows, "left_out":left_out});
         if let Some(batch) = args.batch {
             doc["batch"] = json!(batch);
+            doc["usage"] = json!(usage.finish());
         }
         contract::print_document(run.modes, &doc)?;
     } else {
@@ -295,6 +294,9 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
                     .to_owned(),
             ];
             lines.extend(rows.iter().map(|row| row.line(run.modes.stdout_tty)));
+            if args.batch.is_some() {
+                lines.extend(usage.finish().lines());
+            }
             Notes::Stdout.print(&lines)?;
             for hint in rows.iter().filter_map(|row| row.observation.guidance()) {
                 run.notes().print(&[hint])?;
@@ -338,6 +340,90 @@ mod tests {
                 "granted_ms":20,"first_running_ms":35}],
             "generations":[],"operations":[],"evidence":[]
         }))?)
+    }
+
+    #[test]
+    fn batch_usage_counts_retries_and_separates_parallel_time_from_elapsed() -> Result<()> {
+        let mut batch = usage::Batch::new();
+        let mut first = report()?;
+        first.inspection.job.attempts[0].status = "lost".into();
+        first.attempts[0].status = "lost".into();
+        first.attempts[0].ended_ms = Some(55);
+        let mut retry = first.inspection.job.attempts[0].clone();
+        retry.attempt = AttemptId::from_bytes([8; 16]);
+        retry.generation = "2".parse()?;
+        retry.status = "succeeded".into();
+        let mut record = first.attempts[0].clone();
+        record.attempt = retry.attempt;
+        record.generation = 2;
+        record.status.clone_from(&retry.status);
+        record.granted_ms = 60;
+        record.first_running_ms = Some(70);
+        record.ended_ms = Some(100);
+        first.inspection.job.attempts.push(retry);
+        first.attempts.push(record);
+        batch.observe(&first.inspection.job, "succeeded", Some(&first), Some(150));
+
+        let mut second = report()?;
+        second.inspection.job.job = JobId::from_bytes([9; 16]);
+        second.created_ms = Some(15);
+        second.attempts[0].node = NodeId::from_bytes([6; 32]);
+        second.inspection.job.attempts[0].assigned_runner = Some(second.attempts[0].node);
+        let mut child = second.inspection.job.attempts[0].clone();
+        child.task = TaskId::from_bytes([5; 16]);
+        second.inspection.job.attempts.push(child);
+        batch.observe(&second.inspection.job, "running", Some(&second), Some(110));
+        let summary = batch.finish();
+        assert_eq!(
+            summary.lines()[1],
+            "Elapsed 100ms  summed running time 125ms  cost unknown"
+        );
+        assert_eq!(
+            serde_json::to_value(summary)?,
+            json!({
+                "attempts":3,"retries":1,"assigned_runners":2,"authority_span_ms":100,
+                "attempt_running_ms":125,"cost_usd":null
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_usage_never_substitutes_partial_or_stale_measurements() -> Result<()> {
+        let good = report()?;
+        let mut other = report()?;
+        other.inspection.job.job = JobId::from_bytes([9; 16]);
+        let summary = |r: &InspectReport, narrow: bool| {
+            let mut batch = usage::Batch::new();
+            batch.observe(&good.inspection.job, "running", Some(&good), Some(70));
+            batch.observe(
+                &r.inspection.job,
+                "running",
+                (!narrow).then_some(r),
+                Some(70),
+            );
+            serde_json::to_value(batch.finish())
+        };
+        other.attempts[0].first_running_ms = None;
+        let missing = summary(&other, false)?;
+        assert!(missing["attempt_running_ms"].is_null());
+        assert_eq!(missing["authority_span_ms"], 60);
+        other.attempts[0].first_running_ms = Some(80);
+        assert!(summary(&other, false)?["attempt_running_ms"].is_null());
+        other.attempts[0].generation += 1;
+        assert!(summary(&other, false)?["authority_span_ms"].is_null());
+        other.inspection.job.attempts[0].assigned_runner = None;
+        let narrow = summary(&other, true)?;
+        assert_eq!(narrow["attempts"], 2);
+        for key in [
+            "assigned_runners",
+            "attempt_running_ms",
+            "authority_span_ms",
+            "cost_usd",
+        ] {
+            assert_eq!(narrow.get(key), Some(&serde_json::Value::Null));
+        }
+        Ok(())
     }
 
     #[test]
