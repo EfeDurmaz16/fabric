@@ -335,7 +335,84 @@ fn provider_row(r: &Row<'_>) -> rusqlite::Result<ProviderRow> {
 const REPORT_KINDS: &str = "'attempt_observed','receipts_recorded','checkpoint_cut_recorded',\
     'handoff_blocked','continuation_recorded','stale_observation_refused'";
 
+/// A successful primary grant for comparing work durations without loading
+/// checkpoints, requests or events for every job in the history window.
+pub struct SuccessfulGrant {
+    /// Job identifier.
+    pub job: JobId,
+    /// Initial operation.
+    pub operation: OperationId,
+    /// Owner submission key.
+    pub key: String,
+    /// Work requested by the owner.
+    pub intent: fabric_core::managed::Intent,
+    /// Placement and recovery constraints.
+    pub policy: fabric_core::managed::JobPolicy,
+    /// Original workspace binding.
+    pub source: fabric_core::managed::SourceBinding,
+    /// Runner granted the attempt.
+    pub resource: fabric_core::managed::ResourceRef,
+    /// Authority acceptance time.
+    pub requested_ms: u64,
+    /// Authority grant time.
+    pub granted_ms: u64,
+    /// Authority exit time.
+    pub ended_ms: u64,
+}
+
 impl Journal {
+    /// Up to 128 successful initial placements from the last seven days, newest exit first.
+    /// A runner exit does not close the primary task. Exclude later cancellations, failed
+    /// tasks and any job whose generation advanced beyond its first grant.
+    /// Scan only the last 1,024 grants. One query serves the whole window.
+    pub fn recent_successes(
+        &self,
+        now_ms: u64,
+        matches: impl Fn(&fabric_core::managed::Intent) -> bool,
+    ) -> Result<Vec<SuccessfulGrant>, CommitError> {
+        use crate::project::part;
+        const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+        let mut stmt = self.conn.prepare_cached(
+            "WITH recent AS MATERIALIZED (
+                 SELECT job_id, task_id, granted_by, status, granted_ms, ended_ms, generation, resource
+                 FROM attempts ORDER BY rowid DESC LIMIT 1024
+             )
+             SELECT a.job_id, j.intent, j.policy, j.source, a.resource, a.granted_by,
+                    o.op_key, o.accepted_ms, a.granted_ms, a.ended_ms FROM recent a
+             JOIN jobs j ON j.job_id = a.job_id AND j.primary_task = a.task_id
+             JOIN tasks t ON t.task_id = a.task_id
+             JOIN operations o ON o.operation_id = a.granted_by
+             WHERE a.status = 'succeeded' AND a.ended_ms BETWEEN ?1 AND ?2
+               AND a.granted_ms <= a.ended_ms AND a.generation = 1
+               AND j.generation = 1 AND j.state != 'cancelled'
+               AND t.state IN ('open', 'succeeded') AND o.kind = 'create_job'
+               AND o.job_id = a.job_id AND o.accepted_ms <= a.granted_ms
+             ORDER BY a.ended_ms DESC, a.job_id LIMIT 128",
+        )?;
+        let mut rows = stmt.query([sql_u64(now_ms.saturating_sub(WEEK_MS))?, sql_u64(now_ms)?])?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let job = JobId::from_bytes(row.get(0)?);
+            let bytes = |i: usize| row.get::<_, Vec<u8>>(i);
+            let intent = part(job, &bytes(1)?, "intent")?;
+            if matches(&intent) {
+                jobs.push(SuccessfulGrant {
+                    job,
+                    intent,
+                    policy: part(job, &bytes(2)?, "policy")?,
+                    source: part(job, &bytes(3)?, "source")?,
+                    resource: part(job, &bytes(4)?, "resource")?,
+                    operation: OperationId::from_bytes(row.get(5)?),
+                    key: row.get(6)?,
+                    requested_ms: get_u64(row, 7)?,
+                    granted_ms: get_u64(row, 8)?,
+                    ended_ms: get_u64(row, 9)?,
+                });
+            }
+        }
+        Ok(jobs)
+    }
+
     /// `job`'s attempts in grant order, with the kind of the operation that granted each.
     pub fn attempt_rows(&self, job: JobId) -> Result<Vec<AttemptRow>, CommitError> {
         let mut stmt = self.conn.prepare_cached(

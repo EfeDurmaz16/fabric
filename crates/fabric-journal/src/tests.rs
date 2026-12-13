@@ -110,6 +110,95 @@ pub(crate) fn count(path: &Path, table: &str) -> i64 {
         .unwrap()
 }
 
+fn placed_exit(
+    f: &mut Fixture,
+    ended_ms: u64,
+    outcome: fabric_core::managed::ExitOutcome,
+) -> JobId {
+    let mut ids = f.ids();
+    ids.job = JobId::from_bytes([f.next; 16]);
+    let job = ids.job;
+    let grant = Observation::Placed {
+        operation: ids.operation,
+        task: ids.task,
+        decision: PlacementDecision {
+            kind: fabric_core::managed::PlacementKind::Initial,
+            decided_at_ms: 1_500,
+            chosen: Some(NODE),
+            candidates: Vec::new(),
+        },
+    };
+    let request = envelope(&format!("sample-{}", f.next), None, create());
+    accepted(&f.journal.submit(&request, ids).unwrap());
+    f.journal.observe_authority(job, &grant, 1_500).unwrap();
+    let attempt = f.journal.job(job).unwrap().unwrap().attempts[0].id;
+    let exit = Observation::Exited {
+        attempt,
+        generation: Generation::FIRST,
+        outcome,
+    };
+    f.journal.observe_authority(job, &exit, ended_ms).unwrap();
+    job
+}
+
+#[test]
+fn recent_successes_use_exit_time_and_ignore_future_failed_and_retried_jobs() {
+    use fabric_core::managed::ExitOutcome;
+    let mut f = Fixture::new();
+    let recent = placed_exit(&mut f, 2_500, ExitOutcome::Succeeded);
+    let older = placed_exit(&mut f, 2_000, ExitOutcome::Succeeded);
+    let future = placed_exit(&mut f, 3_001, ExitOutcome::Succeeded);
+    placed_exit(&mut f, 2_999, ExitOutcome::Failed { code: Some(1) });
+    let retried = placed_exit(&mut f, 2_800, ExitOutcome::Succeeded);
+    let task = f.journal.job(retried).unwrap().unwrap().job.primary;
+    accepted(&f.submit("retry", Some(retried), start(task)));
+    f.reopen();
+    assert_eq!(
+        f.journal
+            .recent_successes(3_000, |_| true)
+            .unwrap()
+            .into_iter()
+            .map(|g| g.job)
+            .collect::<Vec<_>>(),
+        [recent, older]
+    );
+    let week = 7 * 24 * 60 * 60 * 1_000;
+    assert_eq!(
+        f.journal
+            .recent_successes(week + 2_500, |_| true)
+            .unwrap()
+            .into_iter()
+            .map(|g| g.job)
+            .collect::<Vec<_>>(),
+        [future, recent]
+    );
+}
+
+#[test]
+fn recent_successes_bound_and_tie_break_the_sample() {
+    use fabric_core::managed::ExitOutcome;
+    let mut f = Fixture::new();
+    let mut expected: Vec<_> = (0..130)
+        .map(|_| placed_exit(&mut f, 2_000, ExitOutcome::Succeeded))
+        .collect();
+    expected.truncate(128);
+    assert!(
+        f.journal
+            .recent_successes(2_000, |_| false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        f.journal
+            .recent_successes(2_000, |_| true)
+            .unwrap()
+            .into_iter()
+            .map(|g| g.job)
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
 #[test]
 fn a_new_journal_has_its_version_its_authority_and_nothing_else() {
     let f = Fixture::new();

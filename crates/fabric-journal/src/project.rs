@@ -40,7 +40,7 @@ fn corrupt(job: JobId, reason: impl std::fmt::Display) -> CommitError {
     }
 }
 
-fn part<T: StoredPart>(job: JobId, bytes: &[u8], what: &str) -> Result<T, CommitError> {
+pub(crate) fn part<T: StoredPart>(job: JobId, bytes: &[u8], what: &str) -> Result<T, CommitError> {
     T::from_stored(bytes).map_err(|e| corrupt(job, format!("{what}: {e}")))
 }
 
