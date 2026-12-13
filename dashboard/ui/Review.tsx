@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 import { api } from "./api"
+import { verifiedSelection, type Receipt } from "./approvals"
 
 type Version = { kind: string; mode: number; blake3: string | null }
 type Change = {
@@ -14,20 +15,11 @@ type Output = {
   changes: Change[]
 }
 type Diff = { batch: string; alternatives: Output[] }
-type Receipt = {
-  batch: string
-  jobs: string[]
-  digest: string
-  patch: string | null
-  head: string
-  project: string
-  applied: boolean
-  files: string[]
-}
 type Props = {
   project: string
   batch: string
   writable: boolean
+  writing: (active: boolean) => void
   done: (message: string) => void
 }
 
@@ -83,7 +75,7 @@ export function Review(props: Props) {
   return <BatchReview key={props.batch} {...props} />
 }
 
-function BatchReview({ project, batch, writable, done }: Props) {
+function BatchReview({ project, batch, writable, writing, done }: Props) {
   const path = `/api/batches/${encodeURIComponent(batch)}/diff`
   const [rows, setRows] = useState<Output[]>()
   const [selected, setSelected] = useState<string[]>([])
@@ -106,7 +98,8 @@ function BatchReview({ project, batch, writable, done }: Props) {
     }
   }, [path, refresh])
 
-  const chosen = rows?.filter((row) => selected.includes(row.job)) ?? []
+  const chosenIds = new Set(selected)
+  const chosen = rows?.filter((row) => chosenIds.has(row.job)) ?? []
   const files = chosen.flatMap((row) =>
     row.changes
       .filter(
@@ -121,22 +114,29 @@ function BatchReview({ project, batch, writable, done }: Props) {
     return false
   })
 
+  const pending = receipt?.verification?.status === "pending"
+  const action = pending ? "verify" : receipt ? "accept" : "preview"
+
   async function submit() {
     if (!writable || busy || overlap || !selected.length) return
     setError("")
-    setBusy(receipt ? "Applying changes…" : "Checking changes…")
+    if (receipt) writing(true)
+    setBusy(
+      pending
+        ? "Verifying selection…"
+        : receipt
+          ? "Applying changes…"
+          : "Checking changes…",
+    )
     try {
-      const result = await api<Receipt>(
-        receipt ? "/api/accept" : "/api/preview",
-        {
-          batch,
-          jobs: selected,
-          digest: receipt?.digest,
-        },
-      )
+      const result = await api<Receipt>(`/api/${action}`, {
+        batch,
+        jobs: selected,
+        digest: receipt?.digest,
+      })
       if (
         result.batch !== batch ||
-        result.applied !== !!receipt ||
+        result.applied !== (action === "accept") ||
         JSON.stringify(result.jobs) !== JSON.stringify(selected) ||
         !result.digest
       ) {
@@ -144,7 +144,11 @@ function BatchReview({ project, batch, writable, done }: Props) {
           "Unexpected reply. Check your working tree before retrying.",
         )
       }
-      if (receipt) {
+      if (receipt && pending) {
+        if (!verifiedSelection(receipt, result))
+          throw new Error("The check or selection changed. Preview again.")
+        setReceipt(result)
+      } else if (receipt) {
         if (result.digest !== receipt.digest)
           throw new Error("Unexpected result. Check your Git working tree.")
         done(
@@ -154,7 +158,7 @@ function BatchReview({ project, batch, writable, done }: Props) {
         // A newer attempt may have replaced the result while the dialog was open.
         const latest = await api<Diff>(path)
         const current = latest.alternatives.filter((row) =>
-          selected.includes(row.job),
+          chosenIds.has(row.job),
         )
         if (
           JSON.stringify(current.map((row) => row.input)) !==
@@ -168,12 +172,20 @@ function BatchReview({ project, batch, writable, done }: Props) {
         }
         if (!result.patch || !result.head || result.project !== project)
           throw new Error("Check the target and full patch with fabric accept.")
+        const check = result.verification
+        if (
+          check !== null &&
+          (check?.status !== "pending" ||
+            !/^[0-9a-f]{64}$/.test(check.script_digest))
+        )
+          throw new Error("Unexpected check status. Preview again.")
         setReceipt(result)
       }
     } catch (err) {
       setReceipt(undefined)
       setError(explain(err))
     } finally {
+      if (receipt) writing(false)
       setBusy("")
     }
   }
@@ -197,7 +209,7 @@ function BatchReview({ project, batch, writable, done }: Props) {
                 <input
                   type="checkbox"
                   disabled={!!busy || !row.input || !row.changes.length}
-                  checked={selected.includes(row.job)}
+                  checked={chosenIds.has(row.job)}
                   onChange={(event) => {
                     setSelected(
                       event.target.checked
@@ -227,11 +239,14 @@ function BatchReview({ project, batch, writable, done }: Props) {
       {receipt && (
         <div role="status">
           <p>
-            Apply these changes in <strong>{project}</strong>? Files will remain
-            unstaged.
+            Target <code>{project}</code>. Applying leaves files unstaged.
           </p>
-          <p>Git HEAD <code>{receipt.head}</code></p>
-          <pre tabIndex={0} aria-label="Full patch">{receipt.patch}</pre>
+          <p>
+            Git HEAD <code>{receipt.head}</code>
+          </p>
+          <pre tabIndex={0} aria-label="Full patch">
+            {receipt.patch}
+          </pre>
           {receipt.files.map((file) => (
             <div key={file}>
               <code>
@@ -239,6 +254,28 @@ function BatchReview({ project, batch, writable, done }: Props) {
               </code>
             </div>
           ))}
+          {receipt.verification ? (
+            <>
+              <p>
+                {pending
+                  ? "Verify only trusted changes. The check runs on this host in a disposable copy with a clean environment, without a sandbox. It can execute code from the selected jobs."
+                  : "The repository check passed for this selection."}
+              </p>
+              <details>
+                <summary>Repository check</summary>
+                <code>$(git rev-parse --absolute-git-dir)/fabric-verify</code>
+                <p>
+                  Script digest{" "}
+                  <code>{receipt.verification.script_digest}</code>
+                </p>
+              </details>
+            </>
+          ) : (
+            <p className="muted">
+              No repository check configured. Fabric has not tested this
+              selection.
+            </p>
+          )}
         </div>
       )}
       {overlap && (
@@ -273,7 +310,12 @@ function BatchReview({ project, batch, writable, done }: Props) {
             disabled={!!busy || !selected.length || !!overlap}
             onClick={submit}
           >
-            {busy || (receipt ? "Apply changes" : "Preview changes")}
+            {busy ||
+              (pending
+                ? "Verify selection"
+                : receipt
+                  ? "Apply changes"
+                  : "Preview changes")}
           </button>
         )}
       </div>

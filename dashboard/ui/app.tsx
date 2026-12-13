@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client"
 import { useState, useEffect, useRef, type ReactNode } from "react"
 import { api } from "./api"
 import { Review } from "./Review"
+import { NewRun } from "./NewRun"
+import type { Capsule } from "./approvals"
 
 type Job = {
   job: string
@@ -12,9 +14,13 @@ type Job = {
   runner: string | null
   batch: string | null
   attempt: string | null
+  queue_ms?: number | null
+  active_ms?: number | null
+  route_reason?: string | null
+  cleanup?: string | null
+  cost_usd?: number | null
   diagnostic?: { reason: string; hint: string }
 }
-type Capsule = { primary: string; model: string }
 type Page = {
   capsule?: Capsule
   fleet: { outcomes: Job[]; left_out: number } | null
@@ -26,21 +32,17 @@ type Panel =
   | { kind: "new" }
   | { kind: "job"; id: string }
   | { kind: "review"; batch: string }
-type Plan = {
-  goals: string[]
-  digest: string
-  model: string | null
-  capsule?: (Capsule & { goal_index: number; replay_safe: true }) | null
-}
 const short = (id: string) => id.slice(-8)
 const active = (job: Job) =>
   ["running", "starting", "dispatched", "assigned"].includes(job.state)
 
 function Modal({
   close,
+  writing,
   children,
 }: {
   close: () => void
+  writing: boolean
   children: ReactNode
 }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -50,8 +52,21 @@ function Modal({
     return () => modal.close()
   }, [])
   return (
-    <dialog ref={ref} aria-label="Fleet actions" onCancel={close}>
-      <button className="close" aria-label="Close" onClick={close}>
+    <dialog
+      ref={ref}
+      aria-label="Fleet actions"
+      aria-busy={writing}
+      onCancel={(event) => {
+        if (writing) event.preventDefault()
+        else close()
+      }}
+    >
+      <button
+        className="close"
+        aria-label="Close"
+        onClick={close}
+        disabled={writing}
+      >
         ×
       </button>
       {children}
@@ -59,209 +74,169 @@ function Modal({
   )
 }
 
-function NewRun({
-  done,
-  capsule,
+const batchId = (value: string | null) =>
+  value && /^[0-9a-f]{64}$/.test(value) ? value : ""
+
+const elapsed = (ms?: number | null) =>
+  ms == null
+    ? "Unknown"
+    : ms < 1000
+      ? `${ms} ms`
+      : `${(ms / 1000).toFixed(1)} s`
+
+function JobDetails({
+  detail,
+  batch,
+  track,
+  review,
 }: {
-  done: (message: string) => void
-  capsule?: Capsule
+  detail: Job
+  batch: string
+  track: (id: string) => void
+  review: (id: string) => void
 }) {
-  const [useCapsule, setUseCapsule] = useState(false)
-  const [replaySafe, setReplaySafe] = useState(false)
-  const [plan, setPlan] = useState<Plan>()
-  const [objective, setGoal] = useState("")
-  const [agents, setAgents] = useState(2)
-  const [model, setModel] = useState("")
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState("")
-  const needsConsent = !!plan?.capsule && !replaySafe
-  async function submit() {
-    if (busy || needsConsent) return
-    setError("")
-    setBusy(true)
-    try {
-      if (plan) {
-        const run = await api<{ jobs: string[] }>("/api/run", {
-          digest: plan.digest,
-          replay_safe: plan.capsule && replaySafe ? true : undefined,
-        })
-        done("Tracking " + run.jobs.length + " jobs in Fabric.")
-      } else {
-        setPlan(
-          await api<Plan>("/api/plan", {
-            objective,
-            agents,
-            model: model.trim() || undefined,
-            capsule: useCapsule || undefined,
-          }),
-        )
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not reach Fabric.")
-    } finally {
-      setBusy(false)
-    }
-  }
   return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault()
-        void submit()
-      }}
-    >
-      <h2>{plan ? "Review plan" : "New run"}</h2>
-      {plan ? (
-        <>
-          <p>{objective}</p>
-          <ol>
-            {plan.goals.map((goal, index) => (
-              <li key={index}>{goal}</li>
-            ))}
-          </ol>
-          <p className="muted">
-            {plan.model ? (
-              <>
-                {plan.capsule ? "Plan and other jobs" : "Plan and jobs"} use{" "}
-                <code>{plan.model}</code>.
-              </>
-            ) : plan.capsule ? (
-              "Other jobs use worker defaults."
-            ) : (
-              "No model pinned. Each worker may choose a different default."
-            )}{" "}
-            Jobs use separate copies of Git HEAD. Model and worker charges may
-            apply.
-          </p>
-          {plan.capsule && (
-            <article>
-              <p>
-                Job {plan.capsule.goal_index + 1} sends Git HEAD to a Capsule
-                cloud worker on{" "}
-                <code title={plan.capsule.primary}>
-                  {short(plan.capsule.primary)}
-                </code>{" "}
-                using <code>{plan.capsule.model}</code>. Fabric may retry this
-                job after an interruption and incur extra charges.
-              </p>
-              <label className="capsule-option">
-                <input
-                  type="checkbox"
-                  required
-                  disabled={busy}
-                  checked={replaySafe}
-                  onChange={(e) => setReplaySafe(e.target.checked)}
-                />
-                The last job is safe to repeat
-              </label>
-            </article>
-          )}
-        </>
-      ) : (
-        <>
-          <label>
-            Objective
-            <textarea
-              name="objective"
-              required
-              maxLength={4096}
-              value={objective}
-              disabled={busy}
-              onChange={(e) => setGoal(e.target.value)}
-              placeholder="What should the agents work on?"
-            />
-          </label>
-          <div className="fields">
-            <label>
-              Agents
-              <input
-                name="agents"
-                type="number"
-                min="1"
-                max="10"
-                required
-                disabled={busy}
-                value={agents || ""}
-                onChange={(e) => {
-                  setAgents(Number(e.target.value))
-                  setUseCapsule(false)
-                }}
-              />
-            </label>
-            <label>
-              Model
-              <input
-                name="model"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                disabled={busy}
-                placeholder="Local Codex settings"
-              />
-            </label>
-          </div>
-          {capsule && agents >= 2 && (
-            <>
-              <label className="capsule-option">
-                <input
-                  type="checkbox"
-                  name="capsule"
-                  checked={useCapsule}
-                  disabled={busy}
-                  onChange={(e) => setUseCapsule(e.target.checked)}
-                />
-                Run the last job on Capsule
-              </label>
-              {useCapsule && (
-                <p className="muted">
-                  Cloud worker{" "}
-                  <code title={capsule.primary}>{short(capsule.primary)}</code>{" "}
-                  uses <code>{capsule.model}</code>. Choose a job safe to
-                  repeat. Compute and model charges may apply.
-                </p>
-              )}
-            </>
-          )}
-          <p className="muted">
-            Local Codex plans from your objective and sample file paths. Leave
-            Model blank to use your configured model. Planning can incur
-            charges. Jobs start only after approval.
-          </p>
-        </>
-      )}
-      {error && (
-        <p className="error" role="alert">
-          {error}
+    <>
+      <h2>Job details</h2>
+      {[
+        "job",
+        "harness",
+        "state",
+        "job_state",
+        "runner",
+        "attempt",
+        "batch",
+      ].map((k) => (
+        <p key={k}>
+          {k.replace("_", " ")}
+          <br />
+          <code>{String(detail[k as keyof Job] ?? "Pending")}</code>
+        </p>
+      ))}
+      <dl className="decision">
+        <dt>Placement</dt>
+        <dd>
+          {detail.route_reason ??
+            (!batch && detail.batch ? "Track batch for details" : "Unknown")}
+        </dd>
+        <dt>Queue</dt>
+        <dd>{elapsed(detail.queue_ms)}</dd>
+        <dt>Active attempt</dt>
+        <dd>{elapsed(detail.active_ms)}</dd>
+        <dt>Cleanup</dt>
+        <dd>{detail.cleanup ?? "Unknown"}</dd>
+        <dt>Cost</dt>
+        <dd>
+          {detail.cost_usd == null ? "Unknown" : `USD ${detail.cost_usd}`}
+        </dd>
+      </dl>
+      {detail.diagnostic && (
+        <p className="error">
+          {detail.diagnostic.reason} · {detail.diagnostic.hint}
         </p>
       )}
-      <div className="actions">
-        {plan && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              setError("")
-              setReplaySafe(false)
-              setPlan(undefined)
-            }}
-          >
-            Edit
-          </button>
-        )}
-        <button
-          className="primary"
-          disabled={busy || needsConsent || !objective.trim()}
-        >
-          {busy ? "Working…" : plan ? "Approve and run" : "Preview plan"}
-        </button>
+      {detail.batch && (
+        <div className="actions">
+          {batch !== detail.batch && (
+            <button onClick={() => track(detail.batch!)}>Track batch</button>
+          )}
+          <button onClick={() => review(detail.batch!)}>Review batch</button>
+        </div>
+      )}
+    </>
+  )
+}
+
+function JobTable({
+  visible,
+  batch,
+  track,
+  setPanel,
+}: {
+  visible: Job[]
+  batch: string
+  track: (id: string) => void
+  setPanel: (next: Panel) => void
+}) {
+  return (
+    <div className="table">
+      <div className="row labels">
+        <span>Job</span>
+        <span>Attempt status</span>
+        <span>Runner</span>
+        <span>Batch</span>
       </div>
-    </form>
+      {visible.map((job) => (
+        <div className="row" key={job.job}>
+          <button
+            className="link"
+            onClick={() => setPanel({ kind: "job", id: job.job })}
+          >
+            {job.harness} <code>{short(job.job)}</code>
+          </button>
+          <span>
+            <i className={job.state} />
+            {job.state}
+          </span>
+          <code title={job.runner ?? ""}>
+            {job.runner ? short(job.runner) : "Unassigned"}
+          </code>
+          {job.batch ? (
+            <div className="bar batch-links">
+              {!batch && (
+                <button className="link" onClick={() => track(job.batch!)}>
+                  Track <code>{short(job.batch)}</code>
+                </button>
+              )}
+              <button
+                className="link"
+                aria-label={`Review batch ${short(job.batch)}`}
+                onClick={() => setPanel({ kind: "review", batch: job.batch! })}
+              >
+                Review ›
+              </button>
+            </div>
+          ) : (
+            <span className="muted">No batch</span>
+          )}
+          {(job.route_reason ||
+            job.queue_ms != null ||
+            job.active_ms != null ||
+            job.cleanup) && (
+            <div className="placement muted">
+              {job.route_reason && <span>{job.route_reason}</span>}
+              {job.queue_ms != null && (
+                <span>Queue {elapsed(job.queue_ms)}</span>
+              )}
+              {job.active_ms != null && (
+                <span>Active {elapsed(job.active_ms)}</span>
+              )}
+              {job.cleanup && <span>Cleanup · {job.cleanup}</span>}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
   )
 }
 
 function Dashboard(initial: Page) {
   const [data, setData] = useState(initial)
+  const [writing, setWriting] = useState(false)
   const [panel, setPanel] = useState<Panel>()
   const [message, notify] = useState("")
   const [search, query] = useState("")
+  const [batch, setBatch] = useState(() =>
+    batchId(new URLSearchParams(location.search).get("batch")),
+  )
+  function track(id: string) {
+    setBatch(id)
+    query("")
+    select("All states")
+    view("Jobs")
+    setPanel(undefined)
+    history.replaceState(history.state, "", id ? `?batch=${id}` : "/")
+  }
   const [filter, select] = useState("All states")
   const [tab, view] = useState("Jobs")
   const [refresh, bump] = useState(0)
@@ -270,7 +245,9 @@ function Dashboard(initial: Page) {
     let timer: number
     async function tick() {
       try {
-        const next = await api<Page>("/api/fleet")
+        const next = await api<Page>(
+          batch ? `/api/fleet?batch=${batch}` : "/api/fleet",
+        )
         if (live) setData(next)
       } catch (e) {
         if (live)
@@ -287,8 +264,10 @@ function Dashboard(initial: Page) {
       live = false
       clearTimeout(timer)
     }
-  }, [refresh])
-  const jobs = data.fleet?.outcomes ?? []
+  }, [refresh, batch])
+  const jobs = (data.fleet?.outcomes ?? []).filter(
+    (j) => !batch || j.batch === batch,
+  )
   const states = ["All states", ...new Set(jobs.map((j) => j.state))]
   const visible = jobs.filter(
     (j) =>
@@ -303,13 +282,10 @@ function Dashboard(initial: Page) {
   ]
   const detail =
     panel?.kind === "job" ? jobs.find((j) => j.job === panel.id) : undefined
-  function done(text: string) {
-    setPanel(undefined)
+  function done(text: string, id = batch) {
+    track(id)
     notify(text)
     bump((n) => n + 1)
-    select(states[0])
-    query("")
-    view("Jobs")
   }
   return (
     <>
@@ -354,6 +330,14 @@ function Dashboard(initial: Page) {
             <span>Read only</span>
           )}
         </div>
+        {batch && (
+          <div className="bar batch">
+            <span>
+              Batch <code>{batch}</code>
+            </span>
+            <button onClick={() => track("")}>All jobs</button>
+          </div>
+        )}
         {data.error && (
           <p className="error" role="alert">
             {data.error}
@@ -381,9 +365,15 @@ function Dashboard(initial: Page) {
           <input
             aria-label="Search fleet"
             type="search"
-            placeholder="Search jobs…"
+            placeholder={
+              batch ? "Search this batch…" : "Search jobs or batch ID…"
+            }
             value={search}
-            onChange={(e) => query(e.target.value)}
+            onChange={(event) => {
+              const id = batchId(event.target.value.trim())
+              if (id) track(id)
+              else query(event.target.value)
+            }}
           />
           <select
             aria-label="Job state"
@@ -396,43 +386,12 @@ function Dashboard(initial: Page) {
           </select>
         </div>
         {tab === "Jobs" && visible.length > 0 ? (
-          <div className="table">
-            <div className="row labels">
-              <span>Job</span>
-              <span>Attempt status</span>
-              <span>Runner</span>
-              <span>Batch</span>
-            </div>
-            {visible.map((j) => (
-              <div className="row" key={j.job}>
-                <button
-                  className="link"
-                  onClick={() => setPanel({ kind: "job", id: j.job })}
-                >
-                  {j.harness} <code>{short(j.job)}</code>
-                </button>
-                <span>
-                  <i className={j.state} />
-                  {j.state}
-                </span>
-                <code title={j.runner ?? ""}>
-                  {j.runner ? short(j.runner) : "Unassigned"}
-                </code>
-                {j.batch ? (
-                  <button
-                    className="link"
-                    onClick={() =>
-                      setPanel({ kind: "review", batch: j.batch! })
-                    }
-                  >
-                    Review <code>{short(j.batch)}</code> ›
-                  </button>
-                ) : (
-                  <span className="muted">No batch</span>
-                )}
-              </div>
-            ))}
-          </div>
+          <JobTable
+            visible={visible}
+            batch={batch}
+            track={track}
+            setPanel={setPanel}
+          />
         ) : tab === "Runners" && runners.length > 0 ? (
           <div className="table">
             {runners.map((r) => (
@@ -480,7 +439,9 @@ function Dashboard(initial: Page) {
         <footer>
           Local node ·{" "}
           {tab === "Jobs"
-            ? "All projects"
+            ? batch
+              ? "Selected batch"
+              : "All projects"
             : "Runners observed on matching jobs"}{" "}
           · Updates every 3s
           {!!data.fleet?.left_out &&
@@ -488,49 +449,24 @@ function Dashboard(initial: Page) {
         </footer>
       </main>
       {panel && (
-        <Modal close={() => setPanel(undefined)}>
+        <Modal writing={writing} close={() => setPanel(undefined)}>
           {panel.kind === "new" ? (
-            <NewRun done={done} capsule={data.capsule} />
+            <NewRun writing={setWriting} done={done} capsule={data.capsule} />
           ) : panel.kind === "review" ? (
             <Review
+              writing={setWriting}
               batch={panel.batch}
               project={data.project}
               writable={data.writable}
               done={done}
             />
           ) : detail ? (
-            <>
-              <h2>Job details</h2>
-              {[
-                "job",
-                "harness",
-                "state",
-                "job_state",
-                "runner",
-                "attempt",
-                "batch",
-              ].map((k) => (
-                <p key={k}>
-                  {k.replace("_", " ")}
-                  <br />
-                  <code>{String(detail[k as keyof Job] ?? "Pending")}</code>
-                </p>
-              ))}
-              {detail.diagnostic && (
-                <p className="error">
-                  {detail.diagnostic.reason} · {detail.diagnostic.hint}
-                </p>
-              )}
-              {detail.batch && (
-                <button
-                  onClick={() =>
-                    setPanel({ kind: "review", batch: detail.batch! })
-                  }
-                >
-                  Review batch
-                </button>
-              )}
-            </>
+            <JobDetails
+              detail={detail}
+              batch={batch}
+              track={track}
+              review={(id) => setPanel({ kind: "review", batch: id })}
+            />
           ) : (
             <p>Job unavailable</p>
           )}

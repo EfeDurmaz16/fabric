@@ -302,6 +302,7 @@ label {
   font-weight: 500;
 }
 textarea,
+label select,
 label input:not([type="checkbox"]) {
   display: block;
   width: 100%;
@@ -389,7 +390,7 @@ pre {
     grid-template-columns: 1fr auto;
     padding: 16px 12px;
   }
-  .row :nth-child(even) {
+  .row > :nth-child(even) {
     justify-self: end;
   }
   .row > code:before {
@@ -430,4 +431,51 @@ pre {
 }
 .review summary {
   min-height: 32px;
+}
+.batch {
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  justify-content: space-between;
+}
+.placement {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.decision {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 16px;
+}
+.decision dt {
+  color: var(--soft);
+}
+.decision dd {
+  margin: 0;
+}
+.decision,
+.placement {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+form pre {
+  max-height: 28dvh;
+  overflow: auto;
+}
+form article p {
+  margin-top: 0;
+}
+@media (pointer: coarse) {
+  button,
+  select,
+  .capsule-option,
+  .review label,
+  .review summary {
+    min-height: 44px;
+  }
+}
+.batch-links {
+  flex-wrap: wrap;
+  gap: 4px 12px;
 }
