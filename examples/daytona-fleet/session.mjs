@@ -2,7 +2,6 @@
 // models text input and fragmented stdout, without contacting Daytona.
 import { once } from 'node:events';
 import net from 'node:net';
-import { pipeline } from 'node:stream/promises';
 
 const host = '127.0.0.1';
 const frameBytes = 8192;
@@ -54,15 +53,19 @@ export async function startSessionRelay({ listenPort, guestPort }) {
     const guest = net.connect({ host, port: guestPort, allowHalfOpen: true });
     for (const socket of [client, guest]) {
       sockets.add(socket);
+      socket.once('error', () => { client.destroy(); guest.destroy(); });
       socket.once('close', () => sockets.delete(socket));
     }
-    // Each pipeline pulls only as fast as its destination can write.
-    const relay = (from, to, direction) => pipeline(from, async function* (source) {
-      for await (const bytes of sessionBytes(sessionText(source))) {
+    // Do not let a finished readable side destroy the reverse path on
+    // Node 22. Flush each writer separately and respect backpressure.
+    async function relay(from, to, direction) {
+      const input = from.iterator({ destroyOnReturn: false });
+      for await (const bytes of sessionBytes(sessionText(input))) {
         stats[direction] += bytes.length;
-        yield bytes;
+        if (!to.write(bytes)) await once(to, 'drain');
       }
-    }, to);
+      to.end();
+    }
     void Promise.all([relay(client, guest, 'up'), relay(guest, client, 'down')])
       .catch(() => { client.destroy(); guest.destroy(); });
   });
