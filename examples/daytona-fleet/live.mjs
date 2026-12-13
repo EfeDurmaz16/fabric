@@ -1,4 +1,5 @@
 // Explicitly paid proof. No provider key is sent to either guest or the local Fabric daemon.
+import { partitionLink } from './partition.mjs';
 import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
@@ -10,8 +11,9 @@ import { bootstrap, fixture, recover, verifyReleasedWorker, waitFor } from './re
 
 process.umask(0o077);
 const [flag, capsule, binaryPath, snapshotPath, out] = process.argv.slice(2);
+const partition = flag === '--live-two-partition';
 const loss = flag === '--live-two-loss';
-const early = loss || flag === '--live-two-fenced';
+const early = partition || loss || flag === '--live-two-fenced';
 assert.ok((early || flag === '--live-two') && out && process.env.DAYTONA_API_KEY,
   'Expected --live-two CAPSULE_DIR FABRIC_BIN SNAPSHOT_JSON NEW_RUN_DIR and DAYTONA_API_KEY');
 const root = resolve(out);
@@ -43,7 +45,7 @@ function reason(e) {
 async function lease(role) {
   const request = {lease:randomUUID(),snapshot:snapshot.name,target:'eu',requestedAtMs:Date.now(),ttlMs:600000};
   writeFileSync(resolve(root, role+'.json'), JSON.stringify(request), {flag:'wx'});
-  let bridge, released = false, worker;
+  let link, bridge, released = false, worker;
   async function release() {
     if (released) return;
     const t = Date.now();
@@ -61,7 +63,7 @@ async function lease(role) {
         const polls = await verifyReleasedWorker(client,worker);
         mark('cleanup',{role,remaining:0,polls,stats:bridge?.stats});
       }
-    } finally { await bridge?.close(); }
+    } finally { link?.close(); await bridge?.close(); }
   });
   const start = Date.now();
   worker = await pool.ensure(request);
@@ -110,23 +112,26 @@ async function lease(role) {
     },12000);
     assert.match(remote.listen,/^127\.0\.0\.1:\d+$/);
     bridge = await openDaytonaBridge({sandbox,guestScript:workerDir+'/relay.mjs',guestPort:Number(remote.listen.split(':')[1])});
-    mark('workerReady',{role,node:remote.node,elapsed_ms:Date.now()-(loss ? roundStart : start)});
+    mark('workerReady',{role,node:remote.node,elapsed_ms:Date.now()-(loss || partition ? roundStart : start)});
+    if (partition && role === 'A') link = await partitionLink(bridge.port);
     const signal = sig => shell(pre + 'pid=$(cat pid) && test "$pid" -gt 1 && ' +
       'test "$(readlink /proc/$pid/exe)" = ' + workerDir + '/fabric && ' +
       'test "$(readlink /proc/$pid/cwd)" = ' + dir + ' && kill -' + sig + ' "$pid"');
     return {
+      link, phase:(index * 47) % 125,
       disconnected:bridge.disconnected,
       ...(loss && role === 'A' && {crash:dropSandbox ? release : () => signal('KILL')}),
       async finish() {
+        link?.close();
         await bridge.close();
-        if (role === 'B') await signal('TERM');
+        if (partition || role === 'B') await signal('TERM');
         else if (!dropSandbox) await shell(pre +
           'task=$(cat task-pid) && test "$task" -gt 1 && ' +
           'if kill -0 "$task" 2>/dev/null; then ' +
           'test "$(readlink /proc/$task/exe)" = "$(readlink -f /bin/sleep)" && ' +
           'test "$(readlink /proc/$task/cwd)" = "$(cat work)" && kill -TERM "$task"; fi');
       },
-      id:remote.node, sandbox:worker.id, port:bridge.port, release,
+      id:remote.node, sandbox:worker.id, port:link?.port ?? bridge.port, release,
       pair:key=>shell(pre+'fabric node add '+key),
       async proof(final) {
         const name = final ? 'result.bin' : 'protected.bin';
@@ -141,6 +146,11 @@ async function lease(role) {
           && current.labels['capsule.worker-lease'] === worker.labels['capsule.worker-lease'];
         mark('isolationReadback',{role,blocked});
         return blocked;
+      },
+      async lateResult() {
+        await shell(pre+'kill -0 "$(cat pid)" && timeout 1 sh -c \'echo release > release\'');
+        await waitFor('stale output on A',()=>shell(pre+
+          'cd "$(cat work)" && if test -f result.bin && test "$(cat result.bin)" = stale; then echo stale; fi'),3000);
       },
       stale:()=>shell(pre+"timeout 1 sh -c 'echo release > release'"),
       async refusal(attempt) {
@@ -168,12 +178,12 @@ try {
   const limit = Date.now() + 480000;
   const getA = await lease('A');
   const getB = await lease('B');
-  const count = loss ? 31 : 1;
+  const count = partition ? 30 : loss ? 31 : 1;
   for (let index = 1; index <= count; index++) {
     assert.ok(Date.now() < limit, 'Reserve time for cleanup');
     const drop = loss && index === count;
-    const run = loss ? resolve(root,'r' + index) : root;
-    const mode = drop ? 'sandbox' : loss ? 'process' : flag;
+    const run = loss || partition ? resolve(root,'r' + index) : root;
+    const mode = partition ? 'partition' : drop ? 'sandbox' : loss ? 'process' : flag;
     const log = (event,data) => mark(event,{index,mode,...data});
     log('round',{});
     const prefetchFrom = early && await bootstrap(run,binary);
@@ -181,7 +191,7 @@ try {
     const spare = await getB(index,prefetchFrom,false);
     assert.notEqual(primary.sandbox,spare.sandbox);
     await recover({root:run,binary,primary,spare,mark:log,prefetchFrom});
-    if (loss) await Promise.all([primary.finish(),spare.finish()]);
+    if (loss || partition) await Promise.all([primary.finish(),spare.finish()]);
   }
 } catch(e) {
   mark('error',{message:reason(e),where:e.stack?.split('\n').find(s=>s.includes('.mjs:'))?.trim()});

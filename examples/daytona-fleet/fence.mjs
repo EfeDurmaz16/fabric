@@ -1,3 +1,4 @@
+import {partitionTrial} from './partition.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -7,7 +8,7 @@ import { createModelGateIpc } from '../../scripts/vercel-model-gate/model-gate-i
 
 // Arm the gate while A is still reachable. Only use for this isolated,
 // credential-free fixture. A real model would also need a restricted gateway.
-export async function fence({ root, state, job, first, primary, spare, cut, mark, waitFor }) {
+export async function fence({ root, state, job, first, primary, spare, cut, mark, waitFor, cli }) {
   const binding = { job, node: primary.id, operation: first.granted_by, attempt: first.attempt };
   const offered = await waitFor('exact prefetch on spare', () =>
     readFileSync(resolve(root, 'authority/daemon.log'), 'utf8').split('\n').find(line =>
@@ -23,7 +24,7 @@ export async function fence({ root, state, job, first, primary, spare, cut, mark
   // Leave room for the old runner to submit a real stale result before its
   // next 2 s heartbeat learns of revocation. Report any fixture delay separately.
   const offset = (Date.now() - first.first_running_ms) % 2000;
-  if (!primary.crash && offset > 1100) {
+  if (!primary.crash && !primary.link && offset > 1100) {
     mark('probeSetup', {delay_ms:2100 - offset});
     await sleep(2100 - offset);
   }
@@ -36,6 +37,9 @@ export async function fence({ root, state, job, first, primary, spare, cut, mark
   assert.equal(await gate.fence(binding), false);
   assert.equal(await gate.complete(pending), true);
   mark('guarded', {job, pending_blocked:true});
+  if (primary.link) {
+    return {prefetch_ms,...await partitionTrial({cli,primary,first,job,gate,binding,probe,mark})};
+  }
   if (primary.crash) {
     // Even an idle grant cannot be retired through this path while connected.
     assert.equal(await gate.fenceDisconnected(binding), false);

@@ -18,17 +18,19 @@ export function summarize(events) {
   const rows = name => events.filter(e=>e.event===name);
   const attempts = rows('round');
   const results = rows('verified');
-  assert.equal(attempts.length,31);
-  assert.equal(results.length,31);
+  const partition = attempts[0]?.mode === 'partition';
+  const count = partition ? 30 : 31;
+  assert.equal(attempts.length,count);
+  assert.equal(results.length,count);
   for (const key of ['job','cut','digest','index']) {
-    assert.equal(new Set(results.map(r=>r[key])).size,31, 'Duplicate ' + key);
+    assert.equal(new Set(results.map(r=>r[key])).size,count, 'Duplicate ' + key);
   }
   for (const [i,r] of results.entries()) {
     assert.equal(r.index,i+1);
-    assert.equal(r.mode,i===30 ? 'sandbox' : 'process');
+    assert.equal(r.mode,partition ? 'partition' : i===30 ? 'sandbox' : 'process');
     assert.equal(r.index, attempts[i].index);
     assert.equal(r.mode,attempts[i].mode);
-    assert.equal(r.loss_signal === 'guest_eof' || r.loss_signal === 'pty_closed',true);
+    if (!partition) assert.ok(['guest_eof','pty_closed'].includes(r.loss_signal));
     assert.ok(Number.isFinite(r.phases_us.checkpoint_check) && Number.isFinite(r.phases_us.workspace_restore));
     assert.ok(!('checkpoint_fetch' in r.phases_us) && !('checkpoint_data_fetch' in r.phases_us));
     const one = name => {
@@ -36,7 +38,8 @@ export function summarize(events) {
       assert.equal(matches.length,1,name);
       return matches[0];
     };
-    const loss = one('disconnected');
+    const loss = one(partition ? 'silent' : 'disconnected');
+    if (partition) verifyHeal(r,loss,one('staleResult'),one('healed'));
     assert.ok(one('guarded').pending_blocked && loss.model_admission_denied);
     assert.equal(r.prev.status,'superseded');
     assert.equal(r.next.status,'succeeded');
@@ -48,7 +51,7 @@ export function summarize(events) {
     assert.equal(one('prefetched').target,r.next.node);
     assert.equal(r.cut,r.next.initial_checkpoint);
     assert.equal(r.digest,one('ack').digest);
-    assert.equal(r.loss_signal,loss.kind);
+    assert.equal(r.loss_signal,partition ? 'silent' : loss.kind);
     assert.ok(one('prefetched').time <= loss.fault && loss.fault <= loss.at && loss.at <= loss.fenced);
     assert.ok(loss.fenced <= r.next.granted_ms && r.next.granted_ms <= r.next.first_running_ms);
     assert.equal(r.detection_ms,loss.at-loss.fault);
@@ -65,13 +68,26 @@ export function summarize(events) {
     assert.ok(rows('deleted').some(e=>e.id===worker.id && e.proof==='exact ID 404'));
     assert.ok(rows('cleanup').some(e=>e.role===worker.role && e.remaining===0));
   }
-  const processLoss = results.slice(0,30);
-  return {
-    method:'nearest rank', samples:processLoss.length,
-    subsecond:processLoss.filter(r=>r.fault_to_running_ms<1000).length,
-    process:Object.fromEntries(fields.map(k=>[k,distribution(processLoss.map(r=>r[k]))])),
-    sandbox:Object.fromEntries(fields.map(k=>[k,results.at(-1)[k]]))
-  };
+  const repeated = results.slice(0,30);
+  const metrics = Object.fromEntries(fields.map(k=>[k,distribution(repeated.map(r=>r[k]))]));
+  const common = {method:'nearest rank', samples:repeated.length,
+    subsecond:repeated.filter(r=>r.fault_to_running_ms<1000).length};
+  if (partition) return {...common,partition:metrics,stale_refusals:rows('healed').length};
+  return {...common,process:metrics,sandbox:Object.fromEntries(fields.map(k=>[k,results.at(-1)[k]]))};
+}
+
+export function verifyHeal(r,loss,stale,heal) {
+  assert.ok(loss.samples.length>=3);
+  assert.ok(loss.samples.slice(-3).every(p=>p.completed===null));
+  assert.equal(stale.attempt,r.prev.attempt);
+  assert.ok(stale.time >= r.next.first_running_ms && stale.time < heal.at);
+  assert.ok(heal.toAuthority>0 && heal.toWorker>0);
+  assert.ok(heal.at>=r.next.ended_ms);
+  assert.equal(heal.pongs.length,3);
+  assert.ok(heal.pongs.every(t=>t>=heal.at && t<=heal.time));
+  assert.ok(heal.refused.includes('completion report refused job='+r.job+' attempt='+r.prev.attempt+' '));
+  assert.ok(heal.refused.includes('reason=Superseded'));
+  assert.equal(heal.winner,r.next.attempt);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

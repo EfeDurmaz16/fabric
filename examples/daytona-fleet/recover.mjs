@@ -138,7 +138,7 @@ setInterval(() => {
     assert.notEqual(cut, base);
     mark('ack', {job, snapshot:cut, digest, at_ms:ack.at_ms, requested, bytes:262144});
     await primary.dirty();
-    const early = prefetchFrom && await fence({root,state,job,first,primary,spare,cut,mark,waitFor});
+    const early = prefetchFrom && await fence({root,state,job,first,primary,spare,cut,mark,waitFor,cli});
     const fault = early?.fault ?? Date.now();
     const release = async () => {
       mark('releaseStarted', {job});
@@ -149,7 +149,16 @@ setInterval(() => {
       return verified;
     };
     let verified;
-    if (primary.crash) {
+    if (primary.link) {
+      const active = await waitFor('replacement running before healing', async () => {
+        const second = (await attempts())[1];
+        return second?.first_running_ms && second;
+      },5000);
+      assert.equal(active.node,b);
+      assert.equal(active.initial_checkpoint,cut);
+      await primary.lateResult();
+      mark('staleResult',{job,attempt:first.attempt,running_ms:active.first_running_ms});
+    } else if (primary.crash) {
       assert.ok(early?.kind, 'No confirmed disconnect');
     } else if (early) {
       await primary.stale();
@@ -181,17 +190,31 @@ setInterval(() => {
     assert.notEqual(prev.attempt, next.attempt);
     assert.equal(next.initial_checkpoint, cut);
     assert.equal(await spare.proof(true), digest);
+    if (primary.link) {
+      const healed = primary.link.resume();
+      assert.ok(healed.toWorker && healed.toAuthority && next.ended_ms <= healed.at);
+      const pongs = await Promise.all(early.late);
+      assert.ok(pongs.every(ms=>ms >= healed.at));
+      const refused = await waitFor('specific completion refused on A',() =>
+        readFileSync(file('authority/daemon.log'),'utf8').split('\n').find(line =>
+          line.includes('completion report refused') && line.includes('job='+job)
+          && line.includes('attempt='+first.attempt) && line.includes('reason=Superseded')),4000);
+      primary.link.check();
+      assert.deepEqual(await attempts(),[prev,next]);
+      assert.equal(await spare.proof(true),digest);
+      mark('healed',{job,...healed,pongs,refused,winner:next.attempt});
+    }
     const phases = await spare.phases();
     if (early) {
       assert.ok(next.granted_ms >= fault);
-      if (primary.crash) assert.ok(next.granted_ms >= early.at);
+      if (primary.crash || primary.link) assert.ok(next.granted_ms >= early.at);
       else assert.ok(next.first_running_ms < verified);
       confirmCache(phases);
     } else assert.ok(next.first_running_ms >= verified && next.granted_ms >= verified);
     const result = { job, base, cut, digest, prev, next, phases_us: phases,
       submit_to_running_ms: first.first_running_ms - submitted,
       cut_to_ack_ms: ack.at_ms - requested,
-      ...(primary.crash ? { prefetch_ms:early.prefetch_ms, loss_signal:early.kind,
+      ...(primary.crash || primary.link ? { prefetch_ms:early.prefetch_ms, loss_signal:early.kind,
         detection_ms:early.at - fault, signal_to_fence_ms:early.fenced - early.at,
         fence_to_grant_ms:next.granted_ms - early.fenced, signal_to_running_ms:next.first_running_ms - early.at }
         : early ? { prefetch_ms:early.prefetch_ms, fence_ms:early.fenced - fault,
