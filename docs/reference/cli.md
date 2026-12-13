@@ -808,13 +808,16 @@ Arguments:
 Options:
       --agents <N>                     Preview N goals for Git HEAD using local Codex (may incur model costs)
       --approve <DIGEST>               Submit an unchanged preview from this project without replanning
+      --capsule-last <NODE>            Assign the last of at least two planned goals to a paid Capsule primary
+      --capsule-model <NAME>           Codex model on the Capsule worker for the final goal
       --follow                         Wait for all jobs and report progress. Interrupting leaves them running
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
       --harness <HARNESS>              Harness to launch for every goal. Defaults to codex
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
-      --model <NAME>                   Codex model for each goal. Defaults to the runner's Codex configuration
+      --model <NAME>                   Codex model for planning and regular jobs. Capsule uses --capsule-model
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
       --plan                           Check routes and declared costs offline without starting jobs
+      --replay-safe                    Confirm the Capsule goal can restart from an acknowledged checkpoint
       --repo <REPO>                    Project root. Defaults to the current directory
 
 Global Options: See `fabric --help`

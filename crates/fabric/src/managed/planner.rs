@@ -1,5 +1,5 @@
-//! Local Codex proposes goals only. Approval binds those goals and the model
-//! to the exact exported project bytes used by a direct submission.
+//! Local Codex proposes goals only. Approval binds those goals, model choices,
+//! and any Capsule route to the exact project bytes used by a direct submission.
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -29,11 +29,13 @@ struct Proposal {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
+pub(super) struct Plan {
     project: String,
-    batch: String,
+    pub(super) batch: String,
     model: Option<String>,
-    goals: Vec<String>,
+    pub(super) goals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) capsule: Option<batch::Capsule>,
 }
 
 fn project(root: &Path) -> String {
@@ -168,7 +170,7 @@ fn resolve_model(requested: Option<&ModelName>) -> Result<Option<ModelName>> {
 pub(crate) async fn preview(
     objective: &Path,
     count: u8,
-    model: Option<ModelName>,
+    direct: &batch::Direct,
     run: &contract::Run,
 ) -> Result<ExitCode> {
     let objective = objective.to_str().context("expected a UTF-8 objective")?;
@@ -180,10 +182,11 @@ pub(crate) async fn preview(
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t')),
         "expected a nonempty objective up to 4096 bytes"
     );
+    let capsule = direct.capsule(count)?;
     let root = std::env::current_dir()?;
     let staged = source::stage(&root, &[])?;
     let dir = plans()?;
-    let model = resolve_model(model.as_ref())?;
+    let model = resolve_model(direct.model.as_ref())?;
     let goals = tokio::time::timeout(
         Duration::from_mins(2),
         propose(objective, count, model.as_ref(), &staged.files),
@@ -192,7 +195,8 @@ pub(crate) async fn preview(
     .context("local Codex planning timed out, no jobs submitted")??;
     let plan = Plan {
         project: project(&root),
-        batch: batch::fingerprint(&staged, "codex", &goals, model.as_ref())?,
+        batch: batch::fingerprint(&staged, "codex", &goals, model.as_ref(), capsule.as_ref())?,
+        capsule,
         model: model.map(|name| name.as_str().to_owned()),
         goals,
     };
@@ -207,12 +211,13 @@ pub(crate) async fn preview(
     file.as_file().sync_all()?;
     file.persist(dir.join(&digest))?;
     if run.modes.json {
-        contract::print_document(
-            run.modes,
-            &json!({
-                "submitted":false,"digest":digest,"goals":plan.goals,"model":plan.model,"batch":plan.batch
-            }),
-        )?;
+        let mut preview = json!({
+            "submitted":false,"digest":digest,"goals":plan.goals,"model":plan.model,"batch":plan.batch
+        });
+        if let Some(route) = &plan.capsule {
+            preview["capsule"] = json!(route);
+        }
+        contract::print_document(run.modes, &preview)?;
     } else {
         let name = plan.model.as_deref().unwrap_or("runner default");
         Notes::Stdout.print(&[format!(
@@ -221,6 +226,12 @@ pub(crate) async fn preview(
         )])?;
         for (i, goal) in plan.goals.iter().enumerate() {
             Notes::Stdout.print(&[format!("{}. {goal}", i + 1)])?;
+        }
+        if let Some(route) = &plan.capsule {
+            Notes::Stdout.print(&[format!(
+                "Goal {} uses Capsule primary {} with model {}. Worker charges may apply. This goal may restart from an acknowledged checkpoint.",
+                route.goal_index + 1, route.primary, route.model
+            )])?;
         }
         Notes::Stdout.print(&[format!(
             "To submit these goals, run fabric run --approve {digest}"
@@ -258,5 +269,5 @@ pub(crate) async fn approve(
         "a local model was configured after this plan. Preview again"
     );
     let staged = source::stage(&root, &[])?;
-    batch::approved(client, staged, plan.batch, plan.goals, model, follow, run).await
+    batch::approved(client, staged, plan, model, follow, run).await
 }

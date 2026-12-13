@@ -725,16 +725,8 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
             agents: Some(count),
             direct,
             ..
-        } => {
-            Box::pin(managed::planner::preview(
-                &objective,
-                count,
-                direct.model,
-                run,
-            ))
-            .await
-        }
-        other => dispatch(other, run).await,
+        } => Box::pin(managed::planner::preview(&objective, count, &direct, run)).await,
+        other => Box::pin(dispatch(other, run)).await,
     }
 }
 
@@ -962,7 +954,7 @@ async fn job(
         yes,
         ask: &ask,
     };
-    launch(state, home, client, &plan, (mode, ahead), &approval).await
+    Box::pin(launch(state, home, client, &plan, (mode, ahead), &approval)).await
 }
 
 /// The resume guard's `--version`, started as soon as the node names the

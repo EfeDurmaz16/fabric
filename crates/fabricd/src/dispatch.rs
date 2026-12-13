@@ -31,7 +31,8 @@ use tokio::time::Instant;
 
 use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
 use fabric_core::managed::launch::{
-    AfterCut, InstructAnswer, InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal, TaskLaunch,
+    AfterCut, InstructAnswer, InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal,
+    TaskLaunch, direct_fleet_key,
 };
 use fabric_core::managed::placement::{
     Candidate, CurrentPlacement, Exclusion, PlacementDecision, PlacementKind, Verdict,
@@ -415,7 +416,7 @@ fn needs_capsule_worker(decision: &PlacementDecision, node: NodeId) -> bool {
 }
 
 /// Recognize only the exact owner CLI key, never a facade namespace.
-fn fleet_key(key: &str) -> bool {
+fn manifest_fleet_key(key: &str) -> bool {
     let Some((digest, index)) = key
         .strip_prefix("managed-fleet-v1:")
         .and_then(|s| s.split_once(':'))
@@ -439,8 +440,15 @@ pub(crate) fn check_fleet_route(
     source: &fabric_core::managed::SourceBinding,
     pool: Option<&Pool>,
 ) -> Result<(), &'static str> {
-    if policy.recovery != RecoveryPolicy::RestartFromAcknowledged || !fleet_key(key) {
+    if policy.recovery != RecoveryPolicy::RestartFromAcknowledged
+        || !(manifest_fleet_key(key) || direct_fleet_key(key))
+    {
         return Ok(());
+    }
+    // The dashboard can approve a named Capsule target only. A missing pin
+    // must never turn its explicit approval into an overflow reservation.
+    if policy.placement.pin.is_none() && direct_fleet_key(key) {
+        return Err("direct fleet recovery requires a pinned Capsule primary");
     }
     let configured = pool.is_some_and(|p| match policy.placement.pin {
         Some(node) => p.has_primary(node),
@@ -489,7 +497,8 @@ fn capsule_branch(state: &ManagedState) -> bool {
                     .strip_prefix("managed-branch-v1:")
                     .and_then(|key| key.strip_suffix(":b"))
                     .is_some_and(|digest| digest.parse::<ChunkId>().is_ok())
-                    || (fleet_key(operation.key.as_str())
+                    || ((manifest_fleet_key(operation.key.as_str())
+                        || direct_fleet_key(operation.key.as_str()))
                         && state.job.policy.placement.pin.is_some()
                         && matches!(
                             state.job.source,
@@ -517,7 +526,7 @@ fn overflow_job(state: &ManagedState) -> bool {
         && job.intent.harness == fabric_core::harness::HarnessKind::Codex
         && state.operations.iter().any(|operation| {
             operation.kind == CommandKind::CreateJob
-                && (fleet_key(operation.key.as_str())
+                && (manifest_fleet_key(operation.key.as_str())
                     || operation
                         .key
                         .as_str()

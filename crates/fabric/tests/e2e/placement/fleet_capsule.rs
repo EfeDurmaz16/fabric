@@ -311,3 +311,125 @@ async fn verify(
 }
 
 mod dual_loss;
+
+fn install_mixed_harness(env: &Env) -> Fallible {
+    env.install_fake_codex()?;
+    fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+set -e
+if [ "$1" = exec ] && [ "$2" = --sandbox ]; then
+    cat >/dev/null
+    while [ "$1" != --output-last-message ]; do shift; done
+    echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
+    exit 0
+fi
+if [ "$1" = exec ]; then
+    for arg do goal=$arg; done
+    case "$FABRIC_HOME/$goal" in
+        */authority/Write\ greetings) file=src/greet.txt; model=local ;;
+        */burst/Document\ greetings) file=README.md; model=cloud ;;
+        *) exit 1 ;;
+    esac
+    printf '%s\n' "$@" | grep -Fxq "model=\"$model\""
+    echo "$goal" > "$file"
+    touch "$FABRIC_HOME/agent-ready"
+    IFS= read -r release < "$FABRIC_HOME/f7-gate-mixed"
+    export FAKE_CODEX_BURST_DELAY=0
+fi
+exec fixture-codex "$@"
+"#,
+    )
+}
+
+#[test]
+fn approved_plan_leases_only_the_last_goal_and_accepts_both_outputs() -> Fallible {
+    let env = Env::new()?;
+    let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
+    let mut runner = Node::new(&env, "burst", Wire::TcpTls)?;
+    let mut spare = Node::new(&env, "spare", Wire::TcpTls)?;
+    install_mixed_harness(&env)?;
+    authority.start(None)?;
+    for peer in [&mut runner, &mut spare] {
+        let home = isolated_home(peer);
+        fs::create_dir(&home)?;
+        peer.daemon_env("HOME", home.into_os_string());
+        peer.start(None)?;
+        pair(&authority, peer)?;
+        peer.kill()?;
+    }
+    authority.kill()?;
+    configure_actuator(&env, &authority, &runner, &spare)?;
+    authority.start(None)?;
+
+    let cli = |args: &[&str]| -> Fallible<serde_json::Value> {
+        let out = env
+            .command(env.fabric(), authority.state())
+            .current_dir(&env.repo)
+            .args(args)
+            .output()?;
+        assert!(out.status.success(), "{out:?}\n{}", authority.log());
+        super::answer(&String::from_utf8(out.stdout)?)
+    };
+    let plan = cli(&[
+        "run",
+        "--agents",
+        "2",
+        "--model",
+        "local",
+        "--capsule-last",
+        &runner.id,
+        "--capsule-model",
+        "cloud",
+        "--replay-safe",
+        "--json",
+        "--",
+        "Improve greetings",
+    ])?;
+    let requests = runner.state().join("requests");
+    assert!(!requests.exists());
+    assert_eq!(cli(&["ps", "--json"])?["jobs"], serde_json::json!([]));
+    let mut local_gate = producer_gate(&authority, "mixed")?;
+    let mut cloud_gate = producer_gate(&runner, "mixed")?;
+    let approve = [
+        "run",
+        "--approve",
+        plan["digest"].as_str().ok_or("plan")?,
+        "--json",
+    ];
+    let submitted = cli(&approve)?;
+    let batch = submitted["batch"].as_str().ok_or("batch")?;
+    let first = submitted["jobs"][0].as_str().ok_or("local job")?;
+    let last = submitted["jobs"][1].as_str().ok_or("remote job")?;
+    // Both processes must reach their gates before either can finish.
+    for node in [&authority, &runner] {
+        wait_for(&node.state().join("agent-ready"), node.name)?;
+    }
+    local_gate.write_all(b"release\n")?;
+    cloud_gate.write_all(b"release\n")?;
+    let result = super::answer(&authority.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(result["succeeded"], 2, "{result}");
+    wait_for(&runner.state().join("stopped"), "release of leased runner")?;
+    assert_eq!(cli(&approve)?, submitted);
+    assert_eq!(
+        fs::read_to_string(requests)?,
+        format!("{} {last}\n", runner.id)
+    );
+    assert!(!spare.state().join("requests").exists());
+
+    let accept = ["accept", batch, "--job", first, "--job", last, "--json"];
+    let preview = cli(&accept)?;
+    let digest = preview["digest"].as_str().ok_or("patch digest")?;
+    let applied = cli(&[&accept[..], &["--apply", digest]].concat())?;
+    assert_eq!(applied["applied"], true);
+    assert_eq!(
+        fs::read_to_string(env.repo.join("src/greet.txt"))?,
+        "Write greetings\n"
+    );
+    assert_eq!(
+        fs::read_to_string(env.repo.join("README.md"))?,
+        "Document greetings\n"
+    );
+    Ok(())
+}

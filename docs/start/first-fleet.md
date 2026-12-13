@@ -88,8 +88,9 @@ The first handshake checks the pinned identity. Reported slots are estimates.
 
 ## Optional manifest for explicit routes
 
-Use a manifest for [paid overflow](../fleet-budget.md). Direct goals do not
-request new Capsule workers. The following local example uses an existing
+Use a manifest for [paid overflow](../fleet-budget.md). Manual `--goal` jobs do
+not request new Capsule workers. A [planned batch](../fleet-console.md#send-the-last-job-to-capsule)
+can explicitly route its last job to Capsule. This local example uses an existing
 node and a repository at `./project`. The [Vercel pilot](../evidence/zero-cloud/README.md)
 documents a separate paid run including the manual reconnect it required.
 

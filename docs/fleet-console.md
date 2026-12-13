@@ -14,7 +14,7 @@ Planning runs local Codex in a temporary directory with a read only sandbox.
 It sends the objective and up to 100 sample file paths from Git HEAD. Avoid
 sensitive objectives and paths. This uses your Codex account and may cost
 money even if you decline the plan. Choose 1 to 10 agents. Add `--model NAME`
-to select a model for both planning and execution. Without that flag,
+to select a model for planning and regular jobs. Without that flag,
 Fabric reads the active local Codex profile, then the top level model.
 If neither sets a model, the planner and each worker use their own defaults.
 Check the model in the preview before approval. A local catalog entry in
@@ -35,6 +35,42 @@ The jobs use separate copies of the committed source. Local uncommitted
 edits are excluded. Each job can incur model and worker costs. Repeating
 the same approval reconnects to the same batch. If the staged input changed,
 preview again. Keep the plan files in your private Fabric home.
+
+## Send the last job to Capsule
+
+This is optional and can incur compute and model charges. Configure a
+[Capsule route on the authority](../examples/trusted-worker-enrollment/capsule-vercel.md)
+first. Use a primary node ID from that pool and a model its worker can run.
+On the machine serving the dashboard, set both variables before startup.
+
+```sh
+export FABRIC_DASHBOARD_CAPSULE_PRIMARY="$PRIMARY_NODE_ID"
+export FABRIC_DASHBOARD_CAPSULE_MODEL="$WORKER_MODEL"
+fabric dashboard
+```
+
+In **New run**, choose at least two agents and select **Run the last job on
+Capsule**. Check the order and models in the preview. Only approve if you
+can send the committed source to that worker and repeat the final job from
+its last acknowledged checkpoint. Avoid irreversible side effects.
+
+The CLI equivalent uses the same plan and approval flow.
+
+```sh
+fabric run "Implement the parser and document its API separately" --agents 2 \
+  --capsule-last "$PRIMARY_NODE_ID" --capsule-model "$WORKER_MODEL" --replay-safe
+```
+
+Preview can call the planner but cannot start a worker. Approval pins the
+last job to the named route. If needed, the authority asks Capsule to start
+the worker. Earlier jobs use ordinary placement. To keep the first job on
+your Mac, make it the only eligible steady runner. For automatic overflow
+or limits on estimated costs, use a [fleet manifest](fleet-budget.md).
+
+Approval covers one routed goal. Recovery can use a replacement and incur
+further charges. Jobs are admitted in order, so an earlier job can start
+before a later one is refused. Check the batch before retrying and reuse
+the same approval digest to avoid duplicating work.
 
 ## Apply a selection
 

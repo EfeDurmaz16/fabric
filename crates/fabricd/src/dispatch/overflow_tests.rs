@@ -44,6 +44,15 @@ async fn submit(authority: &Authority, key: &str) -> PendingEffect {
 }
 
 async fn submit_with_pin(authority: &Authority, key: &str, pin: Option<NodeId>) -> PendingEffect {
+    submit_with_acceptance(authority, key, pin, Vec::new()).await
+}
+
+async fn submit_with_acceptance(
+    authority: &Authority,
+    key: &str,
+    pin: Option<NodeId>,
+    acceptance: Vec<String>,
+) -> PendingEffect {
     let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
     policy.placement.pin = pin;
     policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
@@ -56,7 +65,7 @@ async fn submit_with_pin(authority: &Authority, key: &str, pin: Option<NodeId>) 
                 intent: Intent {
                     goal: "build".into(),
                     harness: HarnessKind::Codex,
-                    acceptance: Vec::new(),
+                    acceptance,
                 },
                 source: SourceBinding::Snapshot {
                     snapshot: SnapshotId::of(b"source"),
@@ -567,6 +576,88 @@ fn capped_pool(dir: &tempfile::TempDir) -> std::path::PathBuf {
         );
     fs::write(&config, contents).unwrap();
     config
+}
+
+#[tokio::test]
+async fn direct_fleet_leases_the_named_worker_and_keeps_model_and_final_output() {
+    use fabric_core::managed::launch::DIRECT_CODEX_MODEL;
+
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    let key = format!("direct-fleet-v1:{}:1", ChunkId::of(b"preview"));
+    let model = format!("{DIRECT_CODEX_MODEL}provider/model");
+    let effect =
+        submit_with_acceptance(&world.authority, &key, Some(REMOTE), vec![model.clone()]).await;
+    let link = FakeLink::new();
+    *link.place_on.lock().unwrap() = Some(REMOTE);
+    let mut seen = Seen::default();
+    for _ in 0..2 {
+        pass_with_pool(&world.authority, &link, &mut seen, Some(&pool)).await;
+    }
+    assert!(pool.owns(REMOTE, effect.job, effect.operation));
+    let launches = link.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].0, REMOTE);
+    let criteria = &launches[0].1.intent.acceptance;
+    assert!(criteria.contains(&model));
+    assert!(
+        criteria
+            .iter()
+            .any(|c| c == crate::launch::OUTPUT_CRITERION)
+    );
+}
+
+#[tokio::test]
+async fn direct_fleet_requires_the_configured_pin_and_never_requests_overflow() {
+    use fabric_core::managed::{SecretName, SecretRef, SecretScope};
+
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
+    let key = format!("direct-fleet-v1:{}:1", ChunkId::of(b"preview"));
+    let effect = submit(&world.authority, &key).await;
+    let mut state = world.state(effect.job).await;
+    assert!(check_pending_route(&state, Some(&pool)).is_err());
+    assert!(!overflow_job(&state));
+    assert!(!capsule_branch(&state));
+    state.job.policy.placement.pin = Some(OTHER);
+    assert!(check_pending_route(&state, Some(&pool)).is_err());
+    state.job.policy.placement.pin = Some(REMOTE);
+    assert!(check_pending_route(&state, None).is_err());
+    assert!(check_pending_route(&state, Some(&pool)).is_ok());
+    state.job.policy.recovery = RecoveryPolicy::Block;
+    assert!(check_pending_route(&state, None).is_ok());
+    assert!(!capsule_branch(&state));
+    state.job.policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+    for bad in [format!("facade:actor:{key}"), format!("{key}:0")] {
+        state.operations[0].key = OperationKey::parse(&bad).unwrap();
+        assert!(!capsule_branch(&state));
+    }
+    state.operations[0].key = OperationKey::parse(&key).unwrap();
+    let refused = |s: &ManagedState| {
+        assert!(check_pending_route(s, Some(&pool)).is_err());
+        assert!(!capsule_branch(s));
+    };
+    state.job.intent.harness = HarnessKind::ClaudeCode;
+    refused(&state);
+    state.job.intent.harness = HarnessKind::Codex;
+    state.job.policy.secrets.push(SecretRef {
+        name: SecretName::parse("EXAMPLE").unwrap(),
+        scope: SecretScope::node_any(),
+    });
+    refused(&state);
+    state.job.policy.secrets.clear();
+    state
+        .job
+        .policy
+        .export_allowlist
+        .push(fabric_core::path::RelPath::parse("example").unwrap());
+    refused(&state);
+    state.job.policy.export_allowlist.clear();
+    state.job.source = SourceBinding::Empty;
+    refused(&state);
+    assert!(!pool.has_leases());
 }
 
 #[tokio::test]

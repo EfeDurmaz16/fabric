@@ -19,12 +19,20 @@ static PREVIEWS: Mutex<VecDeque<Approval>> = Mutex::const_new(VecDeque::new());
 #[derive(PartialEq)]
 struct Approval {
     digest: String,
+    replay_safe: bool,
     selection: Option<(String, Vec<String>)>,
 }
 
 enum Action {
-    Plan(Vec<String>),
-    Run(String),
+    Plan {
+        args: Vec<String>,
+        agents: u64,
+        capsule: Value,
+    },
+    Run {
+        digest: String,
+        replay_safe: bool,
+    },
     Review {
         batch: String,
         jobs: Vec<String>,
@@ -40,6 +48,37 @@ fn model_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._:/@[]-".contains(&b))
 }
 
+// The browser may opt in, but only the operator can choose the paid route.
+pub(crate) struct Capsule {
+    primary: String,
+    model: String,
+}
+
+impl Capsule {
+    pub(crate) fn configured() -> Option<Self> {
+        Self::new(
+            std::env::var("FABRIC_DASHBOARD_CAPSULE_PRIMARY").ok()?,
+            std::env::var("FABRIC_DASHBOARD_CAPSULE_MODEL").ok()?,
+        )
+    }
+
+    fn new(primary: String, model: String) -> Option<Self> {
+        let encoded = primary.strip_prefix("fab1")?;
+        // Canonical unpadded base32 of a 32-byte Fabric node ID.
+        (encoded.len() == 52
+            && encoded.ends_with(['a', 'q'])
+            && encoded
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+            && model_name(&model))
+        .then_some(Self { primary, model })
+    }
+
+    pub(crate) fn info(&self) -> Value {
+        json!({"primary": self.primary, "model": self.model})
+    }
+}
+
 fn job_id(name: &str) -> bool {
     name.len() == 26
         && name.as_bytes()[0] <= b'7'
@@ -49,6 +88,10 @@ fn job_id(name: &str) -> bool {
 }
 
 fn parse(route: &str, data: &[u8]) -> Option<Action> {
+    parse_with(route, data, Capsule::configured())
+}
+
+fn parse_with(route: &str, data: &[u8], configured: Option<Capsule>) -> Option<Action> {
     if data.len() > 16384 {
         return None;
     }
@@ -74,10 +117,33 @@ fn parse(route: &str, data: &[u8]) -> Option<Action> {
                 let model = model.as_str().filter(|name| model_name(name))?;
                 args.extend(["--model".into(), model.into()]);
             }
+            let mut capsule = Value::Null;
+            if take("capsule").unwrap_or(Value::Bool(false)).as_bool()? {
+                let route = configured.filter(|_| count >= 2)?;
+                capsule = route.info();
+                capsule["goal_index"] = json!(count - 1);
+                capsule["replay_safe"] = json!(true);
+                args.extend([
+                    "--capsule-last".into(),
+                    route.primary,
+                    "--capsule-model".into(),
+                    route.model,
+                    "--replay-safe".into(),
+                ]);
+            }
             args.extend(["--json".into(), "--".into(), objective.into()]);
-            Action::Plan(args)
+            Action::Plan {
+                args,
+                agents: count,
+                capsule,
+            }
         }
-        "run" => Action::Run(hash(take("digest")?)?),
+        "run" => Action::Run {
+            digest: hash(take("digest")?)?,
+            replay_safe: take("replay_safe")
+                .unwrap_or(Value::Bool(false))
+                .as_bool()?,
+        },
         "preview" | "accept" => {
             let batch = hash(take("batch")?)?;
             let selected = take("jobs")?;
@@ -111,8 +177,8 @@ fn parse(route: &str, data: &[u8]) -> Option<Action> {
 impl Action {
     fn args(&self) -> Vec<String> {
         match self {
-            Self::Plan(args) => args.clone(),
-            Self::Run(digest) => vec![
+            Self::Plan { args, .. } => args.clone(),
+            Self::Run { digest, .. } => vec![
                 "run".into(),
                 "--approve".into(),
                 digest.clone(),
@@ -140,15 +206,23 @@ impl Action {
             Self::Review { batch, jobs, .. } => Some((batch.clone(), jobs.clone())),
             _ => None,
         };
+        // A paid preview requires a separate acknowledgement at submission.
+        // The CLI digest already binds the exact route, model and ordered goals.
+        let replay_safe = match self {
+            Self::Plan { capsule, .. } => !capsule.is_null(),
+            Self::Run { replay_safe, .. } => *replay_safe,
+            Self::Review { .. } => false,
+        };
         Approval {
             digest: digest.into(),
+            replay_safe,
             selection,
         }
     }
 
     fn required(&self) -> Option<Approval> {
         match self {
-            Self::Run(digest)
+            Self::Run { digest, .. }
             | Self::Review {
                 digest: Some(digest),
                 ..
@@ -159,10 +233,10 @@ impl Action {
 
     fn failure(&self) -> &'static str {
         match self {
-            Self::Plan(_) => {
+            Self::Plan { .. } => {
                 "No jobs started. Check codex login status and the Git project. Choose a model your account can run, then preview again. For custom providers use fabric run --goal."
             }
-            Self::Run(_) => {
+            Self::Run { .. } => {
                 "Could not confirm submission. Check fabric ps before retrying the same plan."
             }
             Self::Review { .. } => {
@@ -175,19 +249,22 @@ impl Action {
     fn project(&self, data: &Value) -> Option<Value> {
         let mut result = json!({});
         let keys: &[&str] = match self {
-            Self::Plan(_) => {
+            Self::Plan {
+                agents, capsule, ..
+            } => {
                 let goals = data["goals"].as_array()?;
                 if data["submitted"] != false
-                    || !(1..=10).contains(&goals.len())
+                    || goals.len() as u64 != *agents
+                    || &data["capsule"] != capsule
                     || !goals
                         .iter()
                         .all(|goal| goal.as_str().is_some_and(|s| !s.trim().is_empty()))
                 {
                     return None;
                 }
-                &["digest", "goals", "model", "submitted", "batch"]
+                &["digest", "goals", "model", "submitted", "batch", "capsule"]
             }
-            Self::Run(_) => {
+            Self::Run { .. } => {
                 let ids = data["jobs"].as_array()?;
                 if !batch_id(data["batch"].as_str()?)
                     || ids.is_empty()
@@ -337,6 +414,73 @@ mod tests {
         ] {
             assert!(parse("plan", &serde_json::to_vec(&fields).unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn capsule_requires_explicit_opt_in_and_an_exact_operator_route() {
+        let primary = "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq";
+        let config = || Capsule::new(primary.into(), "cloud".into());
+        assert!(Capsule::new("bad-id".into(), "cloud".into()).is_none());
+        assert!(Capsule::new(primary.into(), "--help".into()).is_none());
+        let request = br#"{"objective":"test","agents":2,"capsule":true}"#;
+        assert!(parse_with("plan", request, None).is_none());
+        for invalid in [
+            json!({"objective":"test","agents":1,"capsule":true}),
+            json!({"objective":"test","agents":2,"capsule":{"primary":primary}}),
+            json!({"objective":"test","agents":2,"capsule":true,"primary":primary}),
+            json!({"objective":"test","agents":2,"capsule":true,"capsule_model":"other"}),
+        ] {
+            assert!(parse_with("plan", &serde_json::to_vec(&invalid).unwrap(), config()).is_none());
+        }
+        let plan = parse_with("plan", request, config()).unwrap();
+        assert_eq!(
+            plan.args(),
+            [
+                "run",
+                "--agents",
+                "2",
+                "--capsule-last",
+                primary,
+                "--capsule-model",
+                "cloud",
+                "--replay-safe",
+                "--json",
+                "--",
+                "test"
+            ]
+        );
+        let plain = parse_with("plan", br#"{"objective":"test","agents":2}"#, config()).unwrap();
+        let digest = "d".repeat(64);
+        let local = action("run", json!({"digest": digest})).required().unwrap();
+        let paid = action("run", json!({"digest": digest, "replay_safe": true}))
+            .required()
+            .unwrap();
+        assert!(local == plain.approval(&digest));
+        assert!(local != plan.approval(&digest));
+        assert!(paid == plan.approval(&digest));
+        assert!(paid != plain.approval(&digest));
+        let mut preview = json!({"goals":["A","B"], "submitted":false});
+        assert!(plain.project(&preview).is_some());
+        assert!(plan.project(&preview).is_none());
+        preview["capsule"] =
+            json!({"primary":primary,"model":"cloud","goal_index":1,"replay_safe":true});
+        assert!(plain.project(&preview).is_none());
+        assert_eq!(
+            plan.project(&preview).unwrap()["capsule"],
+            preview["capsule"]
+        );
+        for (field, value) in [
+            ("primary", json!("other")),
+            ("model", json!("other")),
+            ("goal_index", json!(0)),
+            ("replay_safe", json!(false)),
+        ] {
+            let mut bad = preview.clone();
+            bad["capsule"][field] = value;
+            assert!(plan.project(&bad).is_none());
+        }
+        preview["goals"] = json!(["A"]);
+        assert!(plan.project(&preview).is_none());
     }
 
     #[test]

@@ -14,7 +14,9 @@ type Job = {
   attempt: string | null
   diagnostic?: { reason: string; hint: string }
 }
+type Capsule = { primary: string; model: string }
 type Page = {
+  capsule?: Capsule
   fleet: { outcomes: Job[]; left_out: number } | null
   project: string
   writable: boolean
@@ -24,7 +26,12 @@ type Panel =
   | { kind: "new" }
   | { kind: "job"; id: string }
   | { kind: "review"; batch: string }
-type Plan = { goals: string[]; digest: string; model: string | null }
+type Plan = {
+  goals: string[]
+  digest: string
+  model: string | null
+  capsule?: (Capsule & { goal_index: number; replay_safe: true }) | null
+}
 const short = (id: string) => id.slice(-8)
 const active = (job: Job) =>
   ["running", "starting", "dispatched", "assigned"].includes(job.state)
@@ -52,21 +59,31 @@ function Modal({
   )
 }
 
-function NewRun({ done }: { done: (message: string) => void }) {
+function NewRun({
+  done,
+  capsule,
+}: {
+  done: (message: string) => void
+  capsule?: Capsule
+}) {
+  const [useCapsule, setUseCapsule] = useState(false)
+  const [replaySafe, setReplaySafe] = useState(false)
   const [plan, setPlan] = useState<Plan>()
   const [objective, setGoal] = useState("")
   const [agents, setAgents] = useState(2)
   const [model, setModel] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const needsConsent = !!plan?.capsule && !replaySafe
   async function submit() {
-    if (busy) return
+    if (busy || needsConsent) return
     setError("")
     setBusy(true)
     try {
       if (plan) {
         const run = await api<{ jobs: string[] }>("/api/run", {
           digest: plan.digest,
+          replay_safe: plan.capsule && replaySafe ? true : undefined,
         })
         done("Tracking " + run.jobs.length + " jobs in Fabric.")
       } else {
@@ -75,6 +92,7 @@ function NewRun({ done }: { done: (message: string) => void }) {
             objective,
             agents,
             model: model.trim() || undefined,
+            capsule: useCapsule || undefined,
           }),
         )
       }
@@ -96,21 +114,47 @@ function NewRun({ done }: { done: (message: string) => void }) {
         <>
           <p>{objective}</p>
           <ol>
-            {plan.goals.map((goal) => (
-              <li key={goal}>{goal}</li>
+            {plan.goals.map((goal, index) => (
+              <li key={index}>{goal}</li>
             ))}
           </ol>
           <p className="muted">
             {plan.model ? (
               <>
-                Plan and jobs use <code>{plan.model}</code>.
+                {plan.capsule ? "Plan and other jobs" : "Plan and jobs"} use{" "}
+                <code>{plan.model}</code>.
               </>
+            ) : plan.capsule ? (
+              "Other jobs use worker defaults."
             ) : (
               "No model pinned. Each worker may choose a different default."
             )}{" "}
             Jobs use separate copies of Git HEAD. Model and worker charges may
             apply.
           </p>
+          {plan.capsule && (
+            <article>
+              <p>
+                Job {plan.capsule.goal_index + 1} sends Git HEAD to a Capsule
+                cloud worker on{" "}
+                <code title={plan.capsule.primary}>
+                  {short(plan.capsule.primary)}
+                </code>{" "}
+                using <code>{plan.capsule.model}</code>. Fabric may retry this
+                job after an interruption and incur extra charges.
+              </p>
+              <label className="capsule-option">
+                <input
+                  type="checkbox"
+                  required
+                  disabled={busy}
+                  checked={replaySafe}
+                  onChange={(e) => setReplaySafe(e.target.checked)}
+                />
+                The last job is safe to repeat
+              </label>
+            </article>
+          )}
         </>
       ) : (
         <>
@@ -137,7 +181,10 @@ function NewRun({ done }: { done: (message: string) => void }) {
                 required
                 disabled={busy}
                 value={agents || ""}
-                onChange={(e) => setAgents(Number(e.target.value))}
+                onChange={(e) => {
+                  setAgents(Number(e.target.value))
+                  setUseCapsule(false)
+                }}
               />
             </label>
             <label>
@@ -151,6 +198,28 @@ function NewRun({ done }: { done: (message: string) => void }) {
               />
             </label>
           </div>
+          {capsule && agents >= 2 && (
+            <>
+              <label className="capsule-option">
+                <input
+                  type="checkbox"
+                  name="capsule"
+                  checked={useCapsule}
+                  disabled={busy}
+                  onChange={(e) => setUseCapsule(e.target.checked)}
+                />
+                Run the last job on Capsule
+              </label>
+              {useCapsule && (
+                <p className="muted">
+                  Cloud worker{" "}
+                  <code title={capsule.primary}>{short(capsule.primary)}</code>{" "}
+                  uses <code>{capsule.model}</code>. Choose a job safe to
+                  repeat. Compute and model charges may apply.
+                </p>
+              )}
+            </>
+          )}
           <p className="muted">
             Local Codex plans from your objective and sample file paths. Leave
             Model blank to use your configured model. Planning can incur
@@ -170,13 +239,17 @@ function NewRun({ done }: { done: (message: string) => void }) {
             disabled={busy}
             onClick={() => {
               setError("")
+              setReplaySafe(false)
               setPlan(undefined)
             }}
           >
             Edit
           </button>
         )}
-        <button className="primary" disabled={busy || !objective.trim()}>
+        <button
+          className="primary"
+          disabled={busy || needsConsent || !objective.trim()}
+        >
           {busy ? "Working…" : plan ? "Approve and run" : "Preview plan"}
         </button>
       </div>
@@ -417,7 +490,7 @@ function Dashboard(initial: Page) {
       {panel && (
         <Modal close={() => setPanel(undefined)}>
           {panel.kind === "new" ? (
-            <NewRun done={done} />
+            <NewRun done={done} capsule={data.capsule} />
           ) : panel.kind === "review" ? (
             <Review
               batch={panel.batch}

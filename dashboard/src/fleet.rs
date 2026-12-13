@@ -108,6 +108,11 @@ pub async fn snapshot() -> Value {
         .unwrap_or("Local fleet");
     doc["project"] = json!(name);
     doc["writable"] = json!(project.is_some());
+    if project.is_some()
+        && let Some(route) = crate::actions::Capsule::configured()
+    {
+        doc["capsule"] = route.info();
+    }
     doc
 }
 
