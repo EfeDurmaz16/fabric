@@ -869,6 +869,87 @@ async fn automatic_placement_uses_the_approved_primary_in_either_goal_order() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_placement_ten_job_burst_spends_once_across_competition_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = single_slot(&dir);
+    let config = capped_pool(&dir);
+    let calls = dir.path().join("calls");
+    // The actuator records each request, loses the start reply and accepts drains.
+    let contents = fs::read_to_string(&config).unwrap().replace(
+        r#""cat >/dev/null", "pool-test""#,
+        &format!(
+            r#"'echo "$FABRIC_CAPSULE_DRAIN $*" >> "$0"; test "$FABRIC_CAPSULE_DRAIN" = 1', '{}'"#,
+            calls.display()
+        ),
+    );
+    fs::write(&config, contents).unwrap();
+    let pool = Arc::new(Pool::load(&config).unwrap().unwrap());
+    let mut jobs = Vec::new();
+    for index in 0..10 {
+        jobs.push(planned(&owner, index, true).await);
+    }
+
+    // Even the eligible jobs must try the steady slot before spending.
+    let link = FakeLink::new();
+    *link.place_on.lock().unwrap() = Some(OWN);
+    let mut seen = Seen::default();
+    pass_with_pool(&owner, &link, &mut seen, Some(&pool)).await;
+    let launches = link.launches();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].0, OWN);
+    assert!(!pool.has_leases());
+    assert!(next_wake(&mut seen, false).unwrap() <= Instant::now());
+    let waiting = owner.pending().await.unwrap();
+    assert_eq!(waiting.len(), 9);
+    assert!(waiting.iter().all(|e| e.job != launches[0].1.token.job));
+
+    // Race the nine denied creates at admission instead of dispatching in order.
+    let barrier = Arc::new(tokio::sync::Barrier::new(waiting.len()));
+    let mut race = tokio::task::JoinSet::new();
+    for effect in waiting {
+        let (owner, pool, barrier) = (owner.clone(), pool.clone(), barrier.clone());
+        race.spawn(async move {
+            barrier.wait().await;
+            pool.reserve_test_job(&owner, &effect).await.unwrap()
+        });
+    }
+    let admitted = race.join_all().await;
+    assert_eq!(admitted.iter().filter(|&&ok| ok).count(), 1);
+    let assigned: Vec<_> = jobs
+        .iter()
+        .filter_map(|e| pool.assigned(e.job, e.operation).map(|node| (node, e)))
+        .collect();
+    let [(node, winner)] = assigned.as_slice() else {
+        panic!("expected one assignment, got {assigned:?}");
+    };
+    assert_eq!(*node, REMOTE);
+    tokio::time::timeout(Duration::from_secs(5), pool.wait_for_exit())
+        .await
+        .unwrap();
+    drop(pool);
+
+    // Reload, drain and free the route so capacity cannot mask a second spend.
+    let pool = Pool::load(&config).unwrap().unwrap();
+    pool.reap(&owner).await;
+    tokio::time::timeout(Duration::from_secs(5), pool.wait_for_exit())
+        .await
+        .unwrap();
+    pool.reap(&owner).await;
+    assert!(pool.released(REMOTE, winner.job));
+    assert!(!pool.has_leases());
+    for (index, effect) in jobs.iter().enumerate() {
+        assert_eq!(planned(&owner, index, true).await, *effect);
+        assert!(!pool.reserve_test_job(&owner, effect).await.unwrap());
+    }
+    assert!(!pool.has_leases());
+    let log = fs::read_to_string(calls).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with(&format!("0 {REMOTE} {} {} ", winner.job, winner.operation)));
+    assert_eq!(lines[0].strip_prefix("0 "), lines[1].strip_prefix("1 "));
+}
+
 #[tokio::test]
 async fn automatic_placement_does_not_spend_if_a_steady_slot_opens_during_grace() {
     let world = World::new();
