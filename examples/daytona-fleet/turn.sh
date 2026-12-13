@@ -14,6 +14,15 @@ echo '{"type":"turn.started"}'
 if test -f "$HOME/primary"; then
   dd if=/dev/urandom of=protected.bin bs=65536 count=4 2>/dev/null
   pwd -P > "$HOME/work"
+  if test -f "$HOME/probe-stale"; then
+    mkfifo "$HOME/release"
+    exec 3<>"$HOME/release"
+    IFS= read -r go <&3
+    test "$go" = release
+    printf stale > result.bin
+    echo '{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}}'
+    exit 0
+  fi
   exec sleep 300
 fi
 test -f protected.bin

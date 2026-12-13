@@ -6,11 +6,12 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { openDaytonaBridge } from '../../scripts/capsule_daytona_transport.mjs';
 import { workerDir } from '../../scripts/daytona_snapshot.mjs';
-import { fixture, recover, verifyReleasedWorker, waitFor } from './recover.mjs';
+import { bootstrap, fixture, recover, verifyReleasedWorker, waitFor } from './recover.mjs';
 
 process.umask(0o077);
 const [flag, capsule, binaryPath, snapshotPath, out] = process.argv.slice(2);
-assert.ok(flag === '--live-two' && out && process.env.DAYTONA_API_KEY,
+const early = flag === '--live-two-fenced';
+assert.ok((early || flag === '--live-two') && out && process.env.DAYTONA_API_KEY,
   'Expected --live-two CAPSULE_DIR FABRIC_BIN SNAPSHOT_JSON NEW_RUN_DIR and DAYTONA_API_KEY');
 const root = resolve(out);
 const snapshot = JSON.parse(readFileSync(snapshotPath));
@@ -25,7 +26,7 @@ assert.equal(snapshot.relay, createHash('sha256').update(
 const load = name => import(pathToFileURL(resolve(capsule,'packages',name,'dist/index.js')));
 const {daytonaWorkerClient} = await load('daytona');
 const {daytonaWorkerPool} = await load('bridge-worker');
-const client = daytonaWorkerClient({apiKey, target:'eu', ttlMinutes:10, autoStopInterval:5});
+const client = daytonaWorkerClient({apiKey, target:'eu', ttlMinutes:10, autoStopInterval:5,...(early && {networkBlockAll:true})});
 mkdirSync(root, {mode:0o700});
 const pool = daytonaWorkerPool({owner:'fabric-recovery', statePath:resolve(root,'pool.sqlite'),client});
 const cleanup = [];
@@ -38,7 +39,7 @@ function reason(e) {
   return String(e.message).replaceAll(apiKey,'[secret]').replace(/https?:\/\/\S+/g,'[url]').slice(0,250);
 }
 
-async function prepare(role) {
+async function prepare(role, prefetchFrom) {
   const request = {lease:randomUUID(),snapshot:snapshot.name,target:'eu',requestedAtMs:Date.now(),ttlMs:600000};
   writeFileSync(resolve(root, role+'.json'), JSON.stringify(request), {flag:'wx'});
   let bridge, released = false, worker;
@@ -88,6 +89,11 @@ async function prepare(role) {
   const pre = 'cd ' + dir + ' && export FABRIC_LOG=info FABRIC_HOME=' + dir + '/state HOME=' + dir +
     ' PATH=' + dir + ':' + workerDir + ':/usr/local/bin:/usr/bin:/bin && ';
   await shell(pre+'chmod 700 codex && mkdir -m 700 state' + (role==='A' ? ' && touch primary' : ''));
+  if (early && role === 'A') await shell(pre+'touch probe-stale');
+  if (early && role === 'B') {
+    assert.match(prefetchFrom, /^fab1[a-z2-7]{52}$/);
+    await shell(pre+'umask 077 && echo ' + prefetchFrom + ' > state/checkpoint-prefetch-from');
+  }
   const session = 'run' + role;
   await p.createSession(session);
   await p.executeSessionCommand(session,{command:pre+
@@ -108,6 +114,22 @@ async function prepare(role) {
         " | cut -d ' ' -f1; fi");
     },
     dirty:()=>shell(pre+'cd "$(cat work)" && printf lost > after-cut && test -s after-cut'),
+    async isolated() {
+      const current = await client.get(worker.id);
+      const blocked = current?.state === 'started' && current.networkBlockAll === true
+        && current.public === false && current.name === worker.name
+        && current.labels['capsule.worker-lease'] === worker.labels['capsule.worker-lease'];
+      mark('isolationReadback',{role,blocked});
+      return blocked;
+    },
+    stale:()=>shell(pre+"timeout 1 sh -c 'echo release > release'"),
+    async refusal(attempt) {
+      assert.match(attempt,/^[0-9A-Z]{26}$/);
+      const message = await waitFor('superseded report',()=>shell(pre+
+        "grep -F 'a report was refused attempt="+attempt+" reason=Superseded' daemon.log | tail -1"),5000);
+      mark('runnerRefusal',{role,attempt,message});
+      return true;
+    },
     async phases() {
       const lines = await shell(pre+"grep 'managed runner phase' daemon.log | tail -30");
       const result = {};
@@ -122,10 +144,11 @@ async function prepare(role) {
 
 let failed = false;
 try {
+  const prefetchFrom = early && await bootstrap(root,binary);
   const primary = await prepare('A');
-  const spare = await prepare('B');
+  const spare = await prepare('B',prefetchFrom);
   assert.notEqual(primary.sandbox,spare.sandbox);
-  await recover({root,binary,primary,spare,mark});
+  await recover({root,binary,primary,spare,mark,prefetchFrom});
 } catch(e) {
   mark('error',{message:reason(e),where:e.stack?.split('\n').find(s=>s.includes('.mjs:'))?.trim()});
   failed=true;

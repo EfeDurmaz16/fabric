@@ -1,9 +1,10 @@
+import {confirmCache, fence} from './fence.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {verifyReleasedWorker} from './recover.mjs';
 import {describeWorker} from '../../scripts/daytona_snapshot.mjs';
 import {createHash} from 'node:crypto';
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -36,4 +37,28 @@ test('worker build rejects a wrong binary digest or architecture before upload',
     assert.throws(()=>describeWorker(path,'0'.repeat(64)),/Unexpected/);
     assert.throws(()=>describeWorker(path,createHash('sha256').update(data).digest('hex')),/amd64/);
   } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('cache hit needs positive restore evidence and no on-demand fetch', () => {
+  const hit = {checkpoint_check:282, workspace_restore:3294};
+  confirmCache(hit);
+  assert.throws(()=>confirmCache({}), /No recovery/);
+  for (const key of ['checkpoint_fetch', 'checkpoint_data_fetch']) {
+    assert.throws(()=>confirmCache({...hit, [key]:0}), /on demand/);
+  }
+});
+
+test('an old cut or wrong spare cannot authorize the fenced experiment', async () => {
+  const root = mkdtempSync(join(tmpdir(),'fabric-prefetch-'));
+  try {
+    mkdirSync(join(root,'authority'));
+    const line = 'recovery checkpoint prefetched job=job attempt=first elapsed_ms=7 ';
+    writeFileSync(join(root,'authority/daemon.log'), line + 'snapshot=old target=B\n'
+      + line + 'snapshot=current target=C\n');
+    await assert.rejects(fence({
+      root, job:'job', first:{attempt:'first'}, primary:{id:'A'}, spare:{id:'B'}, cut:'current',
+      mark:()=>assert.fail('no prefetch should be accepted'),
+      waitFor:(_label,check)=>{assert.equal(check(),undefined); throw Error('no exact prefetch');}
+    }), /no exact prefetch/);
+  } finally { rmSync(root,{recursive:true,force:true}); }
 });

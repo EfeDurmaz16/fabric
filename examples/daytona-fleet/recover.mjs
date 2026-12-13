@@ -1,5 +1,6 @@
 // One manifest, one live checkpoint and a prewarmed replacement.
 // This is a fault experiment. The operator owns the two prepared worker leases.
+import { fence, confirmCache } from './fence.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -65,7 +66,12 @@ export function processNode(binary, home, path = '/usr/bin:/bin') {
   return { cli, start, stop, state };
 }
 
-export async function recover({ root, binary, primary, spare, mark }) {
+export async function bootstrap(root, binary) {
+  const auth = processNode(binary, resolve(root, 'authority'));
+  try { return (await auth.start()).node; } finally { await auth.stop(); }
+}
+
+export async function recover({ root, binary, primary, spare, mark, prefetchFrom }) {
   const auth = processNode(binary, resolve(root, 'authority'));
   const {cli, state} = auth;
   const file = name => resolve(root, name);
@@ -86,8 +92,10 @@ setInterval(() => {
     writeFileSync(resolve(state, 'authority.toml'), '[runner_slots]\n"' + a + '" = 1\n"' + b + '" = 1\n');
     writeFileSync(resolve(state, 'capsule-pool.toml'), 'command = ' + JSON.stringify(command)
       + '\nttl_ms = 360000\nverified_provider_stop = true\nprewarmed_replacements = ["' + b + '"]\n'
+      + (prefetchFrom ? 'prefetch_checkpoints = true\nprestop_model_fence = true\n' : '')
       + '[routes]\n"' + a + '" = "' + b + '"\n');
     const me = await auth.start();
+    if (prefetchFrom) assert.equal(me.node, prefetchFrom);
     for (const peer of [primary, spare]) {
       await peer.pair(me.node);
       await cli('node', 'add', peer.id, '127.0.0.1:' + peer.port);
@@ -130,12 +138,35 @@ setInterval(() => {
     assert.notEqual(cut, base);
     mark('ack', {job, snapshot:cut, digest, at_ms:ack.at_ms, requested, bytes:262144});
     await primary.dirty();
-    const fault = Date.now();
-    mark('fault', {fault});
-    await primary.release();
-    const verified = Date.now();
-    writeFileSync(file('absent'), job, {flag:'wx'});
-    mark('absent', {verified});
+    const early = prefetchFrom && await fence({root,state,job,first,primary,spare,cut,mark,waitFor});
+    const fault = early?.fault ?? Date.now();
+    const release = async () => {
+      mark('releaseStarted', {job});
+      await primary.release();
+      const verified = Date.now();
+      writeFileSync(file('absent'), job, {flag:'wx'});
+      mark('absent', {verified});
+      return verified;
+    };
+    let verified;
+    if (early) {
+      await primary.stale();
+      const running = await waitFor('B running while A is alive', async () => {
+        const second = (await attempts())[1];
+        return second?.first_running_ms && second;
+      });
+      assert.equal(running.node,b);
+      assert.equal(running.initial_checkpoint,cut);
+      assert.equal(await primary.isolated(),true);
+      mark('overlap',{job, primary_alive:true, replacement_running_ms:running.first_running_ms});
+      const rejected = await primary.refusal(first.attempt);
+      mark('lateWrite', {job, rejected});
+      verified = await release();
+      assert.ok(rejected, 'No explicit old-grant refusal');
+    } else {
+      mark('fault', {fault});
+      verified = await release();
+    }
     const [prev, next] = await waitFor('completed replacement', async () => {
       const rows = await attempts();
       if (rows[1] && ['failed','cancelled','unknown'].includes(rows[1].status)) throw Error('B ' + rows[1].status);
@@ -148,14 +179,19 @@ setInterval(() => {
     assert.notEqual(prev.attempt, next.attempt);
     assert.equal(next.initial_checkpoint, cut);
     assert.equal(await spare.proof(true), digest);
-    assert.ok(next.first_running_ms >= verified && next.granted_ms >= verified);
     const phases = await spare.phases();
+    if (early) {
+      assert.ok(next.granted_ms >= fault && next.first_running_ms < verified);
+      confirmCache(phases);
+    } else assert.ok(next.first_running_ms >= verified && next.granted_ms >= verified);
     const result = { job, base, cut, digest, prev, next, phases_us: phases,
       submit_to_running_ms: first.first_running_ms - submitted,
-      cut_to_ack_ms: ack.at_ms - requested, deletion_check_ms: verified - fault,
-      verified_to_grant_ms: next.granted_ms - verified,
+      cut_to_ack_ms: ack.at_ms - requested,
+      ...(early ? { prefetch_ms:early.prefetch_ms, fence_ms:early.fenced - fault,
+        fault_to_grant_ms:next.granted_ms - fault, running_before_absence_ms:verified - next.first_running_ms }
+        : {deletion_check_ms:verified - fault, verified_to_grant_ms:next.granted_ms - verified,
+          verified_to_running_ms:next.first_running_ms - verified}),
       grant_to_running_ms: next.first_running_ms - next.granted_ms,
-      verified_to_running_ms: next.first_running_ms - verified,
       fault_to_running_ms: next.first_running_ms - fault };
     mark('verified', result);
     return result;

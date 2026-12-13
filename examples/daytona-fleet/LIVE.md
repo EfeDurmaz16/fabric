@@ -88,3 +88,57 @@ passed. Two later independent checks found zero matching records for A and B.
 The driver now retries a stale exact match with reads only and fails on an
 unexpected ID. This change was tested locally and against the deleted IDs
 without provisioning additional workers.
+
+## Planned handoff with a warm checkpoint
+
+Use matching Fabric builds with the prefetch change (a4e5ba29) and Capsule
+with strict network policy readback (cb43696). Build a fresh snapshot for the
+new binary. This alternative command also provisions two billable sandboxes.
+
+```sh
+node examples/daytona-fleet/live.mjs --live-two-fenced "$CAPSULE" "$FLEET/fabric" \
+  "$OUT/snapshot.json" "$OUT/fenced"
+```
+
+The authority sets `prefetch_checkpoints = true` in `capsule-pool.toml`.
+B explicitly trusts that paired authority by its canonical node ID in the private
+file `$FABRIC_HOME/checkpoint-prefetch-from` (0600). The daemon offers an
+acknowledged cut to the idle spare on the job's recovery route. This fills
+the content store without giving B permission to execute. A failed or skipped
+prefetch leaves the normal fetch path available. The test requires a confirmed
+cache hit for this exact cut, so a miss fails the experiment.
+
+This experiment uses a credential free fixture with no external side effects.
+Capsule requests blocked outbound networking and checks the provider response.
+Before retiring A, the driver checks its running state and network policy again.
+A pending synthetic model request must block the fence. Once idle, the gate
+retires exactly A's grant. The test checks admission again, triggers a late
+completion from A and requires a Superseded refusal. The driver initiates
+deletion only after observing B running with A still alive. Never assert the
+gateway marker for a real workload unless every model request goes through the
+gate and any other external writes are independently fenced.
+
+### Single EU trial on 13 December 2026
+
+| Interval | Duration |
+| --- | ---: |
+| Checkpoint request to acknowledgement | 567 ms |
+| Background prefetch of acknowledged cut | 516 ms |
+| Fence request to fence response | 10 ms |
+| Fence response to new grant | 65 ms |
+| New grant to running on B | 96 ms |
+| **Fence request to running on B** | **171 ms** |
+| A release to verified absence, after B started | 2,433 ms |
+
+The first two rows happen before the measured handoff. From initial checkpoint
+request to B running, the trial took 2,580 ms, including driver polling, a
+post-cut mutation, a deliberate 751 ms pause to exercise the stale report
+before the next heartbeat, network policy readback and the pending request
+test. B checked the local checkpoint in 282 microseconds and restored the
+workspace in 3,294 microseconds without a demand fetch. Both sandbox IDs
+returned 404 and both lease queries returned no records.
+
+The earlier trial measured a release through verified deletion. This one
+measures a planned grant change with the data already available. The images
+also differ. Neither measures unexpected failure detection, cold provisioning,
+inference or a percentile.
