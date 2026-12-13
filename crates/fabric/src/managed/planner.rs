@@ -36,6 +36,8 @@ pub(super) struct Plan {
     pub(super) goals: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) capsule: Option<batch::Capsule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) automatic: Option<batch::Automatic>,
 }
 
 fn project(root: &Path) -> String {
@@ -187,6 +189,7 @@ pub(crate) async fn preview(
     let staged = source::stage(&root, &[])?;
     let dir = plans()?;
     let model = resolve_model(direct.model.as_ref())?;
+    let automatic = direct.automatic(usize::from(count), model.as_ref())?;
     let goals = tokio::time::timeout(
         Duration::from_mins(2),
         propose(objective, count, model.as_ref(), &staged.files),
@@ -195,27 +198,43 @@ pub(crate) async fn preview(
     .context("local Codex planning timed out, no jobs submitted")??;
     let plan = Plan {
         project: project(&root),
-        batch: batch::fingerprint(&staged, "codex", &goals, model.as_ref(), capsule.as_ref())?,
+        batch: batch::fingerprint(
+            &staged,
+            "codex",
+            &goals,
+            model.as_ref(),
+            capsule.as_ref(),
+            automatic.as_ref(),
+        )?,
         capsule,
+        automatic,
         model: model.map(|name| name.as_str().to_owned()),
         goals,
     };
-    let bytes = serde_json::to_vec(&plan)?;
+    save(&dir, &plan, &staged, run)
+}
+
+fn save(dir: &Path, plan: &Plan, staged: &source::Staged, run: &contract::Run) -> Result<ExitCode> {
+    let bytes = serde_json::to_vec(plan)?;
     let digest = ChunkId::of(&bytes).to_string();
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        .create(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
     file.persist(dir.join(&digest))?;
     if run.modes.json {
         let mut preview = json!({
-            "submitted":false,"digest":digest,"goals":plan.goals,"model":plan.model,"batch":plan.batch
+            "submitted":false,"digest":digest,"goals":plan.goals,"model":plan.model,"batch":plan.batch,
+            "files": staged.files
         });
         if let Some(route) = &plan.capsule {
             preview["capsule"] = json!(route);
+        }
+        if let Some(route) = &plan.automatic {
+            preview["automatic"] = json!(route);
         }
         contract::print_document(run.modes, &preview)?;
     } else {
@@ -226,6 +245,16 @@ pub(crate) async fn preview(
         )])?;
         for (i, goal) in plan.goals.iter().enumerate() {
             Notes::Stdout.print(&[format!("{}. {goal}", i + 1)])?;
+        }
+        if let Some(route) = &plan.automatic {
+            let numbers: Vec<_> = route.goal_indices.iter().map(|i| i + 1).collect();
+            Notes::Stdout.print(&[format!(
+                "Goals {numbers:?} prefer existing runners and may use Capsule primary {} with model {}. At most one paid start across the batch. These goals may restart from an acknowledged checkpoint. Each receives all staged files:",
+                route.primary, route.model
+            )])?;
+            for file in &staged.files {
+                Notes::Stdout.print(&[format!("  {file:?}")])?;
+            }
         }
         if let Some(route) = &plan.capsule {
             Notes::Stdout.print(&[format!(
@@ -240,12 +269,7 @@ pub(crate) async fn preview(
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) async fn approve(
-    client: &Client,
-    digest: &str,
-    follow: bool,
-    run: &contract::Run,
-) -> Result<ExitCode> {
+fn load(digest: &str) -> Result<(Plan, source::Staged, Option<ModelName>)> {
     ensure!(
         digest
             .parse::<ChunkId>()
@@ -269,5 +293,46 @@ pub(crate) async fn approve(
         "a local model was configured after this plan. Preview again"
     );
     let staged = source::stage(&root, &[])?;
+    let fingerprint = batch::fingerprint(
+        &staged,
+        "codex",
+        &plan.goals,
+        model.as_ref(),
+        plan.capsule.as_ref(),
+        plan.automatic.as_ref(),
+    )?;
+    ensure!(
+        fingerprint == plan.batch,
+        "project inputs changed, preview the objective again"
+    );
+    Ok((plan, staged, model))
+}
+
+pub(super) fn select(
+    digest: &str,
+    direct: &batch::Direct,
+    run: &contract::Run,
+) -> Result<ExitCode> {
+    let (mut plan, staged, model) = load(digest)?;
+    ensure!(
+        plan.capsule.is_none() && plan.automatic.is_none(),
+        "select goals from the original preview without a Capsule route"
+    );
+    let route = direct
+        .automatic(plan.goals.len(), model.as_ref())?
+        .context("missing --capsule-auto")?;
+    // load() has just rehashed the unchanged source, model and goals.
+    plan.batch = route.bind(&plan.batch)?;
+    plan.automatic = Some(route);
+    save(&plans()?, &plan, &staged, run)
+}
+
+pub(crate) async fn approve(
+    client: &Client,
+    digest: &str,
+    follow: bool,
+    run: &contract::Run,
+) -> Result<ExitCode> {
+    let (plan, staged, model) = load(digest)?;
     batch::approved(client, staged, plan, model, follow, run).await
 }

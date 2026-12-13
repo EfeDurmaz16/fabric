@@ -307,3 +307,135 @@ echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
     );
     Ok(())
 }
+
+fn install_single_preview(env: &Env) -> Fallible {
+    env.install_fake_codex()?;
+    fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+if [ "$2" != "--sandbox" ]; then exec fixture-codex "$@"; fi
+set -eu
+cat >/dev/null
+test ! -e "$HOME/no-replan"
+while [ "$1" != "--output-last-message" ]; do shift; done
+echo '{"goals":["Write greetings","Document greetings"]}' > "$2"
+"#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn automatic_placement_binds_an_exact_goal_set_without_replanning() -> Fallible {
+    use fabric_core::id::NodeId;
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    install_single_preview(&env)?;
+    let primary = NodeId::from_bytes([1; 32]).to_string();
+    let other = NodeId::from_bytes([2; 32]).to_string();
+    let route = [
+        "--capsule-auto",
+        &primary,
+        "--eligible-goal",
+        "1",
+        "--replay-safe",
+    ];
+    for bad in [
+        &route[..4],
+        &route[2..],
+        &["--capsule-auto", &primary, "--replay-safe"],
+        &[&route[..], &["--eligible-goal", "1"]].concat(),
+        &[&route[..], &["--eligible-goal", "3"]].concat(),
+        &[
+            &route[..],
+            &["--capsule-last", &primary, "--capsule-model", "other"],
+        ]
+        .concat(),
+    ] {
+        cli(&env, &node, &[ARGS, bad].concat(), false)?;
+    }
+    cli(&env, &node, &[&ARGS[..3], &route].concat(), false)?;
+    let preview = |args: &[&str]| answer(&cli(&env, &node, args, true)?);
+    let plain = preview(ARGS)?;
+    let auto = preview(&[ARGS, &route].concat())?;
+    assert_eq!(
+        auto["automatic"],
+        serde_json::json!({
+            "primary": primary, "model":"planner-test", "goal_indices":[0], "max_starts":1, "replay_safe":true
+        })
+    );
+    assert_eq!(auto["submitted"], false);
+    assert_eq!(auto["goals"], plain["goals"]);
+    assert!(
+        auto["files"]
+            .as_array()
+            .ok_or("files")?
+            .iter()
+            .any(|f| f == "src/greet.txt")
+    );
+    fs::write(env.home.join("no-replan"), "")?;
+    let from = ["--from-plan", plain["digest"].as_str().ok_or("digest")?];
+    let bind = |flags: &[&str]| preview(&[&from[..], flags].concat());
+    assert_eq!(auto, bind(&route)?);
+    let mut second = route;
+    second[3] = "2";
+    let mut changed = route;
+    changed[1] = &other;
+    let both = bind(&[&second[..], &["--eligible-goal", "1"]].concat())?;
+    assert_eq!(both["automatic"]["goal_indices"], serde_json::json!([0, 1]));
+    assert_eq!(
+        both,
+        bind(&[&route[..], &["--eligible-goal", "2"]].concat())?
+    );
+    for variant in [&plain, &bind(&changed)?, &bind(&second)?, &both] {
+        assert_ne!(variant["batch"], auto["batch"]);
+        assert_ne!(variant["digest"], auto["digest"]);
+    }
+    let digest = auto["digest"].as_str().ok_or("digest")?;
+    cli(
+        &env,
+        &node,
+        &[&["--from-plan", digest][..], &route].concat(),
+        false,
+    )?;
+    check_missing_pool(
+        &env,
+        &mut node,
+        digest,
+        auto["batch"].as_str().ok_or("batch")?,
+    )
+}
+
+fn check_missing_pool(env: &Env, node: &mut Node, digest: &str, batch: &str) -> Fallible {
+    let path = node.state().join("plans").join(digest);
+    let bytes = fs::read(&path)?;
+    let mut changed: serde_json::Value = serde_json::from_slice(&bytes)?;
+    changed["automatic"]["max_starts"] = 2.into();
+    fs::write(&path, serde_json::to_vec(&changed)?)?;
+    node.daemon_env("FAKE_CODEX_BURST_DELAY", "0.1".into());
+    node.start(None)?;
+    let approve = ["--approve", digest];
+    cli(env, node, &approve, false)?;
+    assert_eq!(
+        answer(&node.ok(&["ps", "--json"])?)?["jobs"],
+        serde_json::json!([])
+    );
+    fs::write(&path, bytes)?;
+    // The restricted goal is submitted first, even though it is second in
+    // the plan. A missing pool cannot redirect the approved overflow job.
+    cli(env, node, &approve, false)?;
+    cli(env, node, &approve, false)?;
+    let index: serde_json::Value =
+        serde_json::from_slice(&fs::read(node.state().join("batches").join(batch))?)?;
+    assert_eq!(index["jobs"].as_array().ok_or("jobs")?.len(), 2);
+    assert!(index["jobs"][0].is_null());
+    assert!(index["jobs"][1].is_string());
+    let result = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(result["succeeded"], 1, "{result}");
+    assert!(
+        node.fails(&["diff", batch])?
+            .contains("batch admission incomplete")
+    );
+    Ok(())
+}
