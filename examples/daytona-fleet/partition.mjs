@@ -74,6 +74,50 @@ export async function detectSilence(ping, {budget=180, interval=125, max=16}={})
   throw Error('No sustained silence');
 }
 
+// The deadline includes CLI startup and the relay, so learn the duration
+// the monitor actually sees. Never mix injected stalls into this window.
+export function deadline(history) {
+  if (history.length < 8) return 180;
+  const values = history.slice(-32).sort((a,b)=>a-b);
+  const rank = p => values[Math.ceil(p * values.length)-1];
+  return Math.min(350,Math.max(110,rank(.95) + Math.max(15,2*(rank(.95)-rank(.5)))));
+}
+
+// Replay both policies on identical healthy traffic. A valid pong clears
+// suspicion even when late. No authority changes during this control.
+export function score(samples, fixed) {
+  const events = [];
+  for (const {start,completed,budget} of samples) {
+    const due = start + (fixed ?? budget);
+    if (completed > due) events.push([due,1]);
+    events.push([completed,0]);
+  }
+  let misses=0, streak=0, alerts=0;
+  for (const [,miss] of events.sort(([a,x],[b,y])=>a-b || x-y)) {
+    misses += miss;
+    streak = miss ? streak+1 : 0;
+    if (streak === 3) alerts++;
+  }
+  return {misses,alerts};
+}
+
+async function control(ping, history) {
+  const probes = [];
+  for (let i=0; i<10; i++) {
+    if (i) await sleep(125);
+    const start = Date.now(), budget = deadline(history);
+    probes.push(ping().then(rtt=>{
+      const completed = Date.now();
+      history.push(completed-start);
+      if (history.length>32) history.shift();
+      return {start,completed,budget,rtt};
+    },error=>({error})));
+  }
+  const samples = await Promise.all(probes);
+  for (const sample of samples) if ('error' in sample) throw sample.error;
+  return {samples,fixed:score(samples,180),adaptive:score(samples)};
+}
+
 // The separate management plane injects the fault and inspects the guest.
 // An unanswered probe is only suspicion. The operator must durably fence
 // the idle, isolated grant before the scheduler can launch anything else.
@@ -81,14 +125,17 @@ export async function partitionTrial({cli, primary, first, job, gate, binding, p
   async function ping() {
     const reply = await cli('node','ping',primary.id);
     assert.equal(reply.node.node,primary.id);
+    return reply.node.rtt_ms;
   }
   assert.equal(await gate.fenceDisconnected(binding),false);
+  if (primary.history) mark('control',{job,...await control(ping,primary.history)});
+  const budget = primary.history ? deadline(primary.history) : 180;
   // Keep the completion submission ahead of the next heartbeat in the
   // delayed stream, without changing Fabric's actual heartbeat settings.
   const offset = (Date.now()-first.first_running_ms)%2000;
   if (offset > 350) await sleep(2120-offset);
   await ping();
-  const watch = detectSilence(ping);
+  const watch = detectSilence(ping,{budget});
   await sleep(primary.phase);
   const fault = primary.link.pause();
   const {at,late,samples} = await watch;
@@ -96,6 +143,6 @@ export async function partitionTrial({cli, primary, first, job, gate, binding, p
   assert.equal(await gate.fence(binding),true,'Authority refused the isolated grant');
   const fenced = Date.now();
   assert.equal(await gate.authorize(probe()),false);
-  mark('silent',{job, fault, at, fenced, phase_ms:primary.phase, samples, model_admission_denied:true});
+  mark('silent',{job, budget_ms:budget, fault, at, fenced, phase_ms:primary.phase, samples, model_admission_denied:true});
   return {fault,at,fenced,late,kind:'silent'};
 }

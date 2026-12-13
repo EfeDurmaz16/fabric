@@ -11,7 +11,8 @@ import { bootstrap, fixture, recover, verifyReleasedWorker, waitFor } from './re
 
 process.umask(0o077);
 const [flag, capsule, binaryPath, snapshotPath, out] = process.argv.slice(2);
-const partition = flag === '--live-two-partition';
+const history = flag === '--live-two-adaptive' ? [] : undefined;
+const partition = !!history || flag === '--live-two-partition';
 const loss = flag === '--live-two-loss';
 const early = partition || loss || flag === '--live-two-fenced';
 assert.ok((early || flag === '--live-two') && out && process.env.DAYTONA_API_KEY,
@@ -118,7 +119,7 @@ async function lease(role) {
       'test "$(readlink /proc/$pid/exe)" = ' + workerDir + '/fabric && ' +
       'test "$(readlink /proc/$pid/cwd)" = ' + dir + ' && kill -' + sig + ' "$pid"');
     return {
-      link, phase:(index * 47) % 125,
+      link, history, phase:(index * 47) % 125,
       disconnected:bridge.disconnected,
       ...(loss && role === 'A' && {crash:dropSandbox ? release : () => signal('KILL')}),
       async finish() {

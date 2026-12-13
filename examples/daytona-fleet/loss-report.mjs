@@ -1,4 +1,5 @@
 // Recompute timings from the operator clock and Fabric authority on the same host.
+import { deadline, score } from './partition.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -72,8 +73,39 @@ export function summarize(events) {
   const metrics = Object.fromEntries(fields.map(k=>[k,distribution(repeated.map(r=>r[k]))]));
   const common = {method:'nearest rank', samples:repeated.length,
     subsecond:repeated.filter(r=>r.fault_to_running_ms<1000).length};
+  if (rows('control').length) {
+    assert.ok(partition);
+    common.control = summarizeControls(rows('control'),rows('silent'));
+  }
   if (partition) return {...common,partition:metrics,stale_refusals:rows('healed').length};
   return {...common,process:metrics,sandbox:Object.fromEntries(fields.map(k=>[k,results.at(-1)[k]]))};
+}
+
+export function summarizeControls(controls, stalls) {
+  assert.equal(controls.length,stalls.length);
+  const history = [], wire = [];
+  for (const [i,window] of controls.entries()) {
+    const stall = stalls[i];
+    assert.equal(window.job,stall.job);
+    assert.equal(window.index,stall.index);
+    assert.equal(window.samples.length,10);
+    assert.deepEqual(score(window.samples,180),window.fixed);
+    assert.deepEqual(score(window.samples),window.adaptive);
+    const byCompletion = [...window.samples].sort((a,b)=>a.completed-b.completed);
+    for (const sample of byCompletion) {
+      assert.ok(sample.completed <= stall.fault);
+      history.push(sample.completed-sample.start);
+      wire.push(sample.rtt);
+    }
+    assert.equal(deadline(history),stall.budget_ms);
+  }
+  const totals = key=>({
+    misses:controls.reduce((n,c)=>n+c[key].misses,0),
+    windows_with_alerts:controls.filter(c=>c[key].alerts>0).length
+  });
+  return {windows:controls.length, probes:history.length, fixed:totals('fixed'),
+    adaptive:totals('adaptive'), rtt_ms:distribution(wire), elapsed_ms:distribution(history),
+    stall_budget_ms:distribution(stalls.map(s=>s.budget_ms))};
 }
 
 export function verifyHeal(r,loss,stale,heal) {

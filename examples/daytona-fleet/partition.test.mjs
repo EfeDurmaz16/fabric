@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer, connect } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { detectSilence, partitionLink } from './partition.mjs';
-import { verifyHeal } from './loss-report.mjs';
+import { deadline, score, detectSilence, partitionLink } from './partition.mjs';
+import { summarizeControls, verifyHeal } from './loss-report.mjs';
 
 test('a stall holds bytes in both directions and heals on the original stream', {timeout:3000}, async t => {
   const server = createServer();
@@ -55,5 +55,30 @@ test('a heartbeat rejection or a changed winner cannot prove late output rejecti
   for (const override of [{winner:'A'},{toAuthority:0},{pongs:[1,5,6]},
     {refused:'heartbeat attempt=A reason=Superseded'}, {at:2}]) {
     assert.throws(()=>verifyHeal(run,loss,stale,{...heal,...override}));
+  }
+});
+
+test('deadlines warm up, adapt, and forget stale latency', () => {
+  assert.equal(deadline([]),180);
+  assert.equal(deadline(Array(8).fill(80)),110);
+  assert.equal(deadline([...Array(30).fill(80),130,130]),230);
+  assert.equal(deadline(Array(32).fill(400)),350);
+  assert.equal(deadline([...Array(32).fill(400),...Array(32).fill(85)]),110);
+});
+
+test('shadow monitor distinguishes isolated jitter from sustained silence', () => {
+  const trace = durations=>durations.map((d,i)=>({start:125*i,completed:125*i+d,budget:110}));
+  assert.deepEqual(score(trace([140,160,150])),{misses:3,alerts:0});
+  assert.deepEqual(score(trace([140,160,150]),180),{misses:0,alerts:0});
+  assert.deepEqual(score(trace([500,500,500])),{misses:3,alerts:1});
+});
+
+test('a control must cover the same job and reproduce its frozen budget', () => {
+  const samples = Array.from({length:10},(_,i)=>({start:i*125,completed:i*125+80,rtt:72,budget:i<8?180:110}));
+  const row = {job:'J',index:1,samples,fixed:score(samples,180),adaptive:score(samples)};
+  const stall = {job:'J',index:1,budget_ms:110,fault:1300};
+  assert.equal(summarizeControls([row],[stall]).probes,10);
+  for (const change of [{job:'K'},{budget_ms:180},{fault:800}]) {
+    assert.throws(()=>summarizeControls([row],[{...stall,...change}]));
   }
 });
