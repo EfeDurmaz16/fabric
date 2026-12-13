@@ -14,12 +14,28 @@ fn error(code: StatusCode, message: &str) -> Reply {
 }
 
 // One writer at a time. A new server has a new session and no approvals.
-static PREVIEWS: Mutex<VecDeque<Approval>> = Mutex::const_new(VecDeque::new());
+static PREVIEWS: Mutex<VecDeque<Preview>> = Mutex::const_new(VecDeque::new());
+
+struct Preview {
+    approval: Approval,
+    // Compare only immutable fields across rebind and verification. Limit cache
+    // size by keeping a compact encoding instead of cloning each JSON tree.
+    binding: String,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Permit {
+    Existing,
+    Fixed,
+    Automatic,
+    Verify,
+    Apply,
+}
 
 #[derive(PartialEq)]
 struct Approval {
     digest: String,
-    replay_safe: bool,
+    permit: Permit,
     selection: Option<(String, Vec<String>)>,
 }
 
@@ -29,15 +45,26 @@ enum Action {
         agents: u64,
         capsule: Value,
     },
+    Automatic {
+        from_plan: String,
+        route: Capsule,
+        eligible: Vec<u64>,
+    },
     Run {
         digest: String,
-        replay_safe: bool,
+        permit: Permit,
     },
     Review {
         batch: String,
         jobs: Vec<String>,
-        digest: Option<String>,
+        step: Step,
     },
+}
+
+enum Step {
+    Preview,
+    Verify(String),
+    Apply(String),
 }
 
 fn model_name(name: &str) -> bool {
@@ -98,9 +125,31 @@ fn parse_with(route: &str, data: &[u8], configured: Option<Capsule>) -> Option<A
     let Value::Object(mut fields) = serde_json::from_slice(data).ok()? else {
         return None;
     };
+    let rebind = fields.contains_key("from_plan");
     let mut take = |key: &str| fields.remove(key);
     let hash = |x: Value| x.as_str().filter(|s| batch_id(s)).map(str::to_owned);
     let action = match route {
+        "plan" if rebind => {
+            let from_plan = hash(take("from_plan")?)?;
+            let indices = take("eligible_goals")?;
+            let mut eligible = Vec::new();
+            for value in indices.as_array()? {
+                let index = value.as_u64().filter(|i| *i < 10)?;
+                if eligible.contains(&index) {
+                    return None;
+                }
+                eligible.push(index);
+            }
+            if eligible.is_empty() {
+                return None;
+            }
+            eligible.sort_unstable();
+            Action::Automatic {
+                from_plan,
+                route: configured?,
+                eligible,
+            }
+        }
         "plan" => {
             let objective = take("objective")?;
             let objective = objective.as_str()?.trim();
@@ -138,13 +187,21 @@ fn parse_with(route: &str, data: &[u8], configured: Option<Capsule>) -> Option<A
                 capsule,
             }
         }
-        "run" => Action::Run {
-            digest: hash(take("digest")?)?,
-            replay_safe: take("replay_safe")
-                .unwrap_or(Value::Bool(false))
-                .as_bool()?,
-        },
-        "preview" | "accept" => {
+        "run" => {
+            let replay_safe = take("replay_safe").unwrap_or(json!(false)).as_bool()?;
+            let automatic = take("automatic").unwrap_or(json!(false)).as_bool()?;
+            let permit = match (replay_safe, automatic) {
+                (false, false) => Permit::Existing,
+                (true, false) => Permit::Fixed,
+                (true, true) => Permit::Automatic,
+                (false, true) => return None,
+            };
+            Action::Run {
+                digest: hash(take("digest")?)?,
+                permit,
+            }
+        }
+        "preview" | "verify" | "accept" => {
             let batch = hash(take("batch")?)?;
             let selected = take("jobs")?;
             let ids = selected
@@ -158,16 +215,12 @@ fn parse_with(route: &str, data: &[u8], configured: Option<Capsule>) -> Option<A
                 }
                 jobs.push(id);
             }
-            let digest = if route == "accept" {
-                Some(hash(take("digest")?)?)
-            } else {
-                None
+            let step = match route {
+                "accept" => Step::Apply(hash(take("digest")?)?),
+                "verify" => Step::Verify(hash(take("digest")?)?),
+                _ => Step::Preview,
             };
-            Action::Review {
-                batch,
-                jobs,
-                digest,
-            }
+            Action::Review { batch, jobs, step }
         }
         _ => return None,
     };
@@ -175,26 +228,59 @@ fn parse_with(route: &str, data: &[u8], configured: Option<Capsule>) -> Option<A
 }
 
 impl Action {
+    fn binding(&self, data: &Value) -> String {
+        let fields: &[&Value] = match self {
+            Self::Plan { .. } | Self::Automatic { .. } => {
+                &[&data["goals"], &data["files"], &data["model"]]
+            }
+            Self::Review { .. } => &[
+                &data["verification"]["script_digest"],
+                &data["head"],
+                &data["project"],
+                &data["files"],
+                &data["patch"],
+            ],
+            Self::Run { .. } => &[],
+        };
+        serde_json::to_string(fields).expect("JSON values are serializable")
+    }
+
     fn args(&self) -> Vec<String> {
         match self {
             Self::Plan { args, .. } => args.clone(),
+            Self::Automatic {
+                from_plan,
+                route,
+                eligible,
+            } => {
+                let mut args = vec![
+                    "run".into(),
+                    "--from-plan".into(),
+                    from_plan.clone(),
+                    "--capsule-auto".into(),
+                    route.primary.clone(),
+                ];
+                for index in eligible {
+                    args.extend(["--eligible-goal".into(), (index + 1).to_string()]);
+                }
+                args.extend(["--replay-safe".into(), "--json".into()]);
+                args
+            }
             Self::Run { digest, .. } => vec![
                 "run".into(),
                 "--approve".into(),
                 digest.clone(),
                 "--json".into(),
             ],
-            Self::Review {
-                batch,
-                jobs,
-                digest,
-            } => {
+            Self::Review { batch, jobs, step } => {
                 let mut args = vec!["accept".into(), batch.clone(), "--json".into()];
                 for job in jobs {
                     args.extend(["--job".into(), job.clone()]);
                 }
-                if let Some(digest) = digest {
-                    args.extend(["--apply".into(), digest.clone()]);
+                match step {
+                    Step::Preview => (),
+                    Step::Verify(digest) => args.extend(["--verify".into(), digest.clone()]),
+                    Step::Apply(digest) => args.extend(["--apply".into(), digest.clone()]),
                 }
                 args
             }
@@ -206,29 +292,53 @@ impl Action {
             Self::Review { batch, jobs, .. } => Some((batch.clone(), jobs.clone())),
             _ => None,
         };
-        // A paid preview requires a separate acknowledgement at submission.
-        // The CLI digest already binds the exact route, model and ordered goals.
-        let replay_safe = match self {
-            Self::Plan { capsule, .. } => !capsule.is_null(),
-            Self::Run { replay_safe, .. } => *replay_safe,
-            Self::Review { .. } => false,
+        let permit = match self {
+            Self::Plan { capsule, .. } if !capsule.is_null() => Permit::Fixed,
+            Self::Plan { .. } => Permit::Existing,
+            Self::Automatic { .. } => Permit::Automatic,
+            Self::Run { permit, .. } => *permit,
+            Self::Review { .. } => Permit::Apply,
         };
         Approval {
             digest: digest.into(),
-            replay_safe,
+            permit,
             selection,
         }
     }
 
     fn required(&self) -> Option<Approval> {
         match self {
+            Self::Automatic { from_plan, .. } => Some(Approval {
+                digest: from_plan.clone(),
+                permit: Permit::Existing,
+                selection: None,
+            }),
             Self::Run { digest, .. }
             | Self::Review {
-                digest: Some(digest),
+                step: Step::Apply(digest),
                 ..
             } => Some(self.approval(digest)),
+            Self::Review {
+                step: Step::Verify(digest),
+                ..
+            } => Some(Approval {
+                permit: Permit::Verify,
+                ..self.approval(digest)
+            }),
             _ => None,
         }
+    }
+
+    fn expects_preview(&self) -> bool {
+        matches!(
+            self,
+            Self::Plan { .. }
+                | Self::Automatic { .. }
+                | Self::Review {
+                    step: Step::Preview | Step::Verify(_),
+                    ..
+                }
+        )
     }
 
     fn failure(&self) -> &'static str {
@@ -236,8 +346,17 @@ impl Action {
             Self::Plan { .. } => {
                 "No jobs started. Check codex login status and the Git project. Choose a model your account can run, then preview again. For custom providers use fabric run --goal."
             }
+            Self::Automatic { .. } => {
+                "Cannot enable automatic placement. Preview the current project again with the configured model."
+            }
             Self::Run { .. } => {
                 "Could not confirm submission. Check fabric ps before retrying the same plan."
+            }
+            Self::Review {
+                step: Step::Verify(_),
+                ..
+            } => {
+                "Verification failed or the selection changed. No edits applied. Check fabric accept in the terminal."
             }
             Self::Review { .. } => {
                 "Check for local edits, conflicts or stale results. Preview the selection again."
@@ -249,20 +368,58 @@ impl Action {
     fn project(&self, data: &Value) -> Option<Value> {
         let mut result = json!({});
         let keys: &[&str] = match self {
-            Self::Plan {
-                agents, capsule, ..
-            } => {
+            Self::Plan { .. } | Self::Automatic { .. } => {
                 let goals = data["goals"].as_array()?;
+                let files = data["files"].as_array()?;
                 if data["submitted"] != false
-                    || goals.len() as u64 != *agents
-                    || &data["capsule"] != capsule
+                    || files.is_empty()
+                    || !files
+                        .iter()
+                        .all(|f| f.as_str().is_some_and(|name| !name.is_empty()))
                     || !goals
                         .iter()
                         .all(|goal| goal.as_str().is_some_and(|s| !s.trim().is_empty()))
                 {
                     return None;
                 }
-                &["digest", "goals", "model", "submitted", "batch", "capsule"]
+                let matches_plan = match self {
+                    Self::Plan {
+                        agents, capsule, ..
+                    } => {
+                        goals.len() as u64 == *agents
+                            && &data["capsule"] == capsule
+                            && data["automatic"].is_null()
+                    }
+                    Self::Automatic {
+                        eligible,
+                        route,
+                        from_plan,
+                    } => {
+                        data["capsule"].is_null()
+                            && data["model"] == route.model
+                            && data["digest"].as_str()? != from_plan
+                            && eligible.iter().all(|i| *i < goals.len() as u64)
+                            && data["automatic"]
+                                == json!({
+                                    "primary":route.primary, "model":route.model, "goal_indices":eligible,
+                                    "max_starts":1, "replay_safe":true
+                                })
+                    }
+                    _ => false,
+                };
+                if !matches_plan {
+                    return None;
+                }
+                &[
+                    "digest",
+                    "goals",
+                    "model",
+                    "submitted",
+                    "batch",
+                    "capsule",
+                    "automatic",
+                    "files",
+                ]
             }
             Self::Run { .. } => {
                 let ids = data["jobs"].as_array()?;
@@ -274,23 +431,44 @@ impl Action {
                 }
                 &["batch", "base", "jobs"]
             }
-            Self::Review {
-                batch,
-                digest,
-                jobs,
-            } => {
+            Self::Review { batch, jobs, step } => {
                 if data["batch"].as_str()? != batch
-                    || data["applied"] != digest.is_some()
+                    || data["applied"] != matches!(step, Step::Apply(_))
                     || data["jobs"] != json!(jobs)
                     || !data["files"].as_array()?.iter().all(Value::is_string)
-                    || digest
-                        .as_ref()
-                        .is_some_and(|id| data["digest"].as_str() != Some(id))
                 {
                     return None;
                 }
+                let verification = &data["verification"];
+                if !verification.is_null() {
+                    let status = if matches!(step, Step::Preview) {
+                        "pending"
+                    } else {
+                        "passed"
+                    };
+                    let script = verification["script_digest"]
+                        .as_str()
+                        .filter(|s| batch_id(s))?;
+                    if *verification != json!({"status":status, "script_digest":script}) {
+                        return None;
+                    }
+                }
+                let digest = data["digest"].as_str()?;
+                match step {
+                    Step::Verify(id) if verification.is_null() || digest == id => return None,
+                    Step::Apply(id) if digest != id => return None,
+                    _ => (),
+                }
                 &[
-                    "batch", "jobs", "files", "digest", "applied", "patch", "head", "project",
+                    "batch",
+                    "jobs",
+                    "files",
+                    "digest",
+                    "applied",
+                    "patch",
+                    "head",
+                    "project",
+                    "verification",
                 ]
             }
         };
@@ -345,14 +523,18 @@ pub async fn execute(route: &str, project: &Path, binary: &Path, body: &[u8]) ->
             "Another request is running. Wait for it to finish.",
         );
     };
-    if let Some(approval) = action.required()
-        && !previews.contains(&approval)
-    {
-        return error(
-            StatusCode::CONFLICT,
-            "Preview this exact selection in this session first.",
-        );
-    }
+    let original = if let Some(required) = action.required() {
+        // The same writer holds the lock through validation of the CLI reply.
+        let Some(index) = previews.iter().position(|p| p.approval == required) else {
+            return error(
+                StatusCode::CONFLICT,
+                "Preview this exact selection in this session first.",
+            );
+        };
+        Some(index)
+    } else {
+        None
+    };
     let project = project.to_owned();
     let binary = binary.to_owned();
     // Finish a started write even when a browser disconnects mid request.
@@ -361,18 +543,42 @@ pub async fn execute(route: &str, project: &Path, binary: &Path, body: &[u8]) ->
         let Ok(Some(data)) = result else {
             return error(StatusCode::CONFLICT, action.failure());
         };
-        if matches!(action, Action::Review { digest: None, .. }) && (!data["patch"].is_string() || !data["head"].is_string() || !data["project"].is_string()) {
-            return error(StatusCode::CONFLICT, "Full preview unavailable. Review this selection with fabric accept in the terminal.");
+        if !action.expects_preview() {
+            return (StatusCode::OK, data);
         }
-        if action.required().is_none() {
-            let Some(digest) = data["digest"].as_str().filter(|v| batch_id(v)) else {
-                return error(StatusCode::BAD_GATEWAY, "No valid preview returned.");
-            };
-            if previews.len() >= 32 {
-                previews.pop_front();
-            }
-            previews.push_back(action.approval(digest));
+        if let Some(index) = original
+            && previews[index].binding != action.binding(&data)
+        {
+            return error(
+                StatusCode::CONFLICT,
+                "Preview changed. Review the current selection again.",
+            );
         }
+        if matches!(action, Action::Review { .. })
+            && (!data["patch"].is_string()
+                || !data["head"].is_string()
+                || !data["project"].is_string())
+        {
+            return error(
+                StatusCode::CONFLICT,
+                "Full preview unavailable. Review this selection with fabric accept in the terminal.",
+            );
+        }
+        let Some(digest) = data["digest"].as_str().filter(|v| batch_id(v)) else {
+            return error(StatusCode::BAD_GATEWAY, "No valid preview returned.");
+        };
+        if previews.len() >= 32 {
+            previews.pop_front();
+        }
+        let mut approval = action.approval(digest);
+        if data["verification"]["status"] == "pending" {
+            approval.permit = Permit::Verify;
+        }
+        let binding = match approval.permit {
+            Permit::Existing | Permit::Verify => action.binding(&data),
+            _ => String::new(),
+        };
+        previews.push_back(Preview { approval, binding });
         (StatusCode::OK, data)
     })
     .await
@@ -459,7 +665,7 @@ mod tests {
         assert!(local != plan.approval(&digest));
         assert!(paid == plan.approval(&digest));
         assert!(paid != plain.approval(&digest));
-        let mut preview = json!({"goals":["A","B"], "submitted":false});
+        let mut preview = json!({"goals":["A","B"], "submitted":false, "files":["src/lib.rs"]});
         assert!(plain.project(&preview).is_some());
         assert!(plan.project(&preview).is_none());
         preview["capsule"] =
@@ -481,6 +687,79 @@ mod tests {
         }
         preview["goals"] = json!(["A"]);
         assert!(plan.project(&preview).is_none());
+    }
+
+    #[test]
+    fn automatic_placement_binds_the_operator_route_and_selected_goals() {
+        let primary = "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq";
+        let request = |goals: Value| {
+            serde_json::to_vec(&json!({
+                "from_plan":"c".repeat(64), "eligible_goals":goals
+            }))
+            .unwrap()
+        };
+        let plan = |goals| {
+            parse_with(
+                "plan",
+                &request(goals),
+                Capsule::new(primary.into(), "cloud".into()),
+            )
+        };
+        assert!(parse_with("plan", &request(json!([0])), None).is_none());
+        for invalid in [
+            json!([]),
+            json!([0, 0]),
+            json!([-1]),
+            json!([10]),
+            json!(["1"]),
+        ] {
+            assert!(plan(invalid).is_none());
+        }
+        let auto = plan(json!([2, 0])).unwrap();
+        assert_eq!(
+            auto.args(),
+            [
+                "run",
+                "--from-plan",
+                &"c".repeat(64),
+                "--capsule-auto",
+                primary,
+                "--eligible-goal",
+                "1",
+                "--eligible-goal",
+                "3",
+                "--replay-safe",
+                "--json"
+            ]
+        );
+        let digest = "a".repeat(64);
+        let preview = json!({
+            "goals":["A","B","C"], "files":["lib.rs"], "model":"cloud", "submitted":false, "digest":digest,
+            "automatic":{"primary":primary,"model":"cloud","goal_indices":[0,2],"max_starts":1,"replay_safe":true}
+        });
+        assert!(auto.project(&preview).is_some());
+        for (field, value) in [
+            ("primary", json!("other")),
+            ("model", json!("other")),
+            ("goal_indices", json!([0, 1])),
+            ("max_starts", json!(2)),
+            ("replay_safe", json!(false)),
+        ] {
+            let mut bad = preview.clone();
+            bad["automatic"][field] = value;
+            assert!(auto.project(&bad).is_none());
+        }
+        for body in [
+            json!({"digest":digest}),
+            json!({"digest":digest,"replay_safe":true}),
+        ] {
+            assert!(action("run", body).required().unwrap() != auto.approval(&digest));
+        }
+        let submit = action(
+            "run",
+            json!({"digest":digest,"automatic":true,"replay_safe":true}),
+        );
+        assert!(submit.required().unwrap() == auto.approval(&digest));
     }
 
     #[test]

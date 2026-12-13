@@ -108,7 +108,7 @@ impl Gate {
     fn allows_write(&self, headers: &HeaderMap, path: &str) -> bool {
         matches!(
             path,
-            "/api/run" | "/api/plan" | "/api/accept" | "/api/preview"
+            "/api/run" | "/api/plan" | "/api/accept" | "/api/preview" | "/api/verify"
         ) && self.permits(headers, path)
             && headers.contains_key(header::ORIGIN)
             && headers.get("x-fabric-action").is_some_and(|v| v == "1")
@@ -305,10 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/assets/{name}",
             get(|Path(name): Path<String>| async move { asset(&name) }),
         )
-        .route(
-            "/api/fleet",
-            get(|| async { Json(fleet::snapshot().await) }),
-        )
+        .route("/api/fleet", get(fleet::snapshot))
         .route("/api/batches/{batch}/diff", get(batch_diff))
         .route("/api/{action}", post(write_action).with_state(project))
         .layer(DefaultBodyLimit::max(16 * 1024))
