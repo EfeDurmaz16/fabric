@@ -1,0 +1,278 @@
+{
+  "host_count": 1,
+  "steady_slots": 8,
+  "primary_workers": 2,
+  "replacement_workers": 2,
+  "goals": 100,
+  "verified_outputs": 100,
+  "staged_pairs": 50,
+  "unprotected_bytes_lost": 8,
+  "verified_bytes": 800,
+  "worker_kills": 2,
+  "superseded": 2,
+  "lease_releases": 4,
+  "actuator_refusals": 1,
+  "submission_to_kill_ms": 2608,
+  "kills_to_all_steady_progress_ms": 25,
+  "kills_to_four_releases_observed_ms": 9905,
+  "submission_to_verification_ms": 15749,
+  "simulated": [
+    "codex",
+    "provider",
+    "one actuator refusal",
+    "session text transport",
+    "regional placement",
+    "one lost create reply"
+  ],
+  "provider_cost": null,
+  "mode": "local-daytona-emulator",
+  "leases": [
+    {
+      "id": "f9c157cf3b472550e5892bce141e2cce",
+      "target": "us",
+      "code": 42,
+      "up": 2369,
+      "down": 2669
+    },
+    {
+      "id": "442bea905e83c1e8d541f59d35f1c229",
+      "target": "eu",
+      "code": 42,
+      "up": 2369,
+      "down": 2669
+    },
+    {
+      "id": "937eae9fa2e6618370a18b8baaad3804",
+      "target": "us",
+      "code": 0,
+      "up": 2627,
+      "down": 2864,
+      "kill_to_running_ms": 6788
+    },
+    {
+      "id": "89e7c950e030623b491ae90c93f8bb17",
+      "target": "eu",
+      "code": 0,
+      "up": 2596,
+      "down": 2864,
+      "kill_to_running_ms": 2506
+    }
+  ],
+  "reconciled_creates": 1,
+  "residual_sandboxes": 0,
+  "events": [
+    {
+      "method": "POST",
+      "path": "/api/sandbox",
+      "status": 201,
+      "id": "f9c157cf3b472550e5892bce141e2cce",
+      "state": "started",
+      "target": "us"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sandbox",
+      "status": 201,
+      "id": "442bea905e83c1e8d541f59d35f1c229",
+      "state": "started",
+      "target": "eu"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/f9c157cf3b472550e5892bce141e2cce",
+      "status": 200,
+      "id": "f9c157cf3b472550e5892bce141e2cce",
+      "state": "started",
+      "target": "us"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/442bea905e83c1e8d541f59d35f1c229",
+      "status": 200,
+      "id": "442bea905e83c1e8d541f59d35f1c229",
+      "state": "started",
+      "target": "eu"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/f9c157cf3b472550e5892bce141e2cce",
+      "status": 200,
+      "id": "f9c157cf3b472550e5892bce141e2cce",
+      "state": "started",
+      "target": "us"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/442bea905e83c1e8d541f59d35f1c229",
+      "status": 200,
+      "id": "442bea905e83c1e8d541f59d35f1c229",
+      "state": "started",
+      "target": "eu"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sandbox/f9c157cf3b472550e5892bce141e2cce/stop",
+      "status": 200,
+      "id": "f9c157cf3b472550e5892bce141e2cce",
+      "state": "stopped",
+      "target": "us"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sandbox/442bea905e83c1e8d541f59d35f1c229/stop",
+      "status": 200,
+      "id": "442bea905e83c1e8d541f59d35f1c229",
+      "state": "stopped",
+      "target": "eu"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/f9c157cf3b472550e5892bce141e2cce",
+      "status": 200,
+      "id": "f9c157cf3b472550e5892bce141e2cce",
+      "state": "stopped",
+      "target": "us"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/442bea905e83c1e8d541f59d35f1c229",
+      "status": 200,
+      "id": "442bea905e83c1e8d541f59d35f1c229",
+      "state": "stopped",
+      "target": "eu"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/sandbox/442bea905e83c1e8d541f59d35f1c229",
+      "status": 204,
+      "id": "442bea905e83c1e8d541f59d35f1c229",
+      "state": "stopped",
+      "target": "eu"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/sandbox/f9c157cf3b472550e5892bce141e2cce",
+      "status": 204,
+      "id": "f9c157cf3b472550e5892bce141e2cce",
+      "state": "stopped",
+      "target": "us"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/442bea905e83c1e8d541f59d35f1c229",
+      "status": 404,
+      "id": "442bea905e83c1e8d541f59d35f1c229"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/f9c157cf3b472550e5892bce141e2cce",
+      "status": 404,
+      "id": "f9c157cf3b472550e5892bce141e2cce"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/f9c157cf3b472550e5892bce141e2cce",
+      "status": 404,
+      "id": "f9c157cf3b472550e5892bce141e2cce"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/442bea905e83c1e8d541f59d35f1c229",
+      "status": 404,
+      "id": "442bea905e83c1e8d541f59d35f1c229"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sandbox",
+      "status": 201,
+      "id": "89e7c950e030623b491ae90c93f8bb17",
+      "state": "started",
+      "target": "eu"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/89e7c950e030623b491ae90c93f8bb17",
+      "status": 200,
+      "id": "89e7c950e030623b491ae90c93f8bb17",
+      "state": "started",
+      "target": "eu"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/89e7c950e030623b491ae90c93f8bb17",
+      "status": 200,
+      "id": "89e7c950e030623b491ae90c93f8bb17",
+      "state": "started",
+      "target": "eu"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/sandbox/89e7c950e030623b491ae90c93f8bb17",
+      "status": 204,
+      "id": "89e7c950e030623b491ae90c93f8bb17",
+      "state": "started",
+      "target": "eu"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/89e7c950e030623b491ae90c93f8bb17",
+      "status": 404,
+      "id": "89e7c950e030623b491ae90c93f8bb17"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/89e7c950e030623b491ae90c93f8bb17",
+      "status": 404,
+      "id": "89e7c950e030623b491ae90c93f8bb17"
+    },
+    {
+      "method": "POST",
+      "path": "/api/sandbox",
+      "status": 201,
+      "id": "937eae9fa2e6618370a18b8baaad3804",
+      "state": "started",
+      "target": "us"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/937eae9fa2e6618370a18b8baaad3804",
+      "status": 200,
+      "id": "937eae9fa2e6618370a18b8baaad3804",
+      "state": "started",
+      "target": "us"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/937eae9fa2e6618370a18b8baaad3804",
+      "status": 200,
+      "id": "937eae9fa2e6618370a18b8baaad3804",
+      "state": "started",
+      "target": "us"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/sandbox/937eae9fa2e6618370a18b8baaad3804",
+      "status": 204,
+      "id": "937eae9fa2e6618370a18b8baaad3804",
+      "state": "started",
+      "target": "us"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/937eae9fa2e6618370a18b8baaad3804",
+      "status": 404,
+      "id": "937eae9fa2e6618370a18b8baaad3804"
+    },
+    {
+      "method": "GET",
+      "path": "/api/sandbox/937eae9fa2e6618370a18b8baaad3804",
+      "status": 404,
+      "id": "937eae9fa2e6618370a18b8baaad3804"
+    }
+  ]
+}

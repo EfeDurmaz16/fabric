@@ -98,7 +98,7 @@ touch "$FABRIC_HOME/stopped"
     )
 }
 
-fn setup(env: &Arc<Env>, authority: &mut Node) -> Fallible<Vec<Node>> {
+fn setup(env: &Arc<Env>, authority: &mut Node, daytona: bool) -> Fallible<Vec<Node>> {
     install(env)?;
     let mut config = OpenOptions::new()
         .create_new(true)
@@ -137,11 +137,23 @@ fn setup(env: &Arc<Env>, authority: &mut Node) -> Fallible<Vec<Node>> {
         .write(true)
         .mode(0o600)
         .open(authority.state().join("capsule-pool.toml"))?;
-    writeln!(
-        file,
-        "command = {}\nttl_ms = 600000\n[routes]",
+    let command = if daytona {
+        writeln!(file, "verified_provider_stop = true")?;
+        json!([
+            std::env::var("FABRIC_TEST_NODE")?,
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/daytona-fleet/actuator.mjs"
+            ),
+            std::env::var("FABRIC_TEST_CAPSULE")?,
+            std::env::var("FABRIC_TEST_DAYTONA_ORIGIN")?,
+            env.fabric(),
+            env.root
+        ])
+    } else {
         json!([env.bin().join("lease"), env.fabric(), env.root])
-    )?;
+    };
+    writeln!(file, "command = {command}\nttl_ms = 600000\n[routes]")?;
     for i in 0..2 {
         writeln!(file, "\"{}\" = \"{}\"", workers[i].id, workers[i + 2].id)?;
         fs::write(workers[i + 2].state().join("predecessor"), &workers[i].id)?;
@@ -236,10 +248,12 @@ async fn cut(
     Ok(snapshots)
 }
 
-fn kill_and_release(workers: &[Node], gates: &mut [File]) -> Fallible {
+fn kill_and_release(workers: &[Node], gates: &mut [File]) -> Fallible<Vec<u128>> {
+    let mut timestamps = Vec::new();
     for worker in &workers[..2] {
         let pid = rustix::process::Pid::from_raw(read_pid(&worker.state().join("pid"))?)
             .ok_or("invalid pid")?;
+        timestamps.push(std::time::SystemTime::UNIX_EPOCH.elapsed()?.as_millis());
         rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
         // Keep normal actuator teardown active if PID lookup or signaling fails.
         fs::write(worker.state().join("fault"), "SIGKILL")?;
@@ -253,7 +267,7 @@ fn kill_and_release(workers: &[Node], gates: &mut [File]) -> Fallible {
             "steady lane progress after both losses",
         )?;
     }
-    Ok(())
+    Ok(timestamps)
 }
 
 fn verify_leases(authority: &Node, workers: &[Node], jobs: &[JobId]) -> Fallible {
@@ -462,9 +476,19 @@ async fn verify_outputs(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "local fault experiment with twelve worker identities and a scripted agent"]
 async fn one_manifest_two_losses() -> Fallible {
+    exercise(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run via examples/daytona-fleet/prove.mjs with the local Capsule packages"]
+async fn daytona_local_recovery() -> Fallible {
+    exercise(true).await
+}
+
+async fn exercise(daytona: bool) -> Fallible {
     let env = Env::new()?;
     let mut authority = Node::new(&env, "authority", Wire::TcpTls)?;
-    let workers = setup(&env, &mut authority)?;
+    let workers = setup(&env, &mut authority, daytona)?;
     let mut gates = workers[..2]
         .iter()
         .chain(&workers[4..])
@@ -479,18 +503,39 @@ async fn one_manifest_two_losses() -> Fallible {
     let journal = Journal::open(&authority.state().join("managed").join(FILE_NAME))?;
     let cuts = cut(&authority, &workers, &journal, &jobs).await?;
     let kill_at = start.elapsed();
-    kill_and_release(&workers, &mut gates)?;
+    let kills = kill_and_release(&workers, &mut gates)?;
     let progress_at = start.elapsed();
     acknowledge_results(&authority, &journal, &workers, &jobs, &mut results).await?;
     verify_leases(&authority, &workers, &jobs)?;
     let drained_at = start.elapsed();
+    if daytona {
+        for (i, worker) in workers[..4].iter().enumerate() {
+            let record = fs::read_to_string(worker.state().join("stopped"))?;
+            let mut value: serde_json::Value = serde_json::from_str(&record)?;
+            if i >= 2 {
+                let job = jobs[i - 2];
+                let state = journal.job(job)?.ok_or("missing recovered job")?;
+                let last = state.attempts.last().ok_or("missing replacement")?;
+                let running = journal.first_running(job)?;
+                let (_, at) = running
+                    .get(&(last.id, last.generation))
+                    .ok_or("missing running event")?;
+                let delta = u128::from(*at).checked_sub(kills[i - 2]).ok_or("clock")?;
+                value["kill_to_running_ms"] = json!(delta);
+            }
+            assert_eq!(value["code"], if i < 2 { 42 } else { 0 });
+            assert_eq!(value["target"], if i % 2 == 0 { "us" } else { "eu" });
+            writeln!(std::io::stdout().lock(), "DAYTONA_LEASE {value}")?;
+        }
+    }
     let outputs = verify_outputs(&journal, &workers, &jobs, &cuts).await?;
     assert_eq!(read_ids(&env, &authority)?, jobs);
     assert_eq!(journal.verify()?.jobs, u64::try_from(GOALS)?);
     authority.kill()?;
     restore_outputs(&env, &authority, &outputs)?;
     let complete = start.elapsed();
-    println!(
+    writeln!(
+        std::io::stdout().lock(),
         "DUAL_LOSS {}",
         json!({
             "host_count":1,"steady_slots":8,"primary_workers":2,"replacement_workers":2,
@@ -502,6 +547,6 @@ async fn one_manifest_two_losses() -> Fallible {
             "submission_to_verification_ms":complete.as_millis(),
             "simulated":["codex","provider","one actuator refusal"],"provider_cost":null
         })
-    );
+    )?;
     Ok(())
 }
