@@ -1134,7 +1134,19 @@ pub(crate) fn parse(argv: Vec<OsString>) -> Parsed {
         return parse_and_render(argv);
     }
     let force = takes_force(&cmd, &matches);
-    let Ok(cli) = Cli::from_arg_matches_mut(&mut matches) else {
+    // Match the narrow parser above on the way out too. Ordinary job
+    // commands only need the derived job decoder, including its defaults.
+    let decoded = if matches.subcommand_name() == Some("job") {
+        let Some((_, mut inner)) = matches.remove_subcommand() else {
+            return parse_and_render(argv);
+        };
+        crate::JobCommand::from_arg_matches_mut(&mut inner).map(|job| Cli {
+            command: crate::Command::Job(job),
+        })
+    } else {
+        Cli::from_arg_matches_mut(&mut matches)
+    };
+    let Ok(cli) = decoded else {
         return parse_and_render(argv);
     };
     Parsed::Run(Box::new(cli), Run::of(globals, argv, force))
