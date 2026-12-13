@@ -274,7 +274,7 @@ jobs:
 
       - name: Check offline worker setup
         working-directory: .
-        run: FABRIC_BIN="$PWD/target/debug/fabric" node --test scripts/fleet-ready.test.mjs
+        run: FABRIC_BIN="$PWD/target/debug/fabric" node --test scripts/fleet-ready.test.mjs scripts/test_vercel_strict_stop_cadence.mjs
 
       - name: Test capability receipt routing
         working-directory: .
