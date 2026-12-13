@@ -892,13 +892,14 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 ### `fabric accept`
 
 ```text
-Usage: fabric accept [OPTIONS] --job <JOB> <BATCH>
+Usage: fabric accept [OPTIONS] <--job <JOB>|--all> <BATCH>
 Preview or apply verified edits to a clean checkout
 
 Arguments:
   <BATCH>  Batch ID from fabric run
 
 Options:
+      --all              Include every job. Each must have a verified, nonempty, disjoint edit
       --apply <DIGEST>   Apply only the exact digest from a previous preview
       --job <JOB>        Verified job to include. Repeat for disjoint edits
       --verify <DIGEST>  Run the owner's Git-local fabric-verify script on the previewed changes. Only verify trusted code. The disposable copy is not a sandbox
