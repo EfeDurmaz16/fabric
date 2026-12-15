@@ -552,6 +552,7 @@ fn build(message: &Value) -> Fallible<RequestBody> {
             observation: observation(field(message, "observation")?)?,
         })),
         "heartbeat" => RequestBody::Heartbeat(Heartbeat {
+            activity: None,
             attempts: list(field(message, "attempts")?, token)?,
             running: field(message, "running")?
                 .as_bool()

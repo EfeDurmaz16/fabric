@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use fabric_client::api::{ActivityKind, FirstActivity, ManagedJob};
 use fabric_core::id::NodeId;
-use fabric_core::managed::GrantToken;
+use fabric_core::managed::{GrantToken, launch::AgentState};
 use fabric_core::session::SessionId;
 use fabric_harness::{TurnReport, codex::Codex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
@@ -15,7 +15,10 @@ const MAX_EVENTS: u16 = 128;
 const MAX_LINE: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
-pub(super) struct Recent(Arc<Mutex<VecDeque<(GrantToken, FirstActivity)>>>);
+pub(super) struct Recent(
+    Arc<Mutex<VecDeque<(GrantToken, FirstActivity)>>>,
+    pub(super) super::awareness::Latest,
+);
 
 impl Recent {
     fn get(&self, token: GrantToken) -> Option<FirstActivity> {
@@ -35,19 +38,53 @@ impl super::Runner {
             .iter_mut()
             .rev()
             .find(|a| a.task == job.primary_task)
-            && primary.assigned_runner == Some(node)
             && matches!(
                 primary.status.as_str(),
                 "running" | "succeeded" | "failed" | "cancelled"
             )
         {
-            primary.first_activity = self.first_activity.get(GrantToken {
+            let token = GrantToken {
                 job: job.job,
                 attempt: primary.attempt,
                 generation: primary.generation,
-            });
+            };
+            if primary.assigned_runner == Some(node) {
+                primary.first_activity = self.first_activity.get(token);
+            }
+            if primary.status == "running" {
+                primary.activity = self.first_activity.current(&token);
+            }
         }
     }
+}
+
+/// Optional explicit hints from an operator-controlled wrapper. Ordinary
+/// Codex JSON cannot tell a tool gap from a wait for model capacity.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hint {
+    #[serde(rename = "type")]
+    tag: String,
+    state: AgentState,
+    background: u32,
+    quiescent: bool,
+}
+
+fn hint(line: &str) -> Option<AgentState> {
+    if line.len() > 256 || !line.contains("fabric.activity") {
+        return None;
+    }
+    let h: Hint = serde_json::from_str(line).ok()?;
+    if h.tag != "fabric.activity" {
+        return None;
+    }
+    Some(match h.state {
+        AgentState::Idle if h.quiescent && h.background == 0 => AgentState::Idle,
+        AgentState::WaitingForModel if !h.quiescent && h.background == 0 => {
+            AgentState::WaitingForModel
+        }
+        _ => AgentState::Running,
+    })
 }
 
 pub(super) async fn capture_codex(
@@ -58,11 +95,35 @@ pub(super) async fn capture_codex(
     start: Instant,
 ) {
     let stream = std::env::var("FABRIC_ACTIVITY_STREAM").as_deref() == Ok("1");
+    let hints = std::env::var("FABRIC_ACTIVITY_HINTS").as_deref() == Ok("1");
     drain_codex(
         stdout,
-        stream,
+        |line| {
+            if hints
+                && let Some(phase) = hint(line)
+                && let Some(store) = recent
+            {
+                store.phase(token, start, phase);
+            }
+        },
+        true,
         |id| capturer.set_session(token.attempt, id),
-        |sequence, kind| record(recent, token, start, sequence, kind),
+        |sequence, kind| {
+            if let Some(store) = recent {
+                store.phase(
+                    token,
+                    start,
+                    match kind {
+                        ActivityKind::AgentMessage => AgentState::Generating,
+                        ActivityKind::ToolStarted => AgentState::ExecutingTool,
+                        ActivityKind::ToolCompleted => AgentState::Running,
+                    },
+                );
+            }
+            if stream || sequence == 1 {
+                record(recent, token, start, sequence, kind);
+            }
+        },
     )
     .await;
 }
@@ -121,6 +182,7 @@ fn classify(line: &str) -> Option<ActivityKind> {
 /// oversized frame through its newline, including any JSON-looking suffix.
 async fn drain_codex(
     stdout: impl AsyncRead + Unpin,
+    mut signal: impl FnMut(&str),
     stream: bool,
     mut session: impl FnMut(SessionId),
     mut activity: impl FnMut(u16, ActivityKind),
@@ -148,6 +210,7 @@ async fn drain_codex(
         let Ok(line) = std::str::from_utf8(&bytes) else {
             continue;
         };
+        signal(line);
         if !named {
             let mut report = TurnReport::default();
             if Codex::read_headless_line(&mut report, line)
@@ -173,6 +236,31 @@ mod tests {
     use fabric_core::id::JobId;
     use fabric_core::managed::{AttemptId, Generation};
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn no_wait_from_plain_output_or_unsafe_hints() {
+        assert_eq!(hint(r#"{"type":"turn.started"}"#), None);
+        assert_eq!(
+            hint(r#"{"type":"fabric.activity","state":"idle","quiescent":false,"background":0}"#),
+            Some(AgentState::Running)
+        );
+        assert_eq!(
+            hint(
+                r#"{"type":"fabric.activity","state":"waiting_for_model","quiescent":false,"background":1}"#
+            ),
+            Some(AgentState::Running)
+        );
+        assert_eq!(
+            hint(
+                r#"{"type":"fabric.activity","state":"waiting_for_model","quiescent":false,"background":0}"#
+            ),
+            Some(AgentState::WaitingForModel)
+        );
+        assert_eq!(
+            hint(r#"{"type":"fabric.activity","state":"idle","quiescent":true,"background":0}"#),
+            Some(AgentState::Idle)
+        );
+    }
 
     #[test]
     fn ignores_setup_errors_private_text_and_unsupported_items() {
@@ -210,6 +298,7 @@ mod tests {
             let mut session = None;
             drain_codex(
                 reader,
+                |_| {},
                 false,
                 |id| session = Some(id),
                 |seq, kind| tx.try_send((seq, kind)).unwrap(),
@@ -260,6 +349,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let task = tokio::spawn(drain_codex(
             reader,
+            |_| {},
             true,
             |_| {},
             move |seq, kind| {

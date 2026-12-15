@@ -557,6 +557,19 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "managed permission",
+        &[
+            (
+                "Deny one pending request on this authority",
+                "fabric managed permission <JOB> --attempt <ATTEMPT> --generation <GENERATION> --request <REQUEST> --deny",
+            ),
+            (
+                "Allow that exact request once",
+                "fabric managed permission <JOB> --attempt <ATTEMPT> --generation <GENERATION> --request <REQUEST> --allow-once",
+            ),
+        ],
+    ),
+    (
         "inspect",
         &[
             (

@@ -119,6 +119,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "managed review-approve",
         "review_approval.rs: e2e_owner_approves_the_clean_git_candidate_and_replays_after_restart",
     ),
+    (
+        "managed permission",
+        "awareness.rs: e2e_remote_acp_permission_is_bound_to_one_request",
+    ),
     // A checkpoint and a continue need an attempt a node runs.
     (
         "managed checkpoint",

@@ -722,6 +722,31 @@ pub enum Pulled {
     },
 }
 
+// Postcard structs have no field count. An absent trailing Option cannot
+// be read with serde(default) alone. Decode the original v5 variants with
+// exactly their old fields, and use separate tags for the extended forms.
+fn plain_heartbeat<'de, D: Deserializer<'de>>(de: D) -> Result<Heartbeat, D::Error> {
+    if de.is_human_readable() {
+        return Heartbeat::deserialize(de);
+    }
+    let (attempts, running) = Deserialize::deserialize(de)?;
+    Ok(Heartbeat {
+        attempts,
+        running,
+        activity: None,
+    })
+}
+
+fn plain_heartbeat_answer<'de, D: Deserializer<'de>>(de: D) -> Result<HeartbeatAnswer, D::Error> {
+    if de.is_human_readable() {
+        return HeartbeatAnswer::deserialize(de);
+    }
+    Ok(HeartbeatAnswer {
+        verdicts: Deserialize::deserialize(de)?,
+        decision: None,
+    })
+}
+
 /// What a request asks for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RequestBody {
@@ -803,9 +828,11 @@ pub enum RequestBody {
     Report(Box<Report>),
     /// A node names every grant it runs to the authority; answered with
     /// `Heartbeat`. Protocol 4, unshipped.
-    Heartbeat(Heartbeat),
+    Heartbeat(#[serde(deserialize_with = "plain_heartbeat")] Heartbeat),
     /// Optional request for a paired spare to verify and cache one checkpoint.
     WarmCheckpoint(SnapshotId),
+    /// A heartbeat with agent activity. Kept last to preserve the v5 tags.
+    AgentHeartbeat(Heartbeat),
 }
 
 impl RequestBody {
@@ -824,7 +851,9 @@ impl RequestBody {
                     max: MAX_TASK_LAUNCHES,
                 })
             }
-            RequestBody::Heartbeat(beat) if beat.attempts.len() > MAX_HEARTBEAT_ATTEMPTS => {
+            RequestBody::Heartbeat(beat) | RequestBody::AgentHeartbeat(beat)
+                if beat.attempts.len() > MAX_HEARTBEAT_ATTEMPTS =>
+            {
                 Err(WireError::TooMany {
                     count: beat.attempts.len(),
                     max: MAX_HEARTBEAT_ATTEMPTS,
@@ -1033,9 +1062,11 @@ pub enum ResponseBody {
     /// The authority's answer to `Report`: recorded or refused.
     Report(ReportAnswer),
     /// The authority's fence verdicts on the grants a heartbeat names.
-    Heartbeat(HeartbeatAnswer),
+    Heartbeat(#[serde(deserialize_with = "plain_heartbeat_answer")] HeartbeatAnswer),
     /// The requested checkpoint is complete in the receiver's CAS.
     CheckpointWarm,
+    /// A heartbeat answer with a request-scoped decision.
+    AgentHeartbeat(HeartbeatAnswer),
 }
 
 /// The answer to a per-job message.
@@ -1539,7 +1570,13 @@ mod tests {
                 .prop_map(|(token, instruction)| RequestBody::Instruct { token, instruction }),
             report().prop_map(|report| RequestBody::Report(Box::new(report))),
             (vec(grant(), 0..=MAX_HEARTBEAT_ATTEMPTS), any::<bool>()).prop_map(
-                |(attempts, running)| { RequestBody::Heartbeat(Heartbeat { attempts, running }) }
+                |(attempts, running)| {
+                    RequestBody::Heartbeat(Heartbeat {
+                        attempts,
+                        running,
+                        activity: None,
+                    })
+                }
             ),
         ]
     }
@@ -1694,7 +1731,10 @@ mod tests {
                 ),
                 0..=MAX_HEARTBEAT_ATTEMPTS
             )
-            .prop_map(|verdicts| ResponseBody::Heartbeat(HeartbeatAnswer { verdicts })),
+            .prop_map(|verdicts| ResponseBody::Heartbeat(HeartbeatAnswer {
+                verdicts,
+                decision: None
+            })),
         ]
     }
 
@@ -2250,15 +2290,16 @@ mod tests {
         let fenced: Fenced<Appended> = Fenced::from_response(refused.clone()).unwrap();
         assert!(matches!(fenced, Fenced::GrantRefused { .. }));
         assert_eq!(fenced.into_response(), refused);
-        // A heartbeat is bounded, carries grants alone, and is answered
-        // with the fence's own verdict: one heartbeat type, one verdict type.
+        // A plain heartbeat carries grants alone and gets fence verdicts.
         let beat = RequestBody::Heartbeat(Heartbeat {
+            activity: None,
             attempts: vec![token; 2],
             running: true,
         });
         let bytes = encode(&beat).unwrap();
         assert_eq!(decode::<RequestBody>(&bytes).unwrap(), beat);
         let over = RequestBody::Heartbeat(Heartbeat {
+            activity: None,
             attempts: vec![token; MAX_HEARTBEAT_ATTEMPTS + 1],
             running: true,
         });
@@ -2267,6 +2308,7 @@ mod tests {
             Err(WireError::TooMany { count, max }) if count == MAX_HEARTBEAT_ATTEMPTS + 1 && max == MAX_HEARTBEAT_ATTEMPTS
         ));
         let answer = ResponseBody::Heartbeat(HeartbeatAnswer {
+            decision: None,
             verdicts: vec![
                 (token.attempt, FenceVerdict::Live),
                 (token.attempt, FenceVerdict::Superseded { by: None }),
@@ -2274,6 +2316,41 @@ mod tests {
         });
         let bytes = encode(&answer).unwrap();
         assert_eq!(decode::<ResponseBody>(&bytes).unwrap(), answer);
+    }
+
+    #[test]
+    fn plain_heartbeats_keep_the_original_v5_bytes_and_json() {
+        let beat = Heartbeat {
+            attempts: vec![],
+            running: true,
+            activity: None,
+        };
+        let answer = HeartbeatAnswer {
+            verdicts: vec![],
+            decision: None,
+        };
+        let old_beat = serde_json::json!({"attempts": [], "running": true});
+        let old_answer = serde_json::json!({"verdicts": []});
+        assert_eq!(
+            serde_json::from_value::<Heartbeat>(old_beat.clone()).unwrap(),
+            beat
+        );
+        assert_eq!(
+            serde_json::from_value::<HeartbeatAnswer>(old_answer.clone()).unwrap(),
+            answer
+        );
+        assert_eq!(serde_json::to_value(&beat).unwrap(), old_beat);
+        assert_eq!(serde_json::to_value(&answer).unwrap(), old_answer);
+
+        // Tag 13, an empty vector, then (only on the request) running=true.
+        let request = RequestBody::Heartbeat(beat);
+        let response = ResponseBody::Heartbeat(answer);
+        assert_eq!(encode(&request).unwrap(), [13, 0, 1]);
+        assert_eq!(decode::<RequestBody>(&[13, 0, 1]).unwrap(), request);
+        assert_eq!(encode(&response).unwrap(), [13, 0]);
+        assert_eq!(decode::<ResponseBody>(&[13, 0]).unwrap(), response);
+        assert!(decode::<RequestBody>(&[13, 0, 1, 0]).is_err());
+        assert!(decode::<ResponseBody>(&[13, 0, 0]).is_err());
     }
 
     #[test]

@@ -15,7 +15,8 @@ use fabric_core::BoxFuture;
 use fabric_core::id::{ChunkId, Epoch, JobId, MoveId, NodeId, RecordHash, SnapshotId};
 use fabric_core::lease::FencingToken;
 use fabric_core::managed::launch::{
-    Heartbeat, HeartbeatAnswer, Instruction, LaunchAnswer, LaunchRequest, MAX_HEARTBEAT_ATTEMPTS,
+    AgentActivity, AgentDecision, AgentPermission, AgentState, Heartbeat, HeartbeatAnswer,
+    Instruction, LaunchAnswer, LaunchRequest, MAX_HEARTBEAT_ATTEMPTS,
 };
 use fabric_core::managed::{
     AttemptId, FenceVerdict, Generation, GrantToken, Intent, JobPolicy, RestartPolicy,
@@ -139,6 +140,12 @@ impl Service for FakeService {
     ) -> BoxFuture<'_, Result<HeartbeatAnswer, Fault>> {
         Box::pin(async move {
             Ok(HeartbeatAnswer {
+                decision: beat.activity.and_then(|a| a.permission).map(|permission| {
+                    AgentDecision {
+                        request: permission.request,
+                        allow: false,
+                    }
+                }),
                 verdicts: beat
                     .attempts
                     .iter()
@@ -963,6 +970,33 @@ async fn a_dial_order_names_the_one_wire_a_dial_uses() -> TestResult {
     Ok(())
 }
 
+async fn check_agent_heartbeat(session: &Session, token: GrantToken) -> TestResult {
+    let request = "ab".repeat(16);
+    let extended = Heartbeat {
+        attempts: vec![token],
+        running: true,
+        activity: Some(AgentActivity {
+            seq: 1,
+            state: AgentState::WaitingForPermission,
+            permission: Some(AgentPermission {
+                request: request.clone(),
+                kind: "execute".into(),
+            }),
+            ..AgentActivity::default()
+        }),
+    };
+    let answer = session.heartbeat(extended, DEADLINE).await?;
+    assert_eq!(answer.verdicts, vec![(token.attempt, FenceVerdict::Live)]);
+    assert_eq!(
+        answer.decision,
+        Some(AgentDecision {
+            request,
+            allow: false
+        })
+    );
+    Ok(())
+}
+
 /// The launch path's four messages reach the serving node's service and
 /// come back as their answers; a method the service does not take is
 /// refused, and a heartbeat past its bound never leaves the sender.
@@ -1014,6 +1048,7 @@ async fn the_launch_path_messages_reach_the_service_and_are_answered() -> TestRe
     let answer = session
         .heartbeat(
             Heartbeat {
+                activity: None,
                 attempts: vec![token],
                 running: true,
             },
@@ -1021,6 +1056,8 @@ async fn the_launch_path_messages_reach_the_service_and_are_answered() -> TestRe
         )
         .await?;
     assert_eq!(answer.verdicts, vec![(token.attempt, FenceVerdict::Live)]);
+    assert_eq!(answer.decision, None);
+    check_agent_heartbeat(&session, token).await?;
     let refused = session
         .instruct(
             token,
@@ -1035,6 +1072,7 @@ async fn the_launch_path_messages_reach_the_service_and_are_answered() -> TestRe
         "{refused:?}"
     );
     let over = Heartbeat {
+        activity: None,
         attempts: vec![token; MAX_HEARTBEAT_ATTEMPTS + 1],
         running: true,
     };

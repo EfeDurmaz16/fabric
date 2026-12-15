@@ -52,6 +52,7 @@ mod psf;
 mod recovery;
 mod report;
 mod runner;
+pub use runner::approval::record as record_agent_decision;
 pub mod secrets;
 mod seed;
 mod service;

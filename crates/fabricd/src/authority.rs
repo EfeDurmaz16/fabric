@@ -864,7 +864,10 @@ impl Authority {
                 .iter()
                 .map(|t| (t.attempt, FenceVerdict::UnknownJob))
                 .collect();
-            return Ok(HeartbeatAnswer { verdicts });
+            return Ok(HeartbeatAnswer {
+                verdicts,
+                decision: None,
+            });
         }
         self.call(|reply| Call::Heartbeat(from, beat, reply)).await
     }
@@ -1592,7 +1595,10 @@ fn heartbeat(
                 .iter()
                 .map(|t| (t.attempt, FenceVerdict::UnknownJob))
                 .collect();
-            return Ok(HeartbeatAnswer { verdicts });
+            return Ok(HeartbeatAnswer {
+                verdicts,
+                decision: None,
+            });
         }
         Holder::Stopped(reason) => return Err(AuthorityError::Unavailable(reason.clone())),
     };
@@ -1606,7 +1612,10 @@ fn heartbeat(
         let state = journal.job(token.job)?;
         verdicts.push((token.attempt, fence(state.as_ref(), token, Some(from))));
     }
-    Ok(HeartbeatAnswer { verdicts })
+    Ok(HeartbeatAnswer {
+        verdicts,
+        decision: None,
+    })
 }
 
 /// One tick at `now` on the monotonic clock: every overdue attempt is

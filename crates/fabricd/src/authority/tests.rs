@@ -423,6 +423,7 @@ async fn running_on_runner(authority: &Authority, recovery: RecoveryPolicy) -> (
 
 fn beat(token: GrantToken) -> Heartbeat {
     Heartbeat {
+        activity: None,
         attempts: vec![token],
         running: true,
     }
@@ -1052,6 +1053,7 @@ async fn a_restarted_runner_s_presentation_is_answered_and_never_presence() {
     assert_eq!(status(&authority, token).await, AttemptStatus::Unknown);
     let before = revision(&authority, job).await;
     let presented = Heartbeat {
+        activity: None,
         attempts: vec![token],
         running: false,
     };

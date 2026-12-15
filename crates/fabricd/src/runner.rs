@@ -50,6 +50,8 @@ use crate::executor::{Executor, ExecutorError};
 use crate::local;
 
 mod activity;
+pub(crate) mod approval;
+mod awareness;
 
 fn log_recovery_phase(token: GrantToken, phase: &'static str, start: Instant) {
     tracing::info!(
@@ -79,9 +81,8 @@ pub(crate) struct Prepared {
 pub(crate) struct HarnessPlan {
     direct_snapshot: bool,
     codex_model: Option<String>,
-    /// The grant and whether it belongs to the local authority.
+    /// The exact grant.
     token: GrantToken,
-    local: bool,
     /// The harness.
     pub harness: HarnessKind,
     /// The root it runs in.
@@ -95,6 +96,59 @@ pub(crate) struct HarnessPlan {
 }
 
 impl HarnessPlan {
+    fn managed_adapter(
+        &self,
+        harness_env: &crate::harnesses::HarnessEnv,
+        recent: &activity::Recent,
+        launch_start: Instant,
+    ) -> Result<Box<dyn fabric_harness::Harness>, String> {
+        let token = self.token;
+        Ok(if let HarnessKind::Acp { program, args } = &self.harness {
+            let mut acp = crate::harnesses::acp_adapter(program, args, harness_env)
+                .map_err(|e| e.to_string())?;
+            if std::env::var("FABRIC_ACP_V2").as_deref() == Ok("1") {
+                acp = acp.with_v2_preview();
+            }
+            if std::env::var("FABRIC_ACP_APPROVAL").as_deref() == Ok("1") {
+                let store = recent.clone();
+                acp = acp.with_approval_handler(Arc::new(move |request| {
+                    let store = store.clone();
+                    Box::pin(async move { store.ask(token, launch_start, request.kind).await })
+                }));
+            }
+            Box::new(acp)
+        } else {
+            self.adapter(harness_env)?
+        })
+    }
+
+    fn environment(vars: Vec<(String, String)>) -> Vec<(fabric_core::env::EnvVarName, String)> {
+        // The daemon's environment, as a CLI run passes the user's,
+        // without the node's secrets; the job's own under their names.
+        let mut env: Vec<(fabric_core::env::EnvVarName, String)> = std::env::vars_os()
+            .filter_map(|(name, value)| {
+                let name = name.to_str()?;
+                if name == "OSC7577_TOKEN"
+                    || name.starts_with(fabric_core::managed::SECRET_ENV_PREFIX)
+                {
+                    return None;
+                }
+                let name = fabric_core::env::EnvVarName::parse(name).ok()?;
+                Some((name, value.into_string().ok()?))
+            })
+            .collect();
+        for (name, value) in vars {
+            if name == "OSC7577_TOKEN" {
+                continue;
+            }
+            if let Ok(name) = fabric_core::env::EnvVarName::parse(&name) {
+                env.retain(|(have, _)| *have != name);
+                env.push((name, value));
+            }
+        }
+        env
+    }
+
     fn adapter(
         &self,
         env: &crate::harnesses::HarnessEnv,
@@ -340,7 +394,7 @@ impl Runner {
         limits: Option<Arc<crate::authority_config::RunnerLimits>>,
     ) -> Self {
         self.adaptive = (std::env::var("FABRIC_RUNNER_ADAPTIVE").as_deref() == Ok("1"))
-            .then(adaptive::Monitor::default);
+            .then(adaptive::Monitor::configured);
         self.limits = limits.map(|limits| (node, limits));
         self
     }
@@ -383,12 +437,7 @@ impl Runner {
             if cap > 1
                 && resources.is_some()
                 && let Some(monitor) = &self.adaptive
-                && !monitor.permits(
-                    self,
-                    attempts.len(),
-                    cap,
-                    request.policy.placement.disk_bytes,
-                )
+                && !monitor.permits(self, attempts, cap, request.policy.placement.disk_bytes)
             {
                 return Err(LaunchRefusal::AtCapacity);
             }
@@ -793,7 +842,6 @@ impl Runner {
                         .map(str::to_owned)),
                 direct_snapshot: request.intent.acceptance.iter().any(|s| s == crate::launch::OUTPUT_CRITERION),
                 token,
-                local: from.is_none(),
                 harness: request.intent.harness.clone(),
                 root: prepared.root.clone(),
                 resume: if achieved == Some(Fidelity::NativeSession) {
@@ -1334,6 +1382,7 @@ impl Runner {
                     .heartbeat(
                         taken.from,
                         Heartbeat {
+                            activity: None,
                             attempts: vec![taken.token],
                             running: false,
                         },
@@ -1403,17 +1452,23 @@ async fn heartbeat_loop(
     interval.tick().await;
     loop {
         interval.tick().await;
-        let Ok(answer) = host
-            .heartbeat(
-                to,
-                Heartbeat {
-                    attempts: vec![token],
-                    running: true,
-                },
-            )
-            .await
-        else {
-            continue;
+        let mut beat = Heartbeat {
+            attempts: vec![token],
+            running: true,
+            activity: runner.first_activity.outgoing(&token),
+        };
+        let answer = match host.heartbeat(to, beat.clone()).await {
+            Ok(answer) => answer,
+            // A legacy peer may reject the optional activity envelope.
+            // Never withhold the plain heartbeat or act on a fallback decision.
+            Err(_) if beat.activity.take().is_some() => {
+                let Ok(mut answer) = host.heartbeat(to, beat).await else {
+                    continue;
+                };
+                answer.decision = None;
+                answer
+            }
+            Err(_) => continue,
         };
         runner.heartbeats.fetch_add(1, Ordering::Relaxed);
         let verdict = answer
@@ -1421,6 +1476,11 @@ async fn heartbeat_loop(
             .iter()
             .find(|(attempt, _)| *attempt == token.attempt)
             .map(|(_, verdict)| verdict);
+        if verdict.is_some_and(fabric_core::managed::FenceVerdict::allows)
+            && let Some(decision) = answer.decision
+        {
+            runner.first_activity.answer(token, &decision);
+        }
         match verdict {
             Some(verdict) if verdict.ends_grant() => {
                 tracing::info!(attempt = %token.attempt, verdict = verdict.name(), "the grant ended; stopping the attempt");
@@ -1857,25 +1917,10 @@ impl Host for NodeHost {
             let node = self.node()?;
             let tool_env = node.node_env();
             let harness_env = node.harness_env(&tool_env).map_err(|e| e.to_string())?;
-            let adapter = plan.adapter(&harness_env)?;
-            // The daemon's environment, as a CLI run passes the user's,
-            // without the node's secrets; the job's own under their names.
-            let mut env: Vec<(fabric_core::env::EnvVarName, String)> = std::env::vars_os()
-                .filter_map(|(name, value)| {
-                    let name = name.to_str()?;
-                    if name.starts_with(fabric_core::managed::SECRET_ENV_PREFIX) {
-                        return None;
-                    }
-                    let name = fabric_core::env::EnvVarName::parse(name).ok()?;
-                    Some((name, value.into_string().ok()?))
-                })
-                .collect();
-            for (name, value) in plan.env {
-                if let Ok(name) = fabric_core::env::EnvVarName::parse(&name) {
-                    env.retain(|(have, _)| *have != name);
-                    env.push((name, value));
-                }
-            }
+            let token = plan.token;
+            let recent = node.runner.first_activity.clone();
+            let adapter = plan.managed_adapter(&harness_env, &recent, launch_start)?;
+            let env = HarnessPlan::environment(plan.env);
             let launch = fabric_harness::Launch::Headless {
                 resume: plan.resume,
                 prompt: plan.prompt,
@@ -1907,7 +1952,7 @@ impl Host for NodeHost {
             let capturer = Arc::clone(&self.capturer);
             let attempt = plan.token.attempt;
             if let Some(stdout) = running.child_mut().stdout.take() {
-                let recent = plan.local.then(|| node.runner.first_activity.clone());
+                let recent = node.runner.first_activity.clone();
                 let codex = plan.harness == HarnessKind::Codex;
                 tokio::spawn(async move {
                     use tokio::io::AsyncBufReadExt;
@@ -1915,7 +1960,7 @@ impl Host for NodeHost {
                         activity::capture_codex(
                             stdout,
                             &capturer,
-                            recent.as_ref(),
+                            Some(&recent),
                             plan.token,
                             launch_start,
                         )
@@ -1948,7 +1993,10 @@ impl Host for NodeHost {
                     while let Some(event) = turn.next().await {
                         match event {
                             fabric_harness::TurnEvent::Session(session) => {
-                                capturer.set_session(attempt, session)
+                                capturer.set_session(attempt, session);
+                            }
+                            fabric_harness::TurnEvent::Activity(event) => {
+                                recent.event(token, launch_start, event);
                             }
                             fabric_harness::TurnEvent::Ended(report) => {
                                 return report.failure.is_none();
@@ -2373,6 +2421,7 @@ mod tests {
                 let script = self.script.lock().unwrap();
                 let verdict = script.verdict.clone().unwrap_or(FenceVerdict::Live);
                 Ok(HeartbeatAnswer {
+                    decision: None,
                     verdicts: beat
                         .attempts
                         .iter()
@@ -2596,6 +2645,8 @@ mod tests {
         assert!(!b.runner.taken_path(token(1).attempt).exists());
         assert!(b.host.harness_pids.lock().unwrap().is_empty());
     }
+
+    include!("runner/adaptive/launch_tests.rs");
 
     fn limited_bench(cpu: u32, memory: u32, slots: u16) -> Bench {
         limited_bench_with_disk(cpu, memory, slots, 17_179_869_184)

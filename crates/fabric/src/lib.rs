@@ -736,6 +736,15 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     }
 }
 
+fn node_request(command: NodeCommand) -> Request {
+    match command {
+        NodeCommand::Id => Request::NodeId,
+        NodeCommand::Add { node, addr } => Request::NodeAdd { node, addr },
+        NodeCommand::Ls => Request::NodeList,
+        NodeCommand::Ping { node } => Request::NodePing { node },
+    }
+}
+
 async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
     let home = home()?;
     let state = state_dir(&home)?;
@@ -784,12 +793,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
             codex_handoff::run(args).await
         }
         Command::Node(command) => {
-            let request = match command {
-                NodeCommand::Id => Request::NodeId,
-                NodeCommand::Add { node, addr } => Request::NodeAdd { node, addr },
-                NodeCommand::Ls => Request::NodeList,
-                NodeCommand::Ping { node } => Request::NodePing { node },
-            };
+            let request = node_request(command);
             let reply = ask(&client, &request, run.notes()).await?;
             answer(run, &reply, None)?;
             Ok(ExitCode::SUCCESS)
@@ -824,6 +828,9 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Job(command) => job(&client, &state, &home, command, run).await,
         Command::Managed(managed::ManagedCommand::Branch(args)) => {
             managed::branch(&client, args, run).await
+        }
+        Command::Managed(managed::ManagedCommand::Permission(args)) => {
+            managed::permission::run(&client, state.root(), args, run).await
         }
         Command::Managed(command) => {
             let reply = managed::run(&client, command, run).await?;
@@ -1914,6 +1921,7 @@ impl AgentTurn<'_> {
                             sessions.push(session);
                         }
                     }
+                    Some(TurnEvent::Activity(_)) => {}
                     Some(TurnEvent::Ended(ended)) => {
                         report.answer = ended.answer;
                         report.answer_left_out = ended.answer_left_out;

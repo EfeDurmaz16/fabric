@@ -534,7 +534,7 @@ fn kind_of(body: &ResponseBody) -> &'static str {
         ResponseBody::Instruct(_) => "instruct",
         ResponseBody::Report(_) => "report",
         ResponseBody::CheckpointWarm => "checkpoint warm",
-        ResponseBody::Heartbeat(_) => "heartbeat",
+        ResponseBody::Heartbeat(_) | ResponseBody::AgentHeartbeat(_) => "heartbeat",
     }
 }
 
@@ -915,10 +915,16 @@ impl Session {
         beat: Heartbeat,
         deadline: Duration,
     ) -> Result<HeartbeatAnswer, RpcError> {
-        let body = RequestBody::Heartbeat(beat);
+        let extended = beat.activity.is_some();
+        let body = if extended {
+            RequestBody::AgentHeartbeat(beat)
+        } else {
+            RequestBody::Heartbeat(beat)
+        };
         body.check_bounds()?;
         match self.call(body, deadline).await? {
             ResponseBody::Heartbeat(answer) => Ok(answer),
+            ResponseBody::AgentHeartbeat(answer) if extended => Ok(answer),
             other => Err(unexpected("heartbeat", &other)),
         }
     }
@@ -1455,7 +1461,8 @@ async fn handle(
         body @ (RequestBody::Launch(_)
         | RequestBody::Instruct { .. }
         | RequestBody::Report(_)
-        | RequestBody::Heartbeat(_)) => {
+        | RequestBody::Heartbeat(_)
+        | RequestBody::AgentHeartbeat(_)) => {
             answer_launch_path(peer, body, service, limits, held, budget).await
         }
         RequestBody::Facade(message) => {
@@ -1593,10 +1600,15 @@ async fn answer_launch_path(
                     .report(peer, *report)
                     .await
                     .map(ResponseBody::Report),
-                RequestBody::Heartbeat(beat) => service
-                    .heartbeat(peer, beat)
-                    .await
-                    .map(ResponseBody::Heartbeat),
+                RequestBody::Heartbeat(beat) | RequestBody::AgentHeartbeat(beat) => {
+                    service.heartbeat(peer, beat).await.map(|answer| {
+                        if answer.decision.is_some() {
+                            ResponseBody::AgentHeartbeat(answer)
+                        } else {
+                            ResponseBody::Heartbeat(answer)
+                        }
+                    })
+                }
                 _ => Err(Fault::Internal(FaultText::truncated(
                     "not a launch path message",
                 ))),

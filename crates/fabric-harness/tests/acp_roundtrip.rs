@@ -474,8 +474,12 @@ async fn the_trait_launch_is_headless_and_owns_the_turn() {
     let Some(TurnEvent::Session(session)) = feed.next().await else {
         panic!("the feed named no session first");
     };
-    let Some(TurnEvent::Ended(report)) = feed.next().await else {
-        panic!("the feed did not end the turn");
+    let report = loop {
+        match feed.next().await {
+            Some(TurnEvent::Activity(_)) => {}
+            Some(TurnEvent::Ended(report)) => break report,
+            _ => panic!("the feed did not end the turn"),
+        }
     };
     assert_eq!(report.session.as_ref(), Some(&session));
     assert_eq!(report.answer.as_deref(), Some("echo: headless"));
