@@ -7,7 +7,8 @@ CLI uses the authority’s normal local control socket and state directory.
 
 ## Review before answering
 
-On the authority, read the current primary attempt.
+A batch watcher prints the category and an inspection command when a new
+request arrives. On the authority, read the current primary attempt.
 
 ```sh
 fabric managed inspect "$JOB" --json

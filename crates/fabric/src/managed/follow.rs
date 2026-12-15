@@ -192,6 +192,22 @@ impl Observation {
         ))
     }
 
+    fn permission_notice(&self, previous: Option<&Self>) -> Option<String> {
+        let pending = self.activity.as_ref()?.permission.as_ref()?;
+        if self.state != "running"
+            || previous.is_some_and(|old| {
+                old.attempt == self.attempt
+                    && old.activity.as_ref().and_then(|a| a.permission.as_ref()) == Some(pending)
+            })
+        {
+            return None;
+        }
+        Some(format!(
+            "Permission requested ({}). Inspect with fabric managed inspect {} --json. Verify the action before allowing it.",
+            pending.kind, self.job
+        ))
+    }
+
     fn print_changes(
         &self,
         index: usize,
@@ -199,6 +215,9 @@ impl Observation {
         run: &contract::Run,
     ) -> Result<()> {
         let id = &self.job;
+        if let Some(notice) = self.permission_notice(previous) {
+            run.notes().print(&[format!("[{index}] {notice}")])?;
+        }
         if let Some(notice) = self.activity_notice(previous) {
             run.notes().print(&[format!("[{index}] {id} {notice}")])?;
         }
@@ -511,6 +530,35 @@ mod tests {
             ..AgentActivity::default()
         });
         absent(&data)
+    }
+
+    #[test]
+    fn notify_once_per_permission_without_printing_a_nonce() -> Result<()> {
+        use fabric_core::managed::launch::{AgentPermission, AgentState};
+        let mut data = inspection()?;
+        let id = data.job.job;
+        data.job.attempts[0].status = "running".into();
+        let waiting = |nonce: &str| AgentActivity {
+            seq: 1,
+            state: AgentState::WaitingForPermission,
+            permission: Some(AgentPermission {
+                request: nonce.repeat(32),
+                kind: "read".into(),
+            }),
+            ..AgentActivity::default()
+        };
+        data.job.attempts[0].activity = Some(waiting("a"));
+        let row = Observation::read(id, &data)?;
+        let notice = row.permission_notice(None).unwrap();
+        assert!(notice.contains(&format!("fabric managed inspect {id} --json")));
+        assert!(!notice.contains(&"a".repeat(32)));
+        assert!(row.permission_notice(Some(&row)).is_none());
+        data.job.attempts[0].activity = Some(waiting("b"));
+        assert_eq!(
+            Observation::read(id, &data)?.permission_notice(Some(&row)),
+            Some(notice)
+        );
+        Ok(())
     }
 
     #[test]

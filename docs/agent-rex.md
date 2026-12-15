@@ -83,13 +83,14 @@ watching. Do not use a wildcard for the executable or subcommand.
 
 ## Local verification
 
-On macOS with Rex preview.25 and Codex CLI 0.172.0, two local Codex jobs
+On macOS with Codex CLI 0.172.0, two local Codex jobs
 ran in parallel from a small Git snapshot. One appended a fruit, the other
 a color. Each diff showed the intended edit and the source stayed clean.
-A third job was observed in two panes. The default Rex configuration
+A third job was observed in two panes. The desktop server reported
+0.1.0-preview.25. The default Rex configuration
 selected the record but reported `no_rule`.
 
-With the rule above in a separate Rex server on a private Unix socket,
+With the rule above in a separate Rex server (CLI 1.0.2-preview.2) on a private Unix socket,
 a fourth job built a CSV. Restarting just that server started a new
 watcher on the original batch while the agent was running. The same job
 ID reached success, Rex reported `done` and its resume list was empty.
