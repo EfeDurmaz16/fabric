@@ -94,6 +94,8 @@ pub struct Node {
     pub(crate) broken: Mutex<BTreeMap<JobId, String>>,
     endpoint: Endpoint,
     sessions: Mutex<HashMap<NodeId, Arc<Session>>>,
+    /// Advisory placement hints shared across jobs, discarded on restart.
+    pub(crate) capacity_index: crate::placement::CapacityIndex,
     /// Every first live session may add capacity to the managed queue.
     pub(crate) arrivals: tokio::sync::Notify,
     /// The caps every session with one peer shares, so a peer that connects again gets no fresh ones.
@@ -234,6 +236,7 @@ impl Node {
             endpoint,
             sessions: Mutex::new(HashMap::new()),
             arrivals: tokio::sync::Notify::new(),
+            capacity_index: crate::placement::CapacityIndex::default(),
             serve_limits: ServeLimits::new(),
             opened: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashMap::new()),

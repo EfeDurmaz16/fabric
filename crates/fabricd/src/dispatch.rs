@@ -23,8 +23,9 @@
 //! M2 form and is settled by its explicit `StartAttempt`, as before M5;
 //! its grant is the CLI's to start.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -1538,29 +1539,27 @@ fn cancel_pending(state: &ManagedState, task: TaskId) -> bool {
     })
 }
 
-/// Every grant a placement made that may still be launched: granted, at
-/// the job's generation, made by a create, a continue or a recover's
-/// failover, with no cancel
-/// of it pending (its stop ends it unlaunched).
-fn grants(state: &ManagedState) -> Vec<AttemptId> {
-    state
-        .attempts
-        .iter()
-        .filter(|a| {
-            a.status == AttemptStatus::Granted
-                && a.generation == state.job.generation
-                && !cancel_pending(state, a.task)
-                && state.operation(a.granted_by).is_some_and(|op| {
-                    matches!(
-                        op.kind,
-                        CommandKind::CreateJob | CommandKind::Continue | CommandKind::Recover
-                    )
-                })
-        })
-        .map(|a| a.id)
-        .collect()
+/// A job has at most one live attempt. A pending cancel leaves its grant
+/// to the stop path, which can end the attempt without launching it.
+fn launchable(state: &ManagedState) -> Option<&Attempt> {
+    state.live_attempt().filter(|a| {
+        a.status == AttemptStatus::Granted
+            && a.generation == state.job.generation
+            && !cancel_pending(state, a.task)
+            && state.operation(a.granted_by).is_some_and(|op| {
+                matches!(
+                    op.kind,
+                    CommandKind::CreateJob | CommandKind::Continue | CommandKind::Recover
+                )
+            })
+    })
 }
 
+const MAX_LAUNCH_PEERS: usize = 8;
+
+/// One FIFO per peer, so a backlog on one link takes just one slot.
+/// Refill on each completion and drain all sends before instructions or
+/// another scan. No launch task can outlive the pass that owns its grant.
 async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
     let jobs = match authority.list().await {
         Ok(jobs) => jobs,
@@ -1569,16 +1568,113 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
             return;
         }
     };
-    for state in jobs {
-        for attempt in grants(&state) {
-            if seen.launched.contains(&attempt) || seen.deferred.contains(&attempt) {
+    let mut queues = HashMap::new();
+    let mut ready = VecDeque::new();
+    for state in &jobs {
+        let Some(grant) = launchable(state) else {
+            continue;
+        };
+        if seen.launched.contains(&grant.id) || seen.deferred.contains(&grant.id) {
+            continue;
+        }
+        let ResourceRef::Node { node } = grant.resource;
+        queues
+            .entry(node)
+            .or_insert_with(|| {
+                ready.push_back(node);
+                VecDeque::new()
+            })
+            .push_back((state, grant.id));
+    }
+
+    let mut running = Vec::new();
+    loop {
+        while running.len() < MAX_LAUNCH_PEERS
+            && let Some(node) = ready.pop_front()
+        {
+            let Some((state, attempt)) = queues.get_mut(&node).and_then(VecDeque::pop_front) else {
+                continue;
+            };
+            running.push(Box::pin(async move {
+                let result = launch_one(authority, link, state.job.id, attempt).await;
+                (node, state, attempt, result)
+            }));
+        }
+        if running.is_empty() {
+            break;
+        }
+        // Poll only the bounded set. The link and job snapshots are borrowed
+        // from this pass, and only this loop updates the deduplication sets.
+        let (node, state, attempt, result) = std::future::poll_fn(|cx| {
+            for (index, send) in running.iter_mut().enumerate() {
+                if let Poll::Ready(done) = send.as_mut().poll(cx) {
+                    drop(running.swap_remove(index));
+                    return Poll::Ready(done);
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        if queues.get(&node).is_some_and(|queue| !queue.is_empty()) {
+            ready.push_back(node);
+        }
+        let outcome = match result {
+            Ok(LaunchProgress::Skipped) => continue,
+            Ok(LaunchProgress::Deferred) => {
+                seen.deferred.insert(attempt);
+                seen.retry = true;
                 continue;
             }
-            if let Err(e) = launch_one(authority, link, seen, &state, attempt).await {
-                tracing::warn!(job = %state.job.id, %attempt, error = %e, "a grant was not launched");
-                seen.retry = true;
+            Ok(LaunchProgress::Launched) => {
+                seen.launched.insert(attempt);
+                continue;
             }
+            Ok(LaunchProgress::Refused(reason)) => {
+                seen.launched.insert(attempt);
+                fail_attempt(authority, state, attempt, reason).await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = outcome {
+            tracing::warn!(job = %state.job.id, %attempt, error = %e, "a grant was not launched");
+            seen.retry = true;
         }
+    }
+}
+
+enum LaunchProgress {
+    Skipped,
+    Deferred,
+    Launched,
+    Refused(String),
+}
+
+/// A blocked plan fails the attempt. An obsolete grant needs no launch.
+pub(crate) enum CurrentLaunch {
+    Obsolete,
+    Blocked(String),
+    Send(Box<crate::launch::LaunchPlan>),
+}
+
+pub(crate) fn current_launch(
+    journal: &fabric_journal::Journal,
+    job: JobId,
+    attempt: AttemptId,
+) -> Result<CurrentLaunch, AuthorityError> {
+    let Some(state) = journal.job(job)? else {
+        return Ok(CurrentLaunch::Blocked(
+            "the job left the journal".to_owned(),
+        ));
+    };
+    // Cancellation or a newer generation may have committed while
+    // this grant was queued behind another send to its peer.
+    if launchable(&state).map(|a| a.id) != Some(attempt) {
+        return Ok(CurrentLaunch::Obsolete);
+    }
+    match plan(journal, &state, attempt) {
+        Ok(plan) => Ok(CurrentLaunch::Send(Box::new(plan))),
+        Err(PlanError::Blocked(reason)) => Ok(CurrentLaunch::Blocked(reason)),
+        Err(PlanError::Authority(e)) => Err(e),
     }
 }
 
@@ -1586,38 +1682,22 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
 async fn launch_one(
     authority: &Authority,
     link: &dyn Link,
-    seen: &mut Seen,
-    state: &ManagedState,
+    job: JobId,
     attempt: AttemptId,
-) -> Result<(), AuthorityError> {
-    let job = state.job.id;
+) -> Result<LaunchProgress, AuthorityError> {
     crate::faults::hit(crate::faults::Point::BeforeLaunch).await;
     let planning = Instant::now();
-    let planned = authority
-        .with_journal(false, move |journal| {
-            let Some(state) = journal.job(job)? else {
-                return Ok(Err("the job left the journal".to_owned()));
-            };
-            match plan(journal, &state, attempt) {
-                Ok(plan) => Ok(Ok(plan)),
-                Err(PlanError::Blocked(reason)) => Ok(Err(reason)),
-                Err(PlanError::Authority(e)) => Err(e),
-            }
-        })
-        .await?;
-    let plan = match planned {
-        Ok(plan) => plan,
-        Err(reason) => {
-            seen.launched.insert(attempt);
-            return fail_attempt(authority, state, attempt, reason).await;
-        }
+    let plan = match authority.plan_launch(job, attempt).await? {
+        CurrentLaunch::Send(plan) => plan,
+        CurrentLaunch::Obsolete => return Ok(LaunchProgress::Skipped),
+        CurrentLaunch::Blocked(reason) => return Ok(LaunchProgress::Refused(reason)),
     };
     let target = plan.node;
+    let token = plan.request.token;
     let planning_us = planning.elapsed().as_micros();
     let send = Instant::now();
     match link.launch(target, plan.request).await {
         Ok(LaunchAnswer::Accepted) => {
-            seen.launched.insert(attempt);
             tracing::info!(
                 %job,
                 %attempt,
@@ -1627,26 +1707,21 @@ async fn launch_one(
                 "launched"
             );
             crate::faults::hit(crate::faults::Point::AfterLaunchAccepted).await;
-            Ok(())
+            Ok(LaunchProgress::Launched)
         }
         Ok(LaunchAnswer::Refused {
             reason: LaunchRefusal::AlreadyLaunched | LaunchRefusal::Superseded { .. },
-        }) => {
-            seen.launched.insert(attempt);
-            Ok(())
-        }
+        }) => Ok(LaunchProgress::Launched),
         Ok(LaunchAnswer::Refused {
             reason: LaunchRefusal::AtCapacity,
         }) => {
             // No marker was taken. Recheck the live grant on the next pass.
-            seen.deferred.insert(attempt);
-            seen.retry = true;
-            Ok(())
+            authority.refused_capacity(target, token).await?;
+            Ok(LaunchProgress::Deferred)
         }
         Ok(LaunchAnswer::Refused { reason }) => {
-            seen.launched.insert(attempt);
             tracing::info!(%job, %attempt, node = %target, %reason, "the node refused the launch");
-            fail_attempt(authority, state, attempt, reason.to_string()).await
+            Ok(LaunchProgress::Refused(reason.to_string()))
         }
         Err(e) => Err(AuthorityError::Unavailable(format!(
             "the launch did not reach {target}: {e}"
@@ -2767,3 +2842,6 @@ mod crash_tests {
 
 #[cfg(test)]
 mod overflow_tests;
+
+#[cfg(test)]
+mod concurrency_tests;

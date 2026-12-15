@@ -29,6 +29,30 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "connect",
         "placement/connect.rs: pinned pairing and reachability",
     ),
+    (
+        "workspace create",
+        "tests/workspace.rs: workspace_streams_hold_versions_in_words_and_json",
+    ),
+    (
+        "workspace save",
+        "tests/workspace.rs: workspace_streams_hold_versions_in_words_and_json",
+    ),
+    (
+        "workspace history",
+        "tests/workspace.rs: workspace_streams_hold_versions_in_words_and_json",
+    ),
+    (
+        "workspace restore",
+        "tests/workspace.rs: workspace_streams_hold_versions_in_words_and_json",
+    ),
+    (
+        "workspace fork",
+        "tests/workspace.rs: workspace_streams_hold_versions_in_words_and_json",
+    ),
+    (
+        "workspace accept",
+        "tests/workspace.rs: workspace_streams_hold_versions_in_words_and_json",
+    ),
     ("ps", "direct_fleet.rs: reconnect to submitted attempts"),
     ("accept", "accept.rs: preview and apply verified outputs"),
     ("dashboard", "dashboard.rs: launch only the trusted sibling"),

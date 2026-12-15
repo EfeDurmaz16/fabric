@@ -23,6 +23,7 @@ Set up a node:
 Work on jobs:
   job              Make, run, suspend, move and resume jobs
   checkpoint-fork  Restore two independent workspace copies from one local checkpoint (offline)
+  workspace        Save, fork, restore and accept local workspace versions
   psf              Read Portable Session Format containers
   codex-handoff    Continue a local Codex thread in a Vercel Sandbox (experimental)
   codex-runner     Submit and process detached Codex handoffs on a trusted SSH runner
@@ -68,8 +69,10 @@ Usage: fabric init [OPTIONS]
 Prepare a private local fleet and check the harness
 
 Options:
-      --check              Check an existing daemon without starting one
-      --harness <HARNESS>  Check the local harness installation and login without printing credentials [default: codex] [possible values: codex, claude]
+      --check               Check an existing daemon without starting one
+      --harness <HARNESS>   Check the local harness installation and login without printing credentials [default: codex] [possible values: codex, claude]
+      --image-output <DIR>  Write a new Docker build context. No image is built or published
+      --image-spec <FILE>   Validate a pinned Linux worker image spec without starting a node
 
 Global Options: See `fabric --help`
 
@@ -621,6 +624,153 @@ Examples:
     fabric checkpoint-fork <SNAPSHOT> --parent <PATH>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-checkpoint-fork
+```
+
+### `fabric workspace`
+
+```text
+Usage: fabric workspace <COMMAND>
+Save, fork, restore and accept local workspace versions
+
+Commands:
+  create   Save a directory as the first version of a local workspace
+  save     Save a directory only if the workspace still has this head
+  history  List immutable versions, oldest first
+  restore  Verify and restore a version into a new directory
+  fork     Create an independent workspace sharing the selected snapshot
+  accept   Advance the target to the exact reviewed result of a direct fork
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-workspace
+```
+
+#### `fabric workspace create`
+
+```text
+Usage: fabric workspace create --path <PATH> <NAME>
+Save a directory as the first version of a local workspace
+
+Arguments:
+  <NAME>  Local workspace name
+
+Options:
+      --path <PATH>  Directory to capture
+
+Global Options: See `fabric --help`
+
+Examples:
+  Save a new workspace
+    fabric workspace create project --path <PATH>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-workspace-create
+```
+
+#### `fabric workspace save`
+
+```text
+Usage: fabric workspace save --base <BASE> --path <PATH> <NAME>
+Save a directory only if the workspace still has this head
+
+Arguments:
+  <NAME>  Local workspace name
+
+Options:
+      --base <BASE>  Current workspace version digest
+      --path <PATH>  Directory to capture
+
+Global Options: See `fabric --help`
+
+Examples:
+  Save changes against the exact head
+    fabric workspace save project --base <VERSION> --path <PATH>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-workspace-save
+```
+
+#### `fabric workspace history`
+
+```text
+Usage: fabric workspace history <NAME>
+List immutable versions, oldest first
+
+Arguments:
+  <NAME>  Local workspace name
+
+Global Options: See `fabric --help`
+
+Examples:
+  List saved versions
+    fabric workspace history project
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-workspace-history
+```
+
+#### `fabric workspace restore`
+
+```text
+Usage: fabric workspace restore --revision <VERSION> --path <PATH> <NAME>
+Verify and restore a version into a new directory
+
+Arguments:
+  <NAME>  Local workspace name
+
+Options:
+      --path <PATH>         New directory in an existing parent
+      --revision <VERSION>  Workspace version digest from history
+
+Global Options: See `fabric --help`
+
+Examples:
+  Restore a version to a fresh path
+    fabric workspace restore project --revision <VERSION> --path <PATH>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-workspace-restore
+```
+
+#### `fabric workspace fork`
+
+```text
+Usage: fabric workspace fork --revision <VERSION> --branch <BRANCH> <NAME>
+Create an independent workspace sharing the selected snapshot
+
+Arguments:
+  <NAME>  Local workspace name
+
+Options:
+      --branch <BRANCH>     Name of the new workspace
+      --revision <VERSION>  Workspace version digest from history
+
+Global Options: See `fabric --help`
+
+Examples:
+  Start an independent branch
+    fabric workspace fork project --revision <VERSION> --branch trial
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-workspace-fork
+```
+
+#### `fabric workspace accept`
+
+```text
+Usage: fabric workspace accept --base <BASE> --branch <BRANCH> --candidate <CANDIDATE> <NAME>
+Advance the target to the exact reviewed result of a direct fork
+
+Arguments:
+  <NAME>  Local workspace name
+
+Options:
+      --base <BASE>            Expected target version digest
+      --branch <BRANCH>        Name of the fork
+      --candidate <CANDIDATE>  Reviewed version digest of the fork
+
+Global Options: See `fabric --help`
+
+Examples:
+  Accept an exact branch version
+    fabric workspace accept project --base <VERSION> --branch trial --candidate <CANDIDATE>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-workspace-accept
 ```
 
 ### `fabric psf`

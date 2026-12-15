@@ -69,6 +69,7 @@ const GROUPS: &[(&str, &[&str])] = &[
         &[
             "job",
             "checkpoint-fork",
+            "workspace",
             "psf",
             "codex-handoff",
             "codex-runner",
@@ -108,6 +109,45 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "fabric job move <JOB> --to <NODE>",
             ),
         ],
+    ),
+    (
+        "workspace create",
+        &[(
+            "Save a new workspace",
+            "fabric workspace create project --path <PATH>",
+        )],
+    ),
+    (
+        "workspace save",
+        &[(
+            "Save changes against the exact head",
+            "fabric workspace save project --base <VERSION> --path <PATH>",
+        )],
+    ),
+    (
+        "workspace history",
+        &[("List saved versions", "fabric workspace history project")],
+    ),
+    (
+        "workspace restore",
+        &[(
+            "Restore a version to a fresh path",
+            "fabric workspace restore project --revision <VERSION> --path <PATH>",
+        )],
+    ),
+    (
+        "workspace fork",
+        &[(
+            "Start an independent branch",
+            "fabric workspace fork project --revision <VERSION> --branch trial",
+        )],
+    ),
+    (
+        "workspace accept",
+        &[(
+            "Accept an exact branch version",
+            "fabric workspace accept project --base <VERSION> --branch trial --candidate <CANDIDATE>",
+        )],
     ),
     (
         "checkpoint-fork",
@@ -731,6 +771,7 @@ fn parsing_command(argv: &[OsString]) -> Command {
         Some("job") => group::<crate::JobCommand>("job"),
         Some("node") => group::<crate::NodeCommand>("node"),
         Some("managed") => group::<crate::managed::ManagedCommand>("managed"),
+        Some("workspace") => group::<crate::workspace::Command>("workspace"),
         Some("facade") => group::<crate::managed::FacadeCommand>("facade"),
         Some("psf") => group::<crate::psf::PsfCommand>("psf"),
         Some("audit") => group::<crate::audit::AuditCommand>("audit"),
@@ -1162,10 +1203,44 @@ fn simple_job(words: &[OsString]) -> Option<crate::JobCommand> {
     })
 }
 
+/// Keep the full client command tree out of a long lived daemon. Only
+/// accept plain listen and wire pairs with the same typed parsers as clap.
+/// Leave global flags, standby, telemetry and every error to the full parser.
+fn simple_serve(words: &[OsString]) -> Option<crate::ServeArgs> {
+    use clap::ValueEnum;
+
+    let [_, command, args @ ..] = words else {
+        return None;
+    };
+    if command != "serve" {
+        return None;
+    }
+    let mut listen = None;
+    let mut wire = None;
+    let mut pairs = args.chunks_exact(2);
+    for pair in &mut pairs {
+        let value = pair[1].to_str()?;
+        match pair[0].to_str()? {
+            "--listen" if listen.is_none() => listen = Some(value),
+            "--wire" if wire.is_none() => wire = Some(crate::Wire::from_str(value, false).ok()?),
+            _ => return None,
+        }
+    }
+    if !pairs.remainder().is_empty() {
+        return None;
+    }
+    Some(crate::ServeArgs {
+        listen: listen.unwrap_or(crate::DEFAULT_LISTEN).parse().ok()?,
+        wire: wire.unwrap_or(crate::Wire::Auto),
+        standby_for: None,
+        otlp_endpoint: None,
+    })
+}
+
 /// Parses `argv` under the contract: help and version print and exit 0, a
 /// usage error prints in the run's format and exits 2.
 ///
-/// The version flag and simple jobs need no command tree. Other runs build it
+/// Simple daemon, job and version calls need no command tree. Other runs build it
 /// without its help layout ([`parsing_command`]) and parse once, as a
 /// plain `Cli::parse` does. Help, a usage error or a command that needs
 /// [`command`] starts again on the whole tree ([`parse_and_render`]), which
@@ -1177,6 +1252,14 @@ pub(crate) fn parse(argv: Vec<OsString>) -> Parsed {
         && matches!(flag.to_str(), Some("--version" | "-v"))
     {
         return Parsed::Exit(version(Modes::resolve(Globals::default(), &process_env)));
+    }
+    if let Some(args) = simple_serve(&argv) {
+        return Parsed::Run(
+            Box::new(Cli {
+                command: crate::Command::Serve(args),
+            }),
+            Run::of(Globals::default(), argv, false),
+        );
     }
     if let Some(job) = simple_job(&argv) {
         let force = matches!(
@@ -2029,6 +2112,50 @@ mod tests {
                     Globals::from_matches(&matches)
                 )
             }
+        }
+    }
+
+    #[test]
+    fn plain_daemon_startup_matches_clap_and_defers_special_cases() {
+        use clap::FromArgMatches;
+        for tail in [
+            "serve",
+            "serve --wire auto",
+            "serve --listen [::1]:7777",
+            "serve --listen 127.0.0.1:0 --wire tcp-tls",
+            "serve --wire quic --listen 0.0.0.0:7777",
+        ] {
+            let argv: Vec<_> = format!("fabric {tail}")
+                .split_whitespace()
+                .map(OsString::from)
+                .collect();
+            let matches = command().try_get_matches_from(&argv).unwrap();
+            let expected = Cli::from_arg_matches(&matches).unwrap();
+            assert!(simple_serve(&argv).is_some());
+            let Parsed::Run(cli, run) = parse(argv) else {
+                panic!("refused {tail}")
+            };
+            assert_eq!(format!("{cli:?}"), format!("{expected:?}"), "{tail}");
+            assert!(!run.force);
+        }
+        for tail in [
+            "serve --listen",
+            "serve --listen localhost:7777",
+            "serve --wire invalid",
+            "serve --wire auto --wire auto",
+            "serve --listen [::1]:0 --listen [::1]:1",
+            "serve --json",
+            "--debug serve",
+            "serve --help",
+            "serve --standby-for value",
+            "serve --otlp-endpoint http://localhost:1234",
+            "serve --wire=quic",
+        ] {
+            let argv: Vec<_> = format!("fabric {tail}")
+                .split_whitespace()
+                .map(OsString::from)
+                .collect();
+            assert!(simple_serve(&argv).is_none(), "{tail}");
         }
     }
 

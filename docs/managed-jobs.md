@@ -1019,7 +1019,20 @@ fabric --json managed placement-plan JOB_ID
 
 The report has the job revision, the recommended node (or `null`), and each candidate's rank or exclusions. Candidates that answered include their measured platform, free disk on the Fabric state volume, and one-minute load. A failed disk measurement is reported as zero free bytes, matching the scheduler's conservative value. A disconnected or silent node has `no_answer` and a `null` measurement. Free disk and the values in a disk exclusion are decimal strings to preserve precision. The report includes up to 64 candidates and applies the scheduler's ranking and filters. Scheduling can dial paired peers.
 
-For a hard pin, initial dispatch checks the pin against the same bounded list of registered and permitted nodes. It probes only the pinned node and records `pin` for the others without contacting them. This avoids sending them the job’s secret names. A recorded `pin` alone says nothing about connectivity or any other requirement. The target still needs a fresh answer and must satisfy every filter and the journal’s capacity checks. Use the preview for current measurements and secondary exclusions on other nodes. Unpinned jobs, failover and planned handoffs keep their full probe rounds.
+For a hard pin, initial dispatch checks the pin against the same bounded list of registered and permitted nodes. It probes only the pinned node and records `pin` for the others without contacting them. This avoids sending them the job’s secret names. A recorded `pin` alone says nothing about connectivity or any other requirement. The target still needs a fresh answer and must satisfy every filter and the journal’s capacity checks. Use the preview for current measurements and secondary exclusions on other nodes. Failover, planned handoffs, previews and backfill do not use the initial dispatch index.
+
+For an unpinned initial dispatch without a current placement or a Capsule
+lease, the authority can probe in two batches under one five-second deadline.
+It defers peers that recently failed to answer for this harness, lacked the
+adapter or reported incompatible platform or disk capacity. Hints expire
+after five seconds and require the same peer addresses and session.
+
+The first batch runs in parallel. If it finishes early and the authority
+confirms an idle eligible candidate before the midpoint, it skips the
+deferred peers. Otherwise it starts the second batch by the midpoint,
+even if the first is still running. Only this round's probes enter the
+decision. A skipped peer has no candidate entry. The journal still checks
+capacity when granting the attempt.
 
 Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
 
@@ -1148,6 +1161,45 @@ experimental policy only affects placements with a probe round. Direct
 `StartAttempt` requests use the fixed limits. Reservations do not enforce
 process memory limits or isolate tenants. Use separate runner pools and
 authorities for separate trust domains.
+
+#### Adapt admission on the worker
+
+To apply a separate launch check across authorities, set
+`FABRIC_RUNNER_ADAPTIVE=1` in the worker daemon's environment and restart
+it. The worker needs its own node ID in both `runner_slots` (at least two)
+and `runner_resources`, plus a default workload profile in its local
+`authority.toml`. Unset the variable and restart to disable this check.
+The authority's `adaptive_load_milli` setting is independent.
+
+The worker first checks its fixed reservations and slots. For a positive
+disk request, it then measures free bytes on the Fabric state volume at
+launch, including the first launch. Missing or insufficient space returns
+`AtCapacity` before any launch record is written. The disk check is a
+point-in-time measurement. It cannot reserve physical space.
+
+For a request that passes these checks, the first matching rule sets the
+concurrency limit for new launches. Existing attempts continue running.
+
+| Worker observation | Maximum concurrent attempts |
+| --- | --- |
+| No sample, sample older than five seconds, or unknown CPU or memory | 1 |
+| Available memory at most 10% or CPU busy at least 85% | 1 |
+| Linux CPU time waiting on I/O at least 20% | Half the configured slots, rounded down |
+| Otherwise | Configured slots |
+
+The worker samples in the background while active, with a two-second
+pause between readings. Linux uses CPU tick deltas and `MemAvailable`.
+macOS uses the second `top` report and `memory_pressure -Q`, with I/O
+wait unavailable. Other systems fall back to one slot. The debug event
+`runner host sample` includes free disk and the cumulative network packet
+count when available. The info event `runner adaptive admission` reports
+the active count, configured and effective limits, and reason.
+
+These signals cover the host, including unrelated processes. They do
+not identify a particular job's network or model waits or enforce a
+container quota. Packet counts have no effect on admission. A refusal
+uses the same [worker retry rules](#protect-a-worker-shared-by-several-authorities)
+as a fixed capacity limit.
 
 ### Share a busy runner across submitters
 
@@ -1881,7 +1933,7 @@ Each test is written first and fails on the M4 code. Names are what the implemen
 
 Made after the M5 review of 2026-11-08; each fix has a regression test that failed on the code before it. The selections below stand as selected by the implementation agent on 2026-11-02 under Efe's delegation of 2026-11-02; none was approved by Efe.
 
-- Placement: every advert is stamped with the authority's own clock when its answer arrives, all asks of a round start together, and the decision's time is never later than the round's bound, so a silent peer makes no answer stale and a peer's clock does not matter (`placement::tests::{a_silent_peer_does_not_make_the_answering_nodes_stale, a_peer_with_a_skewed_clock_is_not_stale}`). The rank keys on the node the probe reached, never on the id the advert claims.
+- The authority stamps each advert with its own clock on arrival. Probes within a batch start together. [Initial dispatch](#preview-runner-placement) can split the round into two batches with one deadline. A silent peer does not invalidate a timely answer (`placement::tests::{a_silent_peer_does_not_make_the_answering_nodes_stale, a_peer_with_a_skewed_clock_is_not_stale}`). The rank keys on the node the probe reached, never on the id the advert claims.
 - Facade scope, deny by default (selected): a token limited to listed jobs may not `submit`, and a token limited to listed nodes may not `submit` or `continue` without a pin to one of them (`check_token` takes `JobAsk` and `ResourceAsk`; fixtures `submit_job_list_token`, `submit_unpinned_with_node_list`, `continue_unpinned_with_node_list`).
 - Facade `continue`: a named fidelity list is cut to the job's `allowed_fidelity` (selected: only the owner widens it, on the socket); nothing left is `refused`/`fidelity`. A facade `submit` whose ACP arguments hold a secret is `refused`/`credential_like`, and the domain's credential guard covers the ACP arguments on every path.
 - Keys: facade keys are `facade:<actor>:<key>` and the owner's socket refuses that prefix. `checkpoint` and `continue` are deduplicated by the caller's request through `Authority::submit_derived` and the `request_keys` table, so a retry after the job moved replays.
@@ -1950,7 +2002,7 @@ Placement (owner B, P06):
 
 - `place` is a pure function of its input, with a property test over the order of the probes (`crates/fabric-core/tests/managed_place.rs`). The eligible set is ordered by one total key, the current healthy placement, the bundle chain, the workspace, the lowest 1-minute load, the node identity; the excluded set keeps the order it was probed in. A node probed twice counts once.
 - The known-writer version check is not a placement filter: `PlacementInput` carries no writer, and the fidelity a target can offer is decided at the continuation (`offered_fidelity`). `Exclusion::HarnessVersion` is defined and `place` never emits it. A harness is matched by adapter, and for an ACP agent by program; an agent found on the target's `PATH` is advertised at the placeholder version `0.0.0`.
-- `fabricd::placement` is functions on `Node`, not a `Placer` struct: `own_advert` measures now, `probe_candidates` asks every paired peer in parallel within `PROBE_BOUND`, and `place_job(&ManagedJob, &PlacementAsk)` decides. The secrets a node cannot resolve are asked of the executor's own `LocalResolver`, so the exclusion and the launch agree. The load is read from `/proc/loadavg` or `sysctl -n vm.loadavg`; a node whose load cannot be read ranks last. The authority's dispatch of a create's and a continue's placement through `place_job` is owner A's wiring and had not landed when this was written.
+- `fabricd::placement` is functions on `Node`, not a `Placer` struct: `own_advert` measures now, `probe_candidates` runs up to two parallel batches of candidate probes under one `PROBE_BOUND`, and `place_job(&ManagedJob, &PlacementAsk)` decides. The secrets a node cannot resolve are asked of the executor's own `LocalResolver`, so the exclusion and the launch agree. The load is read from `/proc/loadavg` or `sysctl -n vm.loadavg`; a node whose load cannot be read ranks last. The authority's dispatch of a create's and a continue's placement through `place_job` is owner A's wiring and had not landed when this was written.
 - On the wire (`fabric-net`), `Advertise` carries the job, its harness, its root on the asking node, the snapshot for warmth and the secret names; `Advert` carries the advert in bounded forms (`AdvertWire`) plus `secrets_unresolved`, and versions travel as text the asking node parses.
 
 Facade (owner B, P07):

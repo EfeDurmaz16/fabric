@@ -1,0 +1,70 @@
+name: fluid
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Prepare the pinned Rust toolchain and locked dependencies
+        run: |
+          rustup toolchain install --no-self-update
+          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+      - name: Verify the gate rejects incorrect and slow results
+        run: python3 scripts/fluid_regression_test.py
+      - name: Compare optimized CPU filters and release placement
+        shell: bash
+        run: python3 scripts/fluid_regression.py "$RUNNER_TEMP/fluid" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: fluid-${{ matrix.os }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fluid
+          if-no-files-found: warn
+          retention-days: 30
+
+      # Fixture providers and local sockets only. No cloud credentials or SDK downloads.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: runner.os == 'Linux'
+        with:
+          node-version: 24
+      - name: Exercise activity events and build the local CLI
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --frozen -p fabricd --lib runner::activity
+          cargo test --frozen -p fabric --lib first_activity
+          cargo build --frozen -p fabric --bin fabric
+      - name: Exercise offline fleet tools
+        if: runner.os == 'Linux'
+        env:
+          FABRIC_BIN: ${{ github.workspace }}/target/debug/fabric
+          FABRIC_IDENTITY_BIN: ${{ github.workspace }}/target/debug/fabric
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 -m unittest discover -s scripts -p 'fleet_*_test.py'
+          python3 -m unittest discover -s scripts/fleet-docker
+          node --test scripts/*.test.mjs scripts/test_*.mjs scripts/vercel-model-gate/*.test.mjs

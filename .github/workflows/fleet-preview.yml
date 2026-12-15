@@ -46,7 +46,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           repository: EfeDurmaz16/capsule
-          ref: 2de4a789614fd95c87a20404857ca8dfae684bb0
+          ref: 6c95e51a8f434219d1447bd18f819998999398d8
           path: capsule
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

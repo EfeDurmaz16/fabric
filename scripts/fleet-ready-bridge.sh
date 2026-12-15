@@ -1,7 +1,7 @@
 #!/bin/sh
 # Resolve the existing, trusted Capsule build without installing any package.
 set -eu
-pin=2de4a789614fd95c87a20404857ca8dfae684bb0
+pin=6c95e51a8f434219d1447bd18f819998999398d8
 case "$#" in
   0)
     cd "$(dirname "$0")/capsule"

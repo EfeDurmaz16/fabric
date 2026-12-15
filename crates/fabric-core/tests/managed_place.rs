@@ -128,6 +128,26 @@ fn reasons(decision: &fabric_core::managed::PlacementDecision, n: u8) -> Vec<Exc
 }
 
 #[test]
+fn prefix_collisions_keep_distinct_nodes_and_only_the_first_answer() {
+    let job = job(PlacementPolicy::DEFAULT);
+    let mut silent = probe(advert(3, 0, 1 << 40, WARM));
+    silent.advert = None;
+    let repeated = probe(advert(3, 0, 1 << 40, WARM));
+    let mut other = advert(3, 1, 1 << 40, COLD);
+    let mut bytes = other.node.to_bytes();
+    bytes[31] = 4;
+    other.node = NodeId::from_bytes(bytes);
+    let expected = other.node;
+    let decision = place(&input(&job, None, vec![silent, probe(other), repeated]));
+    assert_eq!(decision.chosen, Some(expected));
+    assert_eq!(decision.candidates.len(), 2);
+    assert!(matches!(
+        reasons(&decision, 3).as_slice(),
+        [Exclusion::NoAnswer { .. }]
+    ));
+}
+
+#[test]
 fn two_eligible_nodes_rank_by_warmth_then_load_then_identity() {
     let job = job(PlacementPolicy::DEFAULT);
     let a = probe(advert(5, 900, 1 << 40, COLD));

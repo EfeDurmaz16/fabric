@@ -194,3 +194,59 @@ fn a_path_that_is_not_a_regular_file_is_refused_unread() {
         assert!(matches!(err, ObjectError::NotRegular { .. }), "{err}");
     }
 }
+
+#[test]
+fn stored_import_keeps_the_verified_frame_and_refuses_wrong_or_oversize_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path(), ChunkParams::DEFAULT).unwrap();
+    let objects = store.objects();
+    let bytes = b"frame with an optional checksum";
+    let id = ChunkId::of(bytes);
+    let mut encoder = zstd::bulk::Compressor::new(3).unwrap();
+    encoder
+        .set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))
+        .unwrap();
+    let frame = encoder.compress(bytes).unwrap();
+    let other = zstd::bulk::compress(bytes, 3).unwrap();
+    assert_ne!(frame, other);
+    for invalid in [
+        zstd::bulk::compress(b"wrong bytes", 3).unwrap(),
+        frame[..frame.len() - 1].to_vec(),
+        zstd::bulk::compress(&vec![0; MAX_OBJECT_LEN as usize + 1], 3).unwrap(),
+        vec![0; zstd::zstd_safe::compress_bound(MAX_OBJECT_LEN as usize) + 1],
+    ] {
+        assert!(matches!(
+            objects.put_stored(id, &invalid),
+            Err(ObjectError::Corrupt { .. })
+        ));
+        assert!(matches!(objects.read(id), Err(ObjectError::Missing { .. })));
+    }
+    let stored = objects.put_stored(id, &frame).unwrap();
+    assert!(stored.new);
+    assert_eq!(objects.read_stored(id).unwrap(), frame);
+    assert_eq!(objects.read(id).unwrap(), bytes);
+    let again = objects.put_stored(id, &other).unwrap();
+    assert!(!again.new);
+    assert_eq!(again.stored_len, stored.stored_len);
+    assert_eq!(objects.read_stored(id).unwrap(), frame);
+}
+
+#[test]
+fn imported_frames_without_a_length_or_with_padding_are_normalized() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path(), ChunkParams::DEFAULT).unwrap();
+    let objects = store.objects();
+    for (bytes, pad) in [(b"streaming".as_slice(), false), (b"padded", true)] {
+        let id = ChunkId::of(bytes);
+        let mut incoming = zstd::stream::encode_all(bytes, 1).unwrap();
+        if pad {
+            incoming = zstd::bulk::compress(bytes, 1).unwrap();
+            incoming.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
+            incoming.extend_from_slice(&0_u32.to_le_bytes());
+        }
+        objects.put_stored(id, &incoming).unwrap();
+        let stored = objects.read_stored(id).unwrap();
+        assert_eq!(stored, zstd::bulk::compress(bytes, 3).unwrap());
+        assert_eq!(objects.read(id).unwrap(), bytes);
+    }
+}

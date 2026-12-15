@@ -50,10 +50,15 @@ impl World {
 
     /// `fabric-sync args...` as the machine whose home is `home`.
     fn run(&self, home: &str, args: &[&str], fault: Option<&str>) -> Output {
+        self.run_profile(home, args, fault, "default")
+    }
+
+    fn run_profile(&self, home: &str, args: &[&str], fault: Option<&str>, profile: &str) -> Output {
         let mut command = Command::new(BIN);
         command
             .args(args)
             .env("FABRIC_SYNC_HOME", self.path(home))
+            .env("FABRIC_SYNC_CHUNK_PROFILE", profile)
             .env("HOME", self.path("home"))
             .env("FABRIC_SYNC_SSH", self.path("bin/ssh"))
             .env("FABRIC_SYNC_REMOTE", BIN)
@@ -637,4 +642,73 @@ fn ssh_never_prompts_unless_the_run_may() {
     world.ok("home-a", &["push", &target, "--tree", a.to_str().unwrap()]);
     let args = fs::read_to_string(&seen).unwrap();
     assert!(args.starts_with("-T -o BatchMode=yes "), "{args}");
+}
+
+#[test]
+fn delta_profile_reuses_chunks_after_a_local_edit_over_the_ssh_protocol() {
+    use fabric_store::objects::ChunkParams;
+
+    let world = World::new();
+    let a = world.path("a/app");
+    let file = a.join("data");
+    let target = format!("box:{}", world.path("target").display());
+    let push = ["push", &target, "--tree", a.to_str().unwrap()];
+    write(&file, &noise(21, 5 << 20));
+    let first = world.run_profile("home-a", &push, None, "unknown");
+    assert!(!first.status.success());
+    assert!(!world.path("home-a/store/catalog.sqlite").exists());
+    let first = world.run_profile("home-a", &push, None, "delta");
+    assert!(first.status.success(), "{first:?}");
+    let home = Store::open(&world.path("home-a/store")).unwrap();
+    assert_eq!(*home.objects().params(), ChunkParams::DELTA);
+    drop(home);
+    let target_store = Store::open(&world.path("target/store")).unwrap();
+    assert_eq!(*target_store.objects().params(), ChunkParams::DEFAULT);
+    drop(target_store);
+
+    // This push has the default environment. The existing home keeps its parameters.
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[2 << 20] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    let report = world.ok("home-a", &push);
+    let count = &report["sync"];
+    assert!(count["objects_sent"].as_u64().unwrap() > 0);
+    assert!(count["bytes_sent"].as_u64().unwrap() * 3 < count["snapshot_bytes"].as_u64().unwrap());
+    let again = world.ok("home-a", &push);
+    assert_eq!(again["sync"]["objects_sent"], 0);
+    let b = world.path("b/app");
+    world.ok("home-b", &["pull", &target, "--tree", b.to_str().unwrap()]);
+    assert_eq!(fs::read(b.join("data")).unwrap(), bytes);
+}
+
+#[test]
+fn a_corrupt_cache_hit_does_not_advance_the_target() {
+    let world = World::new();
+    let a = world.path("a/app");
+    let target = world.path("target");
+    let push = [
+        "push",
+        target.to_str().unwrap(),
+        "--tree",
+        a.to_str().unwrap(),
+    ];
+    let content = "keep this file";
+    write(&a.join("test"), content);
+    world.ok("home-a", &push);
+    let head = target.join("heads/app");
+    let before = fs::read(&head).unwrap();
+    let id = ChunkId::of(content.as_bytes()).to_string();
+    let path = target.join("store/objects").join(&id[..2]).join(&id);
+    let original = fs::read(&path).unwrap();
+    let mut bad = original.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    fs::write(&path, bad).unwrap();
+    write(&a.join("new"), "an edit");
+    let failure = world.run("home-a", &push, None);
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("corrupt"));
+    assert_eq!(fs::read(&head).unwrap(), before);
+    fs::write(&path, original).unwrap();
+    let retried = world.ok("home-a", &push);
+    assert_eq!(retried["sync"]["objects_sent"], 1);
 }
