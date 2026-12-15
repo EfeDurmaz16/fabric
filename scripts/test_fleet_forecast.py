@@ -89,6 +89,23 @@ class ForecastTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             forecast(dict(case, max_microusd_per_second_saved=0), self.plan, 2, 11000)
 
+    def test_throttle_needs_only_fresh_evidence_and_an_eligible_target(self):
+        event = dict(status=429, model="demo", model_route="east", observed_at_ms=9800,
+                     retry_after_ms=3000)
+        case = dict(schema=1, model="demo", model_route="east", observed_at_ms=10000,
+                    valid_for_ms=5000, quota=[event])
+        denied = forecast(case, self.plan, 2, 11000)
+        self.assertFalse(denied["comparable"])
+        self.assertEqual(denied["batch_id"], self.plan["batch"])
+        for change in (dict(estimated_cost_microusd=None), dict(comparable=False),
+                       dict(local_ms=[1]), dict(cloud_approved=False)):
+            self.assertEqual(forecast(dict(case, **change), self.plan, 2, 11000), denied)
+        for goal, now in ((1, 11000), (2, 9999), (2, 15000)):
+            with self.assertRaises(ValueError):
+                forecast(case, self.plan, goal, now)
+        with self.assertRaises(ValueError):
+            forecast(case, dict(self.plan, model="other"), 2, 11000)
+
     def test_publish_replaces_only_private_file_and_rejects_stale(self):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
@@ -316,16 +333,34 @@ class HistoryTest(unittest.TestCase):
         now = time.time_ns() // 1_000_000
         event = dict(status=429, model="m", model_route="east", observed_at_ms=now,
                      retry_after_ms=60000)
-        for quota in ([], [event]):
+        def publish(quota, expected_status=0):
             save(self.home, "case", dict(self.case, observed_at_ms=now, quota=quota))
-            result = subprocess.run(cmd, check=True, env=dict(os.environ, FABRIC_HOME=str(self.home)),
+            result = subprocess.run(cmd, env=dict(os.environ, FABRIC_HOME=str(self.home)),
                                     capture_output=True, text=True)
-            self.assertEqual(json.loads(result.stdout)["quota_blocked"], bool(quota))
+            self.assertEqual(result.returncode, expected_status, result.stderr)
             wire = read(self.home / "forecast.json")
-            self.assertEqual(wire["comparable"], not quota)
-            self.assertEqual(wire["min_savings_ms"], 80)
+            if not expected_status:
+                self.assertEqual(json.loads(result.stdout)["quota_blocked"], bool(quota))
+                self.assertEqual(wire["comparable"], not quota)
+                self.assertEqual(wire["min_savings_ms"], 0 if quota else 80)
             for secret in ("private task", "public.txt", "east", "sensitive"):
                 self.assertNotIn(secret, result.stdout + result.stderr + json.dumps(wire))
+            return wire
+
+        folder = self.history / "4"
+        for name, change in (("placement", dict(resources="other")),
+                             ("usage", dict(provider_bill_microusd=999)),
+                             ("usage", dict(rows=[]))):
+            with self.subTest(change=change):
+                permit = publish([])
+                original = read(folder / (name + ".json"))
+                self.replace(folder, name, **change)
+                self.assertEqual(publish([dict(event, model_route="west")], 2), permit)
+                denied = publish([event])
+                self.assertEqual((denied["local_ms"], denied["cloud_ms"]), ([], []))
+                self.assertEqual(denied["goal_index"], 2)
+                self.assertEqual(denied["batch_id"], permit["batch_id"])
+                save(folder, name, original)
 
 
 if __name__ == "__main__":

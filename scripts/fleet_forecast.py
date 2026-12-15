@@ -60,6 +60,12 @@ def history_price(export, job, metrics):
     return sum(count(row["provider_microusd"]) for row in rows)
 
 
+def check_history_target(profile, plan, goal):
+    require(count(profile["goal_index"]) == goal
+            and all(plan[k] == profile[k] for k in ("goals", "files", "scope")),
+            "history does not match preview")
+
+
 def ingest(case, directory, plan=None, goal=None):
     """Reduce verified fleet_usage runs for one selected goal to daemon samples."""
     require(isinstance(case, dict), "expected a history scenario")
@@ -84,8 +90,7 @@ def ingest(case, directory, plan=None, goal=None):
         require(isinstance(names, list) and names and all(name in profile["files"] for name in names),
                 "invalid goal scope")
     if plan is not None:
-        require(index == goal and all(plan[k] == profile[k] for k in ("goals", "files", "scope")),
-                "history does not match preview")
+        check_history_target(profile, plan, goal)
 
     private_dir(directory)
     seen, prices = set(), []
@@ -136,7 +141,7 @@ def ingest(case, directory, plan=None, goal=None):
                 comparable=comparable, estimated_cost_microusd=price)
 
 
-def replay(case):
+def check_schema(case):
     fields = {"schema", "private_remaining_ms", "trusted_slot_ms", "deadline_ms",
               "steady_wait_ms", "local_ms", "cloud_ms", "comparable", "cloud_approved",
               "estimated_cost_microusd", "max_estimated_capsule_microusd", "min_savings_ms",
@@ -144,6 +149,10 @@ def replay(case):
               "observed_at_ms", "valid_for_ms"}
     require(isinstance(case, dict) and not set(case) - fields, "unknown scenario field")
     require(count(case["schema"]) == 1, "unsupported scenario schema")
+
+
+def replay(case):
+    check_schema(case)
     grace = count(case["steady_wait_ms"])
     require(grace <= 60000, "invalid steady wait")
     for name in ("model", "model_route"):
@@ -254,20 +263,26 @@ def observed(documents, decision_ms, usage=None):
     }
 
 
-def forecast(case, plan, goal, now):
+def forecast(case, plan, goal, now=None, *, history=None):
     """Create only the daemon fields. Never copy goal text, paths or credentials."""
-    report = replay(case)
+    require(isinstance(case, dict), "expected scenario")
     hints = dict(case)
-    observed_at = count(hints.pop("observed_at_ms"))
-    validity = count(hints.pop("valid_for_ms"))
-    saving = report["min_savings_ms"]
-    model = hints.pop("model")
-    hints.pop("quota", None)
-    hints.pop("model_route", None)
+    if history is not None:
+        profile = hints.pop("profile")
+        check_history_target(profile, plan, goal)
+        require("model_route" not in hints, "ambiguous quota route")
+        hints["model_route"] = label(profile["model_route"])
+    check_schema(hints)
+    throttled, _ = quota_window(hints)
+    if history is not None and not throttled:
+        hints = ingest(case, history)
+    observed_at = count(hints["observed_at_ms"])
+    validity = count(hints["valid_for_ms"])
+    model = label(hints["model"])
+    if now is None:
+        now = time.time_ns() // 1_000_000
     require(0 < validity <= 60000 and observed_at <= now < observed_at + validity,
             "expired or future observation")
-    require(hints.get("cloud_approved") and hints.get("comparable"), "no matching evidence")
-    require(0 < saving < 2**32, "invalid savings threshold")
     require(plan["submitted"] is False and re.fullmatch("[a-f0-9]{64}", plan["batch"]),
             "expected a routed preview")
     route = plan["automatic"]
@@ -278,6 +293,19 @@ def forecast(case, plan, goal, now):
     require(isinstance(plan["goals"], list) and 1 <= count(goal) <= len(plan["goals"])
             and len(plan["scope"]["goals"]) == len(plan["goals"])
             and goal - 1 in [count(i) for i in route["goal_indices"]], "ineligible goal")
+    if throttled:
+        # A denial must supersede the previous permit even without pricing or
+        # history. The daemon checks comparable and min_savings before pricing.
+        return dict(schema=1, batch_id=plan["batch"], goal_index=goal, model=model,
+                    observed_at_ms=observed_at, valid_for_ms=validity, comparable=False,
+                    min_savings_ms=0, local_ms=[], cloud_ms=[], trusted_slot_ms=0,
+                    private_remaining_ms=0, estimated_cost_microusd=0,
+                    max_estimated_capsule_microusd=0)
+    saving = replay(hints)["min_savings_ms"]
+    hints.pop("quota", None)
+    hints.pop("model_route", None)
+    require(hints.get("cloud_approved") and hints.get("comparable"), "no matching evidence")
+    require(0 < saving < 2**32, "invalid savings threshold")
     for name in ("private_remaining_ms", "trusted_slot_ms"):
         require(count(hints[name]) < 2**32, "invalid timing")
     if "deadline_ms" in hints:
@@ -292,12 +320,8 @@ def forecast(case, plan, goal, now):
         # A higher live price needs a new minimum savings calculation.
         hints["max_estimated_capsule_microusd"] = min(
             hints["max_estimated_capsule_microusd"], hints["estimated_cost_microusd"])
-    if report["quota_blocked"]:
-        # Replace any previous permit with a record the daemon explicitly denies.
-        hints["comparable"] = False
     del hints["cloud_approved"], hints["steady_wait_ms"]
-    return dict(hints, batch_id=plan["batch"], goal_index=goal, model=model,
-                observed_at_ms=observed_at, valid_for_ms=validity, min_savings_ms=saving)
+    return dict(hints, batch_id=plan["batch"], goal_index=goal, min_savings_ms=saving)
 
 
 def publish(data, home):
@@ -332,17 +356,14 @@ def main():
         parser.error("use --observed with --decision-ms and optional --usage")
     try:
         case = read(args.scenario)
-        plan = read(args.publish_for) if args.publish_for else None
-        if args.history:
-            case = ingest(case, args.history, plan, args.goal)
         if args.publish_for:
-            data = forecast(case, plan, args.goal, time.time_ns() // 1_000_000)
+            data = forecast(case, read(args.publish_for), args.goal, history=args.history)
             publish(data, Path(os.environ["FABRIC_HOME"]))
             print(json.dumps({"batch": data["batch_id"], "goal": args.goal,
                               "quota_blocked": not data["comparable"],
                               "expires_ms": data["observed_at_ms"] + data["valid_for_ms"]}))
             return
-        report = replay(case)
+        report = replay(ingest(case, args.history) if args.history else case)
         report["observed"] = None
         if args.observed:
             report["observed"] = observed([read(path) for path in args.observed],

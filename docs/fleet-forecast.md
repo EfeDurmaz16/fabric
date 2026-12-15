@@ -113,7 +113,7 @@ The tool rejects reused jobs. Require 3 to 1024 comparable runs per route.
 The price is the maximum observed cloud provider charge for the selected
 job across those runs, summing all its attempts within each run. Supply a
 matching provider bill and a complete allocation inventory with measured
-lifetimes and confirmed cleanup. An unknown price blocks publication.
+lifetimes and confirmed cleanup. An unknown price blocks a positive forecast.
 This estimate excludes model fees and steady hardware costs.
 
 ## Limit the price of an earlier finish
@@ -146,12 +146,18 @@ expiry for the same model and route wins. Missing delay keeps the route
 blocked until the source clears that event. An omitted list disables
 this check. Keep outstanding events in every new observation. With a
 matching throttle, replay with an approved route reports `defer` and
-withholds finish estimates. Publishing an otherwise valid observation
-replaces the prior forecast with `comparable: false`, which denies
-automatic starts under the daemon's forecast gate. Publish a fresh
-observation after recovery. A failed publication leaves any prior
-observation in force until expiry. This gate cannot pause ordinary
-workers or revoke a start already granted.
+withholds finish estimates.
+
+Publishing a matching throttle checks freshness, the routed preview and
+goal eligibility, then atomically replaces the prior forecast with a denial.
+This step skips history reads and price checks so missing samples or an
+unreconciled bill cannot preserve a previous permit. In the denial record,
+`comparable: false`, zero minimum savings and empty samples prevent a start.
+The required numeric fields contain zero placeholders. Do not use them as
+measurements. Publish a fresh observation after recovery. An invalid target,
+stale observation or failed write leaves any prior observation in force
+until expiry. This gate cannot pause ordinary workers or revoke a start
+already granted.
 
 ## Compare a recorded run
 
