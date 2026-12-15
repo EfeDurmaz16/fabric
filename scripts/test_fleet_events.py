@@ -1,11 +1,12 @@
 import io
 import json
 from pathlib import Path
+import select
 import subprocess
 import sys
 import unittest
 
-from fleet_events import MAX_LINE, MAX_U64, milestone
+from fleet_events import MAX_EVENTS, MAX_LINE, MAX_U64, events, milestone
 
 
 JOB = "0123456789ABCDEFGHJKMNPQRS"
@@ -15,6 +16,11 @@ EVENT = (
     "2026-12-15T00:01:02.123456Z  INFO fabricd::runner::activity: managed first activity "
     f"job={JOB} attempt={ATTEMPT} generation=2 activity=ToolStarted launch_elapsed_ms=16\n"
 ).encode("ascii")
+
+
+def continuation(seq):
+    return EVENT.replace(b"first ", b"").replace(b"ToolStarted", b"ToolCompleted").replace(
+        b"ms=16", f"ms=17 sequence={seq}".encode("ascii"))
 
 
 class FleetEventsTest(unittest.TestCase):
@@ -44,6 +50,37 @@ class FleetEventsTest(unittest.TestCase):
                       (JOB, ATTEMPT, "02"), (JOB, ATTEMPT, str(MAX_U64 + 1))]:
             with self.assertRaises(ValueError):
                 milestone(None, *token)
+
+    def test_follow_filters_replays_bad_tokens_and_caps_stream(self):
+        second = continuation(2)
+        bad = [second.replace(JOB.encode(), ATTEMPT.encode()),
+               second.replace(ATTEMPT.encode(), JOB.encode()),
+               second.replace(b"generation=2", b"generation=3"),
+               second.replace(b"ms=17", b"ms=15"), continuation(1), continuation(129),
+               second.replace(b"ToolCompleted", b"PRIVATE"), second[:-1] + b" PRIVATE\n"]
+        self.assertEqual(len(list(events(io.BytesIO(EVENT + b"".join(bad)), *TOKEN, True))), 1)
+        self.assertIsNone(milestone(io.BytesIO(second), *TOKEN))
+        stream = EVENT + EVENT + second + b"".join(continuation(i) for i in range(2, 200))
+        result = list(events(io.BytesIO(stream), *TOKEN, True))
+        self.assertEqual([e["sequence"] for e in result], list(range(1, MAX_EVENTS + 1)))
+
+    def test_follow_flushes_each_event_before_eof(self):
+        cmd = [sys.executable, str(Path(__file__).with_name("fleet_events.py")), "--follow", *TOKEN]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as process:
+            try:
+                for seq, line in enumerate((EVENT, continuation(2)), start=1):
+                    process.stdin.write(b"PRIVATE\n" + line)
+                    process.stdin.flush()
+                    self.assertTrue(select.select([process.stdout], [], [], 3)[0])
+                    self.assertEqual(json.loads(process.stdout.readline())["sequence"], seq)
+                    self.assertIsNone(process.poll())
+                process.stdin.close()
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertEqual(process.stderr.read(), b"")
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
     def test_cli_exits_before_eof_and_does_not_echo_noise(self):
         cmd = [sys.executable, str(Path(__file__).with_name("fleet_events.py")), *TOKEN]

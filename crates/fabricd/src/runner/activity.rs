@@ -1,4 +1,4 @@
-//! Advisory, runner-local first activity. Never a receipt, heartbeat or grant.
+//! Advisory, runner-local activity. Never a receipt, heartbeat or grant.
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -11,6 +11,7 @@ use fabric_harness::{TurnReport, codex::Codex};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 const RETAINED: usize = 1024;
+const MAX_EVENTS: u16 = 128;
 const MAX_LINE: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
@@ -49,13 +50,36 @@ impl super::Runner {
     }
 }
 
-pub(super) fn record(
+pub(super) async fn capture_codex(
+    stdout: impl AsyncRead + Unpin,
+    capturer: &crate::capturer::NodeCapturer,
     recent: Option<&Recent>,
     token: GrantToken,
     start: Instant,
+) {
+    let stream = std::env::var("FABRIC_ACTIVITY_STREAM").as_deref() == Ok("1");
+    drain_codex(
+        stdout,
+        stream,
+        |id| capturer.set_session(token.attempt, id),
+        |sequence, kind| record(recent, token, start, sequence, kind),
+    )
+    .await;
+}
+
+fn record(
+    recent: Option<&Recent>,
+    token: GrantToken,
+    start: Instant,
+    sequence: u16,
     kind: ActivityKind,
 ) {
     let launch_elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if sequence > 1 {
+        tracing::info!(job = %token.job, attempt = %token.attempt, generation = token.generation.get(),
+            activity = ?kind, launch_elapsed_ms, sequence, "managed activity");
+        return;
+    }
     if let Some(recent) = recent
         && let Ok(mut entries) = recent.0.lock()
     {
@@ -95,17 +119,19 @@ fn classify(line: &str) -> Option<ActivityKind> {
 
 /// Read each event once from the existing stdout pipe. Discard the rest of an
 /// oversized frame through its newline, including any JSON-looking suffix.
-pub(super) async fn drain_codex(
+async fn drain_codex(
     stdout: impl AsyncRead + Unpin,
+    stream: bool,
     mut session: impl FnMut(SessionId),
-    first: impl FnOnce(ActivityKind),
+    mut activity: impl FnMut(u16, ActivityKind),
 ) {
     let mut input = BufReader::new(stdout);
     let mut bytes = Vec::new();
-    let mut first = Some(first);
+    let limit = if stream { MAX_EVENTS } else { 1 };
+    let mut seen = 0;
     let mut named = false;
     let mut skipping = false;
-    while first.is_some() || !named {
+    while seen < limit || !named {
         bytes.clear();
         match (&mut input)
             .take((MAX_LINE + 1) as u64)
@@ -131,11 +157,11 @@ pub(super) async fn drain_codex(
                 named = true;
             }
         }
-        if first.is_some()
+        if seen < limit
             && let Some(kind) = classify(line)
-            && let Some(send) = first.take()
         {
-            send(kind);
+            seen += 1;
+            activity(seen, kind);
         }
     }
     let _ = tokio::io::copy(&mut input, &mut tokio::io::sink()).await;
@@ -179,13 +205,14 @@ mod tests {
     #[tokio::test]
     async fn live_before_eof_then_captures_session_and_drains_noise() {
         let (mut writer, reader) = tokio::io::duplex(1024);
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         let task = tokio::spawn(async move {
             let mut session = None;
             drain_codex(
                 reader,
+                false,
                 |id| session = Some(id),
-                |kind| tx.send(kind).unwrap(),
+                |seq, kind| tx.try_send((seq, kind)).unwrap(),
             )
             .await;
             session
@@ -206,11 +233,11 @@ mod tests {
             )
             .await
             .unwrap();
-        let kind = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        let kind = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(kind, ActivityKind::ToolStarted);
+        assert_eq!(kind, (1, ActivityKind::ToolStarted));
         writer
             .write_all(
                 br#"{"type":"thread.started","thread_id":"valid"}
@@ -227,6 +254,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn opt_in_delivers_events_live_then_caps_and_keeps_draining() {
+        let (mut writer, reader) = tokio::io::duplex(512);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(drain_codex(
+            reader,
+            true,
+            |_| {},
+            move |seq, kind| {
+                tx.try_send((seq, kind)).unwrap();
+            },
+        ));
+        writer
+            .write_all(
+                br#"{"type":"thread.started","thread_id":"valid"}
+"#,
+            )
+            .await
+            .unwrap();
+        let line =
+            br#"{"type":"item.started","item":{"type":"command_execution","command":"PRIVATE"}}
+"#;
+        for seq in 1..=MAX_EVENTS {
+            writer.write_all(line).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap(),
+                Some((seq, ActivityKind::ToolStarted))
+            );
+        }
+        writer.write_all(&line.repeat(32)).await.unwrap();
+        drop(writer);
+        task.await.unwrap();
+        assert_eq!(rx.recv().await, None);
+    }
+
     #[test]
     fn retained_events_are_bounded_and_bound_to_the_exact_local_grant() {
         let token = GrantToken {
@@ -236,9 +300,10 @@ mod tests {
         };
         let recent = Recent::default();
         let start = Instant::now();
-        record(None, token, start, ActivityKind::AgentMessage);
+        record(None, token, start, 1, ActivityKind::AgentMessage);
         assert_eq!(recent.get(token), None);
-        record(Some(&recent), token, start, ActivityKind::ToolStarted);
+        record(Some(&recent), token, start, 1, ActivityKind::ToolStarted);
+        record(Some(&recent), token, start, 2, ActivityKind::AgentMessage);
         assert_eq!(recent.get(token).unwrap().kind, ActivityKind::ToolStarted);
         for i in 2..=RETAINED + 1 {
             let next = GrantToken {
@@ -246,7 +311,7 @@ mod tests {
                 ..token
             };
             assert!(recent.get(next).is_none());
-            record(Some(&recent), next, start, ActivityKind::AgentMessage);
+            record(Some(&recent), next, start, 1, ActivityKind::AgentMessage);
         }
         assert_eq!(recent.get(token), None);
     }

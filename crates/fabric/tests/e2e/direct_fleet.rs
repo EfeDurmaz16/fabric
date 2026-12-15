@@ -155,6 +155,7 @@ esac
 "#,
     )?;
     node.daemon_env("FABRIC_LOG", "info".into());
+    node.daemon_env("FABRIC_ACTIVITY_STREAM", "1".into());
     node.start(None)?;
     let project = env.root.join("source");
     fs::create_dir(&project)?;
@@ -207,23 +208,34 @@ esac
     );
     assert!(!replay.to_string().contains("PRIVATE"));
     let outcome = &replay["outcomes"][0];
+    check_activity_filter(&node, outcome)
+}
+
+fn check_activity_filter(node: &Node, outcome: &serde_json::Value) -> Fallible {
     let filtered = std::process::Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../scripts/fleet_events.py"
         ))
         .args([
+            "--follow",
             outcome["job"].as_str().ok_or("job")?,
             outcome["attempt"].as_str().ok_or("attempt")?,
             "1",
         ])
         .stdin(fs::File::open(node.state().join("daemon.log"))?)
         .output()?;
-    assert!(filtered.status.success(), "{}", events[0]);
-    let projected: serde_json::Value = serde_json::from_slice(&filtered.stdout)?;
-    assert_eq!(projected["kind"], "tool_started");
+    assert!(filtered.status.success());
+    let projected = serde_json::Deserializer::from_slice(&filtered.stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(projected.len(), 2);
+    assert_eq!(projected[0]["kind"], "tool_started");
+    assert_eq!(projected[1]["kind"], "agent_message");
+    assert_eq!(projected[1]["sequence"], 2);
+    assert!(!String::from_utf8(filtered.stdout)?.contains("PRIVATE"));
     assert_eq!(
-        projected["launch_elapsed_ms"],
+        projected[0]["launch_elapsed_ms"],
         outcome["first_activity"]["launch_elapsed_ms"]
     );
     Ok(())

@@ -1886,12 +1886,12 @@ impl Host for NodeHost {
                 tokio::spawn(async move {
                     use tokio::io::AsyncBufReadExt;
                     if codex {
-                        activity::drain_codex(
+                        activity::capture_codex(
                             stdout,
-                            |session| capturer.set_session(attempt, session),
-                            |kind| {
-                                activity::record(recent.as_ref(), plan.token, launch_start, kind);
-                            },
+                            &capturer,
+                            recent.as_ref(),
+                            plan.token,
+                            launch_start,
                         )
                         .await;
                         return;
