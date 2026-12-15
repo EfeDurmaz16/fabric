@@ -771,6 +771,7 @@ fn parsing_command(argv: &[OsString]) -> Command {
         Some("job") => group::<crate::JobCommand>("job"),
         Some("node") => group::<crate::NodeCommand>("node"),
         Some("managed") => group::<crate::managed::ManagedCommand>("managed"),
+        Some("workspace") => group::<crate::workspace::Command>("workspace"),
         Some("facade") => group::<crate::managed::FacadeCommand>("facade"),
         Some("psf") => group::<crate::psf::PsfCommand>("psf"),
         Some("audit") => group::<crate::audit::AuditCommand>("audit"),
