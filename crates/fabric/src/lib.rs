@@ -80,6 +80,7 @@ mod managed;
 mod psf;
 mod render;
 mod terminal;
+mod workspace;
 
 /// Move a development job between your machines and harnesses.
 #[derive(Debug, Parser)]
@@ -98,6 +99,9 @@ enum Command {
     Connect(connect::Args),
     /// Restore two independent workspace copies from one local checkpoint (offline).
     CheckpointFork(checkpoint_fork::Args),
+    /// Save, fork, restore and accept local workspace versions.
+    #[command(subcommand)]
+    Workspace(workspace::Command),
     /// List managed attempts or follow a batch.
     Ps(managed::ps::Args),
     /// Compare verified outputs from a direct batch.
@@ -754,6 +758,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Init(args) => Box::pin(init::run(args, run)).await,
         Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,
         Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
+        Command::Workspace(command) => workspace::run(&state, &command, run),
         // Keep the server state machines off the stack of ordinary CLI calls.
         // Only the selected server command pays for its pinned allocation.
         Command::Serve(args) => Box::pin(serve(state, home, args, run)).await,

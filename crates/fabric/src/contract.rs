@@ -69,6 +69,7 @@ const GROUPS: &[(&str, &[&str])] = &[
         &[
             "job",
             "checkpoint-fork",
+            "workspace",
             "psf",
             "codex-handoff",
             "codex-runner",
@@ -108,6 +109,45 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "fabric job move <JOB> --to <NODE>",
             ),
         ],
+    ),
+    (
+        "workspace create",
+        &[(
+            "Save a new workspace",
+            "fabric workspace create project --path <PATH>",
+        )],
+    ),
+    (
+        "workspace save",
+        &[(
+            "Save changes against the exact head",
+            "fabric workspace save project --base <VERSION> --path <PATH>",
+        )],
+    ),
+    (
+        "workspace history",
+        &[("List saved versions", "fabric workspace history project")],
+    ),
+    (
+        "workspace restore",
+        &[(
+            "Restore a version to a fresh path",
+            "fabric workspace restore project --revision <VERSION> --path <PATH>",
+        )],
+    ),
+    (
+        "workspace fork",
+        &[(
+            "Start an independent branch",
+            "fabric workspace fork project --revision <VERSION> --branch trial",
+        )],
+    ),
+    (
+        "workspace accept",
+        &[(
+            "Accept an exact branch version",
+            "fabric workspace accept project --base <VERSION> --branch trial --candidate <CANDIDATE>",
+        )],
     ),
     (
         "checkpoint-fork",
