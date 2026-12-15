@@ -51,6 +51,37 @@ A local allocation benchmark does not include network discovery, approval, launc
 
 The comparison unit is the approved batch through the passing combined check. Keep the starting tree, model, reasoning effort, harness version, access path, goals and verification fixed. Record cold preparation, usable capacity, queue time, the first meaningful activity, verified completion and cleanup separately.
 
+### What changed in the scheduler
+
+Local macOS arm64 tests compared `d6af48eb` and `e137e3f5` using unoptimized Rust test builds.
+The placement test paired a silent loopback TCP listener with an eligible local runner.
+Each of three independent authorities placed ten distinct jobs in sequence, then waited
+5.2 seconds and placed one more job. The timer covers only `Node::place_job`.
+
+| Placement measurement | Before | After |
+| --- | ---: | ---: |
+| First decision, median of 3 | 5,002 ms | 5,002 ms |
+| Next nine decisions per authority, median of 27 | 5,002 ms | 21.6 ms |
+| Sum of ten decision times, median of 3 | 50.02 s | 5.20 s |
+| Decision after the hint expired, median of 3 | 5,003 ms | 5,002 ms |
+
+The first timeout still costs five seconds. During the hint window, Fabric skipped
+all 27 repeat connections. A separate control with a simulated peer answering after
+300 ms still took about 322 ms per placement. A slow response is different from silence.
+
+For dispatch, the real journal held ten grants. Each simulated worker acknowledged
+a launch after a requested 10 ms delay. Each row uses 30 paired runs after two warmups,
+alternating which revision ran first. Times cover `launch_grants` through the last reply.
+
+| Jobs per peer | Before p50 / p95 | After p50 / p95 |
+| --- | ---: | ---: |
+| 10 | 123.6 / 126.4 ms | 123.6 / 127.2 ms |
+| 5 + 5 | 123.8 / 129.0 ms | 62.8 / 65.7 ms |
+| 4 + 3 + 3 | 123.3 / 126.3 ms | 50.3 / 52.9 ms |
+
+Fabric overlaps sends to distinct peers and preserves order on each peer.
+Neither test includes a cloud sandbox, model response or completed agent task.
+
 ## Verify both builds without a cloud account
 
 From the Fabric checkout, set `CAPSULE_DIR` to the trusted Capsule checkout at
