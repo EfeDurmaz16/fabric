@@ -435,18 +435,15 @@ pub(crate) fn run(state: &StateDir, command: &Command, run: &contract::Run) -> R
             document["versions"] = json!(history);
         }
         contract::print_document(run.modes, &document)?;
-    } else {
-        let entries = if all {
-            history.as_slice()
-        } else {
-            std::slice::from_ref(current)
-        };
-        for item in entries {
+    } else if all {
+        for item in &history {
             Notes::Stdout.print(&[format!(
                 "{} {} snapshot {}",
                 item.workspace, item.version, item.snapshot
             )])?;
         }
+    } else {
+        Notes::Stdout.print(std::slice::from_ref(&current.version))?;
     }
     Ok(ExitCode::SUCCESS)
 }

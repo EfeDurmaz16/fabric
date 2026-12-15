@@ -33,11 +33,16 @@ impl Sandbox {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        self.invocation(args, true)
+    }
+
+    fn invocation(&self, args: &[&str], json: bool) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fabric"));
         cmd.env("HOME", self.0.path())
             .env("FABRIC_HOME", self.0.path().join("state"))
             .current_dir(self.0.path())
-            .args(["--json", "workspace"])
+            .args(json.then_some("--json"))
+            .arg("workspace")
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -51,6 +56,8 @@ impl Sandbox {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        assert!(result.stderr.is_empty(), "{args:?}");
+        assert!(result.stdout.ends_with(b"\n"));
         Ok(serde_json::from_slice(&result.stdout)?)
     }
 
@@ -268,5 +275,43 @@ fn incomplete_git_captures_never_publish_a_version() -> Result<()> {
     fs::write(source.join("note.txt"), b"uncommitted\r\n")?;
     refuse("filtered file at note.txt")?;
     assert_eq!(fs::read(source.join("note.txt"))?, b"uncommitted\r\n");
+    Ok(())
+}
+
+#[test]
+fn workspace_streams_hold_versions_in_words_and_json() -> Result<()> {
+    let tmp = Sandbox(tempfile::tempdir()?);
+    let words = |args: &[&str]| -> Result<String> {
+        let out = tmp.invocation(args, false).output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty());
+        let text = String::from_utf8(out.stdout)?;
+        Ok(text
+            .strip_suffix('\n')
+            .context("missing newline")?
+            .to_owned())
+    };
+    fs::create_dir(tmp.0.path().join("src"))?;
+    fs::write(tmp.0.path().join("src/note"), "base")?;
+    let base = words(&["create", "project", "--path", "src"])?;
+    let fork = words(&["fork", "project", "--revision", &base, "--branch", "trial"])?;
+    assert_eq!(
+        words(&["restore", "trial", "--revision", &fork, "--path", "edit"])?,
+        fork
+    );
+    fs::write(tmp.0.path().join("edit/note"), "changed")?;
+    let next = words(&["save", "trial", "--base", &fork, "--path", "edit"])?;
+    let accepted = words(&accept(&base, "trial", &next))?;
+    let history = tmp.run(&["history", "project"])?;
+    assert_eq!(history["version"], accepted);
+    let rows = words(&["history", "project"])?;
+    assert_eq!(rows.lines().count(), 2);
+    for (line, version) in rows.lines().zip([base, accepted]) {
+        assert!(line.starts_with(&format!("project {version} snapshot ")));
+    }
     Ok(())
 }

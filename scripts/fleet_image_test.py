@@ -47,6 +47,9 @@ class ImageTest(unittest.TestCase):
         def run(*extra):
             return subprocess.run([*args, *extra], env=env, cwd=self.root, capture_output=True)
         expected = image.prepare(self.spec)
+        plain = subprocess.run(args[:1] + args[2:], env=env, cwd=self.root, capture_output=True, check=True)
+        self.assertEqual(plain.stdout, (expected["fingerprint"] + "\n").encode())
+        self.assertEqual(plain.stderr, b"")
         self.assertEqual(json.loads(run().stdout), expected)
         self.assertFalse(self.output.exists())
         self.assertEqual(json.loads(run("--image-output", self.output).stdout), expected)

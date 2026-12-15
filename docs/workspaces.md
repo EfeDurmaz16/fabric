@@ -2,6 +2,8 @@
 
 Use `fabric workspace` to keep a project after the source checkout or a job disappears. The commands run offline on macOS and Linux. Each name owns its own history. A fork starts from one exact version and shares its stored snapshot until you save a change.
 
+In a shell, capture the version directly with `base=$(fabric workspace create project --path source)`. Only `history` prints multiple records. Use `--json` for snapshots and provenance.
+
 ## Try two alternatives
 
 Use Bash with `fabric` and `jq` on PATH. This example uses a private test home. Keep the printed path to reopen it later.
