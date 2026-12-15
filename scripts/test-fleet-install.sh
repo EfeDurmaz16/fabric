@@ -36,6 +36,7 @@ if [ -f install-fleet.sh ]; then
     test -s "$work/authority/workers.json"
   )
   python3 -B "$bundle/fleet_forecast.py" --help >/dev/null
+  node "$bundle/fleet-workspace-smoke.mjs"
 elif [ "${2%-dev}" != "$2" ] || [ "${FLEET_LOCAL_ONLY:-0}" = 1 ]; then
   tar -xzf "$archive" -C "$work"
   bundle=$work/${archive%.tar.gz}

@@ -51,6 +51,25 @@ A local allocation benchmark does not include network discovery, approval, launc
 
 The comparison unit is the approved batch through the passing combined check. Keep the starting tree, model, reasoning effort, harness version, access path, goals and verification fixed. Record cold preparation, usable capacity, queue time, the first meaningful activity, verified completion and cleanup separately.
 
+## Verify both builds without a cloud account
+
+From the Fabric checkout, set `CAPSULE_DIR` to the trusted Capsule checkout at
+[the pinned revision](https://github.com/EfeDurmaz16/capsule/tree/d3faa485eb1df174724aa6959818b0a4305005da).
+Build its bridge with Node 24 and pnpm 10.32.1. The following check starts
+no agents, creates no account and removes its temporary workspace.
+
+```sh
+(cd "$CAPSULE_DIR" && pnpm install --frozen-lockfile && pnpm --filter '@capsule-sdk/bridge-worker...' build)
+cargo build --locked -p fabric --bin fabric
+node scripts/fleet-workspace-smoke.mjs target/debug/fabric "$CAPSULE_DIR/packages/bridge-worker/dist/index.js"
+```
+
+The check saves a source drive in Fabric, forks two local Capsule drives,
+writes different edits and removes all three drives. It reads both versions
+back, accepts one and verifies that a stale second acceptance cannot change it.
+This exercises local storage and the version guard. No remote filesystem or
+live model is involved.
+
 ## What runs where
 
 Start with the [two local forks](workspaces.md#try-two-alternatives). Save two different edits. Accept one, then attempt to accept the other against its original base. The second command must refuse the stale update. No model, daemon, cloud account or Git repository is required for this exercise.

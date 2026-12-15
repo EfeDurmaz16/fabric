@@ -48,7 +48,7 @@ cp dashboard/licenses/efe-mono.txt dashboard/licenses/efe-sans.txt dashboard/lic
 install -m 755 scripts/fleet-ready.mjs "$bundle/fleet-ready.mjs"
 install -m 755 scripts/fleet-ready-bridge.sh "$bundle/fleet-ready-bridge.sh"
 cp scripts/fleet_forecast.py scripts/fleet_capacity.py scripts/fleet_usage.py "$bundle/"
-cp scripts/fleet_identity.mjs scripts/psf_check.py "$bundle/"
+cp scripts/fleet-workspace-smoke.mjs scripts/fleet_identity.mjs scripts/psf_check.py "$bundle/"
 for tool in image cache schedule context events; do
   cp "scripts/fleet_$tool.py" "$bundle/"
 done
