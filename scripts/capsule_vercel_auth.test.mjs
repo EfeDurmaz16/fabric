@@ -75,13 +75,17 @@ test('Capsule pool and standalone handles share renewals and cannot downgrade to
   const auth = await check(await workload(t));
   assert.equal(auth.modelToken, model);
   assert.throws(() => workerConnections({}, config, auth), /renewable/);
+  const invalidated = [];
   const values = ['compute-a', 'compute-b', model];
   const bridge = {
     createVercelOidcProvider({ teamId, policyId, subjectToken }) {
       assert.equal(teamId, config.account);
       assert.equal(policyId, 'oidc_test');
       assert.equal(subjectToken, auth.subjectToken);
-      return { async get() { return values.shift(); } };
+      return {
+        async get() { return values.shift(); },
+        invalidate(value) { invalidated.push(value); },
+      };
     },
     vercelConnector({ binding, credentialProvider }) {
       assert.deepEqual(binding, { account: config.account, project: config.project });
@@ -91,6 +95,8 @@ test('Capsule pool and standalone handles share renewals and cannot downgrade to
   const { options, connect } = workerConnections(bridge, config, auth);
   assert.equal(options.token, undefined);
   assert.equal(await options.credentialProvider.get(), 'compute-a');
+  options.credentialProvider.invalidate('compute-a');
+  assert.deepEqual(invalidated, ['compute-a']);
   assert.equal(await connect(), 'compute-b');
   await assert.rejects(connect(), /distinct/);
 });

@@ -10,7 +10,7 @@ It does not change an existing node or submit work.
 Use Node 22.19 or newer, Git and a private installation outside the
 project. The [preview](fleet-install.md) includes the Linux x86_64 guest,
 its SHA-256 digest and the built
-[Capsule bridge](https://github.com/EfeDurmaz16/capsule/tree/d3faa485eb1df174724aa6959818b0a4305005da).
+[Capsule bridge](https://github.com/EfeDurmaz16/capsule/tree/6c95e51a8f434219d1447bd18f819998999398d8).
 Keep them together. In a fresh shell, check that the bundled bridge and
 Sandbox SDK load before supplying any credentials.
 

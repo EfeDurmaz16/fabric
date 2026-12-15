@@ -54,7 +54,7 @@ The comparison unit is the approved batch through the passing combined check. Ke
 ## Verify both builds without a cloud account
 
 From the Fabric checkout, set `CAPSULE_DIR` to the trusted Capsule checkout at
-[the pinned revision](https://github.com/EfeDurmaz16/capsule/tree/d3faa485eb1df174724aa6959818b0a4305005da).
+[the pinned revision](https://github.com/EfeDurmaz16/capsule/tree/6c95e51a8f434219d1447bd18f819998999398d8).
 Build its bridge with Node 24 and pnpm 10.32.1. The following check starts
 no agents, creates no account and removes its temporary workspace.
 

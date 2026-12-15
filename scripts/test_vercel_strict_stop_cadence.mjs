@@ -73,6 +73,8 @@ async function runFake(t, variant) {
         async reconcile() { log('reconcile'); return { status: 'observed', id: providerName, expiresAtMs }; },
         async observe() {
           log('capsule_observe', { read: ++reads });
+          if (variant.endsWith('refused')) return { status: 'absent', reason: 'never_started' };
+          if (variant.endsWith('unknown')) return { status: 'absent' };
           if (variant.endsWith('unowned')) throw new Error('No durable Vercel worker ownership claim.');
           if (slow || repeatedTimeout) await fetch('https://fixture.invalid/stop');
           return { status: 'pending', id: providerName, expiresAtMs };
@@ -176,6 +178,19 @@ test('expired grant drain needs exact ownership and independent absence, with no
     assert.equal(receipt?.verifiedProviderStop === true, expected === 42);
     if (expected === 42) assert.equal(receipt.providerHttpStatus, 404);
     if (expected === 0) assert.equal(receipt.reason, 'no_prior_lease');
+  }
+});
+
+test('a refused create can close an unused lease but never proves that a writer stopped', async t => {
+  for (const [variant, expected] of [
+    ['expired-legacy-refused', 0], ['expired-refused', 1], ['expired-legacy-unknown', 1],
+  ]) {
+    const { status, logs, receipt, stderr } = await runFake(t, variant);
+    assert.equal(status, expected, stderr);
+    assert.equal(logs.some(value => value.event === 'verified_stop_receipt_ready'), false);
+    assert.equal(receipt?.verifiedProviderStop, undefined);
+    assert.equal(receipt?.providerHttpStatus, undefined);
+    if (expected === 0) assert.equal(receipt.reason, 'never_started');
   }
 });
 
