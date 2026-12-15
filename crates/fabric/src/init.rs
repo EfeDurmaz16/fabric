@@ -131,14 +131,16 @@ fn image(spec: &Path, output: Option<&Path>, run: &contract::Run) -> Result<Exit
     if run.modes.json {
         contract::print_document(run.modes, &report)?;
     } else {
-        println!(
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
             "Worker image fingerprint {}",
             report["fingerprint"]
                 .as_str()
                 .context("missing fingerprint")?
-        );
+        )?;
         if let Some(directory) = output {
-            println!("Docker context written to {}", directory.display());
+            writeln!(out, "Docker context written to {}", directory.display())?;
         }
     }
     Ok(ExitCode::SUCCESS)
