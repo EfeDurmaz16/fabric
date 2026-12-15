@@ -123,6 +123,12 @@ impl HarnessPlan {
     }
 }
 
+/// Process evidence stays independent of a protocol rejection.
+pub(crate) struct HarnessExit {
+    code: Option<i32>,
+    turn_ok: bool,
+}
+
 /// A harness process its adapter started held in a group of its own.
 pub(crate) trait HarnessProcess: Send {
     /// The pid, which leads its group.
@@ -130,7 +136,7 @@ pub(crate) trait HarnessProcess: Send {
     /// Lets the harness run, once the executor recorded it.
     fn release(&mut self) -> Result<(), String>;
     /// Waits for it to end; its exit code, `None` for a signal.
-    fn wait(self: Box<Self>) -> BoxFuture<'static, Option<i32>>;
+    fn wait(self: Box<Self>) -> BoxFuture<'static, HarnessExit>;
 }
 
 /// What the runner needs of the node it runs on: the root, the harness
@@ -893,7 +899,7 @@ impl Runner {
                             return Err(Ended::Stale(verdict));
                         }
                     }
-                    code = &mut exit => {
+                    HarnessExit { code, turn_ok } = &mut exit => {
                         // Step 8: the harness ended; what still runs is stopped.
                         let mut receipts = self.executor.stop(attempt, budget).await.unwrap_or_default();
                         for receipt in &mut receipts {
@@ -903,11 +909,11 @@ impl Runner {
                                 receipt.interrupted = false;
                             }
                         }
-                        let capture = code == Some(0) && request.intent.acceptance.iter()
+                        let capture = turn_ok && code == Some(0) && request.intent.acceptance.iter()
                             .any(|s| s == crate::launch::OUTPUT_CRITERION);
                         let verified = !capture || self.final_output(&reporter, &prepared.root, request.task, &receipts).await?;
                         reporter.send(Observation::Receipts { attempt, generation: token.generation, receipts }).await?;
-                        let outcome = if !verified {
+                        let outcome = if !turn_ok || !verified {
                             ExitOutcome::Failed { code: None }
                         } else if code == Some(0) {
                             ExitOutcome::Succeeded
@@ -1523,7 +1529,10 @@ impl NodeHost {
 }
 
 /// A harness its adapter started, which this node reaps.
-struct AdapterHarness(fabric_harness::Running);
+struct AdapterHarness(
+    fabric_harness::Running,
+    Option<tokio::task::JoinHandle<bool>>,
+);
 
 impl HarnessProcess for AdapterHarness {
     fn pid(&self) -> u32 {
@@ -1532,15 +1541,32 @@ impl HarnessProcess for AdapterHarness {
     fn release(&mut self) -> Result<(), String> {
         self.0.release().map_err(|e| e.to_string())
     }
-    fn wait(self: Box<Self>) -> BoxFuture<'static, Option<i32>> {
-        let mut running = self.0;
+    fn wait(self: Box<Self>) -> BoxFuture<'static, HarnessExit> {
+        let Self(mut running, turn) = *self;
         Box::pin(async move {
-            running
+            let code = running
                 .child_mut()
                 .wait()
                 .await
                 .ok()
-                .and_then(|status| status.code())
+                .and_then(|status| status.code());
+            // The protocol driver normally reports before closing stdin. If a
+            // broken peer exits early, do not wait forever for a missing report.
+            let turn_ok = match turn {
+                None => true,
+                Some(mut task) => {
+                    let ok = matches!(
+                        tokio::time::timeout(Duration::from_secs(2), &mut task).await,
+                        Ok(Ok(true))
+                    );
+                    if !ok {
+                        task.abort();
+                        tracing::warn!("managed harness turn failed or did not finish");
+                    }
+                    ok
+                }
+            };
+            HarnessExit { code, turn_ok }
         })
     }
 }
@@ -1916,17 +1942,23 @@ impl Host for NodeHost {
                     let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
                 });
             }
-            if let Some(mut turn) = running.take_turn() {
+            let turn = running.take_turn().map(|mut turn| {
                 let capturer = Arc::clone(&self.capturer);
                 tokio::spawn(async move {
                     while let Some(event) = turn.next().await {
-                        if let fabric_harness::TurnEvent::Session(session) = event {
-                            capturer.set_session(attempt, session);
+                        match event {
+                            fabric_harness::TurnEvent::Session(session) => {
+                                capturer.set_session(attempt, session)
+                            }
+                            fabric_harness::TurnEvent::Ended(report) => {
+                                return report.failure.is_none();
+                            }
                         }
                     }
-                });
-            }
-            Ok(Box::new(AdapterHarness(running)) as Box<dyn HarnessProcess>)
+                    false
+                })
+            });
+            Ok(Box::new(AdapterHarness(running, turn)) as Box<dyn HarnessProcess>)
         })
     }
 
@@ -2197,13 +2229,18 @@ mod tests {
         fn release(&mut self) -> Result<(), String> {
             Ok(())
         }
-        fn wait(self: Box<Self>) -> BoxFuture<'static, Option<i32>> {
+        fn wait(self: Box<Self>) -> BoxFuture<'static, HarnessExit> {
             let mut child = self.0;
             Box::pin(async move {
-                tokio::task::spawn_blocking(move || child.wait().ok().and_then(|s| s.code()))
-                    .await
-                    .ok()
-                    .flatten()
+                let code =
+                    tokio::task::spawn_blocking(move || child.wait().ok().and_then(|s| s.code()))
+                        .await
+                        .ok()
+                        .flatten();
+                HarnessExit {
+                    code,
+                    turn_ok: true,
+                }
             })
         }
     }
