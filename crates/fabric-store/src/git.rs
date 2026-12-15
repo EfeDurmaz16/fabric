@@ -133,6 +133,7 @@ fn shim_target() -> Option<&'static Path> {
     TARGET
         .get_or_init(|| {
             let out = Command::new("/usr/bin/xcrun")
+                .env_remove("OSC7577_TOKEN")
                 .args(["--find", "git"])
                 .current_dir("/")
                 .stdin(Stdio::null())
@@ -194,6 +195,7 @@ impl Git {
 
     fn command(&self) -> Result<Command, GitError> {
         let mut cmd = Command::new(self.program()?);
+        cmd.env_remove("OSC7577_TOKEN");
         for flag in CONFIG_FLAGS {
             cmd.arg("-c").arg(flag);
         }
@@ -475,6 +477,7 @@ mod tests {
         fs::create_dir(&linked).unwrap();
         std::os::unix::fs::symlink(XCRUN_SHIM, linked.join("git")).unwrap();
         let named = Command::new("/usr/bin/xcrun")
+            .env_remove("OSC7577_TOKEN")
             .args(["--find", "git"])
             .output()
             .unwrap();

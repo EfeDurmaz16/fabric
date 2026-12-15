@@ -10,10 +10,13 @@ use fabric_client::api::{
 use fabric_client::{Client, ClientError};
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::JobId;
+use fabric_core::managed::launch::AgentActivity;
 use serde::Serialize;
 use serde_json::json;
 
 use crate::{Refused, contract, write_lines};
+
+mod rex;
 
 const INITIAL: Duration = Duration::from_millis(250);
 const MAX_DELAY: Duration = Duration::from_secs(5);
@@ -29,6 +32,8 @@ pub(super) struct Observation {
     diagnostic: Option<Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_activity: Option<FirstActivity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) activity: Option<AgentActivity>,
 }
 
 /// Only local, fixed text and typed exit codes leave the inspection boundary.
@@ -266,6 +271,9 @@ impl Observation {
             job_state: job.state.clone(),
             attempt: last.map(|a| a.attempt.to_string()),
             first_activity: last.and_then(|a| a.first_activity),
+            activity: last
+                .and_then(|a| a.activity.clone())
+                .filter(AgentActivity::valid),
             runner: last
                 .and_then(|a| a.assigned_runner)
                 .map(|id| id.to_string()),
@@ -288,7 +296,7 @@ pub(crate) async fn follow(
     jobs: &[String],
     run: &contract::Run,
 ) -> Result<ExitCode> {
-    observe(client, jobs, run, None).await
+    observe(client, jobs, run, None, None).await
 }
 
 pub(crate) async fn follow_batch(
@@ -297,7 +305,18 @@ pub(crate) async fn follow_batch(
     run: &contract::Run,
     batch: &str,
 ) -> Result<ExitCode> {
-    observe(client, jobs, run, Some(batch)).await
+    // Only the two callers with an acknowledged local index can reconnect.
+    let Some(mut reporter) = rex::Reporter::for_batch(run.modes, batch) else {
+        return observe(client, jobs, run, Some(batch), None).await;
+    };
+    tokio::select! {
+        result = observe(client, jobs, run, Some(batch), Some(&mut reporter)) => result,
+        interrupted = tokio::signal::ctrl_c() => {
+            interrupted?;
+            reporter.interrupt();
+            Ok(crate::signal_exit(rustix::process::Signal::INT.as_raw()))
+        }
+    }
 }
 
 fn identify(mut doc: serde_json::Value, batch: Option<&str>) -> serde_json::Value {
@@ -312,6 +331,7 @@ async fn observe(
     jobs: &[String],
     run: &contract::Run,
     batch: Option<&str>,
+    mut reporter: Option<&mut rex::Reporter>,
 ) -> Result<ExitCode> {
     let ids = jobs
         .iter()
@@ -360,6 +380,10 @@ async fn observe(
             }
             next.print_changes(index, row.as_ref(), run)?;
             *row = Some(next);
+        }
+        // Wait for every job to pass Observation::read's identity check.
+        if changed && let Some(reporter) = reporter.as_deref_mut() {
+            reporter.update(&rows, remaining);
         }
         if remaining > 0 {
             delay = delay_after(delay, changed);
@@ -447,6 +471,46 @@ mod tests {
         data.job.attempts[1].first_activity = None;
         assert!(Observation::read(id, &data)?.first_activity.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn activity_tracks_the_latest_primary_in_listing_and_inspection() -> Result<()> {
+        use fabric_core::managed::launch::{AgentPermission, AgentState};
+        let mut data = inspection()?;
+        let id = data.job.job;
+        data.job.attempts[0].status = "running".into();
+        let activity = AgentActivity {
+            seq: 1,
+            state: AgentState::WaitingForInput,
+            ..AgentActivity::default()
+        };
+        data.job.attempts[0].activity = Some(activity);
+        for row in [
+            Observation::from_job(&data.job, None)?,
+            Observation::read(id, &data)?,
+        ] {
+            let value = serde_json::to_value(row)?;
+            assert_eq!(value["activity"]["state"], "waiting_for_input");
+            assert_eq!(value["state"], "running");
+            assert!(!value.to_string().contains("private"));
+        }
+        data.job.attempts[1].task = data.job.primary_task;
+        let absent = |data: &Inspection| -> Result<()> {
+            let value = serde_json::to_value(Observation::read(id, data)?)?;
+            assert!(value.get("activity").is_none());
+            Ok(())
+        };
+        absent(&data)?;
+        data.job.attempts[1].activity = Some(AgentActivity {
+            seq: 1,
+            state: AgentState::WaitingForPermission,
+            permission: Some(AgentPermission {
+                request: "a".repeat(32),
+                kind: "private".into(),
+            }),
+            ..AgentActivity::default()
+        });
+        absent(&data)
     }
 
     #[test]
