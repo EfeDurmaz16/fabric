@@ -9,10 +9,68 @@ const LIMIT: u64 = 8 << 20;
 static READERS: Semaphore = Semaphore::const_new(4);
 
 pub fn batch_id(name: &str) -> bool {
-    name.len() == 64
+    lower_hex(name, 64)
+}
+
+fn lower_hex(name: &str, width: usize) -> bool {
+    name.len() == width
         && name
             .bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+fn agent_state(value: &Value) -> Option<&str> {
+    match value.as_str()? {
+        state @ ("idle"
+        | "running"
+        | "requires_action"
+        | "unknown"
+        | "waiting_for_model"
+        | "generating"
+        | "executing_tool"
+        | "waiting_for_permission"
+        | "waiting_for_input"
+        | "waiting_for_auth"
+        | "waiting_for_dependency"
+        | "checkpointing"
+        | "restoring") => Some(state),
+        _ => None,
+    }
+}
+
+// Allowlist observations. Never forward provider payloads or approval nonces.
+fn project_activity(value: &Value) -> Option<Value> {
+    let seq = value["seq"].as_u64()?;
+    let sessions = value["children"].as_array()?;
+    if seq == 0 || sessions.len() > 32 {
+        return None;
+    }
+    let mut children = Vec::new();
+    for child in sessions {
+        let mut row = json!({
+            "id":child["id"].as_str().filter(|id| lower_hex(id, 32))?,
+            "state":agent_state(&child["state"])?,
+        });
+        if !child["parent"].is_null() {
+            row["parent"] = json!(child["parent"].as_str().filter(|id| lower_hex(id, 32))?);
+        }
+        children.push(row);
+    }
+    let mut activity = json!({
+        "state":agent_state(&value["state"])?,
+        "seq":seq,
+        "elapsed_ms":value["elapsed_ms"].as_u64()?,
+        "background":u32::try_from(value["background"].as_u64()?).ok()?,
+        "children":children,
+    });
+    if let (Some(done), Some(total)) = (value["plan_done"].as_u64(), value["plan_total"].as_u64())
+        && done <= total
+        && u32::try_from(total).is_ok()
+    {
+        activity["plan_done"] = json!(done);
+        activity["plan_total"] = json!(total);
+    }
+    Some(activity)
 }
 
 async fn command(args: &[&str]) -> Option<Value> {
@@ -94,6 +152,9 @@ fn project(ps: &Value, groups: &HashMap<String, String>) -> Option<Value> {
             // No provider invoice is available in a Fabric inspection.
             "cost_usd": null,
         });
+        if let Some(activity) = project_activity(&row["activity"]) {
+            result["activity"] = activity;
+        }
         if let (Some(reason),Some(hint))=(row["diagnostic"]["reason"].as_str(),row["diagnostic"]["hint"].as_str()) {
             result["reason"]=json!(reason);
             result["next_action"]=json!(hint);
@@ -220,6 +281,46 @@ mod tests {
         assert!(project_batch(&ps, &"b".repeat(64)).is_none());
         ps["jobs"] = json!(["B", "A"]);
         assert!(project_batch(&ps, &batch).is_none());
+    }
+
+    #[test]
+    fn activity_is_optional_and_never_carries_provider_payloads() {
+        let batch = "a".repeat(64);
+        let mut ps = json!({
+            "batch": batch, "jobs": ["J"], "left_out": 0, "outcomes": [{
+                "job":"J","state":"running","job_state":"active","harness":"codex",
+                "activity":{
+                    "state":"waiting_for_permission","seq":7,"elapsed_ms":203,"background":2,
+                    "plan_done":0,"plan_total":4,"body":"private",
+                    "permission":{"request":"d".repeat(32),"kind":"execute"},
+                    "children":[{"id":"b".repeat(32),"parent":null,"state":"idle"},
+                                {"id":"c".repeat(32),"parent":"b".repeat(32),
+                                 "state":"executing_tool","command":"private"}]
+                }
+            }]
+        });
+        let fleet = project_batch(&ps, &batch).unwrap();
+        let row = &fleet["outcomes"][0];
+        assert_eq!(row["state"], "running");
+        assert_eq!(
+            row["activity"],
+            json!({
+                "state":"waiting_for_permission","seq":7,"elapsed_ms":203,"background":2,
+                "plan_done":0,"plan_total":4,
+                "children":[{"id":"b".repeat(32),"state":"idle"},
+                            {"id":"c".repeat(32),"parent":"b".repeat(32),"state":"executing_tool"}]
+            })
+        );
+        assert!(!fleet.to_string().contains("private"));
+        for key in ["id", "parent", "state"] {
+            let mut invalid = ps.clone();
+            invalid["outcomes"][0]["activity"]["children"][1][key] = json!("private");
+            let fleet = project(&invalid, &HashMap::new()).unwrap();
+            assert!(!fleet.to_string().contains("private"));
+        }
+        ps["outcomes"][0]["activity"]["state"] = json!("private");
+        let fleet = project(&ps, &HashMap::new()).unwrap();
+        assert!(fleet["outcomes"][0].get("activity").is_none());
     }
 
     #[test]
