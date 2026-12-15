@@ -36,6 +36,7 @@ async function runFake(t, variant) {
   await new Promise(resolve => reserved.close(resolve));
 
   const expired = variant.startsWith('expired-');
+  const federated = variant.startsWith('expired-ci');
   const requestedAt = Date.now() - 100 - (expired ? ttl : 0);
   const expiresAtMs = requestedAt + ttl;
   const binary = file('fabric-fixture', 'fixture');
@@ -57,7 +58,17 @@ async function runFake(t, variant) {
         return new Response();
       };
     }
-    export function vercelWorkerPool({ fetch }) {
+    let generation = 0;
+    export function createVercelOidcProvider({ subjectToken }) {
+      return { async get() { await subjectToken(); return 'opaque-grant-' + (++generation); } };
+    }
+    export function vercelConnector({ binding, credentialProvider, token }) {
+      return async () => ({
+        teamId: binding.account, projectId: binding.project,
+        token: credentialProvider ? await credentialProvider.get() : token,
+      });
+    }
+    export function vercelWorkerPool({ fetch, credentialProvider }) {
       return {
         async reconcile() { log('reconcile'); return { status: 'observed', id: providerName, expiresAtMs }; },
         async observe() {
@@ -67,6 +78,7 @@ async function runFake(t, variant) {
           return { status: 'pending', id: providerName, expiresAtMs };
         },
         async release() {
+          await credentialProvider?.get();
           log('capsule_release', { reads });
           released = true;
           return { status: 'absent' };
@@ -74,7 +86,11 @@ async function runFake(t, variant) {
       };
     }
     export class Sandbox {
-      static async get({ name, teamId, projectId, resume, signal }) {
+      static async get({ name, teamId, projectId, resume, signal, token }) {
+        if (variant.startsWith('expired-ci')) {
+          if (!released || token !== 'opaque-grant-2') throw new Error('stale cleanup credential');
+          if (variant === 'expired-ci-denied') throw new Error(token);
+        }
         if (name !== providerName || teamId !== ${JSON.stringify(account)}
           || projectId !== ${JSON.stringify(project)} || resume !== false) throw new Error('bad provider scope');
         signal?.throwIfAborted();
@@ -116,12 +132,16 @@ async function runFake(t, variant) {
   const config = file('config.json', JSON.stringify({
     authority, account, project, stateDirectory: root, capsuleBridgeEntry: provider,
     sandboxSdkEntry: provider, linuxBinary: binary, sha256: sha('fixture'),
+    ...(federated ? { codex: { model: 'fixture', version: '1.2.3' } } : {}),
     workers: { [node]: { keyFile: key, localPort: port } },
   }));
   const claims = Buffer.from(JSON.stringify({ owner_id: account, project_id: project,
+    owner: 'fixture', aud: 'https://vercel.com/fixture', iss: 'https://issuer.example',
     environment: 'development', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+  const token = 'fixture.' + claims + '.fixture';
+  const compute = federated ? { CAPSULE_VERCEL_OIDC_TOKEN_FILE: file('ci-token', token) } : { VERCEL_OIDC_TOKEN: token };
   const child = spawn(process.execPath, [worker, config, node, job, operation, String(requestedAt), String(ttl)], {
-    env: { ...process.env, VERCEL_OIDC_TOKEN: 'fixture.' + claims + '.fixture',
+    env: { PATH: process.env.PATH, ...compute,
       FABRIC_CAPSULE_VERIFIED_STOP: '1', FABRIC_CAPSULE_STOP_CADENCE: '1',
       FABRIC_CAPSULE_DRAIN: expired ? '1' : '0',
       FABRIC_CAPSULE_REQUIRE_STOP_PROOF: expired && !variant.includes('legacy') ? '1' : '0' },
@@ -156,6 +176,16 @@ test('expired grant drain needs exact ownership and independent absence, with no
     assert.equal(receipt?.verifiedProviderStop === true, expected === 42);
     if (expected === 42) assert.equal(receipt.providerHttpStatus, 404);
     if (expected === 0) assert.equal(receipt.reason, 'no_prior_lease');
+  }
+});
+
+test('a federated drain needs no model key and resolves a fresh compute grant for independent absence', async t => {
+  for (const [variant, expected] of [['expired-ci', 42], ['expired-ci-denied', 1]]) {
+    const { logs, status, stderr, receipt } = await runFake(t, variant);
+    assert.equal(status, expected, stderr);
+    assert.equal(receipt?.verifiedProviderStop === true, expected === 42);
+    assert.equal(logs.some(entry => entry.fixture === 'reconcile'), false);
+    assert.doesNotMatch(stderr + JSON.stringify(logs), /opaque-grant|fixture[.][A-Za-z0-9_-]+[.]fixture/);
   }
 });
 

@@ -2,6 +2,21 @@
 
 The Fabric authority invokes `capsule_vercel_worker.mjs` for a Capsule lease. Keep the operator configuration and the lease state outside the worker image.
 
+## Compute and inference credentials
+
+Set credentials on the authority process. Keep them out of worker JSON, command arguments, images and bootstrap uploads. Select exactly one compute source.
+
+| Compute source | Authority input | Direct Codex inference |
+| --- | --- | --- |
+| [CI federation](https://vercel.com/docs/cli/oidc) | Absolute `CAPSULE_VERCEL_OIDC_TOKEN_FILE`, optional `CAPSULE_VERCEL_OIDC_POLICY_ID` | Requires a separate [AI Gateway key](https://vercel.com/docs/ai-gateway/authentication-and-byok) in `AI_GATEWAY_API_KEY` |
+| [Project OIDC](https://vercel.com/docs/oidc/reference) | `VERCEL_OIDC_TOKEN` | Set `AI_GATEWAY_API_KEY` for separate billing credentials. Omitting the key retains the legacy project-token route. |
+
+For CI, scope the Vercel CLI policy to the selected project, workload, issuer, audience and required Sandbox permissions. The workload issuer must atomically replace the owner-only regular file with a fresh compact ID token before expiry. The actuator rejects symlinks, extra hard links, expired assertions and changes of issuer or audience during rotation. Set `CAPSULE_VERCEL_OIDC_AUDIENCE` to pin the expected string even on the first read. Otherwise the first CI audience is pinned for the process. Vercel authenticates the assertion and checks policy at exchange. Local checks alone do not authorize a workload.
+
+Use a Capsule bridge exporting `createVercelOidcProvider`, `vercelConnector` and `vercelWorkerPool`. The pool and SDK handles share a renewable provider. A failed exchange cannot switch to a static token. Keep rotating the assertion through release and the independent absence check. A project JWT instead must match the configured team, project, environment and audience (default `https://vercel.com/<owner>`) and outlive the lease by more than a minute.
+
+The direct gateway accepts a single key of 16 to 512 letters, digits, underscores or hyphens. Missing or malformed required credentials block creation locally. Key validity and budget still depend on the gateway. The firewall injects the model credential only on the allowed model routes. Restarting a lease cannot silently switch the credential mode. A direct drain needs only compute access. Compute-only workers need no model key. For a private gateway, keep the pinned per-worker bearer file described below available through drain. Its upstream credential stays with the gateway process.
+
 ## Preinstall the worker binaries
 
 Build an image for the Linux architecture used by the pool. Install the pinned Fabric release at `/usr/local/bin/fabric-worker` and the matching Codex release with its Linux helpers. Use a non-root user with a writable `/vercel/sandbox`. Pin the image digest in the worker JSON and set `preinstalledFabric` to the Fabric binary's absolute path. Set `codex.executable` to the absolute Codex executable path. Keep the verified local Fabric release referenced by `linuxBinary` and `sha256` so the actuator can cross-check the image binary.

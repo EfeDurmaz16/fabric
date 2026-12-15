@@ -10,7 +10,7 @@ It does not change an existing node or submit work.
 Use Node 22.19 or newer, Git and a private installation outside the
 project. The [preview](fleet-install.md) includes the Linux x86_64 guest,
 its SHA-256 digest and the built
-[Capsule bridge](https://github.com/EfeDurmaz16/capsule/tree/2de4a789614fd95c87a20404857ca8dfae684bb0).
+[Capsule bridge](https://github.com/EfeDurmaz16/capsule/tree/428047acbf575cab1b2b31eda9d2d2a6a5b27e3d).
 Keep them together. In a fresh shell, check that the bundled bridge and
 Sandbox SDK load before supplying any credentials.
 
@@ -62,8 +62,14 @@ The check below accepts only the generated configuration.
 
 ## Check before starting the authority
 
-Load a short-lived **development** project OIDC credential into
-`VERCEL_OIDC_TOKEN` in the authority shell using your normal secret manager.
+Choose one credential route in the authority shell.
+
+- For a development project token, load `VERCEL_OIDC_TOKEN` using your secret manager.
+- For [CI federation](../scripts/capsule_vercel_worker.md), unset that variable.
+  Set `CAPSULE_VERCEL_OIDC_TOKEN_FILE` to a private absolute file and
+  provide `AI_GATEWAY_API_KEY` separately. Have the CI issuer atomically
+  replace the file before expiry. The bridge renews compute access on demand.
+
 Keep the home, primary, model, team and project variables set. Run the
 following from the project root.
 
@@ -73,12 +79,14 @@ fleet-ready.mjs
 
 The default check is read only. It needs a Git commit, checks both peer
 addresses, node key digests, private file modes, route settings, adapter
-paths and the local Linux digest. It compares the token's unverified team,
+paths and the local Linux digest. In development mode it compares the token's unverified team,
 project, environment and expiry claims against the requested route. The
 credential needs more than eleven minutes remaining at lease request time.
 The check does not verify the signature, worker reachability, port
 availability, account permissions, guest compatibility, model access or
-budget. It never imports the provider modules or starts a node.
+budget. In CI mode it checks assertion metadata and loads the trusted
+bridge and SDK in a separate process with an empty environment to verify
+the necessary exports. No exchange occurs. Neither mode starts a node.
 
 After a successful check, start the **fresh** authority in the same shell.
 Keep it running. Restarting an existing authority can resume paid work.

@@ -51,6 +51,15 @@ test -x "$bundle/fabric"
 test -x "$bundle/fabric-dashboard"
 test -x "$bundle/fleet-ready.mjs"
 test -x "$bundle/fleet-ready-bridge.sh"
+test -s "$bundle/capsule_vercel_auth.mjs"
+test -s "$bundle/fleet_identity.mjs"
+test -s "$bundle/fleet_schedule.py"
+if python3 -c 'import tomllib' 2>/dev/null; then
+  python3 -B "$bundle/fleet_schedule.py" --help >/dev/null
+fi
+for tool in image cache context events; do
+  python3 -B "$bundle/fleet_$tool.py" --help >/dev/null
+done
 cd "$work"
 python3 -I - "$tests/dashboard.py" "$bundle/fabric" <<'PY'
 from pathlib import Path

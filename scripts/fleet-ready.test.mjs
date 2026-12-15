@@ -53,6 +53,7 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
   assert.equal(setup.status, 0, setup.stderr);
   const primary = setup.stdout.match(/PRIMARY=(fab1[a-z2-7]+)/)[1];
   const claims = {
+    owner: 'fixture', aud: 'https://vercel.com/fixture',
     owner_id: route.VERCEL_ORG_ID, project_id: route.VERCEL_PROJECT_ID,
     environment: 'development', exp: Math.floor(Date.now() / 1000) + 3600,
   };
@@ -68,10 +69,44 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
   for (const changes of [
     { VERCEL_OIDC_TOKEN: undefined }, { VERCEL_OIDC_TOKEN: token({ ...claims, exp: 1 }) },
     { VERCEL_OIDC_TOKEN: token({ ...claims, project_id: 'prj_secret' }) },
+    { VERCEL_OIDC_TOKEN: token({ ...claims, aud: 'other' }) },
     { VERCEL_OIDC_TOKEN: 'secret.bad.secret' }, { FABRIC_DASHBOARD_CAPSULE_PRIMARY: 'secret' },
     { FABRIC_DASHBOARD_CAPSULE_MODEL: 'secret' }, { VERCEL_ORG_ID: 'team_secret' },
   ]) {
     const rejected = run({ ...env, ...changes });
+    assert.equal(rejected.status, 1);
+    assert.doesNotMatch(rejected.stdout + rejected.stderr, /secret|header\./);
+  }
+  const assertion = join(root, 'ci-secret');
+  writeFileSync(assertion, token({
+    iss: 'https://issuer.example', aud: 'ci', exp: Math.floor(Date.now() / 1000) + 120,
+  }), { mode: 0o600 });
+  const ci = {
+    ...env, VERCEL_OIDC_TOKEN: undefined, CAPSULE_VERCEL_OIDC_TOKEN_FILE: assertion,
+    CAPSULE_VERCEL_OIDC_POLICY_ID: 'policy_secret', CAPSULE_VERCEL_OIDC_AUDIENCE: 'ci',
+    AI_GATEWAY_API_KEY: 'vck_secret-model-key',
+  };
+  const probe = `
+    if (Object.keys(process.env).some(name => /VERCEL|GATEWAY|CAPSULE|FABRIC|HOME/.test(name))) throw Error();
+    if (process.argv.some(arg => arg.includes('secret'))) throw Error();
+    export function vercelWorkerPool() { throw Error(); }
+    export function createVercelOidcProvider() { throw Error(); }
+    export class Sandbox { static get() { throw Error(); } }
+  `;
+  writeFileSync(adapter, probe);
+  const unsupported = run(ci);
+  assert.equal(unsupported.status, 1);
+  assert.match(unsupported.stderr, /renewable Vercel credentials/);
+  writeFileSync(adapter, probe + 'export function vercelConnector() { throw Error(); }');
+  const accepted = run(ci);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, /claims are unverified/);
+  assert.doesNotMatch(accepted.stdout + accepted.stderr, /secret|header\./);
+  for (const changes of [
+    { VERCEL_OIDC_TOKEN: env.VERCEL_OIDC_TOKEN }, { AI_GATEWAY_API_KEY: undefined },
+    { CAPSULE_VERCEL_OIDC_AUDIENCE: 'other' },
+  ]) {
+    const rejected = run({ ...ci, ...changes });
     assert.equal(rejected.status, 1);
     assert.doesNotMatch(rejected.stdout + rejected.stderr, /secret|header\./);
   }
@@ -99,7 +134,7 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
   writeFileSync(hash, route.FABRIC_LINUX_SHA256);
   writeFileSync(join(capsule, 'REVISION'), 'wrong');
   assert.equal(run(bundled, '--setup').status, 1);
-  writeFileSync(join(capsule, 'REVISION'), '2de4a789614fd95c87a20404857ca8dfae684bb0');
+  writeFileSync(join(capsule, 'REVISION'), '428047acbf575cab1b2b31eda9d2d2a6a5b27e3d');
   assert.equal(run({ ...bundled, FABRIC_LINUX_BINARY: linux }, '--setup').status, 1);
   assert.equal(run({ ...bundled, FABRIC_FORECAST: 'yes' }, '--setup').status, 1);
   const ready = run(bundled, '--setup');

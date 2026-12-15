@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -10,6 +9,7 @@ import {
   boundedStopRead, reserveStopWatch, stopReadRequestInit, stopWatchCadence, waitForStopObservation,
 } from './capsule_vercel_stop_cadence.mjs';
 import { privateStopInbox, watchStop } from './capsule_vercel_stop_webhook.mjs';
+import { checkWorkerCredentials, privateFile, workerConnections } from './capsule_vercel_auth.mjs';
 import { openBridge } from './capsule_vercel_transport.mjs';
 
 const ROOT = '/vercel/sandbox/fabric-worker';
@@ -37,18 +37,6 @@ function requireValue(condition, message) {
 function localPath(value) {
   requireValue(typeof value === 'string' && path.isAbsolute(value), 'An absolute operator file path is required');
   return value;
-}
-
-async function privateFile(filename, maxSize, modeMask = 0o022) {
-  const handle = await open(localPath(filename), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = await handle.stat();
-    requireValue(stat.isFile() && stat.uid === process.getuid() && !(stat.mode & modeMask)
-      && stat.size > 0 && stat.size <= maxSize, 'Invalid owned operator file or permissions');
-    return await handle.readFile();
-  } finally {
-    await handle.close();
-  }
 }
 
 function guestRelative(value) {
@@ -102,7 +90,7 @@ function denyEgressOnCreate(transport, config) {
   };
 }
 
-async function settings([filename, node, job, operation, at, ttl, ...extra], token) {
+async function settings([filename, node, job, operation, at, ttl, ...extra], env = process.env) {
   requireValue(!extra.length && NODE_ID.test(node) && /^[0-9A-Z]{26}$/.test(job)
     && /^[A-Za-z0-9_.:-]{1,256}$/.test(operation) && /^\d{1,16}$/.test(at) && /^\d{1,8}$/.test(ttl),
     'Usage: node scripts/capsule_vercel_worker.mjs CONFIG NODE JOB OPERATION REQUESTED_AT_MS TTL_MS');
@@ -118,16 +106,6 @@ async function settings([filename, node, job, operation, at, ttl, ...extra], tok
     'Worker node, authority or loopback port is not configured');
   requireValue(typeof config.account === 'string' && /^team_[A-Za-z0-9]+$/.test(config.account)
     && typeof config.project === 'string' && /^prj_[A-Za-z0-9]+$/.test(config.project), 'Vercel scope is not configured');
-  requireValue(typeof token === 'string' && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token),
-    'Vercel project OIDC credential is required');
-  let claims;
-  try { claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8')); }
-  catch { throw new Error('Vercel project OIDC claims are unreadable'); }
-  requireValue(claims.owner_id === config.account && claims.project_id === config.project
-    && claims.environment === (config.environment ?? 'development')
-    && typeof claims.exp === 'number' && claims.exp * 1000 > Math.max(Date.now(), expiresAtMs) + 60_000,
-    'Vercel OIDC scope or expiry does not cover this lease');
-
   const stateDirectory = localPath(config.stateDirectory);
   await mkdir(stateDirectory, { recursive: true, mode: 0o700 });
   const directory = await lstat(stateDirectory);
@@ -173,6 +151,10 @@ async function settings([filename, node, job, operation, at, ttl, ...extra], tok
   };
   const bootstrapHosts = allowedHosts(config.bootstrapHosts ?? []);
   const modelGateway = await privateModelGateway(codex, worker, config.image, bootstrapHosts);
+  const drain = env.FABRIC_CAPSULE_DRAIN === '1';
+  const auth = await checkWorkerCredentials({
+    config, expiresAtMs, env, privateGateway: Boolean(modelGateway), drain,
+  });
   const fingerprint = sha(JSON.stringify({
     request, node, job, authority: config.authority, sha: config.sha256, ...(fabricExecutable !== BINARY ? { fabricExecutable } : {}), keySha: sha(key), localPort: worker.localPort,
     account: config.account, project: config.project, codex, bootstrapHosts,
@@ -181,18 +163,24 @@ async function settings([filename, node, job, operation, at, ttl, ...extra], tok
       cmd: bootstrap.cmd, args: bootstrap.args, files: files.map(file => [file.path, sha(file.content)]),
     } : null,
   }));
-  return { config, worker, node, job, operation, expiresAtMs, request, stateDirectory, stopInbox, binary, fabricExecutable, key, codex, files, bootstrapHosts, fingerprint, modelGateway };
+  return { config, worker, node, job, operation, expiresAtMs, request, stateDirectory, stopInbox, binary, fabricExecutable, key, codex, files, bootstrapHosts, fingerprint, modelGateway, auth, drain };
 }
 
 async function freezeRequest(spec) {
   const filename = path.join(spec.stateDirectory, sha(spec.operation) + '.request.json');
-  const sentinel = JSON.stringify({ request: spec.request, fingerprint: spec.fingerprint }) + '\n';
+  // Preserve existing legacy records. A restarted worker must not silently
+  // replace an independent model key with a compute token.
+  const authMode = spec.auth.federated ? 'federated'
+    : spec.auth.modelToken && spec.auth.modelToken !== spec.auth.token ? 'separate' : undefined;
+  const record = mode => JSON.stringify({ request: spec.request, fingerprint: spec.fingerprint, authMode: mode }) + '\n';
+  const sentinel = record(authMode);
   try {
     await writeFile(filename, sentinel, { flag: 'wx', mode: 0o600, flush: true });
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
     const saved = await privateFile(filename, 16 * 1024, 0o077);
-    requireValue(saved.toString('utf8') === sentinel, 'Lease configuration changed under an existing operation');
+    const allowed = spec.drain ? [undefined, 'separate', 'federated'] : [authMode];
+    requireValue(allowed.some(mode => saved.toString('utf8') === record(mode)), 'Lease configuration changed under an existing operation');
   }
 }
 
@@ -225,10 +213,10 @@ function gatewayPolicy(token, host = GATEWAY) {
 async function setRuntimeNetworkPolicy(sandbox, policy, privateGateway) {
   try {
     await sandbox.updateNetworkPolicy(policy);
-  } catch (error) {
+  } catch {
     // Provider errors can contain the rejected request body.
     if (privateGateway) throw new Error('Private model gateway firewall setup failed');
-    throw error;
+    throw new Error('Worker firewall setup failed');
   }
 }
 
@@ -306,7 +294,7 @@ function modelFenceRelayWake(spec, socketPath, isReady) {
   };
 }
 
-async function prepare(spec, sandbox, token) {
+async function prepare(spec, sandbox) {
   const runner = guestRunner(sandbox, spec.fabricExecutable);
   const phases = {};
   const measure = async (name, action) => {
@@ -380,7 +368,7 @@ async function prepare(spec, sandbox, token) {
       await runner.run(cmd, args);
     }
     const status = await runner.run('sh', ['-ec',
-      'test -z "${VERCEL_OIDC_TOKEN-}${VERCEL_TOKEN-}${OPENAI_API_KEY-}"; awk "/^Cap|^NoNewPrivs/{print}" /proc/self/status']);
+      'test -z "${VERCEL_OIDC_TOKEN-}${VERCEL_TOKEN-}${AI_GATEWAY_API_KEY-}${CAPSULE_VERCEL_OIDC_TOKEN_FILE-}${OPENAI_API_KEY-}"; awk "/^Cap|^NoNewPrivs/{print}" /proc/self/status']);
     requireValue(['Inh', 'Prm', 'Eff', 'Bnd', 'Amb'].every(field =>
       new RegExp('Cap' + field + ':\\s+0+\\n').test(status)) && /NoNewPrivs:\s+1/.test(status),
       'Worker privilege boundary did not match');
@@ -388,7 +376,7 @@ async function prepare(spec, sandbox, token) {
   }
 
   const policy = spec.codex
-    ? gatewayPolicy(spec.modelGateway?.bearer ?? token, spec.modelGateway?.host) : 'deny-all';
+    ? gatewayPolicy(spec.modelGateway?.bearer ?? spec.auth.modelToken, spec.modelGateway?.host) : 'deny-all';
   await measure('network_policy', () => setRuntimeNetworkPolicy(sandbox, policy, spec.modelGateway !== null));
   await measure('runner_start', async () => {
     let identity = marker || spec.worker.bootstrap ? await runner.identity().catch(() => null) : null;
@@ -405,24 +393,25 @@ async function prepare(spec, sandbox, token) {
   return phases;
 }
 
-async function main(args, token) {
-  const spec = await settings(args, token);
+async function main(args) {
+  const spec = await settings(args);
   const { config, operation, node, job } = spec;
   const gateSocket = process.env.FABRIC_CAPSULE_MODEL_GATE_SOCKET;
-  const { vercelWorkerPool } = await import(pathToFileURL(localPath(config.capsuleBridgeEntry)));
+  const capsule = await import(pathToFileURL(localPath(config.capsuleBridgeEntry)));
   const { Sandbox } = await import(pathToFileURL(localPath(config.sandboxSdkEntry)));
   await freezeRequest(spec);
 
   const fastStop = process.env.FABRIC_CAPSULE_VERIFIED_STOP === '1';
   const cadenceEnabled = fastStop && process.env.FABRIC_CAPSULE_STOP_CADENCE === '1';
   const observeSignal = cadenceEnabled ? new AsyncLocalStorage() : null;
-  const credentials = { teamId: config.account, projectId: config.project, token };
+  const { options, connect } = workerConnections(capsule, config, spec.auth, spec.modelGateway?.bearer);
+  const getSandbox = async (name, signal) => Sandbox.get({ ...await connect(), name, resume: false, signal });
   const observeFetch = observeSignal
     ? (input, init) => fetch(input, stopReadRequestInit(input, init, observeSignal.getStore())) : null;
   const poolFetch = spec.modelGateway
     ? denyEgressOnCreate(observeFetch ?? globalThis.fetch, config) : observeFetch;
-  const pool = vercelWorkerPool({
-    binding: { account: config.account, project: config.project }, token, owner: 'fabric:' + config.authority,
+  const pool = capsule.vercelWorkerPool({
+    ...options, owner: 'fabric:' + config.authority,
     statePath: path.join(spec.stateDirectory, 'capsule.sqlite'),
     ...(poolFetch ? { fetch: poolFetch } : {}),
   });
@@ -469,7 +458,7 @@ async function main(args, token) {
     requireValue(result?.status === 'absent', 'Vercel worker absence is uncertain; preserve the lease state');
     requireValue(providerName, 'Provider name unknown; independent deletion verification unavailable');
     let missing = false;
-    try { await Sandbox.get({ ...credentials, name: providerName, resume: false }); }
+    try { await getSandbox(providerName); }
     catch (error) { missing = error.response?.status === 404; }
     requireValue(missing, 'Vercel did not independently confirm worker deletion');
     await update('released', { providerName, providerHttpStatus: 404, ...(providerStopped ? { verifiedProviderStop: true } : {}) });
@@ -485,7 +474,7 @@ async function main(args, token) {
     return;
   }
 
-  if (process.env.FABRIC_CAPSULE_DRAIN === '1') {
+  if (spec.drain) {
     // An expired grant can still own a writer. A missing local ownership
     // claim alone must never fence it or authorize reuse.
     if (process.env.FABRIC_CAPSULE_REQUIRE_STOP_PROOF === '1') {
@@ -500,6 +489,8 @@ async function main(args, token) {
 
   requireValue(!['released', 'provider_lost'].includes(previousEvent),
     'This lease already has a terminal observation');
+  // Reject denied exchanges before the ambiguous-create retry loop.
+  if (spec.auth.federated) await connect();
   let watch;
   let watchRequested = false;
   let relayPending = false;
@@ -554,16 +545,16 @@ async function main(args, token) {
       'Capsule lease observation changed');
     const provisionMs = Math.round(performance.now() - provisionStart);
     await update('provisioned', { providerName, provisionMs });
-    const sandbox = await Sandbox.get({ ...credentials, name: providerName, resume: false });
+    const sandbox = await getSandbox(providerName);
     requireValue(sandbox.name === providerName && sandbox.status === 'running' && !sandbox.persistent,
       'Vercel did not return the running nonpersistent worker');
     const setupStart = performance.now();
     const gateSession = spec.modelGateway ? sandbox.currentSession().sessionId : null;
-    const phases = await prepare(spec, sandbox, token);
+    const phases = await prepare(spec, sandbox);
     if (spec.modelGateway) {
       requireValue(sandbox.currentSession().sessionId === gateSession, 'Private model gateway session changed');
       const getExactSandbox = async () => {
-        const checked = await Sandbox.get({ ...credentials, name: providerName, resume: false });
+        const checked = await getSandbox(providerName);
         requireValue(checked.name === providerName, 'Private model gateway sandbox changed');
         return checked;
       };
@@ -597,7 +588,7 @@ async function main(args, token) {
       const readLease = () => pool.observe(operation);
       const current = await (signal ? observeSignal.run(signal, readLease) : readLease()).catch(() => null);
       if (signal?.aborted || current?.status !== 'pending') return { current, provider: null };
-      const provider = await Sandbox.get({ ...credentials, name: providerName, resume: false, signal }).catch(() => null);
+      const provider = await getSandbox(providerName, signal).catch(() => null);
       return { current, provider };
     }
 
@@ -710,10 +701,13 @@ try {
   if (args.length === 1 && args[0] === '--help') {
     console.log('Usage: node scripts/capsule_vercel_worker.mjs CONFIG NODE JOB OPERATION REQUESTED_AT_MS TTL_MS');
   } else {
-    await main(args, token);
+    await main(args);
   }
 } catch (error) {
-  const message = String(error?.message ?? error);
+  // SDK failures may echo opaque credentials in headers or response bodies.
+  const message = process.env.CAPSULE_VERCEL_OIDC_TOKEN_FILE !== undefined || process.env.AI_GATEWAY_API_KEY !== undefined
+    ? 'Worker failed. Verify credentials and inspect the local lease state.'
+    : String(error?.message ?? error);
   console.error((token ? message.replaceAll(token, '[redacted]') : message)
     .replace(/\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/g, '[redacted]')
     .slice(0, 500));

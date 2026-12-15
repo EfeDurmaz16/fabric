@@ -8,6 +8,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { checkWorkerCredentials } from './capsule_vercel_auth.mjs';
 
 const env = process.env;
 const home = env.FABRIC_HOME;
@@ -77,7 +78,7 @@ async function newNode(dir, workers = []) {
 function artifacts(config) {
   step = 'Check the Capsule bridge, Sandbox SDK and installed actuator files.';
   for (const file of [config.capsuleBridgeEntry, config.sandboxSdkEntry,
-    ...['worker', 'transport', 'guest', 'stop_cadence', 'stop_webhook']
+    ...['worker', 'auth', 'transport', 'guest', 'stop_cadence', 'stop_webhook']
       .map(name => join(bundle, 'capsule_vercel_' + name + '.mjs'))]) {
     check(isAbsolute(file));
     const info = lstatSync(file);
@@ -111,14 +112,23 @@ function files(config, [authority, ...workers], forecast) {
   };
 }
 
-function checkCredentials(config) {
-  step = 'Check VERCEL_OIDC_TOKEN format, development project, team and expiry beyond the lease.';
-  const token = env.VERCEL_OIDC_TOKEN;
-  check(typeof token === 'string' && /^[\w-]+\.[\w-]+\.[\w-]+$/.test(token));
-  const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url'));
-  check(claims.owner_id === config.account && claims.project_id === config.project
-    && claims.environment === 'development' && Number.isSafeInteger(claims.exp)
-    && claims.exp * 1000 > Date.now() + ttl + 60_000);
+async function checkCredentials(config) {
+  step = 'Check project OIDC or the owner-only CI assertion, audience and separate AI Gateway key.';
+  const { federated } = await checkWorkerCredentials({ config, expiresAtMs: Date.now() + ttl, env });
+  if (!federated) return;
+
+  // Inspect the trusted local modules without passing credentials or calling an exchange.
+  step = 'Install a Capsule bridge with renewable Vercel credentials and its matching Sandbox SDK.';
+  const result = execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import { pathToFileURL } from 'node:url';
+    const bridge = await import(pathToFileURL(process.argv[1]));
+    const sdk = await import(pathToFileURL(process.argv[2]));
+    if (['vercelWorkerPool', 'createVercelOidcProvider', 'vercelConnector'].every(
+      name => typeof bridge[name] === 'function') && typeof sdk.Sandbox?.get === 'function') {
+      process.stdout.write('ready');
+    }
+  `, config.capsuleBridgeEntry, config.sandboxSdkEntry], { ...io, cwd: bundle, env: {}, encoding: 'utf8' });
+  check(result === 'ready');
 }
 
 // The preview includes a pinned bridge and a verified guest. Operators
@@ -209,7 +219,7 @@ async function run() {
   for (const [name, data] of Object.entries(files(config, nodes, forecast))) {
     check(owned(join(home, name)).toString() === data);
   }
-  checkCredentials(config);
+  await checkCredentials(config);
   console.log('Local configuration matches. OIDC claims are unverified. No daemon, provider or model was contacted.');
 }
 
