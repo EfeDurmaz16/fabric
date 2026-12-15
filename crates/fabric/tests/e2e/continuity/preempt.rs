@@ -35,6 +35,12 @@ elif [ "$prompt" = batch ]; then
   echo "$file" > "$HOME/source-session"
   if [ -f "$HOME/keep-writer" ]; then exec 3>>"$file"; fi
   touch "$HOME/ready" || exit 16
+  if [ -f "$HOME/report-idle" ]; then
+    for i in 0 1 2 3 4; do
+      echo '{"type":"fabric.activity","state":"idle","background":0,"quiescent":true}'
+      if [ "$i" != 4 ]; then sleep 4; fi
+    done
+  fi
   exec sleep 3600
 elif [ "$prompt" = older ]; then
   [ -f "$HOME/resumed" ] || exit 19
@@ -98,8 +104,59 @@ async fn e2e_cordoned_runner_refuses_preemption_before_holding_the_source() -> F
 enum Case {
     Cordon,
     Yield,
+    Quiet,
     Export,
     Writer,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real time idle window and Python 3 required"]
+async fn e2e_quiet_wrapper_yields_one_slot_and_restores_the_native_session() -> Fallible {
+    scenario(Case::Quiet).await
+}
+
+fn request_idle_yield(authority: &Node, args: &[&str], generation: u64) -> Fallible {
+    use std::path::Path;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+    let bin = Path::new(env!("CARGO_BIN_EXE_fabric"))
+        .parent()
+        .ok_or("missing Fabric binary directory")?;
+    let mut path = vec![bin.to_path_buf()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let output = std::process::Command::new("python3")
+        .arg("-B")
+        .arg(root.join("fleet_activity.py"))
+        .args([
+            "--job",
+            args[2],
+            "--attempt",
+            args[4],
+            "--generation",
+            &generation.to_string(),
+            "--preempt-for",
+            args[6],
+            "--trust-runner",
+            "--replay-safe",
+            "--samples",
+            "20",
+            "--idle-ms",
+            "15000",
+        ])
+        .env("FABRIC_HOME", authority.state())
+        .env("PATH", std::env::join_paths(path)?)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["preemption"], "requested");
+    assert!(
+        report["observed_idle_streak_ms"]
+            .as_u64()
+            .ok_or("missing idle streak")?
+            >= 15000
+    );
+    Ok(())
 }
 
 fn configure(authority: &Node, runner: &Node) -> Fallible {
@@ -155,6 +212,10 @@ async fn scenario(case: Case) -> Fallible {
     fs::create_dir(&home)?;
     if case == Case::Writer {
         fs::write(home.join("keep-writer"), "yes")?;
+    }
+    if case == Case::Quiet {
+        fs::write(home.join("report-idle"), "yes")?;
+        runner.daemon_env("FABRIC_ACTIVITY_HINTS", "1".into());
     }
     runner.daemon_env("HOME", home.clone().into_os_string());
     runner.start(None)?;
@@ -212,6 +273,9 @@ async fn scenario(case: Case) -> Fallible {
     }
     if case == Case::Writer {
         return verify_rollback(&authority, &client, &home, batch, urgent, &args).await;
+    }
+    if case == Case::Quiet {
+        request_idle_yield(&authority, &args, before.job.generation.get())?;
     }
     let accepted = authority.run(&args)?;
     assert!(
