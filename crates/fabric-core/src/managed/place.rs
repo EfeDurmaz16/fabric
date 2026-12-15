@@ -158,12 +158,15 @@ pub fn place_with_routing(
 ) -> PlacementDecision {
     let mut eligible: Vec<(Key, Candidate)> = Vec::new();
     let mut excluded: Vec<Candidate> = Vec::new();
-    let mut seen: Vec<crate::id::NodeId> = Vec::new();
-    for probe in input.candidates.iter().take(MAX_CANDIDATES) {
-        if seen.contains(&probe.node) {
+    // A prefix miss proves this identity is new. On a hit, check the
+    // full authenticated identity, keeping the first probe as before.
+    let mut seen_prefix = [false; 256];
+    for (i, probe) in input.candidates.iter().take(MAX_CANDIDATES).enumerate() {
+        let prefix = usize::from(probe.node.to_bytes()[0]);
+        if seen_prefix[prefix] && input.candidates[..i].iter().any(|p| p.node == probe.node) {
             continue;
         }
-        seen.push(probe.node);
+        seen_prefix[prefix] = true;
         let mut reasons = exclusions(input, probe);
         let route = routing.map(|policy| {
             let profile = policy.runners.get(&probe.node).copied().unwrap_or_default();
@@ -214,13 +217,12 @@ pub fn place_with_routing(
 
 /// Every reason `probe`'s node is not eligible; empty when it is.
 fn exclusions(input: &PlacementInput<'_>, probe: &Probe) -> Vec<Exclusion> {
-    let mut out = Vec::new();
     let Some(advert) = &probe.advert else {
-        out.push(Exclusion::NoAnswer {
+        return vec![Exclusion::NoAnswer {
             within_ms: PROBE_BOUND_MS,
-        });
-        return out;
+        }];
     };
+    let mut out = Vec::new();
     let age_ms = input.now_ms.saturating_sub(advert.measured_at_ms);
     if age_ms > u64::from(PROBE_BOUND_MS) {
         out.push(Exclusion::Stale { age_ms });
