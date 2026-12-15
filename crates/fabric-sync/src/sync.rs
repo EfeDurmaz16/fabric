@@ -70,7 +70,20 @@ impl Home {
         let root = self.dir.join("store");
         match Store::open(&root) {
             Ok(store) => Ok(store),
-            Err(StoreError::NotAStore { .. }) => Ok(Store::create(&root, ChunkParams::DEFAULT)?),
+            Err(StoreError::NotAStore { .. }) => {
+                let profile = crate::env_var("CHUNK_PROFILE");
+                let params = match std::env::var_os(&profile) {
+                    None => ChunkParams::DEFAULT,
+                    Some(value) if value == "default" => ChunkParams::DEFAULT,
+                    Some(value) if value == "delta" => ChunkParams::DELTA,
+                    Some(_) => {
+                        return Err(SyncError::Refused {
+                            reason: format!("{profile} must be default or delta for a new store"),
+                        });
+                    }
+                };
+                Ok(Store::create(&root, params)?)
+            }
             Err(e) => Err(e.into()),
         }
     }

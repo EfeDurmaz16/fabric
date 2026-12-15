@@ -115,6 +115,16 @@ impl ChunkParams {
         zstd_level: 3,
     };
 
+    /// For frequently edited binaries. Files over 1 MiB use smaller content
+    /// boundaries so a local edit can reuse the remainder on another store.
+    pub const DELTA: ChunkParams = ChunkParams {
+        whole_file_limit: 1 << 20,
+        min_size: 128 << 10,
+        avg_size: 512 << 10,
+        max_size: 1 << 20,
+        zstd_level: 3,
+    };
+
     /// Checks the rules of the chunker and of the object bound, and builds the parameters.
     ///
     /// The chunker needs `64 <= min_size <= avg_size <= max_size` and an
@@ -309,8 +319,38 @@ impl ObjectStore {
         }
         let compressed =
             zstd::bulk::compress(bytes, self.params.zstd_level).map_err(|e| io_err(&path, e))?;
-        let published = durable::publish_noclobber(&self.tmp_dir, &path, &compressed)
-            .map_err(|e| io_err(&path, e))?;
+        self.install(id, &path, &compressed)
+    }
+
+    /// Imports a peer's compressed object after bounding, decoding and
+    /// hashing it here. Only a single size-bearing frame can go straight
+    /// to disk. Normalize legacy encodings so file size checks on publish
+    /// can still rely on the first frame's header.
+    pub fn put_stored(&self, id: ChunkId, stored: &[u8]) -> Result<StoredChunk, ObjectError> {
+        let bytes = Self::decode(id, stored)?;
+        // A skippable frame can decode as an empty object while carrying
+        // arbitrary bytes. Always encode empty content ourselves.
+        if bytes.is_empty()
+            || zstd::zstd_safe::get_frame_content_size(stored)
+                .ok()
+                .flatten()
+                != Some(bytes.len() as u64)
+            || zstd::zstd_safe::find_frame_compressed_size(stored) != Ok(stored.len())
+            || stored.len() > zstd::zstd_safe::compress_bound(bytes.len())
+        {
+            return self.put(&bytes);
+        }
+        self.install(id, &self.object_path(id), stored)
+    }
+
+    fn install(
+        &self,
+        id: ChunkId,
+        path: &Path,
+        compressed: &[u8],
+    ) -> Result<StoredChunk, ObjectError> {
+        let published = durable::publish_noclobber(&self.tmp_dir, path, compressed)
+            .map_err(|e| io_err(path, e))?;
         {
             // Marked and made fresh at once, so a flush that takes the
             // shard takes the object with it.
@@ -322,7 +362,10 @@ impl ObjectStore {
         }
         Ok(StoredChunk {
             id,
-            stored_len: compressed.len() as u64,
+            stored_len: match published {
+                Published::New => compressed.len() as u64,
+                Published::Existed => self.stored_len(id)?,
+            },
             new: published == Published::New,
         })
     }
@@ -437,9 +480,34 @@ impl ObjectStore {
     /// refused before it is loaded: a grown file never decides the size of
     /// the buffer.
     pub fn read(&self, id: ChunkId) -> Result<Vec<u8>, ObjectError> {
-        let path = self.object_path(id);
+        Self::decode(id, &self.read_stored(id)?)
+    }
+
+    fn decode(id: ChunkId, stored: &[u8]) -> Result<Vec<u8>, ObjectError> {
         let bound = MAX_OBJECT_LEN as usize;
-        let stored_bound = zstd::zstd_safe::compress_bound(bound) as u64;
+        if stored.len() > zstd::zstd_safe::compress_bound(bound) {
+            return Err(ObjectError::Corrupt { id });
+        }
+        let capacity = match zstd::zstd_safe::get_frame_content_size(stored) {
+            Ok(Some(n)) if usize::try_from(n).is_ok_and(|n| n <= bound) => {
+                usize::try_from(n).unwrap_or(bound)
+            }
+            Ok(None) => bound,
+            _ => return Err(ObjectError::Corrupt { id }),
+        };
+        let bytes =
+            zstd::bulk::decompress(stored, capacity).map_err(|_| ObjectError::Corrupt { id })?;
+        if ChunkId::of(&bytes) != id {
+            return Err(ObjectError::Corrupt { id });
+        }
+        Ok(bytes)
+    }
+
+    /// Returns a bounded frame without decoding it. The receiver checks
+    /// the hash. Bound the open file even if its length changes mid-read.
+    pub fn read_stored(&self, id: ChunkId) -> Result<Vec<u8>, ObjectError> {
+        let path = self.object_path(id);
+        let bound = zstd::zstd_safe::compress_bound(MAX_OBJECT_LEN as usize);
         let file = match open_regular(&path) {
             Ok(Some(file)) => file,
             Ok(None) => return Err(ObjectError::Corrupt { id }),
@@ -448,50 +516,18 @@ impl ObjectStore {
             }
             Err(e) => return Err(io_err(&path, e)),
         };
-        let mut compressed = Vec::new();
-        file.take(stored_bound + 1)
+        let len = file.metadata().map_err(|e| io_err(&path, e))?.len();
+        if len > bound as u64 {
+            return Err(ObjectError::Corrupt { id });
+        }
+        let mut compressed = Vec::with_capacity(usize::try_from(len).unwrap_or(bound));
+        file.take(bound as u64 + 1)
             .read_to_end(&mut compressed)
             .map_err(|e| io_err(&path, e))?;
-        if compressed.len() as u64 > stored_bound {
+        if compressed.len() > bound {
             return Err(ObjectError::Corrupt { id });
         }
-        let capacity = match zstd::zstd_safe::get_frame_content_size(&compressed) {
-            Ok(Some(n)) if usize::try_from(n).is_ok_and(|n| n <= bound) => {
-                usize::try_from(n).unwrap_or(bound)
-            }
-            Ok(None) => bound,
-            _ => return Err(ObjectError::Corrupt { id }),
-        };
-        let bytes = zstd::bulk::decompress(&compressed, capacity)
-            .map_err(|_| ObjectError::Corrupt { id })?;
-        if ChunkId::of(&bytes) != id {
-            return Err(ObjectError::Corrupt { id });
-        }
-        Ok(bytes)
-    }
-
-    /// Returns an object's file as stored, one zstd frame, without decompressing it.
-    ///
-    /// This is what a peer receives for a chunk (ADR 0013, Chunks travel as
-    /// stored); the receiver decompresses and checks the hash. A file larger
-    /// than zstd's worst case for `MAX_OBJECT_LEN` is `Corrupt`, so a damaged
-    /// store never makes this node read or send more than one bulk frame.
-    pub fn read_stored(&self, id: ChunkId) -> Result<Vec<u8>, ObjectError> {
-        let path = self.object_path(id);
-        let bound = zstd::zstd_safe::compress_bound(MAX_OBJECT_LEN as usize) as u64;
-        match fs::metadata(&path) {
-            Ok(meta) if meta.len() > bound => return Err(ObjectError::Corrupt { id }),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(ObjectError::Missing { id });
-            }
-            Err(e) => return Err(io_err(&path, e)),
-        }
-        match fs::read(&path) {
-            Ok(bytes) => Ok(bytes),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(ObjectError::Missing { id }),
-            Err(e) => Err(io_err(&path, e)),
-        }
+        Ok(compressed)
     }
 
     /// True when this process linked the object and its shard is still owed a flush.

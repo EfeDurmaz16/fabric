@@ -73,12 +73,12 @@ pub(crate) fn has_snapshot(store: &Store, id: SnapshotId) -> Result<bool, SyncEr
     }
 }
 
-/// An object on disk without a catalog row, which a cut copy leaves, counts
-/// as held: publish verifies such an object before a row names it.
+/// Check the bytes before counting a cache hit. A stale catalog row or a
+/// present but damaged file must never let a push advance the head.
 pub(crate) fn missing(store: &Store, ids: &[ChunkId]) -> Result<Vec<ChunkId>, SyncError> {
     let mut out = Vec::new();
     for &id in ids {
-        match store.objects().stored_len(id) {
+        match store.objects().read(id) {
             Ok(_) => {}
             Err(ObjectError::Missing { .. }) => out.push(id),
             Err(e) => return Err(e.into()),
@@ -105,18 +105,15 @@ pub(crate) fn get(store: &Store, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, SyncEr
 /// bytes that do not hash to the id they came under are refused.
 pub(crate) fn put(store: &Store, chunks: &[(ChunkId, Vec<u8>)]) -> Result<(), SyncError> {
     for (id, stored) in chunks {
-        let bad = |why: &str| SyncError::Protocol {
-            reason: format!("object {id} {why}"),
-        };
-        if stored.len() > max_stored_len() {
-            return Err(bad("is longer than any stored object"));
+        match store.objects().put_stored(*id, stored) {
+            Ok(_) => {}
+            Err(ObjectError::Corrupt { .. }) => {
+                return Err(SyncError::Protocol {
+                    reason: format!("object {id} is invalid or does not hash to its id"),
+                });
+            }
+            Err(e) => return Err(e.into()),
         }
-        let bytes = zstd::bulk::decompress(stored, MAX_OBJECT_LEN as usize)
-            .map_err(|_| bad("is not one zstd frame of at most the largest object"))?;
-        if ChunkId::of(&bytes) != *id {
-            return Err(bad("does not hash to its id"));
-        }
-        store.objects().put(&bytes)?;
     }
     Ok(())
 }
