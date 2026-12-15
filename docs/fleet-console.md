@@ -36,6 +36,38 @@ edits are excluded. Each job can incur model and worker costs. Repeating
 the same approval reconnects to the same batch. If the staged input changed,
 preview again. Keep the plan files in your private Fabric home.
 
+## See first activity
+
+For managed Codex jobs on the owner node, `fabric run --follow` and
+`fabric ps "$BATCH" --watch` show the first observed tool start, tool completion
+or nonempty agent message on stderr. The CLI polls owner inspection. With
+`--json` the final outcome has an optional `first_activity` object with
+`kind` and `launch_elapsed_ms`. The runner starts its monotonic timer when
+it begins launching the harness. This excludes queueing and workspace setup.
+A tool completion can be the first observable event. It says nothing about
+whether the tool succeeded.
+
+The event omits the prompt, message, tool arguments and output. The runner
+skips malformed records and lines over 256 KiB. It keeps the latest 1,024
+local milestones in memory across all jobs. A restart, eviction or fast exit
+can leave the field absent.
+
+For a remote runner, get the exact job, attempt and generation from
+`fabric inspect "$JOB" --timings --json` on the owner node. Run this filter
+on the worker with its private, plain-text Fabric daemon log. Keep the log
+on that worker. Only the filter's output should cross a trusted connection.
+
+```sh
+tail -n 1000 -F "$DAEMON_LOG" | python3 scripts/fleet_events.py "$JOB" "$ATTEMPT" "$GENERATION"
+```
+
+The filter prints one JSON line and exits on the first exact match. It
+requires the daemon's default INFO format. With finite input it exits 1
+when no record matches. Stop the tail if the attempt ends without a match.
+A retry has a new grant and needs new selectors. These logs can be replayed
+and do not prove successful execution or current ownership. The runner
+does not relay these records through the authority protocol.
+
 ## Limit each job to named files
 
 Automatic cloud placement requires a file list for each goal. Prepare it

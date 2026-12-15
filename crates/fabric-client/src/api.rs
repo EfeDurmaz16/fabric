@@ -2422,6 +2422,27 @@ impl From<&fabric_core::managed::Program> for ProgramWire {
     }
 }
 
+/// A structured milestone from a managed harness. Contains no harness text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    /// A completed, nonempty message from the agent.
+    AgentMessage,
+    /// The harness reported starting a tool.
+    ToolStarted,
+    /// A completed tool was seen before any start or message.
+    ToolCompleted,
+}
+
+/// Best-effort metadata for the first meaningful event seen on this runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstActivity {
+    /// What the harness reported.
+    pub kind: ActivityKind,
+    /// Monotonic milliseconds since the runner began launching the harness.
+    pub launch_elapsed_ms: u64,
+}
+
 /// One attempt of a managed job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedAttempt {
@@ -2451,6 +2472,9 @@ pub struct ManagedAttempt {
         with = "text::option"
     )]
     pub running_observation_seq: Option<EventSeq>,
+    /// Recent local activity, only on owner inspection. Never journal evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_activity: Option<FirstActivity>,
     /// The snapshot this attempt started from, when recorded.
     #[serde(
         default,
@@ -3527,6 +3551,7 @@ impl From<&ManagedState> for ManagedJob {
                         fabric_core::managed::ResourceRef::Node { node } => node,
                     }),
                     running_observation_seq: None,
+                    first_activity: None,
                     initial_checkpoint: attempt.initial_checkpoint,
                     snapshot: match attempt.status {
                         AttemptStatus::Checkpointed { snapshot } => Some(snapshot),

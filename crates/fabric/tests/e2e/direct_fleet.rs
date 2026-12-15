@@ -126,3 +126,105 @@ fn model_selection_is_validated_and_part_of_the_default_batch() -> Fallible {
     node.fails(&[&args[..], &["--model", "model-a", "--harness", "claude"]].concat())?;
     Ok(())
 }
+
+/// The fake harness cannot finish until the live CLI has shown the first
+/// tool. An exit-time replay cannot satisfy this handshake.
+#[test]
+fn local_follow_shows_first_activity_while_the_harness_is_live() -> Fallible {
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 'codex-cli 0.155.1' ;;
+  login) exit 0 ;;
+  exec)
+    echo '{"type":"thread.started","thread_id":"test-thread"}'
+    echo '{"type":"item.started","item":{"type":"command_execution","command":"PRIVATE_TOOL"}}'
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"PRIVATE_MESSAGE"}}'
+    for i in $(seq 1 200); do
+      if [ -f "$HOME/release" ]; then exit 0; fi
+      sleep 0.1
+    done
+    exit 71 ;;
+esac
+"#,
+    )?;
+    node.daemon_env("FABRIC_LOG", "info".into());
+    node.start(None)?;
+    let project = env.root.join("source");
+    fs::create_dir(&project)?;
+    fs::write(project.join("hello.txt"), "original\n")?;
+    let mut cli = node.spawn(&[
+        "run",
+        "--repo",
+        project.to_str().ok_or("project")?,
+        "--include",
+        "hello.txt",
+        "--goal",
+        "PRIVATE_GOAL",
+        "--follow",
+    ])?;
+    let stderr = cli.stderr.take().ok_or("stderr")?;
+    let release = env.home.join("release");
+    let reader = std::thread::spawn(move || -> std::io::Result<String> {
+        let mut notes = String::new();
+        for line in BufReader::new(stderr).lines() {
+            let line = line?;
+            if line.contains("first activity: tool started") {
+                fs::write(&release, "")?;
+            }
+            notes.push_str(&line);
+            notes.push('\n');
+        }
+        Ok(notes)
+    });
+    let output = crate::world::finish(cli, Duration::from_secs(30))?;
+    let notes = reader.join().map_err(|_| "reading notes")??;
+    assert!(output.status.success(), "{notes}");
+    assert_eq!(notes.matches("first activity:").count(), 1);
+    assert!(!notes.contains("PRIVATE"));
+    let log = node.log();
+    let events: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("managed first activity"))
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains("activity=ToolStarted"));
+    assert!(!events[0].contains("PRIVATE"));
+    let batch = notes
+        .lines()
+        .find_map(|line| line.strip_prefix("Batch "))
+        .ok_or("batch")?;
+    let replay = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(
+        replay["outcomes"][0]["first_activity"]["kind"],
+        "tool_started"
+    );
+    assert!(!replay.to_string().contains("PRIVATE"));
+    let outcome = &replay["outcomes"][0];
+    let filtered = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/fleet_events.py"
+        ))
+        .args([
+            outcome["job"].as_str().ok_or("job")?,
+            outcome["attempt"].as_str().ok_or("attempt")?,
+            "1",
+        ])
+        .stdin(fs::File::open(node.state().join("daemon.log"))?)
+        .output()?;
+    assert!(filtered.status.success(), "{}", events[0]);
+    let projected: serde_json::Value = serde_json::from_slice(&filtered.stdout)?;
+    assert_eq!(projected["kind"], "tool_started");
+    assert_eq!(
+        projected["launch_elapsed_ms"],
+        outcome["first_activity"]["launch_elapsed_ms"]
+    );
+    Ok(())
+}

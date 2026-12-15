@@ -19,6 +19,8 @@
 //! What the runner counts: launches taken, reports sent and refused,
 //! heartbeats and grant-ending verdicts obeyed. Recovery phases are timed on the runner.
 
+mod adaptive;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,6 +48,8 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use crate::executor::{Executor, ExecutorError};
 use crate::local;
+
+mod activity;
 
 fn log_recovery_phase(token: GrantToken, phase: &'static str, start: Instant) {
     tracing::info!(
@@ -75,8 +79,9 @@ pub(crate) struct Prepared {
 pub(crate) struct HarnessPlan {
     direct_snapshot: bool,
     codex_model: Option<String>,
-    /// The attempt.
-    pub attempt: AttemptId,
+    /// The grant and whether it belongs to the local authority.
+    token: GrantToken,
+    local: bool,
     /// The harness.
     pub harness: HarnessKind,
     /// The root it runs in.
@@ -136,6 +141,8 @@ pub(crate) trait Host: Send + Sync {
     fn trace(&self) -> crate::otel::Tracer {
         crate::otel::Tracer::off()
     }
+    /// Existing state directory, even before the first launch record.
+    fn state_root(&self) -> Option<PathBuf>;
     /// Whether this node can start `harness`.
     fn has_harness(&self, harness: &HarnessKind) -> BoxFuture<'_, bool>;
     /// Prepares the attempt's root (the launch path, step 2).
@@ -253,6 +260,7 @@ pub(crate) struct Runner {
     /// Where the records of the launches taken live.
     taken: PathBuf,
     limits: Option<(NodeId, Arc<crate::authority_config::RunnerLimits>)>,
+    adaptive: Option<adaptive::Monitor>,
     attempts: Mutex<BTreeMap<AttemptId, Arc<Ctl>>>,
     heartbeat: Duration,
     launches: AtomicU64,
@@ -261,6 +269,7 @@ pub(crate) struct Runner {
     heartbeats: AtomicU64,
     stale_obeyed: AtomicU64,
     presented: AtomicU64,
+    first_activity: activity::Recent,
 }
 
 impl std::fmt::Debug for Runner {
@@ -306,6 +315,7 @@ impl Runner {
             host: OnceLock::new(),
             taken,
             limits: None,
+            adaptive: None,
             attempts: Mutex::new(BTreeMap::new()),
             heartbeat: Duration::from_millis(HEARTBEAT_MS),
             launches: AtomicU64::new(0),
@@ -314,6 +324,7 @@ impl Runner {
             heartbeats: AtomicU64::new(0),
             stale_obeyed: AtomicU64::new(0),
             presented: AtomicU64::new(0),
+            first_activity: activity::Recent::default(),
         }
     }
 
@@ -322,6 +333,8 @@ impl Runner {
         node: NodeId,
         limits: Option<Arc<crate::authority_config::RunnerLimits>>,
     ) -> Self {
+        self.adaptive = (std::env::var("FABRIC_RUNNER_ADAPTIVE").as_deref() == Ok("1"))
+            .then(adaptive::Monitor::default);
         self.limits = limits.map(|limits| (node, limits));
         self
     }
@@ -329,7 +342,7 @@ impl Runner {
     // The caller holds the attempts lock through insertion. Charges live exactly
     // as long as the corresponding attempt, including preparation and shutdown.
     fn admit(
-        &self,
+        self: &Arc<Self>,
         attempts: &BTreeMap<AttemptId, Arc<Ctl>>,
         request: &LaunchRequest,
     ) -> Result<fabric_journal::ResourceCharge, LaunchRefusal> {
@@ -354,11 +367,25 @@ impl Runner {
         } else {
             fabric_journal::ResourceCharge::default()
         };
-        if limits
-            .slots_for(*node)
-            .is_some_and(|cap| attempts.len() >= usize::from(cap.get()))
-        {
-            return Err(LaunchRefusal::AtCapacity);
+        if let Some(slots) = limits.slots_for(*node) {
+            let cap = usize::from(slots.get());
+            if attempts.len() >= cap {
+                return Err(LaunchRefusal::AtCapacity);
+            }
+            // Only lower a configured local limit. A remote authority cannot
+            // enable sampling or raise the worker's hard reservations.
+            if cap > 1
+                && resources.is_some()
+                && let Some(monitor) = &self.adaptive
+                && !monitor.permits(
+                    self,
+                    attempts.len(),
+                    cap,
+                    request.policy.placement.disk_bytes,
+                )
+            {
+                return Err(LaunchRefusal::AtCapacity);
+            }
         }
         Ok(charge)
     }
@@ -759,7 +786,8 @@ impl Runner {
                     line.strip_prefix(fabric_core::managed::launch::DIRECT_CODEX_MODEL)
                         .map(str::to_owned)),
                 direct_snapshot: request.intent.acceptance.iter().any(|s| s == crate::launch::OUTPUT_CRITERION),
-                attempt,
+                token,
+                local: from.is_none(),
                 harness: request.intent.harness.clone(),
                 root: prepared.root.clone(),
                 resume: if achieved == Some(Fidelity::NativeSession) {
@@ -1680,6 +1708,10 @@ fn set_aside(root: &std::path::Path, attempt: AttemptId) -> Result<(), String> {
 }
 
 impl Host for NodeHost {
+    fn state_root(&self) -> Option<PathBuf> {
+        Some(self.node.upgrade()?.cfg.state.root().to_owned())
+    }
+
     fn trace(&self) -> crate::otel::Tracer {
         self.node()
             .map_or_else(|_| crate::otel::Tracer::off(), |node| node.trace.clone())
@@ -1795,6 +1827,7 @@ impl Host for NodeHost {
         plan: HarnessPlan,
     ) -> BoxFuture<'_, Result<Box<dyn HarnessProcess>, String>> {
         Box::pin(async move {
+            let launch_start = Instant::now();
             let node = self.node()?;
             let tool_env = node.node_env();
             let harness_env = node.harness_env(&tool_env).map_err(|e| e.to_string())?;
@@ -1833,7 +1866,6 @@ impl Host for NodeHost {
                     HarnessKind::ClaudeCode => {
                         Some(fabric_harness::claude::ClaudeCode::read_headless_line)
                     }
-                    HarnessKind::Codex => Some(fabric_harness::codex::Codex::read_headless_line),
                     HarnessKind::OpenCode => {
                         Some(fabric_harness::opencode::OpenCode::read_headless_line)
                     }
@@ -1844,13 +1876,26 @@ impl Host for NodeHost {
                     HarnessKind::CursorAgent => {
                         Some(fabric_harness::cursor::CursorAgent::read_headless_line)
                     }
-                    HarnessKind::Acp { .. } => None,
+                    HarnessKind::Codex | HarnessKind::Acp { .. } => None,
                 };
             let capturer = Arc::clone(&self.capturer);
-            let attempt = plan.attempt;
+            let attempt = plan.token.attempt;
             if let Some(stdout) = running.child_mut().stdout.take() {
+                let recent = plan.local.then(|| node.runner.first_activity.clone());
+                let codex = plan.harness == HarnessKind::Codex;
                 tokio::spawn(async move {
                     use tokio::io::AsyncBufReadExt;
+                    if codex {
+                        activity::drain_codex(
+                            stdout,
+                            |session| capturer.set_session(attempt, session),
+                            |kind| {
+                                activity::record(recent.as_ref(), plan.token, launch_start, kind);
+                            },
+                        )
+                        .await;
+                        return;
+                    }
                     let mut lines = tokio::io::BufReader::new(stdout).lines();
                     let mut report = fabric_harness::TurnReport::default();
                     let mut named = false;
@@ -2196,6 +2241,9 @@ mod tests {
     }
 
     impl Host for FakeHost {
+        fn state_root(&self) -> Option<PathBuf> {
+            Some(self.dir.parent()?.to_owned())
+        }
         fn has_harness(&self, _harness: &HarnessKind) -> BoxFuture<'_, bool> {
             Box::pin(async { true })
         }
@@ -2513,6 +2561,10 @@ mod tests {
     }
 
     fn limited_bench(cpu: u32, memory: u32, slots: u16) -> Bench {
+        limited_bench_with_disk(cpu, memory, slots, 17_179_869_184)
+    }
+
+    fn limited_bench_with_disk(cpu: u32, memory: u32, slots: u16, disk: u64) -> Bench {
         let mut b = bench(Script::default());
         let node = NodeId::from_bytes([3; 32]);
         let path = b.dir.path().join("authority.toml");
@@ -2520,7 +2572,7 @@ mod tests {
             &path,
             format!(
                 "[runner_slots]\n{node}={slots}\n[runner_resources.{node}]\n\
-             cpu_millis={cpu}\nmemory_mib={memory}\ndisk_bytes=17179869184\n\
+             cpu_millis={cpu}\nmemory_mib={memory}\ndisk_bytes={disk}\n\
              [workload_resources.default]\ncpu_millis=1000\nmemory_mib=512\n"
             ),
         )
@@ -2531,6 +2583,101 @@ mod tests {
             .unwrap();
         Arc::get_mut(&mut b.runner).unwrap().limits = Some((node, limits));
         b
+    }
+
+    #[tokio::test]
+    async fn adaptive_disk_is_checked_before_the_first_record_even_with_a_cold_or_optimistic_sample()
+     {
+        let mut b = limited_bench_with_disk(2000, 2048, 2, i64::MAX.unsigned_abs());
+        let (monitor, cpu) = adaptive::Monitor::controlled();
+        Arc::get_mut(&mut b.runner).unwrap().adaptive = Some(monitor);
+        let mut launch = request(1);
+        launch.policy.placement.disk_bytes = i64::MAX.unsigned_abs();
+        for warm in [false, true] {
+            if warm {
+                cpu(10);
+            }
+            assert_eq!(
+                b.runner.launch(None, launch.clone()).await,
+                refused(LaunchRefusal::AtCapacity)
+            );
+            assert!(!b.runner.taken.exists());
+            assert_eq!(b.runner.counters().launches, 0);
+        }
+        launch.policy.placement.disk_bytes = 1;
+        assert_eq!(
+            b.runner.launch(None, launch.clone()).await,
+            LaunchAnswer::Accepted
+        );
+        until("started", || names(&b.host).contains(&"started")).await;
+        b.runner
+            .instruct(
+                None,
+                launch.token,
+                Instruction::Stop {
+                    reason: "done".into(),
+                },
+            )
+            .await;
+        ended(&b, 1).await;
+    }
+
+    #[tokio::test]
+    async fn adaptive_pressure_defers_without_a_marker_and_recovers_under_hard_caps() {
+        let mut b = limited_bench(2000, 2048, 3);
+        let (monitor, cpu) = adaptive::Monitor::controlled();
+        Arc::get_mut(&mut b.runner).unwrap().adaptive = Some(monitor);
+        let distinct = |n| {
+            let mut r = request(n);
+            r.token.job = JobId::from_bytes([n; 16]);
+            r.policy.placement.disk_bytes = 1;
+            r
+        };
+        let first = distinct(1);
+        let second = distinct(2);
+        let third = distinct(3);
+        assert_eq!(
+            b.runner.launch(None, first.clone()).await,
+            LaunchAnswer::Accepted
+        );
+        cpu(90);
+        assert_eq!(
+            b.runner.launch(None, second.clone()).await,
+            refused(LaunchRefusal::AtCapacity)
+        );
+        assert!(!b.runner.taken_path(second.token.attempt).exists());
+        assert_eq!(
+            b.runner.launch(None, first.clone()).await,
+            refused(LaunchRefusal::AlreadyLaunched)
+        );
+        cpu(20);
+        assert_eq!(
+            b.runner.launch(None, second.clone()).await,
+            LaunchAnswer::Accepted
+        );
+        // Three slots, but only two CPU reservations.
+        assert_eq!(
+            b.runner.launch(None, third).await,
+            refused(LaunchRefusal::AtCapacity)
+        );
+        assert!(!b.runner.taken_path(token(3).attempt).exists());
+        cpu(95);
+        until("both still active", || {
+            names(&b.host).iter().filter(|n| **n == "started").count() == 2
+        })
+        .await;
+        for (n, grant) in [(1, first), (2, second)] {
+            b.runner
+                .instruct(
+                    None,
+                    grant.token,
+                    Instruction::Stop {
+                        reason: "done".into(),
+                    },
+                )
+                .await;
+            ended(&b, n).await;
+        }
     }
 
     #[tokio::test]

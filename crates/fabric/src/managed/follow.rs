@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use fabric_client::api::{
-    ExclusionWire, Inspection, ManagedJob, ReceiptWire, RefusalKind, VerdictWire,
+    ActivityKind, ExclusionWire, FirstActivity, Inspection, ManagedJob, ReceiptWire, RefusalKind,
+    VerdictWire,
 };
 use fabric_client::{Client, ClientError};
 use fabric_core::harness::HarnessKind;
@@ -26,6 +27,8 @@ pub(super) struct Observation {
     pub(super) runner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic: Option<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_activity: Option<FirstActivity>,
 }
 
 /// Only local, fixed text and typed exit codes leave the inspection boundary.
@@ -166,6 +169,50 @@ impl Observation {
         Ok(row)
     }
 
+    fn activity_notice(&self, previous: Option<&Self>) -> Option<String> {
+        let event = self.first_activity?;
+        if previous
+            .is_some_and(|prev| prev.attempt == self.attempt && prev.first_activity.is_some())
+        {
+            return None;
+        }
+        let what = match event.kind {
+            ActivityKind::AgentMessage => "agent message",
+            ActivityKind::ToolStarted => "tool started",
+            ActivityKind::ToolCompleted => "tool completed",
+        };
+        Some(format!(
+            "first activity: {what}, {} ms after harness launch began",
+            event.launch_elapsed_ms
+        ))
+    }
+
+    fn print_changes(
+        &self,
+        index: usize,
+        previous: Option<&Self>,
+        run: &contract::Run,
+    ) -> Result<()> {
+        let id = &self.job;
+        if let Some(notice) = self.activity_notice(previous) {
+            run.notes().print(&[format!("[{index}] {id} {notice}")])?;
+        }
+        if previous.is_none_or(|prev| {
+            prev.state != self.state || prev.attempt != self.attempt || prev.runner != self.runner
+        }) {
+            let runner = self
+                .runner
+                .as_ref()
+                .map_or(String::new(), |r| format!(" runner {r}"));
+            run.notes()
+                .print(&[format!("[{index}] {id} {}{runner}", self.state)])?;
+        }
+        if let Some(hint) = self.guidance() {
+            run.notes().print(&[hint])?;
+        }
+        Ok(())
+    }
+
     pub(super) fn guidance(&self) -> Option<String> {
         let diagnostic = self.diagnostic.as_ref()?;
         let exit = diagnostic
@@ -218,6 +265,7 @@ impl Observation {
             state,
             job_state: job.state.clone(),
             attempt: last.map(|a| a.attempt.to_string()),
+            first_activity: last.and_then(|a| a.first_activity),
             runner: last
                 .and_then(|a| a.assigned_runner)
                 .map(|id| id.to_string()),
@@ -274,6 +322,7 @@ async fn observe(
     let mut remaining = ids.len();
     while remaining > 0 {
         let mut changed = false;
+        let mut awaiting_activity = false;
         // One request at a time, never a thousand simultaneous socket opens.
         for (index, (&id, row)) in ids.iter().zip(&mut rows).enumerate() {
             if row.as_ref().is_some_and(Observation::terminal) {
@@ -299,6 +348,9 @@ async fn observe(
                 failure
             })?;
             let next = Observation::read(id, &inspection)?;
+            awaiting_activity |= next.state == "running"
+                && next.first_activity.is_none()
+                && inspection.job.harness == HarnessKind::Codex;
             if row.as_ref() == Some(&next) {
                 continue;
             }
@@ -306,19 +358,14 @@ async fn observe(
             if next.terminal() {
                 remaining -= 1;
             }
-            let runner = next
-                .runner
-                .as_ref()
-                .map_or(String::new(), |r| format!(" runner {r}"));
-            run.notes()
-                .print(&[format!("[{index}] {id} {}{runner}", next.state)])?;
-            if let Some(hint) = next.guidance() {
-                run.notes().print(&[hint])?;
-            }
+            next.print_changes(index, row.as_ref(), run)?;
             *row = Some(next);
         }
         if remaining > 0 {
             delay = delay_after(delay, changed);
+            if awaiting_activity {
+                delay = delay.min(Duration::from_secs(1));
+            }
             tokio::time::sleep(delay).await;
         }
     }
@@ -372,6 +419,34 @@ mod tests {
             }, "parked":false, "placements":[], "continuations":[], "notes":[],
             "provider_operations":[], "blockers":[], "residuals":[]
         }))?)
+    }
+
+    #[test]
+    fn first_activity_is_metadata_only_and_follows_the_latest_primary() -> Result<()> {
+        let mut data = inspection()?;
+        let id = data.job.job;
+        data.job.attempts[0].status = "running".into();
+        let before = Observation::read(id, &data)?;
+        let event = FirstActivity {
+            kind: ActivityKind::ToolStarted,
+            launch_elapsed_ms: 23,
+        };
+        data.job.attempts[1].first_activity = Some(event);
+        assert_eq!(Observation::read(id, &data)?, before);
+        data.job.attempts[0].first_activity = Some(event);
+        let during = Observation::read(id, &data)?;
+        let notice = during.activity_notice(Some(&before)).unwrap();
+        assert!(notice.contains("tool started, 23 ms"));
+        assert!(!serde_json::to_string(&during)?.contains("private"));
+        data.job.attempts[0].status = "succeeded".into();
+        let after = Observation::read(id, &data)?;
+        assert_eq!(after.activity_notice(Some(&during)), None);
+        data.job.attempts[1].task = data.job.primary_task;
+        let retry = Observation::read(id, &data)?;
+        assert_eq!(retry.activity_notice(Some(&after)), Some(notice));
+        data.job.attempts[1].first_activity = None;
+        assert!(Observation::read(id, &data)?.first_activity.is_none());
+        Ok(())
     }
 
     #[test]

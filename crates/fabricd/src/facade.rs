@@ -813,7 +813,9 @@ impl Node {
 
     /// The owner socket may inspect the historical input binding of this consumer.
     pub(crate) async fn inspect_owner(&self, job: JobId) -> Result<Inspection, NodeError> {
-        self.inspect_view(job, true).await
+        let mut inspection = self.inspect_view(job, true).await?;
+        self.runner.annotate_activity(self.id, &mut inspection.job);
+        Ok(inspection)
     }
 
     async fn inspect_view(&self, job: JobId, owner: bool) -> Result<Inspection, NodeError> {
