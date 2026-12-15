@@ -49,6 +49,60 @@ class ComparisonTest(unittest.TestCase):
     def replace(self, name, **fields):
         save(self.b, name, {**read(self.b / (name + ".json")), **fields})
 
+    def report_models(self):
+        for folder in (self.a, self.b):
+            usage = read(folder / "usage.json")
+            for row in usage["rows"]:
+                row["served_model"] = "m"
+            save(folder, "usage", usage)
+
+    def test_savings_are_signed_and_include_retry_costs(self):
+        self.report_models()
+        rows = read(self.b / "usage.json")["rows"]
+        rows[-1].update(provider_microusd=0, model_microusd=0)
+        self.replace("usage", rows=rows, provider_bill_microusd=2, workers=[self.worker])
+        saved = compare(self.a, self.b)["savings"]
+        self.assertEqual(saved, dict(eligible=True, reasons=[], approval_to_verified_ms=50,
+                                     paid_starts=-1, vm_ms=-120, provider_microusd=1,
+                                     model_microusd=2, retry_microusd=3, total_microusd=3))
+        self.assertEqual(compare(self.b, self.a)["savings"]["total_microusd"], -3)
+
+    def test_savings_require_complete_evidence_for_both_runs(self):
+        self.report_models()
+        original = read(self.b / "usage.json")
+        self.assertEqual(compare(self.a, self.b)["savings"]["total_microusd"], 0)
+        for change, reason in (
+                (dict(provider_bill_microusd=None), "unreconciled_bill"),
+                (dict(provider_bill_microusd=2), "unreconciled_bill"),
+                (dict(workers=None), "missing_inventory"),
+                (dict(workers=[dict(self.worker, cleanup="pending")]), "unconfirmed_cleanup"),
+                (dict(workers=[dict(self.worker, vm_ms=None)]), "missing_lifetime"),
+                (dict(rows=original["rows"][:-1]), "incomplete_charges"),
+                (dict(rows=[dict(r, cleanup="failed") for r in original["rows"]]),
+                 "unconfirmed_cleanup"),
+                (dict(rows=[dict(r, model_microusd=None) for r in original["rows"]]),
+                 "incomplete_charges"),
+                (dict(rows=[dict(r, served_model=None) for r in original["rows"]]),
+                 "missing_served_model")):
+            save(self.b, "usage", {**original, **change})
+            for side, pair in (("candidate", (self.a, self.b)), ("baseline", (self.b, self.a))):
+                with self.subTest(change=change, side=side):
+                    saved = compare(*pair)["savings"]
+                    self.assertFalse(saved["eligible"])
+                    self.assertIn(side + "_" + reason, saved["reasons"])
+                    self.assertIsNone(saved["total_microusd"])
+        save(self.b, "usage", original)
+        self.replace("verified", patch_digest="another")
+        self.assertEqual(compare(self.a, self.b)["savings"]["reasons"], ["different_patch"])
+
+    def test_retry_cannot_silently_switch_models(self):
+        self.report_models()
+        rows = read(self.b / "usage.json")["rows"]
+        rows[-1]["served_model"] = "another"
+        self.replace("usage", rows=rows)
+        with self.assertRaisesRegex(ValueError, "served model"):
+            compare(self.a, self.b)
+
     def test_overlapping_attempts_and_worker_shared_across_retries(self):
         self.replace("usage", workers=[self.worker])
         report = compare(self.a, self.b)
@@ -79,6 +133,7 @@ class ComparisonTest(unittest.TestCase):
         cases = [
             ("plan", dict(model="different")),
             ("plan", dict(automatic=dict(model="other"))),
+            ("plan", dict(capsule=dict(model="other"))),
             ("plan", dict(files=["public.txt"])),
             ("plan", dict(scope=dict(goals=[["private.txt"], ["public.txt"]]))),
             ("plan", dict(goals=["changed", "public task"])),

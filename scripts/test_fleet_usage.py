@@ -32,6 +32,32 @@ class UsageTest(unittest.TestCase):
         self.assertEqual(report["totals"]["total_microusd"], 13)
         self.assertEqual(report["provider_bill_minus_rows_microusd"], 0)
 
+    def test_job_costs_include_retries_and_keep_unknowns_local(self):
+        self.docs.append(dict(timings=dict(schema=1, job="k", attempts=[
+            dict(attempt="c", generation=1)])))
+        self.rows.append(dict(job="k", attempt="c", generation=1, provider_microusd=2))
+        report = reconcile(self.docs, self.export)
+        self.assertEqual([a["total_microusd"] for a in report["attempts"]], [4, 9, None])
+        first, second = report["job_totals"]
+        self.assertEqual((first["job"], first["attempts"], first["priced_attempts"]),
+                         ("j", 2, 2))
+        self.assertEqual((first["total_microusd"], first["retry_microusd"]), (13, 9))
+        self.assertEqual((second["priced_attempts"], second["retry_microusd"]), (0, 0))
+        self.assertIsNone(second["total_microusd"])
+        self.assertIsNone(report["totals"]["total_microusd"])
+        self.assertEqual(report["totals"]["provider_microusd"], 12)
+        self.assertEqual(report["totals"]["retry_microusd"], 9)
+        self.assertEqual(report["provider_bill_minus_rows_microusd"], -2)
+
+    def test_missing_retry_and_filtered_generation(self):
+        self.rows.pop(0)
+        report = reconcile(self.docs, self.export)
+        self.assertIsNone(report["job_totals"][0]["retry_microusd"])
+        self.assertIsNone(report["totals"]["retry_microusd"])
+        self.attempts.pop(0)
+        with self.assertRaisesRegex(ValueError, "unfiltered"):
+            reconcile(self.docs)
+
     def test_partial_unknowns_and_clock_steps(self):
         self.rows.pop()
         self.attempts[0]["ended_ms"] = 1
@@ -47,12 +73,14 @@ class UsageTest(unittest.TestCase):
     def test_no_grants_or_no_meters(self):
         self.assertIsNone(reconcile(self.docs)["totals"]["idle_ms"])
         self.attempts.clear()
-        self.assertIsNone(reconcile(self.docs)["totals"]["provider_microusd"])
+        report = reconcile(self.docs)
+        self.assertIsNone(report["totals"]["provider_microusd"])
+        self.assertIsNone(report["job_totals"][0]["retry_microusd"])
 
     def test_wrong_scope_or_invalid_counter(self):
         for change in (dict(generation=1), dict(job="other"), dict(attempt="a"),
                        dict(cpu_ms=True), dict(input_tokens=-1), dict(cleanup="ok"),
-                       dict(extra=1), dict(transfer_in_bytes=1.5)):
+                       dict(extra=1), dict(transfer_in_bytes=1.5), dict(served_model=" ")):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 reconcile(self.docs, dict(schema=1, rows=[dict(self.rows[0], **change)]))
 
