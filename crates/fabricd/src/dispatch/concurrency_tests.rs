@@ -178,3 +178,126 @@ async fn dispatch_refills_one_of_eight_slots_without_waiting_for_the_rest() {
     assert_eq!(link.inner.started(), 9);
     assert_eq!(seen.launched.len(), 9);
 }
+
+async fn tick_after_silence(world: &World) -> Vec<AttemptId> {
+    world
+        .authority
+        .tick(crate::clock::mono_ms() + 2 * fabric_core::managed::UNAVAILABLE_AFTER_MS)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.attempt)
+        .collect()
+}
+
+#[tokio::test]
+async fn capacity_does_not_require_a_heartbeat_before_the_runner_takes_the_grant() {
+    let world = World::new();
+    let job = world.created("create").await;
+    let attempt = world.granted(job, REMOTE).await;
+    let before = world.state(job).await;
+    let link = FakeLink::new();
+    let mut seen = Seen::default();
+    *link.launch_answer.lock().unwrap() = LaunchAnswer::Refused {
+        reason: LaunchRefusal::AtCapacity,
+    };
+    for _ in 0..2 {
+        pass(&world.authority, &link, &mut seen).await;
+        assert!(tick_after_silence(&world).await.is_empty());
+        assert_eq!(world.state(job).await, before);
+    }
+    *link.launch_answer.lock().unwrap() = LaunchAnswer::Accepted;
+    pass(&world.authority, &link, &mut seen).await;
+    assert_eq!(link.started(), 1);
+    assert_eq!(link.launches().len(), 3);
+    assert!(
+        link.launches()
+            .iter()
+            .all(|(_, req)| req.token.attempt == attempt)
+    );
+    assert_eq!(tick_after_silence(&world).await, vec![attempt]);
+}
+
+#[tokio::test]
+async fn only_the_in_flight_grant_times_out_while_a_peer_is_blocked() {
+    let world = World::new();
+    let ids = jobs(&world, 2).await;
+    let first = world.granted(ids[0], REMOTE).await;
+    let queued = world.granted(ids[1], REMOTE).await;
+    let (link, mut calls) = GatedLink::new();
+    let mut seen = Seen::default();
+    let drive = async {
+        let (_, attempt, release) = calls.recv().await.unwrap();
+        assert_eq!(attempt, first);
+        assert_eq!(tick_after_silence(&world).await, vec![first]);
+        *link.inner.launch_answer.lock().unwrap() = LaunchAnswer::Refused {
+            reason: LaunchRefusal::AtCapacity,
+        };
+        release.send(()).unwrap();
+        let (_, attempt, release) = calls.recv().await.unwrap();
+        assert_eq!(attempt, queued);
+        *link.inner.launch_answer.lock().unwrap() = LaunchAnswer::Accepted;
+        release.send(()).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(pass(&world.authority, &link, &mut seen), drive);
+    })
+    .await
+    .expect("the queued grant must still be sent after the first RPC times out");
+    assert_eq!(
+        world.state(ids[0]).await.attempt(first).unwrap().status,
+        AttemptStatus::Unknown
+    );
+    assert_eq!(link.inner.started(), 1);
+    assert_eq!(seen.launched, HashSet::from([queued]));
+}
+
+#[tokio::test]
+async fn a_refusal_from_the_wrong_node_or_generation_cannot_stop_the_timer() {
+    let world = World::new();
+    let job = world.created("wrong-node").await;
+    let attempt = world.granted(job, REMOTE).await;
+    let CurrentLaunch::Send(plan) = world.authority.plan_launch(job, attempt).await.unwrap() else {
+        panic!("expected a fresh launch");
+    };
+    let token = plan.request.token;
+    world
+        .authority
+        .refused_capacity(OTHER, token)
+        .await
+        .unwrap();
+    let stale = GrantToken {
+        generation: token.generation.next().unwrap(),
+        ..token
+    };
+    world
+        .authority
+        .refused_capacity(REMOTE, stale)
+        .await
+        .unwrap();
+    assert_eq!(tick_after_silence(&world).await, vec![attempt]);
+}
+
+#[tokio::test]
+async fn a_refused_replay_cannot_mask_an_earlier_send_with_no_answer() {
+    for restart in [false, true] {
+        let mut world = World::new();
+        let job = world.created("lost-reply").await;
+        let attempt = world.granted(job, REMOTE).await;
+        // Dispatch took the plan, but nothing proves what happened to the RPC.
+        assert!(matches!(
+            world.authority.plan_launch(job, attempt).await.unwrap(),
+            CurrentLaunch::Send(_)
+        ));
+        if restart {
+            world = world.reopen_fair();
+        }
+        let link = FakeLink::new();
+        *link.launch_answer.lock().unwrap() = LaunchAnswer::Refused {
+            reason: LaunchRefusal::AtCapacity,
+        };
+        pass(&world.authority, &link, &mut Seen::default()).await;
+        assert_eq!(link.launches().len(), 1);
+        assert_eq!(tick_after_silence(&world).await, vec![attempt]);
+    }
+}

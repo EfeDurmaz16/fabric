@@ -1649,6 +1649,35 @@ enum LaunchProgress {
     Refused(String),
 }
 
+/// A blocked plan fails the attempt. An obsolete grant needs no launch.
+pub(crate) enum CurrentLaunch {
+    Obsolete,
+    Blocked(String),
+    Send(Box<crate::launch::LaunchPlan>),
+}
+
+pub(crate) fn current_launch(
+    journal: &fabric_journal::Journal,
+    job: JobId,
+    attempt: AttemptId,
+) -> Result<CurrentLaunch, AuthorityError> {
+    let Some(state) = journal.job(job)? else {
+        return Ok(CurrentLaunch::Blocked(
+            "the job left the journal".to_owned(),
+        ));
+    };
+    // Cancellation or a newer generation may have committed while
+    // this grant was queued behind another send to its peer.
+    if launchable(&state).map(|a| a.id) != Some(attempt) {
+        return Ok(CurrentLaunch::Obsolete);
+    }
+    match plan(journal, &state, attempt) {
+        Ok(plan) => Ok(CurrentLaunch::Send(Box::new(plan))),
+        Err(PlanError::Blocked(reason)) => Ok(CurrentLaunch::Blocked(reason)),
+        Err(PlanError::Authority(e)) => Err(e),
+    }
+}
+
 /// Plans and sends one grant's launch, and acts on the answer.
 async fn launch_one(
     authority: &Authority,
@@ -1658,29 +1687,13 @@ async fn launch_one(
 ) -> Result<LaunchProgress, AuthorityError> {
     crate::faults::hit(crate::faults::Point::BeforeLaunch).await;
     let planning = Instant::now();
-    let planned = authority
-        .with_journal(false, move |journal| {
-            let Some(state) = journal.job(job)? else {
-                return Ok(Err("the job left the journal".to_owned()));
-            };
-            // Cancellation or a newer generation may have committed while
-            // this grant was queued behind another send to its peer.
-            if launchable(&state).map(|a| a.id) != Some(attempt) {
-                return Ok(Ok(None));
-            }
-            match plan(journal, &state, attempt) {
-                Ok(plan) => Ok(Ok(Some(plan))),
-                Err(PlanError::Blocked(reason)) => Ok(Err(reason)),
-                Err(PlanError::Authority(e)) => Err(e),
-            }
-        })
-        .await?;
-    let plan = match planned {
-        Ok(Some(plan)) => plan,
-        Ok(None) => return Ok(LaunchProgress::Skipped),
-        Err(reason) => return Ok(LaunchProgress::Refused(reason)),
+    let plan = match authority.plan_launch(job, attempt).await? {
+        CurrentLaunch::Send(plan) => plan,
+        CurrentLaunch::Obsolete => return Ok(LaunchProgress::Skipped),
+        CurrentLaunch::Blocked(reason) => return Ok(LaunchProgress::Refused(reason)),
     };
     let target = plan.node;
+    let token = plan.request.token;
     let planning_us = planning.elapsed().as_micros();
     let send = Instant::now();
     match link.launch(target, plan.request).await {
@@ -1703,6 +1716,7 @@ async fn launch_one(
             reason: LaunchRefusal::AtCapacity,
         }) => {
             // No marker was taken. Recheck the live grant on the next pass.
+            authority.refused_capacity(target, token).await?;
             Ok(LaunchProgress::Deferred)
         }
         Ok(LaunchAnswer::Refused { reason }) => {

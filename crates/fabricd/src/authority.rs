@@ -198,6 +198,8 @@ enum Call {
     Fenced(GrantToken, CoveredPath, Option<NodeId>, Write),
     /// The authority's acceptance of a checkpoint it fetched and verified.
     Acknowledge(JobId, CheckpointAck, Reply<Transition>),
+    PlanLaunch(JobId, AttemptId, Reply<crate::dispatch::CurrentLaunch>),
+    RefusedCapacity(NodeId, GrantToken, Reply<()>),
     /// A heartbeat from an executor node: never a journal write by itself.
     Heartbeat(NodeId, Heartbeat, Reply<HeartbeatAnswer>),
     /// One tick of the authority's clock: overdue attempts become
@@ -828,6 +830,26 @@ impl Authority {
         recorded
     }
 
+    /// Arm the silence timer in the same writer call that checks the grant.
+    pub(crate) async fn plan_launch(
+        &self,
+        job: JobId,
+        attempt: AttemptId,
+    ) -> Result<crate::dispatch::CurrentLaunch, AuthorityError> {
+        self.call(|reply| Call::PlanLaunch(job, attempt, reply))
+            .await
+    }
+
+    /// Only the authenticated launch RPC can report this refusal.
+    pub(crate) async fn refused_capacity(
+        &self,
+        from: NodeId,
+        token: GrantToken,
+    ) -> Result<(), AuthorityError> {
+        self.call(|reply| Call::RefusedCapacity(from, token, reply))
+            .await
+    }
+
     /// Answers a heartbeat from `from` with the verdict of each grant it
     /// names (ADR 0028). A heartbeat is never a journal write; an attempt
     /// it brings back from `unknown` is one observation.
@@ -1273,6 +1295,30 @@ fn serve(
                 bump();
                 let _ = reply.send(answer);
             }
+            Call::PlanLaunch(job, attempt, reply) => {
+                let answer = open(&mut holder, job)
+                    .and_then(|journal| crate::dispatch::current_launch(journal, job, attempt));
+                if matches!(&answer, Ok(crate::dispatch::CurrentLaunch::Send(_))) {
+                    presence.sending(attempt, mono_ms());
+                }
+                let _ = reply.send(answer);
+            }
+            Call::RefusedCapacity(from, token, reply) => {
+                let answer = open(&mut holder, token.job).and_then(|journal| {
+                    let state = journal.job(token.job)?;
+                    if from != place.node
+                        && fence(state.as_ref(), &token, Some(from)) == FenceVerdict::Live
+                        && state
+                            .as_ref()
+                            .and_then(|s| s.attempt(token.attempt))
+                            .is_some_and(|a| a.status == AttemptStatus::Granted)
+                    {
+                        presence.refused_capacity(token.attempt);
+                    }
+                    Ok(())
+                });
+                let _ = reply.send(answer);
+            }
             // A heartbeat or a tick moves the counter only when it wrote,
             // so an idle authority wakes no facade watch (ADR 0028). Each
             // call moves it before it answers, so a caller that saw its
@@ -1425,6 +1471,21 @@ fn note(place: &Place, presence: &mut Presence, job: JobId, events: &[ManagedEve
                 ..
             } if *node != place.node => {
                 presence.track(job, *attempt, *generation, *node, now);
+                // Only placement creates grants owned by dispatch. Manual
+                // StartAttempt and replayed grants may already be running.
+                if events
+                    .iter()
+                    .any(|e| matches!(e, ManagedEvent::PlacementDecided { .. }))
+                {
+                    presence.queued(*attempt);
+                }
+            }
+            ManagedEvent::AttemptObserved {
+                attempt,
+                status: AttemptStatus::Running,
+                ..
+            } => {
+                presence.started(*attempt, now);
             }
             ManagedEvent::AttemptObserved {
                 attempt, status, ..
