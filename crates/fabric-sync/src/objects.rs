@@ -137,6 +137,24 @@ pub(crate) fn publish(store: &mut Store, manifest: &[u8]) -> Result<SnapshotId, 
     Ok(id)
 }
 
+/// Application frames, including both length prefixes, from hello through bye.
+/// Excludes SSH transport overhead and process diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WireStats {
+    /// The peer accepted incremental push metadata.
+    pub incremental: bool,
+    /// Bytes written by the client.
+    pub sent_bytes: u64,
+    /// Bytes returned by the server.
+    pub received_bytes: u64,
+    /// Compressed requests, including standalone retries.
+    pub compressed_frames: u64,
+    /// Requests using a previous snapshot as a dictionary.
+    pub dictionary_frames: u64,
+    /// Explicit dictionary misses retried without a base.
+    pub retries: u64,
+}
+
 /// What one sync moved, for the report and the benchmark.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -148,6 +166,8 @@ pub struct Counters {
     pub objects_sent: u64,
     /// Stored bytes sent: the objects and the manifests.
     pub bytes_sent: u64,
+    /// Present for SSH targets only.
+    pub wire: Option<WireStats>,
 }
 
 impl Counters {

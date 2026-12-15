@@ -21,7 +21,7 @@ use crate::objects::{Counters, MAX_MANIFEST_LEN, Objects};
 const MAX_CHAIN: usize = fabric_store::capture::MAX_BUNDLE_CHAIN as usize + 1;
 
 /// How many ids one `missing` question carries.
-const MISSING_BATCH: usize = 1024;
+pub(crate) const MISSING_BATCH: usize = 1024;
 
 /// Copies `snapshot` from `from` into `to`.
 pub(crate) fn copy_snapshot(
@@ -41,7 +41,7 @@ pub(crate) fn copy_snapshot(
                 reason: format!("the bundle chain of {snapshot} is longer than {MAX_CHAIN}"),
             });
         }
-        let (bytes, manifest) = fetch_manifest(from, next)?;
+        let (bytes, manifest) = fetch_manifest(from, next, MAX_MANIFEST_LEN)?;
         if let Some(base) = manifest.git.as_ref().and_then(|git| git.bundle_base) {
             pending.push(base);
         }
@@ -72,14 +72,15 @@ pub(crate) fn copy_snapshot(
 
 /// Reads a manifest's objects from `from`, joined only while they stay
 /// within the length it declared, and checks the bytes hash to the id.
-fn fetch_manifest(
+pub(crate) fn fetch_manifest(
     from: &mut dyn Objects,
     id: SnapshotId,
+    limit: usize,
 ) -> Result<(Vec<u8>, SnapshotManifest), SyncError> {
     let bad = |reason: String| SyncError::Protocol { reason };
     let (len, ids) = from.manifest_chunks(id)?;
     let declared = usize::try_from(len).unwrap_or(usize::MAX);
-    if declared > MAX_MANIFEST_LEN {
+    if declared > limit {
         return Err(bad(format!("manifest {id} declares {len} bytes")));
     }
     let mut bytes = Vec::with_capacity(declared);
