@@ -50,3 +50,21 @@ One ordered list covers the Fabric and Capsule changes. Each row has a stable ID
 A local allocation benchmark does not include network discovery, approval, launch, model time or verification. A scripted job is not a model call. A provider contract test uses controlled responses unless a report explicitly records a live run. Do not infer a bill from a time saving or claim savings across unequal model routes.
 
 The comparison unit is the approved batch through the passing combined check. Keep the starting tree, model, reasoning effort, harness version, access path, goals and verification fixed. Record cold preparation, usable capacity, queue time, the first meaningful activity, verified completion and cleanup separately.
+
+## What runs where
+
+Start with the [two local forks](workspaces.md#try-two-alternatives). Save two different edits. Accept one, then attempt to accept the other against its original base. The second command must refuse the stale update. No model, daemon, cloud account or Git repository is required for this exercise.
+
+| IDs | Entry point and evidence | Boundary |
+| --- | --- | --- |
+| 1, 2, 3, 4, 22 | [Runner admission and placement](managed-jobs.md#adapt-admission-on-the-worker). Test with `cargo test -p fabricd --lib dispatch::` and the filters `placement::` and `runner::` in separate runs. | The index survives requests in one daemon, expires in five seconds and cannot authorize a launch. Pressure based admission is opt in. Parallel sends are bounded to eight distinct peers. |
+| 5, 6, 20, 24, 25 | [Derive forecasts](fleet-forecast.md) from [verified run directories](fleet-usage.md). Reproduce with `python3 -m unittest discover -s scripts -p 'test_fleet_*.py'`. | The operator supplies history, billing records and quota observations. Only explicitly published forecasts govern paid overflow. No savings are claimed for unverified runs. |
+| 7, 23 | [Rank ready goals](fleet-schedule.md) with Python 3.11 or later. Inspect dependency explanations and review the selected manifests before submitting. | Offline planner. Capacity and dependency edges come from the operator. Do not submit both the source and the generated manifests. |
+| 8, 9, 14 | [Workspace CLI](workspaces.md) and `cargo test -p fabric --test workspace`. | Separate local storage. Managed jobs require an explicit import. |
+| 10, 17, 18, 19 | [Capsule controller and drives](https://github.com/EfeDurmaz16/capsule/pull/396). | SDK features. The daemon does not automatically attach drives or buy speculative capacity. |
+| 11, 31 | [Transfer measurements](delta-transfer.md) and `cargo test -p fabric-sync`. | The smaller chunk profile is for new standalone sync stores. Revalidating cached bytes consumes CPU. |
+| 12, 13, 15, 16 | [Context handoff](fleet-context.md), [dependency preparation](fleet-cache.md) and [image builder](fleet-images.md). | Separate, operator controlled steps. No transcript, active process or login migration. No registry push. |
+| 21 | [Follow the first agent event](fleet-console.md). | The local CLI shows the first managed Codex milestone. Remote operators can filter a private runner log. No remote text stream is forwarded. |
+| 26, 27, 28, 29, 30, 32 | [Reproduce the CPU, Zig and Metal experiments](fluid-lab.md). CI checks CPU results and latency at three sizes. | The lab scores synthetic candidates. No thousands of agents or external services are started. Zig and Metal are optional local experiments. |
+| 33, 34, 35, 36, 38 | [Check the Vercel route](fleet-readiness.md) with the pinned [Capsule worker](https://github.com/EfeDurmaz16/capsule/pull/396). | A separate model key is mandatory for exchanged access. Other cloud exchanges are SDK adapters. Live IAM policy and billing require separate verification. |
+| 37, 39, 40 | [Issue and revoke an attempt grant](fleet-identity.md). Run `node --test scripts/fleet_identity.test.mjs` with FABRIC_IDENTITY_BIN pointing to the built CLI. | Local signer, discovery files and verifier. The operator controls hosting, key protection and delivery. This does not revoke credentials already exchanged with a cloud. |
