@@ -172,13 +172,15 @@ enum Command {
     CodexRunner(codex_runner::RunnerCommand),
 }
 
+const DEFAULT_LISTEN: &str = "0.0.0.0:7777";
+
 #[derive(Debug, Args)]
 struct ServeArgs {
     /// Wait for this active local authority to release its state lock, then serve its journal.
     #[arg(long, value_name = "NODE")]
     standby_for: Option<NodeId>,
     /// Where both transports listen.
-    #[arg(long, default_value = "0.0.0.0:7777", value_name = "ADDR")]
+    #[arg(long, default_value = DEFAULT_LISTEN, value_name = "ADDR")]
     listen: SocketAddr,
     /// Which wires this node dials: QUIC then TCP+TLS, or only one of them.
     #[arg(long, value_enum, default_value_t = Wire::Auto)]
