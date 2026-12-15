@@ -104,6 +104,7 @@
   - [ADR 0029: The Portable Session Format v1](adr/0029-portable-session-format.md)
   - [ADR 0030: Residuals and `fabric gc`](adr/0030-residuals-and-gc.md)
   - [ADR 0031: Operation spans, inspect and the audit export](adr/0031-observability-spans-inspect-and-audit-export.md)
+  - [ADR 0032: Compress SSH push metadata against the shared head](adr/0032-incremental-ssh-metadata.md)
 <!-- adr:end -->
 
 # Project
