@@ -14,6 +14,7 @@
 //! the node runs under it. A report the fence refuses is answered with the refusal
 //! that names the same verdict ([`ReportRefusal::fenced`]).
 
+pub use super::activity::{AgentActivity, AgentChild, AgentDecision, AgentPermission, AgentState};
 use serde::{Deserialize, Serialize};
 
 use super::OperationId;
@@ -744,6 +745,9 @@ pub struct Heartbeat {
     /// a restart (`Executor::recover`) says false, so the authority never
     /// takes the presentation as the attempt coming back.
     pub running: bool,
+    /// Ephemeral agent state for a single running grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<AgentActivity>,
 }
 
 /// How often a node heartbeats while it runs an attempt: the interval
@@ -759,6 +763,9 @@ pub const HEARTBEAT_MS: u64 = super::model::HEARTBEAT_INTERVAL_MS;
 pub struct HeartbeatAnswer {
     /// The verdicts.
     pub verdicts: Vec<(AttemptId, FenceVerdict)>,
+    /// A decision for the permission request in this heartbeat, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<AgentDecision>,
 }
 
 #[cfg(test)]

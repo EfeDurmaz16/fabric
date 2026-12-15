@@ -83,6 +83,7 @@
 //! # Ok(()) }
 //! ```
 
+mod activity;
 mod canon;
 mod checkpoint_pair;
 pub mod facade;

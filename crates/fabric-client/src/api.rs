@@ -2475,6 +2475,9 @@ pub struct ManagedAttempt {
     /// Recent local activity, only on owner inspection. Never journal evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_activity: Option<FirstActivity>,
+    /// Latest fresh runner snapshot for this exact grant. No completion evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<fabric_core::managed::launch::AgentActivity>,
     /// The snapshot this attempt started from, when recorded.
     #[serde(
         default,
@@ -3552,6 +3555,7 @@ impl From<&ManagedState> for ManagedJob {
                     }),
                     running_observation_seq: None,
                     first_activity: None,
+                    activity: None,
                     initial_checkpoint: attempt.initial_checkpoint,
                     snapshot: match attempt.status {
                         AttemptStatus::Checkpointed { snapshot } => Some(snapshot),
