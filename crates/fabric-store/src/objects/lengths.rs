@@ -36,6 +36,12 @@ impl Lengths {
 }
 
 impl ObjectStore {
+    /// Read changed content under the same concurrency bound as unchanged objects.
+    pub(crate) fn review_bytes(&self, id: ChunkId) -> Result<Vec<u8>, ObjectError> {
+        let _group = READ_GROUP.lock().unwrap_or_else(PoisonError::into_inner);
+        self.read(id)
+    }
+
     /// Verify distinct objects and return decoded lengths in request order.
     /// Keep only small proofs between calls. The caller deduplicates IDs.
     pub(crate) fn verified_lengths(&self, ids: &[ChunkId]) -> Result<Vec<u64>, ObjectError> {

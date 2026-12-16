@@ -11,6 +11,16 @@ use crate::objects::{ChunkParams, ObjectError};
 
 type Fallible = Result<(), Box<dyn std::error::Error>>;
 
+fn compare(
+    store: &Store,
+    base: &SnapshotManifest,
+    target: &SnapshotManifest,
+    result: &SnapshotManifest,
+    budget: usize,
+) -> Result<Option<Vec<Change>>, CheckpointDiffError> {
+    Batch::new(budget).compare(store, base, target, result)
+}
+
 fn entry(path: &str, kind: EntryKind, mode: u32) -> Entry {
     Entry {
         rel_path: RelPath::parse(path).unwrap(),
@@ -278,5 +288,117 @@ fn preview_fallback_still_checks_result_and_retry_objects() -> Fallible {
         ));
         fs::write(path, original)?;
     }
+    Ok(())
+}
+
+#[test]
+fn ten_siblings_share_verification_and_excerpt_budget_but_not_layout_checks() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path(), ChunkParams::DEFAULT)?;
+    let shared = file(&store, "input", b"same");
+    let target = snapshot(vec![shared.clone()]);
+    let mut batch = Batch::new(4);
+    for i in 0..10 {
+        let output = file(&store, "output", format!("{i}\n").as_bytes());
+        let mut result = snapshot(vec![shared.clone(), output]);
+        result
+            .harness_state
+            .entries
+            .push(file(&store, "state", b"same"));
+        let rows = batch.compare(&store, &target, &target, &result)?.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "output");
+        assert_eq!(rows[0].edit.is_some(), i < 2);
+    }
+    assert_eq!(batch.reads, 11);
+    let mut malformed = shared;
+    if let EntryKind::File { size, .. } = &mut malformed.kind {
+        *size += 1;
+    }
+    assert!(matches!(
+        batch.compare(&store, &target, &target, &snapshot(vec![malformed])),
+        Err(CheckpointDiffError::Store(StoreError::SizeMismatch { .. }))
+    ));
+    assert_eq!(batch.reads, 11);
+    Ok(())
+}
+
+#[test]
+fn fresh_batch_rechecks_shared_objects_and_late_retry_corruption_fails() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path(), ChunkParams::DEFAULT)?;
+    let target = snapshot(vec![file(&store, "input", b"unchanged")]);
+    let retry = snapshot(vec![file(&store, "retry", b"retry-only")]);
+    let mut batch = Batch::new(0);
+    assert!(
+        batch
+            .compare(&store, &target, &target, &target)?
+            .unwrap()
+            .is_empty()
+    );
+    let retry_id = ChunkId::of(b"retry-only");
+    fs::write(store.objects().object_path(retry_id), b"broken")?;
+    assert!(matches!(
+        batch.compare(&store, &retry, &target, &target),
+        Err(CheckpointDiffError::Store(StoreError::Object(ObjectError::Corrupt {id}))) if id == retry_id
+    ));
+    let shared = ChunkId::of(b"unchanged");
+    fs::remove_file(store.objects().object_path(shared))?;
+    assert!(matches!(
+        compare(&store, &target, &target, &target, 0),
+        Err(CheckpointDiffError::Store(StoreError::Object(ObjectError::Missing {id}))) if id == shared
+    ));
+    Ok(())
+}
+
+#[test]
+fn sorted_merge_keeps_insertions_deletions_and_replacements_in_path_order() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path(), ChunkParams::DEFAULT)?;
+    let before = snapshot(
+        ["b", "c", "f", "g"]
+            .map(|s| file(&store, s, b"old"))
+            .to_vec(),
+    );
+    let after = snapshot(
+        ["a", "c", "d", "e", "g", "h"]
+            .map(|s| file(&store, s, b"new"))
+            .to_vec(),
+    );
+    let rows = compare(&store, &before, &before, &after, 0)?.unwrap();
+    let paths: Vec<_> = rows
+        .iter()
+        .map(|r| (r.path.as_str(), r.before.is_some(), r.after.is_some()))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("a", false, true),
+            ("b", true, false),
+            ("c", true, true),
+            ("d", false, true),
+            ("e", false, true),
+            ("f", true, false),
+            ("g", true, true),
+            ("h", false, true)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn common_edited_bytes_are_read_once_for_all_excerpts() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path(), ChunkParams::DEFAULT)?;
+    let target = snapshot(vec![file(&store, "shared", b"start")]);
+    let mut batch = Batch::new(1024);
+    for i in 0..10 {
+        let result = snapshot(vec![file(&store, "shared", format!("end {i}").as_bytes())]);
+        let rows = batch.compare(&store, &target, &target, &result)?.unwrap();
+        let edit = rows[0].edit.as_ref().unwrap();
+        assert_eq!(edit.removed, "start");
+        assert_eq!(edit.added, format!("end {i}"));
+    }
+    assert_eq!(batch.reads, 11);
     Ok(())
 }
