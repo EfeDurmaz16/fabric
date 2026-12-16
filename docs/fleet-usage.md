@@ -15,7 +15,8 @@ They include goals, file names, IDs and patches. Use a clean authority for each
 run. Reapproving the same plan on one authority reconnects to the same jobs.
 
 Hold the Git commit, included files, ordered goals, file scopes, explicit
-model, installed tools and owner check constant. Change one variable, such
+model, harness version, reasoning effort, model access path, installed tools
+and owner check constant. Change one variable, such
 as the number of runner slots. Use only a trusted project and trusted edits.
 The owner check runs as your local user. Run a small local trial before
 approving a paid experiment.
@@ -56,14 +57,23 @@ attempt, including retries. Add `batch` from the submission. If the provider
 has a complete inventory of paid allocations, include `workers`. Each paid
 VM start has one unique allocation ID and the ID of the job that triggered
 it. Count each allocation once even if several attempts shared it. Include
-replacements and failed starts that incurred charges. For example, the
-following illustrative inventory leaves costs unknown.
+replacements and failed starts that incurred charges. Include the exact
+`served_model` reported by the runner or inference provider for each attempt.
+Leave it out when unknown. Copying the plan into the export would defeat
+the comparison. Here is a single attempt with illustrative charges.
 
 ```json
 {
   "schema": 1,
   "batch": "batch-id",
-  "rows": [],
+  "provider_bill_microusd": 90,
+  "rows": [
+    {
+      "job": "job-id", "attempt": "attempt-id", "generation": 1,
+      "served_model": "provider/model", "provider_microusd": 90,
+      "model_microusd": 15, "cleanup": "confirmed"
+    }
+  ],
   "workers": [
     {"job": "job-id", "allocation": "provider-session-id", "vm_ms": 7500, "cleanup": "confirmed"}
   ]
@@ -76,6 +86,26 @@ outstanding cleanup. Omit unknown durations. Only supply `workers: []` for
 confirmed zero paid starts. Omit the field if allocations are unknown.
 A reservation or a grant alone cannot establish a paid start. Keep shared
 pool costs unassigned unless reliable attribution exists.
+
+## Inspect the cost of one run
+
+From the checkout, pass every unfiltered timing file in the run.
+
+```sh
+python3 scripts/fleet_usage.py "$BASELINE"/timing-*.json --usage "$BASELINE/usage.json" --check-bill
+```
+
+`attempts` joins each grant to its usage row by job, attempt and generation.
+`job_totals` groups the counters by job and shows how many attempts have
+both charges in `priced_attempts`. `totals` covers the fleet. Each
+`total_microusd` adds provider and model charges in millionths of a US
+dollar. `retry_microusd` is the portion already included for every generation
+after the first, including continuations. A single grant has zero retry cost.
+An ungranted job or a missing meter leaves affected totals null. A gap in
+generations is an error. A filter hiding the last attempt can go undetected.
+
+The bill check compares provider charges only. A mismatch remains visible
+as a signed difference. The report never distributes a residual across jobs.
 
 ## Interpret the result
 
@@ -91,6 +121,24 @@ pool costs unassigned unless reliable attribution exists.
   compares the patch digests. Inspect different edits even if both passed.
   The tool checks the supplied records for consistency. It cannot attest
   the timer, the model actually served or completeness of provider data.
+
+### Read the savings report
+
+`savings` subtracts the candidate from the baseline. Positive values mean
+less time, fewer starts or less spending. Negative values show regressions.
+For example, reducing provider charges from 90 to 60 while model charges
+rise from 15 to 25 saves 20 microdollars in total.
+
+An explicit model mismatch in either plan, routing override or served
+model record rejects the comparison, including a switch on a retry. The
+report sets `savings.eligible` to false and all savings amounts to null
+when the patches differ or either run lacks any of the following evidence.
+`savings.reasons` identifies the gaps. Raw observations remain available.
+
+- A matching served model and both charges for every attempt.
+- A provider bill that matches all assigned provider charges.
+- A complete allocation inventory with lifetimes and confirmed cleanup.
+  Pending or failed attempt cleanup also blocks the report.
 
 Alternate order across repeated trials and report failures separately.
 A pair of passing runs alone cannot establish production savings.

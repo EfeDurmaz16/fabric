@@ -7,7 +7,9 @@ import sys
 import tempfile
 import unittest
 
-from fleet_forecast import forecast, observed, replay
+from fleet_forecast import forecast, ingest, observed, replay
+from fleet_usage import read
+from test_fleet_comparison import run_data, save
 
 
 CASE = dict(schema=1, private_remaining_ms=50000, trusted_slot_ms=50000,
@@ -44,6 +46,65 @@ class ForecastTest(unittest.TestCase):
         for goal, now in ((1, 10000), (0, 10000), (2, 9999), (2, 15000)):
             with self.assertRaises(ValueError):
                 forecast(self.sample, self.plan, goal, now)
+
+    def test_rate_limit_is_bound_to_model_route_and_longest_active_window(self):
+        event = dict(status=429, model="demo", model_route="east", observed_at_ms=9000,
+                     retry_after_ms=3000)
+        case = dict(self.sample, model_route="east", quota=[
+            event, dict(event, model="other", retry_after_ms=None),
+            dict(event, model_route="west", retry_after_ms=20000),
+            dict(event, observed_at_ms=9999, retry_after_ms=1)])
+        report = replay(case)
+        self.assertEqual((report["choice"], report["retry_in_ms"]), ("defer", 2000))
+        self.assertTrue(all(t is None for t in report["estimated_ready_ms"].values()))
+        denied = forecast(case, self.plan, 2, 11000)
+        self.assertFalse(denied["comparable"])
+        self.assertNotIn("east", json.dumps(denied))
+        case["observed_at_ms"] = 12000
+        self.assertEqual(replay(case)["choice"], "burst")
+        self.assertEqual(forecast(case, self.plan, 2, 12000),
+                         forecast(dict(self.sample, observed_at_ms=12000), self.plan, 2, 12000))
+        del event["retry_after_ms"]
+        self.assertIsNone(replay(case)["retry_in_ms"])
+        self.assertFalse(forecast(case, self.plan, 2, 12000)["comparable"])
+        for change in (dict(retry_after_ms=-1), dict(status=200), dict(observed_at_ms=12001),
+                       dict(retry_after_ms=True), dict(credential="bad")):
+            with self.assertRaises(ValueError):
+                replay(dict(case, quota=[dict(event, **change)]))
+
+    def test_rate_ceiling_uses_pair_finish_and_never_relaxes_live_price_checks(self):
+        case = dict(self.sample, max_microusd_per_second_saved=3, estimated_cost_microusd=10,
+                    trusted_slot_ms=38334)
+        self.assertEqual(replay(case)["choice"], "local")  # local already meets the deadline
+        del case["deadline_ms"]
+        self.assertEqual(replay(case)["choice"], "burst")
+        self.assertEqual(replay(dict(case, trusted_slot_ms=38333))["reason"], "insufficient_savings")
+        data = forecast(case, self.plan, 2, 11000)
+        self.assertEqual(data["min_savings_ms"], 3334)
+        self.assertEqual(data["max_estimated_capsule_microusd"], 10)
+        self.assertNotIn("max_microusd_per_second_saved", data)
+        self.assertEqual(replay(dict(case, min_savings_ms=3335))["choice"], "local")
+        self.assertEqual(replay(dict(case, estimated_cost_microusd=None))["choice"], "local")
+        self.assertEqual(replay(dict(case, cloud_approved=False))["choice"], "local")
+        with self.assertRaises(ValueError):
+            forecast(dict(case, max_microusd_per_second_saved=0), self.plan, 2, 11000)
+
+    def test_throttle_needs_only_fresh_evidence_and_an_eligible_target(self):
+        event = dict(status=429, model="demo", model_route="east", observed_at_ms=9800,
+                     retry_after_ms=3000)
+        case = dict(schema=1, model="demo", model_route="east", observed_at_ms=10000,
+                    valid_for_ms=5000, quota=[event])
+        denied = forecast(case, self.plan, 2, 11000)
+        self.assertFalse(denied["comparable"])
+        self.assertEqual(denied["batch_id"], self.plan["batch"])
+        for change in (dict(estimated_cost_microusd=None), dict(comparable=False),
+                       dict(local_ms=[1]), dict(cloud_approved=False)):
+            self.assertEqual(forecast(dict(case, **change), self.plan, 2, 11000), denied)
+        for goal, now in ((1, 11000), (2, 9999), (2, 15000)):
+            with self.assertRaises(ValueError):
+                forecast(case, self.plan, goal, now)
+        with self.assertRaises(ValueError):
+            forecast(case, dict(self.plan, model="other"), 2, 11000)
 
     def test_publish_replaces_only_private_file_and_rejects_stale(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -149,6 +210,157 @@ class ForecastTest(unittest.TestCase):
             result = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
             self.assertNotIn("private-name", result.stdout + result.stderr)
+
+
+class HistoryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.history = self.home / "history"
+        self.history.mkdir(mode=0o700)
+        self.plan = dict(submitted=False, batch="a" * 64, model="m",
+                         files=["private.txt", "public.txt"], goals=["private task", "public task"],
+                         scope=dict(goals=[["private.txt"], ["public.txt"]]),
+                         automatic=dict(model="m", goal_indices=[1], max_starts=1, replay_safe=True))
+        profile = dict(head="same", files=self.plan["files"], goals=self.plan["goals"],
+                       scope=self.plan["scope"], script_digest="check",
+                       resources="2cpu", model_route="east", goal_index=2)
+        self.case = dict(schema=1, model="m", observed_at_ms=1000, valid_for_ms=5000,
+                         profile=profile, private_remaining_ms=200, trusted_slot_ms=100,
+                         steady_wait_ms=50, cloud_approved=True, max_estimated_capsule_microusd=10,
+                         max_microusd_per_second_saved=50)
+        for i in range(6):
+            folder = self.history / str(i)
+            run_data(folder, str(i), 400)
+            folder.chmod(0o700)
+            self.replace(folder, "plan", scope=self.plan["scope"])
+            job = str(i) + "2"
+            route = "local" if i < 3 else "cloud"
+            placement = dict(schema=1, job=job, batch=str(i), route=route, resources="2cpu",
+                             model_route="east")
+            usage = read(folder / "usage.json")
+            for row in usage["rows"]:
+                row["served_model"] = "m"
+                row["provider_microusd"] = 0
+            if route == "cloud":
+                placement["requested_ms"] = 96
+                usage["workers"] = [dict(job=job, allocation=f"vm{i}", cleanup="confirmed", vm_ms=220)]
+                usage["rows"][1]["provider_microusd"] = 1
+                usage["rows"][2]["provider_microusd"] = i - 2
+            usage["provider_bill_microusd"] = sum(r["provider_microusd"] for r in usage["rows"])
+            save(folder, "placement", placement)
+            save(folder, "usage", usage)
+
+    def replace(self, folder, name, **changes):
+        save(folder, name, {**read(folder / (name + ".json")), **changes})
+
+    def test_history_includes_capacity_request_and_retry_costs(self):
+        case = ingest(self.case, self.history, self.plan, 2)
+        self.assertEqual(case["local_ms"], [195] * 3)
+        self.assertEqual(case["cloud_ms"], [199] * 3)
+        self.assertEqual(case["estimated_cost_microusd"], 4)
+        self.assertEqual(replay(case)["choice"], "burst")
+        self.assertEqual(forecast(case, self.plan, 2, 1100)["min_savings_ms"], 80)
+        self.replace(self.history / "4", "placement", resources="1cpu")
+        case = ingest(self.case, self.history)
+        self.assertFalse(case["comparable"])
+        self.assertEqual(len(case["cloud_ms"]), 2)
+        self.assertIsNone(case["estimated_cost_microusd"])
+        with self.assertRaises(ValueError):
+            forecast(case, self.plan, 2, 1100)
+
+    def test_unreconciled_or_unknown_charges_never_trigger_burst(self):
+        folder = self.history / "3"
+        usage = read(folder / "usage.json")
+        for change in (dict(provider_bill_microusd=100), dict(provider_bill_microusd=None),
+                       dict(workers=[]), dict(workers=[dict(usage["workers"][0], cleanup="failed")])):
+            save(folder, "usage", {**usage, **change})
+            case = ingest(self.case, self.history)
+            self.assertIsNone(case["estimated_cost_microusd"])
+            self.assertEqual(replay(case)["reason"], "missing_estimate")
+            with self.assertRaises(ValueError):
+                forecast(case, self.plan, 2, 1100)
+
+    def test_refuses_mixed_injected_or_reused_evidence(self):
+        for plan, goal in ((self.plan, 1), (dict(self.plan, files=["q"]), 2)):
+            with self.assertRaises(ValueError):
+                ingest(self.case, self.history, plan, goal)
+        with self.assertRaises(ValueError):
+            ingest(dict(self.case, comparable=True), self.history)
+        first = self.history / "0"
+        other = self.history / "1"
+        for path in first.iterdir():
+            (other / path.name).write_bytes(path.read_bytes())
+        with self.assertRaisesRegex(ValueError, "repeated run"):
+            ingest(self.case, self.history)
+
+    def test_refuses_unsafe_sources_and_bad_clock(self):
+        folder = self.history / "4"
+        folder.chmod(0o755)
+        with self.assertRaises(ValueError):
+            ingest(self.case, self.history)
+        folder.chmod(0o700)
+        link = folder / "link"
+        link.symlink_to(folder / "usage.json")
+        with self.assertRaises(ValueError):
+            ingest(self.case, self.history)
+        link.unlink()
+        self.replace(folder, "placement", requested_ms=101)
+        with self.assertRaises(ValueError):
+            ingest(self.case, self.history)
+
+    def test_rejects_missing_served_model_and_contradictory_route(self):
+        folder = self.history / "0"
+        usage = read(folder / "usage.json")
+        rows = usage["rows"]
+        for model in (None, "different"):
+            rows[-1]["served_model"] = model
+            save(folder, "usage", usage)
+            with self.assertRaisesRegex(ValueError, "served model"):
+                ingest(self.case, self.history)
+        rows[-1]["served_model"] = "m"
+        usage["workers"] = [dict(job="02", allocation="paid", cleanup="confirmed", vm_ms=20)]
+        save(folder, "usage", usage)
+        with self.assertRaisesRegex(ValueError, "paid worker"):
+            ingest(self.case, self.history)
+
+    def test_cli_history_replaces_previous_permit_on_throttle(self):
+        save(self.home, "plan", self.plan)
+        cmd = [sys.executable, "-B", Path(__file__).with_name("fleet_forecast.py"),
+               self.home / "case.json", "--history", self.history,
+               "--publish-for", self.home / "plan.json", "--goal", "2"]
+        now = time.time_ns() // 1_000_000
+        event = dict(status=429, model="m", model_route="east", observed_at_ms=now,
+                     retry_after_ms=60000)
+        def publish(quota, expected_status=0):
+            save(self.home, "case", dict(self.case, observed_at_ms=now, quota=quota))
+            result = subprocess.run(cmd, env=dict(os.environ, FABRIC_HOME=str(self.home)),
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, expected_status, result.stderr)
+            wire = read(self.home / "forecast.json")
+            if not expected_status:
+                self.assertEqual(json.loads(result.stdout)["quota_blocked"], bool(quota))
+                self.assertEqual(wire["comparable"], not quota)
+                self.assertEqual(wire["min_savings_ms"], 0 if quota else 80)
+            for secret in ("private task", "public.txt", "east", "sensitive"):
+                self.assertNotIn(secret, result.stdout + result.stderr + json.dumps(wire))
+            return wire
+
+        folder = self.history / "4"
+        for name, change in (("placement", dict(resources="other")),
+                             ("usage", dict(provider_bill_microusd=999)),
+                             ("usage", dict(rows=[]))):
+            with self.subTest(change=change):
+                permit = publish([])
+                original = read(folder / (name + ".json"))
+                self.replace(folder, name, **change)
+                self.assertEqual(publish([dict(event, model_route="west")], 2), permit)
+                denied = publish([event])
+                self.assertEqual((denied["local_ms"], denied["cloud_ms"]), ([], []))
+                self.assertEqual(denied["goal_index"], 2)
+                self.assertEqual(denied["batch_id"], permit["batch_id"])
+                save(folder, name, original)
 
 
 if __name__ == "__main__":

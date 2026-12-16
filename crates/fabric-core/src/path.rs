@@ -54,7 +54,7 @@ fn check_components(path: &str) -> Result<(), PathError> {
             _ => {}
         }
     }
-    if !is_nfc(path) {
+    if !path.is_ascii() && !is_nfc(path) {
         return Err(PathError::NotNfc);
     }
     Ok(())

@@ -1112,6 +1112,18 @@ impl Capturer<'_> {
         Ok(stored.chunks)
     }
 
+    // Git follows a shared info/exclude symlink. This file is Git metadata.
+    fn store_exclude(&mut self, path: &Path) -> Result<Option<Vec<ChunkId>>, CaptureError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(path).map_err(|e| io_err(path, e))?;
+        let stored = self.store.objects().put_bytes(&bytes)?;
+        self.report.new_objects += stored.new_objects;
+        self.report.new_bytes += stored.new_bytes;
+        Ok(Some(stored.chunks))
+    }
+
     /// Stores a bundle, records its kind, and returns its chunks with the base it excludes.
     fn store_bundle(
         &mut self,
@@ -1186,16 +1198,27 @@ struct RefView {
 impl RefView {
     /// Names what differs in `later`: `HEAD` first, then the first ref or symbolic ref by name.
     fn moved_in(&self, later: &RefView) -> Option<MovedRef> {
+        // Both views are sorted by unique ref name. After the common prefix
+        // the smaller of the next names is the first insertion, deletion or
+        // change. A nested contains() scan was quadratic even with no moves.
+        fn first_change<'a, V: Eq>(
+            before: &'a [(RefName, V)],
+            after: &'a [(RefName, V)],
+        ) -> Option<&'a RefName> {
+            let same = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+            before
+                .get(same)
+                .into_iter()
+                .chain(after.get(same))
+                .map(|(name, _)| name)
+                .min()
+        }
         if self.head != later.head {
             return Some(MovedRef::Head);
         }
-        let refs = (self.refs.iter().chain(&later.refs))
-            .filter(|r| !self.refs.contains(r) || !later.refs.contains(r))
-            .map(|(name, _)| name);
-        let symbolic = (self.symbolic.iter().chain(&later.symbolic))
-            .filter(|r| !self.symbolic.contains(r) || !later.symbolic.contains(r))
-            .map(|(name, _)| name);
-        refs.chain(symbolic)
+        first_change(&self.refs, &later.refs)
+            .into_iter()
+            .chain(first_change(&self.symbolic, &later.symbolic))
             .min()
             .map(|name| MovedRef::Ref(name.clone()))
     }
@@ -1606,6 +1629,7 @@ fn split_untracked<'r>(
 }
 
 /// An entry of an index, as `ls-files -s` lists it.
+#[derive(PartialEq, Eq)]
 struct IndexBlob {
     /// `100644` or `100755` for a regular file.
     mode: String,
@@ -2005,6 +2029,129 @@ impl GitCapture<'_> {
         Ok(GitOid::parse(&text).map_err(GitError::from)?)
     }
 
+    /// Reuse a parent's worktree tree for sparse edits to regular files.
+    ///
+    /// The parent is a hint. Resolve it locally, require exactly today's
+    /// approved paths, check that its blobs still exist and hash every file
+    /// without filters. Timestamps cannot prove equality. Never seed I from W.
+    /// Any unsupported layout or stale hint falls back to a fresh index.
+    fn incremental_tree(
+        &self,
+        parent: &SnapshotManifest,
+        tracked: &BTreeSet<RelPath>,
+        carried: &BTreeSet<&RelPath>,
+        before: &HashMap<RelPath, Stamp>,
+    ) -> Result<Option<String>, CaptureError> {
+        let Some(previous) = &parent.git else {
+            return Ok(None);
+        };
+        let count = tracked.len() + carried.len();
+        // The extra object check and hash processes only pay off at scale.
+        if count < 512
+            || self.root != Path::new(parent.root.as_str())
+            || previous.worktree_mtimes.len() != count
+            || self.config.autocrlf()
+            || !self.config.clean_filters().is_empty()
+            || self.config.last("core.filemode").is_some_and(|entry| {
+                !matches!(entry.value.as_deref(), Some("true" | "1" | "on" | "yes"))
+            })
+        {
+            return Ok(None);
+        }
+        let index = TempFile::in_dir(&self.scratch);
+        let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", index.path().as_os_str())];
+        self.git
+            .run_env(&["read-tree", previous.worktree_commit.as_str()], &env)?;
+        let mut entries = self.staged(&env)?;
+        if entries.len() != count {
+            return Ok(None);
+        }
+        let mut ids = Vec::new();
+        let mut executable = Vec::with_capacity(count);
+        for entry in &entries {
+            let path = rel_path(&entry.path)?;
+            let Some(&(_, _, _, _, _, mode)) = before.get(&path) else {
+                return Ok(None);
+            };
+            if (!tracked.contains(&path) && !carried.contains(&path))
+                || mode & 0o170_000 != 0o100_000 // S_IFREG on Unix
+                || !matches!(entry.mode.as_str(), "100644" | "100755")
+            {
+                return Ok(None);
+            }
+            executable.push(mode & 0o100 != 0);
+            ids.extend_from_slice(entry.oid.as_bytes());
+            ids.push(b'\n');
+        }
+        let raw = self.checked_hashes(&entries, &env, &ids)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut edits = Vec::new();
+        let mut changed = 0;
+        for ((file, exec), oid) in entries.iter_mut().zip(executable).zip(raw) {
+            let mode = if exec { "100755" } else { "100644" };
+            if file.oid != oid || file.mode != mode {
+                edits.extend_from_slice(file.path.as_bytes());
+                edits.push(0);
+                changed += 1;
+                file.oid = oid;
+                mode.clone_into(&mut file.mode);
+            }
+        }
+        if changed > count / 4 {
+            return Ok(None);
+        }
+        if !edits.is_empty() {
+            self.git
+                .run_stdin_env(&["update-index", "-z", "--stdin"], &env, &edits)?;
+            // An attribute can change in .git/info while the workspace
+            // remains still. Check the resulting bytes, paths and modes.
+            if self.staged(&env)? != entries {
+                return Ok(None);
+            }
+        }
+        if !self.convertible_files(&env, entries)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.git.run_text_env(&["write-tree"], &env)?))
+    }
+
+    /// Check that every prior blob exists while two bounded readers hash
+    /// the current files. Join in index order even when the right side wins.
+    fn checked_hashes(
+        &self,
+        entries: &[IndexBlob],
+        env: &[(&str, &OsStr)],
+        ids: &[u8],
+    ) -> Result<Option<Vec<String>>, CaptureError> {
+        let (objects, hashes) = thread::scope(|scope| {
+            let objects = scope.spawn(|| {
+                self.git
+                    .run_stdin_env(&["cat-file", "--batch-check=%(objecttype)"], env, ids)
+            });
+            let half = entries.len() / 2;
+            let hash = |files: &[IndexBlob]| -> Result<Vec<String>, CaptureError> {
+                let mut hashes = Vec::with_capacity(files.len());
+                for batch in arg_batches(files, |file| file.path.len()) {
+                    let paths = batch.iter().map(|file| file.path.as_str());
+                    hashes.extend(self.hash_files(&["hash-object", "--no-filters"], paths, env)?);
+                }
+                Ok(hashes)
+            };
+            let (left, right) = entries.split_at(half);
+            let first = scope.spawn(move || hash(left));
+            let second = hash(right);
+            (joined(objects), (joined(first), second))
+        });
+        if objects? != b"blob\n".repeat(entries.len()) {
+            return Ok(None);
+        }
+        let mut raw = hashes.0?;
+        raw.extend(hashes.1?);
+        Ok(Some(raw))
+    }
+
     /// Builds commit `W` from a private index seeded with `I`'s tree.
     ///
     /// `git add -A` runs with the user's exclude rules followed by the
@@ -2295,11 +2442,17 @@ impl GitCapture<'_> {
 
     /// Reads the refs and `HEAD` together.
     fn ref_view(&self) -> Result<RefView, CaptureError> {
-        let (refs, symbolic) = self.refs()?;
+        // Both observations are repeated after the bundle. Do not reuse the
+        // first view across the pin transaction or the bundle creation.
+        let (refs, head) = thread::scope(|scope| {
+            let head = scope.spawn(|| self.head());
+            (self.refs(), joined(head))
+        });
+        let (refs, symbolic) = refs?;
         Ok(RefView {
             refs,
             symbolic,
-            head: self.head()?,
+            head: head?,
         })
     }
 
@@ -2324,7 +2477,7 @@ impl GitCapture<'_> {
     }
 
     /// Creates the bundle `plan` asks for, or a full one when an incremental one cannot be made; an empty one has no file.
-    fn bundle(&self, plan: &BundlePlan) -> Result<BuiltBundle, CaptureError> {
+    fn bundle(&self, plan: &BundlePlan, view: &RefView) -> Result<BuiltBundle, CaptureError> {
         let path = TempFile::in_dir(&self.scratch);
         let path_text = path.path().to_string_lossy().into_owned();
         if let BundlePlan::Incremental { base, tips } = plan {
@@ -2337,6 +2490,17 @@ impl GitCapture<'_> {
             peel.extend(peeled.iter().map(String::as_str));
             peel.push("--");
             if self.git.succeeds(&peel)? {
+                // A retry may produce the exact same private commits. The
+                // parent then covers every object, even after a ref rename.
+                // Still re-read the refs and stash and validate the result
+                // in bundle_with_stash. Do not shortcut on matching files.
+                let head_covered = match &view.head {
+                    GitHead::Branch(_) => true,
+                    GitHead::Detached(id) => tips.contains(id.as_str()),
+                };
+                if head_covered && view.refs.iter().all(|(_, id)| tips.contains(id.as_str())) {
+                    return Ok(BuiltBundle::Empty { base });
+                }
                 let mut args = vec!["bundle", "create", &path_text, "--all", "--not"];
                 args.extend(tips);
                 let out = self.git.output(&args, &[])?;
@@ -2372,7 +2536,7 @@ impl GitCapture<'_> {
         let read = self.ref_view()?;
         let stashes = self.stash_entries(&read)?;
         let view = self.pin_refs(read, worktree, &stashes)?;
-        let built = self.bundle(plan)?;
+        let built = self.bundle(plan, &view)?;
         let later = self.ref_view()?;
         if let Some(moved) = view.moved_in(&later) {
             return Err(CaptureError::RefsMoved { moved });
@@ -2428,15 +2592,21 @@ impl GitCapture<'_> {
                 None => left_out.push((name, *oid)),
             }
         }
+        // Direct refs have already been checked against their listed IDs.
+        // Binary search the sorted names instead of formatting and scanning
+        // every wanted ref for every entry of a large bundle.
+        let direct = |name: &str| view.refs.binary_search_by(|(n, _)| n.as_str().cmp(name));
         let target_id = |name: &str| {
-            let (_, target) = view.symbolic.iter().find(|(n, _)| n.as_str() == name)?;
-            let (_, oid) = view.refs.iter().find(|(n, _)| n == target)?;
-            Some(oid.as_str())
+            let idx = view
+                .symbolic
+                .binary_search_by(|(n, _)| n.as_str().cmp(name))
+                .ok()?;
+            let target = &view.symbolic[idx].1;
+            Some(view.refs[direct(target.as_str()).ok()?].1.as_str())
         };
         for (name, oid) in &listed {
-            let known = name == "HEAD"
-                || wanted.iter().any(|(n, _)| n.to_string() == *name)
-                || target_id(name) == Some(oid.as_str());
+            let known =
+                name == "HEAD" || direct(name).is_ok() || target_id(name) == Some(oid.as_str());
             if !known {
                 let name = RefName::parse(name).map_err(GitError::from)?;
                 return Err(moved(&MovedRef::Ref(name)));
@@ -2459,10 +2629,16 @@ impl GitCapture<'_> {
         from: impl IntoIterator<Item = &'o GitOid>,
         tips: &[GitOid],
     ) -> Result<bool, CaptureError> {
+        // The parent already carries its own tips, even after a branch
+        // rename. Only other IDs need a reachability walk. Never infer
+        // coverage from the ref name or from a clean worktree.
+        let tips: BTreeSet<_> = tips.iter().collect();
         let mut input = String::new();
         for oid in from {
-            input.push_str(oid.as_str());
-            input.push('\n');
+            if !tips.contains(oid) {
+                input.push_str(oid.as_str());
+                input.push('\n');
+            }
         }
         if input.is_empty() {
             return Ok(false);
@@ -2688,11 +2864,12 @@ impl GitCapture<'_> {
             .iter()
             .flat_map(|stash| ["", "^2", "^3"].map(|suffix| format!("{}{suffix}", stash.as_str())))
             .collect();
-        // One `cat-file` answers which of them is a commit: a line per
-        // revision, its id, or the revision and `missing`.
+        // Resolve the tree of each commit in one batch. A stash and its
+        // index parent often have identical trees. Scan each unique tree
+        // once, including any third parent containing untracked files.
         let mut input = String::new();
         for rev in &revs {
-            input.extend([rev.as_str(), "^{commit}\n"]);
+            input.extend([rev.as_str(), "^{commit}^{tree}\n"]);
         }
         let out = self.git.run_stdin_env(
             &["cat-file", "--batch-check=%(objectname)"],
@@ -2708,11 +2885,15 @@ impl GitCapture<'_> {
             .into());
         }
         let mut found = BTreeSet::new();
-        for (rev, answer) in revs.iter().zip(answers.lines()) {
-            if answer.ends_with(" missing") {
+        let mut seen = HashSet::new();
+        for answer in answers.lines() {
+            if answer.ends_with(" missing") || !seen.insert(answer) {
                 continue;
             }
-            let out = self.git.run(&["ls-tree", "-r", "-z", "--name-only", rev])?;
+            let tree = GitOid::parse(answer).map_err(GitError::from)?;
+            let out = self
+                .git
+                .run(&["ls-tree", "-r", "-z", "--name-only", tree.as_str()])?;
             for record in Git::records(&out) {
                 let rel = rel_path(Git::text("stash path", record)?)?;
                 if denies(&rel) {
@@ -3187,14 +3368,29 @@ fn capture_git(
         .iter()
         .filter(|rel| !left_out.contains(*rel))
         .collect();
-    let (worktree_commit, removed, filtered) = repo.worktree_commit(
-        &index_tree,
-        head_commit.as_ref(),
-        &index_commit,
-        &excludes,
-        (&tracked, &in_w),
-        &|rel| !in_w.contains(rel) || under_nested(rel),
-    )?;
+    let delta = parent.filter(|_| nested.is_empty()).and_then(|(_, prior)| {
+        repo.incremental_tree(prior, &tracked, &in_w, &before)
+            .ok()
+            .flatten()
+    });
+    let (worktree_commit, removed, filtered) = if let Some(tree) = delta {
+        let commit = repo.commit_tree(
+            &tree,
+            head_commit.as_ref(),
+            Some(&index_commit),
+            "fabric worktree",
+        )?;
+        (commit, Vec::new(), Vec::new())
+    } else {
+        repo.worktree_commit(
+            &index_tree,
+            head_commit.as_ref(),
+            &index_commit,
+            &excludes,
+            (&tracked, &in_w),
+            &|rel| !in_w.contains(rel) || under_nested(rel),
+        )?
+    };
     capturer.report.filtered = filtered;
     let denied = &mut capturer.report.denied_untracked;
     for rel in removed {
@@ -3216,18 +3412,7 @@ fn capture_git(
     let (worktree_mtimes, worktree_modes, dirs) =
         repo.worktree_meta(&worktree_commit, &before, &mut capturer.report)?;
     let config = repo.config(&mut capturer.report);
-    let exclude_path = &repo.layout.info_exclude;
-    // `info/exclude` is git's own file, not workspace content, so a link to
-    // a shared exclude file is followed as git follows it.
-    let exclude = if exclude_path.is_file() {
-        let bytes = fs::read(exclude_path).map_err(|e| io_err(exclude_path, e))?;
-        let stored = capturer.store.objects().put_bytes(&bytes)?;
-        capturer.report.new_objects += stored.new_objects;
-        capturer.report.new_bytes += stored.new_bytes;
-        Some(stored.chunks)
-    } else {
-        None
-    };
+    let exclude = capturer.store_exclude(&repo.layout.info_exclude)?;
     let state = GitState {
         bundle,
         bundle_base,
@@ -3624,7 +3809,7 @@ mod tests {
         };
         commit("one");
         let view = repo.ref_view().unwrap();
-        let full = repo.bundle(&BundlePlan::Full).unwrap();
+        let full = repo.bundle(&BundlePlan::Full, &view).unwrap();
         assert!(repo.confirm_bundle(&full, &view, &[]).is_ok());
 
         commit("two");
@@ -3641,7 +3826,7 @@ mod tests {
             base: SnapshotId::of(b"parent"),
             tips: tips.clone(),
         };
-        let incremental = repo.bundle(&plan).unwrap();
+        let incremental = repo.bundle(&plan, &view).unwrap();
         assert!(matches!(incremental, BuiltBundle::Incremental { .. }));
         assert!(repo.confirm_bundle(&incremental, &view, &tips).is_ok());
         repo.git.run(&["checkout", "-q", "-b", "side"]).unwrap();

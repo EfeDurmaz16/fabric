@@ -84,7 +84,7 @@ pub(crate) fn run(args: &Args, default_store: &Path, run: &contract::Run) -> Res
 // Validate the materialized trees without following links in the directory walk.
 // Resolve links one component at a time: a parent component applies *after*
 // expanding the preceding symlink. A missing in-tree target may remain dangling.
-fn check_workspace_links(root: &Path) -> Result<()> {
+pub(crate) fn check_workspace_links(root: &Path) -> Result<()> {
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(&directory)? {

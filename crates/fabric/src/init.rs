@@ -1,7 +1,7 @@
 //! Start a fresh loopback node or inspect the one already running.
 use std::io::{ErrorKind, Write};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
@@ -21,6 +21,12 @@ pub(crate) struct Args {
     /// Check an existing daemon without starting one.
     #[arg(long)]
     check: bool,
+    /// Validate a pinned Linux worker image spec without starting a node.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["check", "harness"])]
+    image_spec: Option<PathBuf>,
+    /// Write a new Docker build context. No image is built or published.
+    #[arg(long, value_name = "DIR", requires = "image_spec")]
+    image_output: Option<PathBuf>,
 }
 
 fn fresh(root: &Path) -> Result<bool> {
@@ -88,7 +94,58 @@ fn missing(facts: &[Fact], harness: &str) -> Option<(&'static str, String)> {
     None
 }
 
+fn image(spec: &Path, output: Option<&Path>, run: &contract::Run) -> Result<ExitCode> {
+    // Use the recipe shipped with this binary. Never import code from the workspace.
+    let mut child = Command::new("python3");
+    child
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../../scripts/fleet_image.py"),
+        ]);
+    if let Some(directory) = output {
+        child.arg("--output").arg(directory);
+    }
+    let result = child
+        .arg("--")
+        .arg(spec)
+        .stdin(Stdio::null())
+        .output()
+        .context("run Python 3 to validate the worker image")?;
+    if !result.status.success() {
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let diagnostic: String = stderr
+            .lines()
+            .last()
+            .unwrap_or("invalid input")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(160)
+            .collect();
+        bail!("Worker image preparation failed. {diagnostic}");
+    }
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    if run.modes.json {
+        contract::print_document(run.modes, &report)?;
+    } else {
+        crate::Notes::Stdout.print(&[report["fingerprint"]
+            .as_str()
+            .context("missing fingerprint")?])?;
+        if let Some(directory) = output {
+            crate::Notes::Stderr
+                .print(&[format!("Docker context written to {}", directory.display())])?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
+    if let Some(spec) = &args.image_spec {
+        return image(spec, args.image_output.as_deref(), run);
+    }
     let home = home()?;
     let state = state_dir(&home)?;
     let client = client(&state);

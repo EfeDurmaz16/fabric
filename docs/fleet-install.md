@@ -30,6 +30,15 @@ It does not edit your shell configuration or start any services.
 dest=$(sh install-fleet.sh REPLACE_WITH_COMMIT_ID) && export PATH="$dest:$PATH"
 ```
 
+To check the installed pair without signing in, run the following with
+Node 22.19 or newer. The [workspace check](fluid-sprint.md#verify-both-builds-without-a-cloud-account)
+uses temporary local drives and does not start the daemon.
+
+```sh
+node "$dest/fleet-workspace-smoke.mjs"
+```
+
+
 Run `command -v fabric` to check that your shell finds this installation.
 Add that directory to your PATH to keep using it. Keep all files together.
 The installer and checksum share the artifact's trust boundary. Never run

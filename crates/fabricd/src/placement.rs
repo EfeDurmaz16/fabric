@@ -2,12 +2,19 @@
 //! for a job, how the authority probes candidates within the bound, and
 //! the decision the pure `place` function makes from the probes.
 //!
-//! Invariant: facts used for a placement are measured at placement time;
-//! nothing is cached between placements, and a peer that does not answer
-//! within `PROBE_BOUND_MS` is excluded for this placement alone and stays
+//! Invariant: only local initial placement may reuse a version hint for
+//! the same freshly checked executable. All other facts are measured now;
+//! a short-lived index may defer unlikely peers on unpinned initial
+//! placements but never supplies facts to a decision. A silent peer stays
 //! in the peer book. A secret is checked on the node that would run the
 //! job, by the same two sources the executor's resolver reads, so a node
 //! that cannot resolve one is excluded before anything launches.
+
+mod capacity;
+mod versions;
+
+pub(crate) use capacity::CapacityIndex;
+pub(crate) use versions::Versions;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -136,6 +143,8 @@ enum ProbePeers {
     DialIfNeeded,
 }
 
+type PendingProbe = (NodeId, BoxFuture<'static, Option<AdvertWire>>);
+
 /// An identity excluded by policy never contributes an advert or a timeout.
 struct Round {
     probes: Vec<Probe>,
@@ -214,21 +223,23 @@ impl Node {
     /// answers a peer's `Advertise` and what it enters as a candidate
     /// for its own placements.
     pub(crate) async fn own_advert(&self, ask: &Advertise) -> AdvertWire {
+        self.measure_advert(ask, false).await
+    }
+
+    /// Keep peer adverts, native continuation and recovery on fresh full probes.
+    async fn measure_advert(&self, ask: &Advertise, initial_local: bool) -> AdvertWire {
         let env = self.node_env();
-        let facts = NodeFacts::measure(
+        let inventory = self.placement_versions.inventory(
             &self.cfg.home,
             &env,
-            Probes::NONE.with(Tool::Claude).with(Tool::Codex),
-        )
-        .await;
-        let platform = facts.platform();
-        let mut harnesses: Vec<(HarnessKind, VersionText)> = Vec::new();
-        if let Some(version) = facts.get(name::CLAUDE) {
-            harnesses.push((HarnessKind::ClaudeCode, advertised_version(version)));
-        }
-        if let Some(version) = facts.get(name::CODEX) {
-            harnesses.push((HarnessKind::Codex, advertised_version(version)));
-        }
+            initial_local.then_some(&ask.harness),
+        );
+        let (mut harnesses, early_load) = if initial_local {
+            let (inventory, load) = tokio::join!(inventory, load_1m_milli());
+            (inventory, Some(load))
+        } else {
+            (inventory.await, None)
+        };
         if let HarnessKind::Acp { program, .. } = &ask.harness
             && find_on_path(program.as_str(), env.path_var()).is_some()
         {
@@ -251,12 +262,15 @@ impl Node {
         let root = AbsPath::parse(&root.to_string_lossy()).unwrap_or_else(|_| ask.root.clone());
         AdvertWire {
             node: self.id,
-            os: PlatformText::truncated(&platform.os),
-            arch: PlatformText::truncated(&platform.arch),
+            os: PlatformText::truncated(std::env::consts::OS),
+            arch: PlatformText::truncated(std::env::consts::ARCH),
             harnesses: BoundedList::new(harnesses).unwrap_or_default(),
             home,
             root,
-            load_1m_milli: load_1m_milli().await,
+            load_1m_milli: match early_load {
+                Some(load) => load,
+                None => load_1m_milli().await,
+            },
             free_disk_bytes: free_disk_bytes(self.cfg.state.root()),
             bundle_chain,
             workspace,
@@ -276,6 +290,7 @@ impl Node {
     /// writes peer state and starts catch-up.
     async fn probe_candidates(
         self: &Arc<Self>,
+        job: &ManagedJob,
         ask: &Advertise,
         peer_scope: ProbePeers,
         placement: &PlacementAsk,
@@ -292,9 +307,8 @@ impl Node {
                     })
             })
         };
-        let mut peers: Vec<NodeId> = self
-            .peers
-            .snapshot()
+        let book = self.peers.snapshot();
+        let mut peers: Vec<NodeId> = book
             .iter()
             .map(fabric_net::peers::PeerEntry::node)
             .filter(|peer| permits(*peer))
@@ -318,52 +332,65 @@ impl Node {
             }
             true
         };
-        let mut asks: Vec<(NodeId, BoxFuture<'static, Option<AdvertWire>>)> =
-            Vec::with_capacity(peers.len() + 1);
+        let indexed = matches!(peer_scope, ProbePeers::DialIfNeeded)
+            && placement.kind == PlacementKind::Initial
+            && pin.is_none()
+            && placement.capsule_lease.is_none()
+            && placement.current.is_none();
+        let mut asks: Vec<PendingProbe> = Vec::with_capacity(peers.len() + 1);
         if permits(self.id) && should_probe(self.id) {
             let own = Arc::clone(self);
             let own_ask = ask.clone();
             asks.push((
                 self.id,
-                Box::pin(async move { Some(own.own_advert(&own_ask).await) }),
+                Box::pin(async move { Some(own.measure_advert(&own_ask, indexed).await) }),
             ));
         }
         for peer in peers {
             // As in place(), keep the authority's first observation on self-pair.
-            if (pin.is_some() && peer == self.id) || !should_probe(peer) {
+            if peer == self.id || !should_probe(peer) {
                 continue;
             }
-            let node = Arc::clone(self);
-            let ask = ask.clone();
-            asks.push((
-                peer,
-                Box::pin(async move {
-                    if matches!(peer_scope, ProbePeers::ExistingSessions) {
-                        let session = node.open_session(peer)?;
-                        return session.advertise(ask, PROBE_BOUND).await.ok();
-                    }
-                    match node
-                        .call(peer, |session| {
-                            let ask = ask.clone();
-                            async move { session.advertise(ask, PROBE_BOUND).await }
-                        })
-                        .await
-                    {
-                        Ok(advert) => Some(advert),
-                        Err(e) => {
-                            tracing::info!(%peer, error = %e, "a peer did not advertise for a placement");
-                            None
-                        }
-                    }
-                }),
-            ));
+            asks.push((peer, self.peer_probe(peer, ask.clone(), peer_scope)));
         }
-        let (probes, decided_at_ms) = probe_round(asks).await;
+        let (probes, decided_at_ms) = if indexed {
+            self.indexed_probes(job, placement, &book, asks).await
+        } else {
+            ProbeWindow::start().run(asks).await
+        };
         Round {
             probes,
             decided_at_ms,
             pin_exclusions,
         }
+    }
+
+    fn peer_probe(
+        self: &Arc<Self>,
+        peer: NodeId,
+        ask: Advertise,
+        scope: ProbePeers,
+    ) -> BoxFuture<'static, Option<AdvertWire>> {
+        let node = Arc::clone(self);
+        Box::pin(async move {
+            if matches!(scope, ProbePeers::ExistingSessions) {
+                let session = node.open_session(peer)?;
+                return session.advertise(ask, PROBE_BOUND).await.ok();
+            }
+            match node
+                .call(peer, |session| {
+                    let ask = ask.clone();
+                    async move { session.advertise(ask, PROBE_BOUND).await }
+                })
+                .await
+            {
+                Ok(advert) => Some(advert),
+                Err(e) => {
+                    tracing::info!(%peer, error = %e, "a peer did not advertise for a placement");
+                    None
+                }
+            }
+        })
     }
 
     /// Read only this authority's catalog. No peer learns a chunk identifier
@@ -393,19 +420,20 @@ impl Node {
         &'a self,
         locality: Option<RouteEstimate<'a>>,
         round: &Round,
+        batch: Option<&mut crate::dispatch::batch::Slots>,
     ) -> Weights<'a> {
         let routing = self.authority.routing.as_deref();
         let slots = if routing.is_some() {
             let nodes = round.probes.iter().map(|p| p.node).collect();
-            self.authority.read_journal(move |journal| {
-                match journal {
-                    Some(journal) => Ok(journal.routing_slots(nodes)?),
-                    None => Ok(SlotUsage::default()),
-                }
-            }).await.unwrap_or_else(|error| {
-                tracing::warn!(%error, "slot estimates unavailable, retaining atomic admission checks");
-                SlotUsage::default()
-            })
+            crate::dispatch::batch::Slots::read(batch, &self.authority, nodes)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        %error,
+                        "slot estimates unavailable, retaining atomic admission checks"
+                    );
+                    SlotUsage::default()
+                })
         } else {
             SlotUsage::default()
         };
@@ -422,7 +450,7 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
-        self.place_with_peers(job, ask, ProbePeers::DialIfNeeded)
+        self.place_with_peers(job, ask, ProbePeers::DialIfNeeded, None)
             .await
     }
 
@@ -433,7 +461,18 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
-        self.place_with_peers(job, ask, ProbePeers::ExistingSessions)
+        self.place_with_peers(job, ask, ProbePeers::ExistingSessions, None)
+            .await
+    }
+
+    /// Refresh eligibility on every create, sharing only slot pressure hints.
+    pub(crate) async fn place_in_batch(
+        self: &Arc<Self>,
+        job: &ManagedJob,
+        ask: &PlacementAsk,
+        batch: &mut crate::dispatch::batch::Slots,
+    ) -> PlacementDecision {
+        self.place_with_peers(job, ask, ProbePeers::DialIfNeeded, Some(batch))
             .await
     }
 
@@ -442,10 +481,11 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
         peers: ProbePeers,
+        batch: Option<&mut crate::dispatch::batch::Slots>,
     ) -> PlacementDecision {
         let locality = self.locality_estimate(ask).await;
         let round = self.placement_probes(job, ask, peers).await;
-        let weights = self.weights(locality, &round).await;
+        let weights = self.weights(locality, &round, batch).await;
         let mut decision = ask.decide(job, round.probes, round.decided_at_ms, weights);
         if !round.pin_exclusions.is_empty() {
             decision.candidates.extend(round.pin_exclusions);
@@ -478,7 +518,7 @@ impl Node {
         let round = self
             .placement_probes(job, &ask, ProbePeers::ExistingSessions)
             .await;
-        let weights = self.weights(locality, &round).await;
+        let weights = self.weights(locality, &round, None).await;
         Ok(preview(
             job,
             &ask,
@@ -525,7 +565,7 @@ impl Node {
             (ProbePeers::DialIfNeeded, PlacementKind::Initial) => job.policy.placement.pin,
             _ => None,
         });
-        self.probe_candidates(&advertise, peer_scope, ask, pin)
+        self.probe_candidates(job, &advertise, peer_scope, ask, pin)
             .await
     }
 }
@@ -579,9 +619,8 @@ fn preview(
     }
 }
 
-/// One probe round: every ask runs at once and is cut at `PROBE_BOUND`
-/// from the round's start. Returns one probe per node, in the order
-/// asked, and the decision's time.
+/// Both batches share one deadline. Each batch runs its asks in parallel
+/// and returns one probe per node in request order and the decision time.
 ///
 /// Every advert is stamped with this node's clock when its answer
 /// arrived, never with the time the answering node wrote in it: a peer's
@@ -589,29 +628,47 @@ fn preview(
 /// The decision's time is now, but never later than the round's bound,
 /// so a peer that stays silent for the whole bound makes no answer that
 /// came within it stale; it is `no_answer` alone.
-pub(crate) async fn probe_round(
-    asks: Vec<(NodeId, BoxFuture<'static, Option<AdvertWire>>)>,
-) -> (Vec<Probe>, u64) {
-    let started = tokio::time::Instant::now();
-    let round_start_ms = now_ms();
-    let answers = futures_join_all(asks.into_iter().map(|(node, ask)| async move {
-        let advert = tokio::time::timeout(PROBE_BOUND, ask).await.ok().flatten();
-        let received_ms = now_ms();
-        (node, advert, elapsed_ms(started), received_ms)
-    }))
-    .await;
-    let probes = answers
-        .iter()
-        .map(|(node, advert, probe_ms, received_ms)| {
-            let mut probe = probe_of(*node, advert.as_ref(), *probe_ms);
-            if let Some(advert) = probe.advert.as_mut() {
-                advert.measured_at_ms = (*received_ms).max(round_start_ms);
-            }
-            probe
-        })
-        .collect();
-    let decided_ms = now_ms().min(round_start_ms.saturating_add(u64::from(PROBE_BOUND_MS)));
-    (probes, decided_ms.max(round_start_ms))
+#[derive(Clone, Copy)]
+struct ProbeWindow {
+    started: tokio::time::Instant,
+    round_start_ms: u64,
+}
+
+impl ProbeWindow {
+    fn start() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            round_start_ms: now_ms(),
+        }
+    }
+
+    async fn run(self, asks: Vec<PendingProbe>) -> (Vec<Probe>, u64) {
+        let Self {
+            started,
+            round_start_ms,
+        } = self;
+        let answers = futures_join_all(asks.into_iter().map(|(node, ask)| async move {
+            let advert = tokio::time::timeout_at(started + PROBE_BOUND, ask)
+                .await
+                .ok()
+                .flatten();
+            let received_ms = now_ms();
+            (node, advert, elapsed_ms(started), received_ms)
+        }))
+        .await;
+        let probes = answers
+            .iter()
+            .map(|(node, advert, probe_ms, received_ms)| {
+                let mut probe = probe_of(*node, advert.as_ref(), *probe_ms);
+                if let Some(advert) = probe.advert.as_mut() {
+                    advert.measured_at_ms = (*received_ms).max(round_start_ms);
+                }
+                probe
+            })
+            .collect();
+        let decided_ms = now_ms().min(round_start_ms.saturating_add(u64::from(PROBE_BOUND_MS)));
+        (probes, decided_ms.max(round_start_ms))
+    }
 }
 
 fn elapsed_ms(started: tokio::time::Instant) -> u32 {
@@ -925,6 +982,146 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn capacity_hints_expire_and_follow_the_endpoint_and_requested_resources() {
+        use capacity::Endpoint;
+        use tokio::time::Instant;
+        let (_dir, node) = node();
+        let mut job = job_on(&node, None);
+        let peer = NodeId::from_bytes([5; 32]);
+        let index = &node.capacity_index;
+        let now = Instant::now();
+        let endpoint = || Endpoint::new(&[], None);
+        let defer = |job: &ManagedJob| index.defer(peer, &endpoint(), job, now);
+        let mut wire = runnable(NodeId::from_bytes([8; 32]), 0);
+        wire.free_disk_bytes = job.policy.placement.disk_bytes;
+        let probe = probe_of(peer, Some(&wire), 1);
+        index.record(&probe, &job.intent.harness, endpoint(), now);
+        assert!(!defer(&job));
+        job.policy.placement.disk_bytes += 1;
+        assert!(defer(&job));
+        assert!(!index.defer(wire.node, &endpoint(), &job, now));
+        assert!(!index.defer(peer, &endpoint(), &job, now + PROBE_BOUND));
+        let moved = Endpoint::new(&["127.0.0.1:8000".parse().unwrap()], None);
+        assert!(!index.defer(peer, &moved, &job, now));
+        job.policy.placement.disk_bytes -= 1;
+        job.policy.placement.platform = Some(Platform {
+            os: "linux".into(),
+            arch: "arm64".into(),
+        });
+        assert!(defer(&job));
+        job.policy.placement.platform = None;
+        // A late completion of an older round cannot erase a newer answer.
+        index.record(
+            &probe_of(peer, None, 1),
+            &job.intent.harness,
+            endpoint(),
+            now - Duration::from_millis(1),
+        );
+        assert!(!defer(&job));
+        let later = now + Duration::from_millis(1);
+        index.record(&probe, &HarnessKind::Codex, endpoint(), later);
+        assert!(!index.defer(peer, &endpoint(), &job, later));
+        job.intent.harness = HarnessKind::Codex;
+        assert!(index.defer(peer, &endpoint(), &job, later));
+        let missed = later + Duration::from_millis(1);
+        index.record(
+            &probe_of(peer, None, 1),
+            &job.intent.harness,
+            endpoint(),
+            missed,
+        );
+        assert!(index.defer(peer, &endpoint(), &job, missed));
+        job.intent.harness = HarnessKind::ClaudeCode;
+        assert!(!index.defer(peer, &endpoint(), &job, missed));
+    }
+
+    #[tokio::test]
+    async fn silent_peer_is_skipped_across_jobs_but_not_pins_failover_or_preview() {
+        let (_dir, node) = node();
+        let peer = NodeId::from_bytes([7; 32]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        node.peers
+            .update(|book| book.pair(peer, Some(addr.into())))
+            .unwrap();
+        let mut job = job_on(&node, None);
+        let mut request = ask(job.primary);
+        let first = node.place_job(&job, &request).await;
+        assert_eq!(first.chosen, Some(node.id));
+        assert_eq!(first.candidates.len(), 2);
+        let (_stalled, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        job.id = JobId::from_bytes([5; 16]);
+        let second = node.place_job(&job, &request).await;
+        assert_eq!(second.chosen, Some(node.id));
+        assert_eq!(second.candidates.len(), 1, "no fabricated second timeout");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(listener);
+        assert_eq!(node.backfill_job(&job, &request).await.candidates.len(), 2);
+        job.policy.placement.pin = Some(peer);
+        let pinned = node.place_job(&job, &request).await;
+        assert_eq!(pinned.chosen, None);
+        assert!(pinned.candidates.iter().any(|c| c.node == peer &&
+            matches!(&c.verdict, Verdict::Excluded { reasons } if matches!(reasons[..], [Exclusion::NoAnswer { .. }]))));
+        job.policy.placement.pin = None;
+        request.kind = PlacementKind::Failover;
+        assert_eq!(node.place_job(&job, &request).await.candidates.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn deferred_runner_is_reprobed_when_the_live_candidate_lacks_a_secret() {
+        let (_dir, authority) = node();
+        let (_worker_dir, worker) = node();
+        crate::ops::tests::paired(&authority, &worker).await;
+        let session = authority.session(worker.id).await.unwrap();
+        let book = authority.peers.snapshot();
+        let addresses = book.get(worker.id).unwrap().addrs();
+        let mut job = job_on(&authority, None);
+        let request = ask(job.primary);
+        let absent = probe_of(worker.id, None, 1);
+        let endpoint = capacity::Endpoint::new(addresses, Some(&session));
+        authority.capacity_index.record(
+            &absent,
+            &job.intent.harness,
+            endpoint,
+            tokio::time::Instant::now(),
+        );
+        assert!(!authority.capacity_index.defer(
+            worker.id,
+            &capacity::Endpoint::new(addresses, None),
+            &job,
+            tokio::time::Instant::now()
+        ));
+        let fast = authority.place_job(&job, &request).await;
+        assert_eq!(fast.candidates.len(), 1);
+        let name = "FABRIC_TEST_INDEX_WORKER_ONLY";
+        job.policy.secrets = vec![SecretRef {
+            name: SecretName::parse(name).unwrap(),
+            scope: SecretScope::node_any(),
+        }];
+        let secrets = worker.cfg.state.root().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        let file = secrets.join(name);
+        std::fs::write(&file, "test").unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let recovered = authority.place_job(&job, &request).await;
+        assert_eq!(recovered.chosen, Some(worker.id), "{recovered:?}");
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(
+            authority.place_job(&job, &request).await.chosen,
+            None,
+            "a positive observation cannot grant after the secret disappears"
+        );
+    }
+
     /// A peer that never answers (a laptop asleep) costs the round its
     /// bound and nothing more: the node that answered at once is placed,
     /// not excluded as stale, and the silent one is `no_answer`.
@@ -934,11 +1131,12 @@ mod tests {
         let job = job_on(&node, None);
         let (me, asleep) = (node.id, NodeId::from_bytes([9; 32]));
         let own = runnable(me, now_ms());
-        let (probes, decided_ms) = probe_round(vec![
-            (me, Box::pin(async move { Some(own) })),
-            (asleep, Box::pin(std::future::pending())),
-        ])
-        .await;
+        let (probes, decided_ms) = ProbeWindow::start()
+            .run(vec![
+                (me, Box::pin(async move { Some(own) })),
+                (asleep, Box::pin(std::future::pending())),
+            ])
+            .await;
         let decision = decide(&job, probes, decided_ms);
         assert_eq!(decision.chosen, Some(me), "{decision:?}");
         assert!(matches!(
@@ -955,8 +1153,9 @@ mod tests {
         let job = job_on(&node, None);
         let peer = NodeId::from_bytes([4; 32]);
         let behind = runnable(peer, now_ms().saturating_sub(60_000));
-        let (probes, decided_ms) =
-            probe_round(vec![(peer, Box::pin(async move { Some(behind) }))]).await;
+        let (probes, decided_ms) = ProbeWindow::start()
+            .run(vec![(peer, Box::pin(async move { Some(behind) }))])
+            .await;
         let decision = decide(&job, probes, decided_ms);
         assert_eq!(decision.chosen, Some(peer), "{decision:?}");
     }

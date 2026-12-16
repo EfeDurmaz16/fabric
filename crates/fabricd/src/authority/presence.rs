@@ -4,7 +4,9 @@
 //!
 //! Invariant: an attempt is tracked from its grant to a remote node, or
 //! from the authority's start for a grant it finds live, until it ends or
-//! loses its grant. Silence is measured on the authority's monotonic
+//! loses its grant. A newly placed grant that this authority knows has
+//! not reached a runner waits for dispatch before its silence starts.
+//! Silence is measured on the authority's monotonic
 //! clock (`clock::mono_ms`), never on the wall clock, so a clock step or
 //! a host sleep names nothing overdue; the wall clock is carried only for
 //! the `last_heartbeat_ms` a record holds. `overdue` names a tracked
@@ -21,11 +23,21 @@ use fabric_core::managed::{
     AttemptId, Generation, GrantToken, RecoveryBlock, UNAVAILABLE_AFTER_MS,
 };
 
+/// Only a fresh placement can prove it has never been launched. A restart,
+/// a retry after an ambiguous send, or actual presence loses that proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Queued,
+    AwaitingAnswer,
+    MayRun,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Tracked {
     job: JobId,
     generation: Generation,
     node: NodeId,
+    launch: Launch,
     /// When tracking began, on the monotonic clock: the grant, or the
     /// authority's start.
     since: u64,
@@ -107,11 +119,52 @@ impl Presence {
             job,
             generation,
             node,
+            launch: Launch::MayRun,
             since: now,
             last_seen: None,
             unavailable_since,
             blocked: None,
         });
+    }
+
+    /// A newly committed placement has never been sent by this authority.
+    pub(crate) fn queued(&mut self, attempt: AttemptId) {
+        if let Some(t) = self.tracked.get_mut(&attempt) {
+            t.launch = Launch::Queued;
+        }
+    }
+
+    /// Planning and arming run on the writer before dispatch gets the plan.
+    /// A second send without a definite refusal cannot move the deadline.
+    pub(crate) fn sending(&mut self, attempt: AttemptId, now: u64) {
+        if let Some(t) = self.tracked.get_mut(&attempt) {
+            if t.launch == Launch::Queued {
+                t.since = now;
+                t.launch = Launch::AwaitingAnswer;
+            } else {
+                t.launch = Launch::MayRun;
+            }
+        }
+    }
+
+    /// The writer has checked the grant and source. A capacity refusal
+    /// proves only this send took no marker. It is never a heartbeat.
+    pub(crate) fn refused_capacity(&mut self, attempt: AttemptId) {
+        if let Some(t) = self.tracked.get_mut(&attempt)
+            && t.launch == Launch::AwaitingAnswer
+            && t.unavailable_since.is_none()
+        {
+            t.launch = Launch::Queued;
+        }
+    }
+
+    pub(crate) fn started(&mut self, attempt: AttemptId, now: u64) {
+        if let Some(t) = self.tracked.get_mut(&attempt) {
+            if t.launch == Launch::Queued {
+                t.since = now;
+            }
+            t.launch = Launch::MayRun;
+        }
     }
 
     /// Stops tracking `attempt`: it ended or lost its grant.
@@ -134,12 +187,14 @@ impl Presence {
         let Some(tracked) = self.tracked.get_mut(&token.attempt) else {
             return false;
         };
-        if tracked.node != from
+        if tracked.job != token.job
+            || tracked.node != from
             || tracked.generation != token.generation
             || tracked.unavailable_since.is_some()
         {
             return false;
         }
+        tracked.launch = Launch::MayRun;
         tracked.last_seen = Some((now, wall_ms));
         true
     }
@@ -148,6 +203,7 @@ impl Presence {
     /// ends, heard at `now`.
     pub(crate) fn returned(&mut self, attempt: AttemptId, now: u64, wall_ms: u64) {
         if let Some(t) = self.tracked.get_mut(&attempt) {
+            t.launch = Launch::MayRun;
             t.unavailable_since = None;
             t.blocked = None;
             t.last_seen = Some((now, wall_ms));
@@ -163,7 +219,7 @@ impl Presence {
         let mut out: Vec<Overdue> = self
             .tracked
             .iter()
-            .filter(|(_, t)| t.unavailable_since.is_none())
+            .filter(|(_, t)| t.launch != Launch::Queued && t.unavailable_since.is_none())
             .filter(|(_, t)| now.saturating_sub(t.heard()) >= UNAVAILABLE_AFTER_MS)
             .map(|(attempt, t)| Overdue {
                 job: t.job,
@@ -179,6 +235,7 @@ impl Presence {
     /// Records that `ResourceUnavailable` was observed for `attempt` at `now`.
     pub(crate) fn mark_unavailable(&mut self, attempt: AttemptId, now: u64) {
         if let Some(t) = self.tracked.get_mut(&attempt) {
+            t.launch = Launch::MayRun;
             t.unavailable_since = Some(now);
         }
     }

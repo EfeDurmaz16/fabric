@@ -19,6 +19,9 @@
 //! What the runner counts: launches taken, reports sent and refused,
 //! heartbeats and grant-ending verdicts obeyed. Recovery phases are timed on the runner.
 
+mod adaptive;
+mod heartbeat;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,6 +49,8 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use crate::executor::{Executor, ExecutorError};
 use crate::local;
+
+mod activity;
 
 fn log_recovery_phase(token: GrantToken, phase: &'static str, start: Instant) {
     tracing::info!(
@@ -75,8 +80,9 @@ pub(crate) struct Prepared {
 pub(crate) struct HarnessPlan {
     direct_snapshot: bool,
     codex_model: Option<String>,
-    /// The attempt.
-    pub attempt: AttemptId,
+    /// The grant and whether it belongs to the local authority.
+    token: GrantToken,
+    local: bool,
     /// The harness.
     pub harness: HarnessKind,
     /// The root it runs in.
@@ -136,6 +142,8 @@ pub(crate) trait Host: Send + Sync {
     fn trace(&self) -> crate::otel::Tracer {
         crate::otel::Tracer::off()
     }
+    /// Existing state directory, even before the first launch record.
+    fn state_root(&self) -> Option<PathBuf>;
     /// Whether this node can start `harness`.
     fn has_harness(&self, harness: &HarnessKind) -> BoxFuture<'_, bool>;
     /// Prepares the attempt's root (the launch path, step 2).
@@ -253,14 +261,17 @@ pub(crate) struct Runner {
     /// Where the records of the launches taken live.
     taken: PathBuf,
     limits: Option<(NodeId, Arc<crate::authority_config::RunnerLimits>)>,
+    adaptive: Option<adaptive::Monitor>,
     attempts: Mutex<BTreeMap<AttemptId, Arc<Ctl>>>,
     heartbeat: Duration,
+    beats: heartbeat::Batches,
     launches: AtomicU64,
     reports_sent: AtomicU64,
     reports_refused: AtomicU64,
     heartbeats: AtomicU64,
     stale_obeyed: AtomicU64,
     presented: AtomicU64,
+    first_activity: activity::Recent,
 }
 
 impl std::fmt::Debug for Runner {
@@ -306,14 +317,17 @@ impl Runner {
             host: OnceLock::new(),
             taken,
             limits: None,
+            adaptive: None,
             attempts: Mutex::new(BTreeMap::new()),
             heartbeat: Duration::from_millis(HEARTBEAT_MS),
+            beats: heartbeat::Batches::default(),
             launches: AtomicU64::new(0),
             reports_sent: AtomicU64::new(0),
             reports_refused: AtomicU64::new(0),
             heartbeats: AtomicU64::new(0),
             stale_obeyed: AtomicU64::new(0),
             presented: AtomicU64::new(0),
+            first_activity: activity::Recent::default(),
         }
     }
 
@@ -322,6 +336,8 @@ impl Runner {
         node: NodeId,
         limits: Option<Arc<crate::authority_config::RunnerLimits>>,
     ) -> Self {
+        self.adaptive = (std::env::var("FABRIC_RUNNER_ADAPTIVE").as_deref() == Ok("1"))
+            .then(adaptive::Monitor::default);
         self.limits = limits.map(|limits| (node, limits));
         self
     }
@@ -329,7 +345,7 @@ impl Runner {
     // The caller holds the attempts lock through insertion. Charges live exactly
     // as long as the corresponding attempt, including preparation and shutdown.
     fn admit(
-        &self,
+        self: &Arc<Self>,
         attempts: &BTreeMap<AttemptId, Arc<Ctl>>,
         request: &LaunchRequest,
     ) -> Result<fabric_journal::ResourceCharge, LaunchRefusal> {
@@ -354,11 +370,25 @@ impl Runner {
         } else {
             fabric_journal::ResourceCharge::default()
         };
-        if limits
-            .slots_for(*node)
-            .is_some_and(|cap| attempts.len() >= usize::from(cap.get()))
-        {
-            return Err(LaunchRefusal::AtCapacity);
+        if let Some(slots) = limits.slots_for(*node) {
+            let cap = usize::from(slots.get());
+            if attempts.len() >= cap {
+                return Err(LaunchRefusal::AtCapacity);
+            }
+            // Only lower a configured local limit. A remote authority cannot
+            // enable sampling or raise the worker's hard reservations.
+            if cap > 1
+                && resources.is_some()
+                && let Some(monitor) = &self.adaptive
+                && !monitor.permits(
+                    self,
+                    attempts.len(),
+                    cap,
+                    request.policy.placement.disk_bytes,
+                )
+            {
+                return Err(LaunchRefusal::AtCapacity);
+            }
         }
         Ok(charge)
     }
@@ -634,14 +664,7 @@ impl Runner {
         // the grant is stale reaches every wait below.
         let (stale_tx, stale) = watch::channel::<Option<&'static str>>(None);
         let retry = Arc::new(Notify::new());
-        let beat = tokio::spawn(heartbeat_loop(
-            Arc::clone(&self),
-            Arc::clone(&host),
-            from,
-            token,
-            stale_tx,
-            Arc::clone(&retry),
-        ));
+        let beat = self.monitor_grant(from, token, stale_tx, Arc::clone(&retry));
         let reporter = Reporter {
             runner: &self,
             host: &*host,
@@ -759,7 +782,8 @@ impl Runner {
                     line.strip_prefix(fabric_core::managed::launch::DIRECT_CODEX_MODEL)
                         .map(str::to_owned)),
                 direct_snapshot: request.intent.acceptance.iter().any(|s| s == crate::launch::OUTPUT_CRITERION),
-                attempt,
+                token,
+                local: from.is_none(),
                 harness: request.intent.harness.clone(),
                 root: prepared.root.clone(),
                 resume: if achieved == Some(Fidelity::NativeSession) {
@@ -929,7 +953,7 @@ impl Runner {
             Ok(()) => TakenEnd::Finished,
         };
         self.mark_ended(token, from, end);
-        beat.abort();
+        drop(beat);
         let _ = self.executor.end(attempt).await;
         host.attempt_root(attempt, None);
         self.forget(attempt).await;
@@ -1354,53 +1378,6 @@ fn package_path(root: &AbsPath, attempt: AttemptId) -> PathBuf {
         .join(format!("package-{attempt}.json"))
 }
 
-/// Step 7: a heartbeat every interval; a verdict that ends the grant
-/// (`FenceVerdict::ends_grant`) ends the attempt, any other answer lets
-/// a waiting report go again.
-async fn heartbeat_loop(
-    runner: Arc<Runner>,
-    host: Arc<dyn Host>,
-    to: Option<NodeId>,
-    token: GrantToken,
-    stale: watch::Sender<Option<&'static str>>,
-    retry: Arc<Notify>,
-) {
-    let mut interval = tokio::time::interval(runner.heartbeat);
-    interval.tick().await;
-    loop {
-        interval.tick().await;
-        let Ok(answer) = host
-            .heartbeat(
-                to,
-                Heartbeat {
-                    attempts: vec![token],
-                    running: true,
-                },
-            )
-            .await
-        else {
-            continue;
-        };
-        runner.heartbeats.fetch_add(1, Ordering::Relaxed);
-        let verdict = answer
-            .verdicts
-            .iter()
-            .find(|(attempt, _)| *attempt == token.attempt)
-            .map(|(_, verdict)| verdict);
-        match verdict {
-            Some(verdict) if verdict.ends_grant() => {
-                tracing::info!(attempt = %token.attempt, verdict = verdict.name(), "the grant ended; stopping the attempt");
-                let _ = stale.send(Some(verdict.name()));
-                return;
-            }
-            // Live, `unknown` (the authority not knowing), or an answer
-            // that names nothing of this grant, which says nothing of it:
-            // a waiting report goes again.
-            _ => retry.notify_one(),
-        }
-    }
-}
-
 /// The reports of one attempt: in order, one in flight; a link failure or
 /// `Unavailable` waits for the next heartbeat answer and sends again.
 struct Reporter<'a> {
@@ -1680,6 +1657,10 @@ fn set_aside(root: &std::path::Path, attempt: AttemptId) -> Result<(), String> {
 }
 
 impl Host for NodeHost {
+    fn state_root(&self) -> Option<PathBuf> {
+        Some(self.node.upgrade()?.cfg.state.root().to_owned())
+    }
+
     fn trace(&self) -> crate::otel::Tracer {
         self.node()
             .map_or_else(|_| crate::otel::Tracer::off(), |node| node.trace.clone())
@@ -1795,6 +1776,7 @@ impl Host for NodeHost {
         plan: HarnessPlan,
     ) -> BoxFuture<'_, Result<Box<dyn HarnessProcess>, String>> {
         Box::pin(async move {
+            let launch_start = Instant::now();
             let node = self.node()?;
             let tool_env = node.node_env();
             let harness_env = node.harness_env(&tool_env).map_err(|e| e.to_string())?;
@@ -1833,7 +1815,6 @@ impl Host for NodeHost {
                     HarnessKind::ClaudeCode => {
                         Some(fabric_harness::claude::ClaudeCode::read_headless_line)
                     }
-                    HarnessKind::Codex => Some(fabric_harness::codex::Codex::read_headless_line),
                     HarnessKind::OpenCode => {
                         Some(fabric_harness::opencode::OpenCode::read_headless_line)
                     }
@@ -1844,13 +1825,26 @@ impl Host for NodeHost {
                     HarnessKind::CursorAgent => {
                         Some(fabric_harness::cursor::CursorAgent::read_headless_line)
                     }
-                    HarnessKind::Acp { .. } => None,
+                    HarnessKind::Codex | HarnessKind::Acp { .. } => None,
                 };
             let capturer = Arc::clone(&self.capturer);
-            let attempt = plan.attempt;
+            let attempt = plan.token.attempt;
             if let Some(stdout) = running.child_mut().stdout.take() {
+                let recent = plan.local.then(|| node.runner.first_activity.clone());
+                let codex = plan.harness == HarnessKind::Codex;
                 tokio::spawn(async move {
                     use tokio::io::AsyncBufReadExt;
+                    if codex {
+                        activity::capture_codex(
+                            stdout,
+                            &capturer,
+                            recent.as_ref(),
+                            plan.token,
+                            launch_start,
+                        )
+                        .await;
+                        return;
+                    }
                     let mut lines = tokio::io::BufReader::new(stdout).lines();
                     let mut report = fabric_harness::TurnReport::default();
                     let mut named = false;
@@ -2166,6 +2160,7 @@ mod tests {
     /// How the fake authority answers.
     #[derive(Default)]
     struct Script {
+        omitted: Option<AttemptId>,
         /// The verdict every heartbeat gets.
         verdict: Option<FenceVerdict>,
         /// A verdict for a named attempt, before `verdict`.
@@ -2184,6 +2179,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeHost {
+        beats: StdMutex<Vec<(Option<NodeId>, Heartbeat)>>,
+        stall_beat: AtomicBool,
         script: StdMutex<Script>,
         reports: StdMutex<Vec<Observation>>,
         /// What happened, in order: `report`, `link-fail`, `heartbeat`,
@@ -2196,6 +2193,9 @@ mod tests {
     }
 
     impl Host for FakeHost {
+        fn state_root(&self) -> Option<PathBuf> {
+            Some(self.dir.parent()?.to_owned())
+        }
         fn has_harness(&self, _harness: &HarnessKind) -> BoxFuture<'_, bool> {
             Box::pin(async { true })
         }
@@ -2276,10 +2276,14 @@ mod tests {
         }
         fn heartbeat(
             &self,
-            _to: Option<NodeId>,
+            to: Option<NodeId>,
             beat: Heartbeat,
         ) -> BoxFuture<'_, Result<HeartbeatAnswer, String>> {
             Box::pin(async move {
+                self.beats.lock().unwrap().push((to, beat.clone()));
+                if self.stall_beat.swap(false, Ordering::Relaxed) {
+                    std::future::pending::<()>().await;
+                }
                 self.log.lock().unwrap().push(if beat.running {
                     "heartbeat"
                 } else {
@@ -2291,6 +2295,7 @@ mod tests {
                     verdicts: beat
                         .attempts
                         .iter()
+                        .filter(|t| Some(t.attempt) != script.omitted)
                         .map(|t| {
                             let named = script
                                 .verdicts_by_attempt
@@ -2513,6 +2518,10 @@ mod tests {
     }
 
     fn limited_bench(cpu: u32, memory: u32, slots: u16) -> Bench {
+        limited_bench_with_disk(cpu, memory, slots, 17_179_869_184)
+    }
+
+    fn limited_bench_with_disk(cpu: u32, memory: u32, slots: u16, disk: u64) -> Bench {
         let mut b = bench(Script::default());
         let node = NodeId::from_bytes([3; 32]);
         let path = b.dir.path().join("authority.toml");
@@ -2520,7 +2529,7 @@ mod tests {
             &path,
             format!(
                 "[runner_slots]\n{node}={slots}\n[runner_resources.{node}]\n\
-             cpu_millis={cpu}\nmemory_mib={memory}\ndisk_bytes=17179869184\n\
+             cpu_millis={cpu}\nmemory_mib={memory}\ndisk_bytes={disk}\n\
              [workload_resources.default]\ncpu_millis=1000\nmemory_mib=512\n"
             ),
         )
@@ -2531,6 +2540,101 @@ mod tests {
             .unwrap();
         Arc::get_mut(&mut b.runner).unwrap().limits = Some((node, limits));
         b
+    }
+
+    #[tokio::test]
+    async fn adaptive_disk_is_checked_before_the_first_record_even_with_a_cold_or_optimistic_sample()
+     {
+        let mut b = limited_bench_with_disk(2000, 2048, 2, i64::MAX.unsigned_abs());
+        let (monitor, cpu) = adaptive::Monitor::controlled();
+        Arc::get_mut(&mut b.runner).unwrap().adaptive = Some(monitor);
+        let mut launch = request(1);
+        launch.policy.placement.disk_bytes = i64::MAX.unsigned_abs();
+        for warm in [false, true] {
+            if warm {
+                cpu(10);
+            }
+            assert_eq!(
+                b.runner.launch(None, launch.clone()).await,
+                refused(LaunchRefusal::AtCapacity)
+            );
+            assert!(!b.runner.taken.exists());
+            assert_eq!(b.runner.counters().launches, 0);
+        }
+        launch.policy.placement.disk_bytes = 1;
+        assert_eq!(
+            b.runner.launch(None, launch.clone()).await,
+            LaunchAnswer::Accepted
+        );
+        until("started", || names(&b.host).contains(&"started")).await;
+        b.runner
+            .instruct(
+                None,
+                launch.token,
+                Instruction::Stop {
+                    reason: "done".into(),
+                },
+            )
+            .await;
+        ended(&b, 1).await;
+    }
+
+    #[tokio::test]
+    async fn adaptive_pressure_defers_without_a_marker_and_recovers_under_hard_caps() {
+        let mut b = limited_bench(2000, 2048, 3);
+        let (monitor, cpu) = adaptive::Monitor::controlled();
+        Arc::get_mut(&mut b.runner).unwrap().adaptive = Some(monitor);
+        let distinct = |n| {
+            let mut r = request(n);
+            r.token.job = JobId::from_bytes([n; 16]);
+            r.policy.placement.disk_bytes = 1;
+            r
+        };
+        let first = distinct(1);
+        let second = distinct(2);
+        let third = distinct(3);
+        assert_eq!(
+            b.runner.launch(None, first.clone()).await,
+            LaunchAnswer::Accepted
+        );
+        cpu(90);
+        assert_eq!(
+            b.runner.launch(None, second.clone()).await,
+            refused(LaunchRefusal::AtCapacity)
+        );
+        assert!(!b.runner.taken_path(second.token.attempt).exists());
+        assert_eq!(
+            b.runner.launch(None, first.clone()).await,
+            refused(LaunchRefusal::AlreadyLaunched)
+        );
+        cpu(20);
+        assert_eq!(
+            b.runner.launch(None, second.clone()).await,
+            LaunchAnswer::Accepted
+        );
+        // Three slots, but only two CPU reservations.
+        assert_eq!(
+            b.runner.launch(None, third).await,
+            refused(LaunchRefusal::AtCapacity)
+        );
+        assert!(!b.runner.taken_path(token(3).attempt).exists());
+        cpu(95);
+        until("both still active", || {
+            names(&b.host).iter().filter(|n| **n == "started").count() == 2
+        })
+        .await;
+        for (n, grant) in [(1, first), (2, second)] {
+            b.runner
+                .instruct(
+                    None,
+                    grant.token,
+                    Instruction::Stop {
+                        reason: "done".into(),
+                    },
+                )
+                .await;
+            ended(&b, n).await;
+        }
     }
 
     #[tokio::test]
@@ -2646,6 +2750,86 @@ mod tests {
         );
         assert!(b.host.harness_pids.lock().unwrap().is_empty());
         assert_eq!(b.runner.counters().launches, 0);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_batches_split_at_the_wire_limit_and_by_authority() {
+        let b = bench(Script {
+            verdict: Some(FenceVerdict::UnknownAttempt),
+            ..Script::default()
+        });
+        let peer = NodeId::from_bytes([7; 32]);
+        let subscribe = |to, n| {
+            b.runner
+                .monitor_grant(to, token(n), watch::channel(None).0, Arc::default())
+        };
+        let _active: Vec<_> = (1..=67)
+            .map(|n| subscribe((n > 65).then_some(peer), n))
+            .collect();
+        drop(subscribe(None, 68));
+        until("all 67 answers", || b.runner.counters().heartbeats == 67).await;
+        let calls = b.host.beats.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        for (to, beat) in calls.iter() {
+            assert!(beat.running);
+            assert!(beat.attempts.len() <= fabric_core::managed::launch::MAX_HEARTBEAT_ATTEMPTS);
+            assert!(!beat.attempts.contains(&token(68)));
+            if *to == Some(peer) {
+                assert_eq!(beat.attempts, vec![token(66), token(67)]);
+            } else {
+                assert_eq!(*to, None);
+                assert!(beat.attempts.iter().all(|t| t.attempt <= token(65).attempt));
+            }
+        }
+        assert_eq!(calls.iter().filter(|(to, _)| *to == Some(peer)).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_missing_verdict_does_not_shift_a_stop_onto_the_wrong_grant() {
+        let b = bench(Script {
+            omitted: Some(token(1).attempt),
+            verdicts_by_attempt: vec![(token(2).attempt, FenceVerdict::Superseded { by: None })],
+            ..Script::default()
+        });
+        let (tx1, first) = watch::channel(None);
+        let (tx2, second) = watch::channel(None);
+        let retry = Arc::new(Notify::new());
+        let _first = b
+            .runner
+            .monitor_grant(None, token(1), tx1, Arc::clone(&retry));
+        let _second = b.runner.monitor_grant(None, token(2), tx2, Arc::default());
+        tokio::time::timeout(Duration::from_secs(3), retry.notified())
+            .await
+            .unwrap();
+        assert_eq!(*first.borrow(), None);
+        assert_eq!(*second.borrow(), Some("superseded"));
+        assert_eq!(
+            b.host.beats.lock().unwrap()[0].1.attempts,
+            vec![token(1), token(2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_timeout_releases_the_grant_without_retrying_a_report() {
+        let b = bench(Script {
+            verdict: Some(FenceVerdict::UnknownAttempt),
+            ..Script::default()
+        });
+        b.host.stall_beat.store(true, Ordering::Relaxed);
+        let retry = Arc::new(Notify::new());
+        let (tx, mut stale) = watch::channel(None);
+        let _grant = b
+            .runner
+            .monitor_grant(None, token(1), tx, Arc::clone(&retry));
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        assert!(b.runner.beat_due(None, deadline));
+        tokio::select! {
+            () = retry.notified() => panic!("a timeout must not wake a waiting report"),
+            result = tokio::time::timeout(Duration::from_secs(3), stale.changed()) => result.unwrap().unwrap(),
+        }
+        assert!(tokio::time::Instant::now() >= deadline);
+        assert_eq!(b.host.beats.lock().unwrap().len(), 2);
+        assert_eq!(b.runner.counters().heartbeats, 1);
     }
 
     /// Every fence verdict that ends the grant stops the attempt: the

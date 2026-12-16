@@ -23,8 +23,9 @@
 //! M2 form and is settled by its explicit `StartAttempt`, as before M5;
 //! its grant is the CLI's to start.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -49,6 +50,8 @@ use crate::launch::{Link, NodeLink, PlanError, plan, token_of};
 use crate::node::Node;
 use crate::package::build_for_continue;
 use crate::placement::PlacementAsk;
+
+pub(crate) mod batch;
 
 /// How long the loop waits before it tries a launch again whose node
 /// could not be reached, when no commit wakes it first.
@@ -249,6 +252,7 @@ async fn pass_with_pool(
             // again in this pass. Releasing capacity commits to the journal
             // and wakes a new pass, even if it happens during this one.
             let mut full_pins = HashSet::new();
+            let mut slots = batch::Slots::default();
             for effect in effects {
                 let outcome = match effect.kind {
                     CommandKind::CreateJob | CommandKind::Recover => {
@@ -268,8 +272,15 @@ async fn pass_with_pool(
                         let placed = if effect.kind == CommandKind::Recover {
                             place_failover(authority, link, &effect, pool).await
                         } else {
-                            place_create(authority, link, &effect, pool, &mut seen.overflow_wait)
-                                .await
+                            place_create(
+                                authority,
+                                link,
+                                &effect,
+                                pool,
+                                &mut seen.overflow_wait,
+                                &mut slots,
+                            )
+                            .await
                         };
                         if matches!(&placed, Ok(PlacementProgress::PendingWorker)) {
                             seen.probe_again.insert(key, Instant::now() + RETRY);
@@ -305,6 +316,9 @@ async fn pass_with_pool(
                             }
                             seen.failed.insert((effect.job, effect.operation));
                         }
+                        if let Ok(placement) = &placed {
+                            launch_local(authority, link, seen, effect.job, placement).await;
+                        }
                         placed.map(|_| ())
                     }
                     CommandKind::Checkpoint
@@ -322,14 +336,7 @@ async fn pass_with_pool(
             }
         }
         Err(e) => {
-            // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
-            let next = Instant::now() + RETRY;
-            if let Some(at) = &mut seen.overflow_wait.wake {
-                *at = (*at).max(next);
-            }
-            for retry_at in seen.probe_again.values_mut() {
-                *retry_at = (*retry_at).max(next);
-            }
+            seen.back_off_pending_read();
             tracing::warn!(error = %e, "the pending effects could not be read");
         }
     }
@@ -338,6 +345,17 @@ async fn pass_with_pool(
 }
 
 impl Seen {
+    fn back_off_pending_read(&mut self) {
+        // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
+        let next = Instant::now() + RETRY;
+        if let Some(at) = &mut self.overflow_wait.wake {
+            *at = (*at).max(next);
+        }
+        for retry_at in self.probe_again.values_mut() {
+            *retry_at = (*retry_at).max(next);
+        }
+    }
+
     fn begin_pass(&mut self, effects: &[PendingEffect]) {
         self.overflow_wait.wake = None;
         self.overflow_wait.waiting.clear();
@@ -415,8 +433,30 @@ impl OverflowWait {
 
 enum PlacementProgress {
     Settled,
+    Granted(NodeId, AttemptId),
     WaitingForSteady,
     PendingWorker,
+}
+
+fn committed_placement(
+    job: JobId,
+    slots: &mut batch::Slots,
+    transition: &Transition,
+) -> PlacementProgress {
+    slots.committed(transition);
+    tracing::info!(%job, chosen = ?recorded_choice(transition).map(|n| n.to_string()), "placed");
+    transition
+        .events
+        .iter()
+        .find_map(|event| match event {
+            ManagedEvent::AttemptGranted {
+                attempt,
+                resource: ResourceRef::Node { node },
+                ..
+            } => Some(PlacementProgress::Granted(*node, *attempt)),
+            _ => None,
+        })
+        .unwrap_or(PlacementProgress::Settled)
 }
 
 /// A worker may come online asynchronously. An answered probe that
@@ -650,6 +690,21 @@ fn record_overflow_exclusions(
     }
 }
 
+async fn probe_create(
+    link: &dyn Link,
+    job: &fabric_core::managed::ManagedJob,
+    ask: &PlacementAsk,
+    slots: &mut batch::Slots,
+) -> PlacementDecision {
+    crate::faults::hit(crate::faults::Point::BeforePlacement).await;
+    if job.policy.placement.pin.is_none() && ask.capsule_lease.is_none() {
+        link.place_in_batch(job, ask, slots).await
+    } else {
+        *slots = batch::Slots::default();
+        link.place(job, ask).await
+    }
+}
+
 /// Places `effect`'s create once and records the decision.
 async fn place_create(
     authority: &Authority,
@@ -657,6 +712,7 @@ async fn place_create(
     effect: &PendingEffect,
     pool: Option<&Pool>,
     wait: &mut OverflowWait,
+    slots: &mut batch::Slots,
 ) -> Result<PlacementProgress, AuthorityError> {
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
@@ -698,8 +754,7 @@ async fn place_create(
         job = &pinned;
         ask.capsule_lease = Some((pin, effect.operation));
     }
-    crate::faults::hit(crate::faults::Point::BeforePlacement).await;
-    let mut decision = link.place(job, &ask).await;
+    let mut decision = probe_create(link, job, &ask, slots).await;
     if let Some((pin, _)) = ask.capsule_lease
         && needs_capsule_worker(&decision, pin)
     {
@@ -721,8 +776,7 @@ async fn place_create(
                 .await;
             match result {
                 Ok(placed) => {
-                    tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed), "placed");
-                    return Ok(PlacementProgress::Settled);
+                    return Ok(committed_placement(effect.job, slots, &placed));
                 }
                 Err(error) if error.no_runner_grant() || error.runner_capacity() => {}
                 Err(error) => return Err(error),
@@ -758,8 +812,7 @@ async fn place_create(
             },
         )
         .await?;
-    tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "placed");
-    Ok(PlacementProgress::Settled)
+    Ok(committed_placement(effect.job, slots, &placed))
 }
 
 /// Finds the replacement this job can actually use under the owner route.
@@ -1148,7 +1201,18 @@ async fn switch_blocker(
 /// Every continue that is dispatched, whose attempt has ended at its cut
 /// and that granted nothing yet, placed once per process.
 async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
-    let jobs = match authority.list().await {
+    // Preemption still needs all beneficiaries when a cut is pending.
+    let jobs = match authority
+        .read_journal(|journal| {
+            if let Some(journal) = journal
+                && journal.has_unplaced_continues()?
+            {
+                return crate::authority::job_states(journal, journal.jobs()?);
+            }
+            Ok(Vec::new())
+        })
+        .await
+    {
         Ok(jobs) => jobs,
         Err(e) => {
             tracing::warn!(error = %e, "the jobs could not be read");
@@ -1538,47 +1602,183 @@ fn cancel_pending(state: &ManagedState, task: TaskId) -> bool {
     })
 }
 
-/// Every grant a placement made that may still be launched: granted, at
-/// the job's generation, made by a create, a continue or a recover's
-/// failover, with no cancel
-/// of it pending (its stop ends it unlaunched).
-fn grants(state: &ManagedState) -> Vec<AttemptId> {
-    state
-        .attempts
-        .iter()
-        .filter(|a| {
-            a.status == AttemptStatus::Granted
-                && a.generation == state.job.generation
-                && !cancel_pending(state, a.task)
-                && state.operation(a.granted_by).is_some_and(|op| {
-                    matches!(
-                        op.kind,
-                        CommandKind::CreateJob | CommandKind::Continue | CommandKind::Recover
-                    )
-                })
-        })
-        .map(|a| a.id)
-        .collect()
+/// A job has at most one live attempt. A pending cancel leaves its grant
+/// to the stop path, which can end the attempt without launching it.
+fn launchable(state: &ManagedState) -> Option<&Attempt> {
+    state.live_attempt().filter(|a| {
+        a.status == AttemptStatus::Granted
+            && a.generation == state.job.generation
+            && !cancel_pending(state, a.task)
+            && state.operation(a.granted_by).is_some_and(|op| {
+                matches!(
+                    op.kind,
+                    CommandKind::CreateJob | CommandKind::Continue | CommandKind::Recover
+                )
+            })
+    })
 }
 
+const MAX_LAUNCH_PEERS: usize = 8;
+
+/// One FIFO per peer, so a backlog on one link takes just one slot.
+/// Refill on each completion and drain all sends before instructions or
+/// another scan. No launch task can outlive the pass that owns its grant.
 async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
-    let jobs = match authority.list().await {
+    let jobs = match authority
+        .read_journal(|journal| {
+            let Some(journal) = journal else {
+                return Ok(Vec::new());
+            };
+            crate::authority::job_states(journal, journal.jobs_with_grants()?)
+        })
+        .await
+    {
         Ok(jobs) => jobs,
         Err(e) => {
             tracing::warn!(error = %e, "the jobs could not be read");
             return;
         }
     };
-    for state in jobs {
-        for attempt in grants(&state) {
-            if seen.launched.contains(&attempt) || seen.deferred.contains(&attempt) {
-                continue;
-            }
-            if let Err(e) = launch_one(authority, link, seen, &state, attempt).await {
-                tracing::warn!(job = %state.job.id, %attempt, error = %e, "a grant was not launched");
-                seen.retry = true;
-            }
+    let mut queues = HashMap::new();
+    let mut ready = VecDeque::new();
+    for state in &jobs {
+        let Some(grant) = launchable(state) else {
+            continue;
+        };
+        if seen.launched.contains(&grant.id) || seen.deferred.contains(&grant.id) {
+            continue;
         }
+        let ResourceRef::Node { node } = grant.resource;
+        queues
+            .entry(node)
+            .or_insert_with(|| {
+                ready.push_back(node);
+                VecDeque::new()
+            })
+            .push_back((state, grant.id));
+    }
+
+    let mut running = Vec::new();
+    loop {
+        while running.len() < MAX_LAUNCH_PEERS
+            && let Some(node) = ready.pop_front()
+        {
+            let Some((state, attempt)) = queues.get_mut(&node).and_then(VecDeque::pop_front) else {
+                continue;
+            };
+            running.push(Box::pin(async move {
+                let result = launch_one(authority, link, state.job.id, attempt).await;
+                (node, state, attempt, result)
+            }));
+        }
+        if running.is_empty() {
+            break;
+        }
+        // Poll only the bounded set. The link and job snapshots are borrowed
+        // from this pass, and only this loop updates the deduplication sets.
+        let (node, state, attempt, result) = std::future::poll_fn(|cx| {
+            for (index, send) in running.iter_mut().enumerate() {
+                if let Poll::Ready(done) = send.as_mut().poll(cx) {
+                    drop(running.swap_remove(index));
+                    return Poll::Ready(done);
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        if queues.get(&node).is_some_and(|queue| !queue.is_empty()) {
+            ready.push_back(node);
+        }
+        finish_launch(authority, seen, state.job.id, attempt, result).await;
+    }
+}
+
+/// Start local work while later creates are still being placed.
+/// Keep network waits in the bounded per-peer queues.
+async fn launch_local(
+    authority: &Authority,
+    link: &dyn Link,
+    seen: &mut Seen,
+    job: JobId,
+    placement: &PlacementProgress,
+) {
+    if let PlacementProgress::Granted(node, attempt) = *placement
+        && link.is_local(node)
+        && !seen.launched.contains(&attempt)
+        && !seen.deferred.contains(&attempt)
+    {
+        let result = launch_one(authority, link, job, attempt).await;
+        finish_launch(authority, seen, job, attempt, result).await;
+    }
+}
+
+async fn finish_launch(
+    authority: &Authority,
+    seen: &mut Seen,
+    job: JobId,
+    attempt: AttemptId,
+    result: Result<LaunchProgress, AuthorityError>,
+) {
+    let outcome = match result {
+        Ok(LaunchProgress::Skipped) => return,
+        Ok(LaunchProgress::Deferred) => {
+            seen.deferred.insert(attempt);
+            seen.retry = true;
+            return;
+        }
+        Ok(LaunchProgress::Launched) => {
+            seen.launched.insert(attempt);
+            return;
+        }
+        Ok(LaunchProgress::Refused(reason)) => match authority.job(job).await {
+            Ok(Some(state)) => fail_attempt(authority, &state, attempt, reason).await,
+            Ok(None) => return,
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    if let Err(e) = outcome {
+        tracing::warn!(%job, %attempt, error = %e, "a grant was not launched");
+        seen.deferred.insert(attempt);
+        seen.retry = true;
+    } else {
+        seen.launched.insert(attempt);
+    }
+}
+
+enum LaunchProgress {
+    Skipped,
+    Deferred,
+    Launched,
+    Refused(String),
+}
+
+/// A blocked plan fails the attempt. An obsolete grant needs no launch.
+pub(crate) enum CurrentLaunch {
+    Obsolete,
+    Blocked(String),
+    Send(Box<crate::launch::LaunchPlan>),
+}
+
+pub(crate) fn current_launch(
+    journal: &fabric_journal::Journal,
+    job: JobId,
+    attempt: AttemptId,
+) -> Result<CurrentLaunch, AuthorityError> {
+    let Some(state) = journal.job(job)? else {
+        return Ok(CurrentLaunch::Blocked(
+            "the job left the journal".to_owned(),
+        ));
+    };
+    // Cancellation or a newer generation may have committed while
+    // this grant was queued behind another send to its peer.
+    if launchable(&state).map(|a| a.id) != Some(attempt) {
+        return Ok(CurrentLaunch::Obsolete);
+    }
+    match plan(journal, &state, attempt) {
+        Ok(plan) => Ok(CurrentLaunch::Send(Box::new(plan))),
+        Err(PlanError::Blocked(reason)) => Ok(CurrentLaunch::Blocked(reason)),
+        Err(PlanError::Authority(e)) => Err(e),
     }
 }
 
@@ -1586,38 +1786,22 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
 async fn launch_one(
     authority: &Authority,
     link: &dyn Link,
-    seen: &mut Seen,
-    state: &ManagedState,
+    job: JobId,
     attempt: AttemptId,
-) -> Result<(), AuthorityError> {
-    let job = state.job.id;
+) -> Result<LaunchProgress, AuthorityError> {
     crate::faults::hit(crate::faults::Point::BeforeLaunch).await;
     let planning = Instant::now();
-    let planned = authority
-        .with_journal(false, move |journal| {
-            let Some(state) = journal.job(job)? else {
-                return Ok(Err("the job left the journal".to_owned()));
-            };
-            match plan(journal, &state, attempt) {
-                Ok(plan) => Ok(Ok(plan)),
-                Err(PlanError::Blocked(reason)) => Ok(Err(reason)),
-                Err(PlanError::Authority(e)) => Err(e),
-            }
-        })
-        .await?;
-    let plan = match planned {
-        Ok(plan) => plan,
-        Err(reason) => {
-            seen.launched.insert(attempt);
-            return fail_attempt(authority, state, attempt, reason).await;
-        }
+    let plan = match authority.plan_launch(job, attempt).await? {
+        CurrentLaunch::Send(plan) => plan,
+        CurrentLaunch::Obsolete => return Ok(LaunchProgress::Skipped),
+        CurrentLaunch::Blocked(reason) => return Ok(LaunchProgress::Refused(reason)),
     };
     let target = plan.node;
+    let token = plan.request.token;
     let planning_us = planning.elapsed().as_micros();
     let send = Instant::now();
     match link.launch(target, plan.request).await {
         Ok(LaunchAnswer::Accepted) => {
-            seen.launched.insert(attempt);
             tracing::info!(
                 %job,
                 %attempt,
@@ -1627,26 +1811,21 @@ async fn launch_one(
                 "launched"
             );
             crate::faults::hit(crate::faults::Point::AfterLaunchAccepted).await;
-            Ok(())
+            Ok(LaunchProgress::Launched)
         }
         Ok(LaunchAnswer::Refused {
             reason: LaunchRefusal::AlreadyLaunched | LaunchRefusal::Superseded { .. },
-        }) => {
-            seen.launched.insert(attempt);
-            Ok(())
-        }
+        }) => Ok(LaunchProgress::Launched),
         Ok(LaunchAnswer::Refused {
             reason: LaunchRefusal::AtCapacity,
         }) => {
             // No marker was taken. Recheck the live grant on the next pass.
-            seen.deferred.insert(attempt);
-            seen.retry = true;
-            Ok(())
+            authority.refused_capacity(target, token).await?;
+            Ok(LaunchProgress::Deferred)
         }
         Ok(LaunchAnswer::Refused { reason }) => {
-            seen.launched.insert(attempt);
             tracing::info!(%job, %attempt, node = %target, %reason, "the node refused the launch");
-            fail_attempt(authority, state, attempt, reason.to_string()).await
+            Ok(LaunchProgress::Refused(reason.to_string()))
         }
         Err(e) => Err(AuthorityError::Unavailable(format!(
             "the launch did not reach {target}: {e}"
@@ -2767,3 +2946,6 @@ mod crash_tests {
 
 #[cfg(test)]
 mod overflow_tests;
+
+#[cfg(test)]
+mod concurrency_tests;

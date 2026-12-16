@@ -14,8 +14,8 @@
 use std::sync::Arc;
 
 use fabric_client::api::{
-    FacadeEnvelope, ManagedOperation, ManagedPolicy, ManagedSource, NoteWire, Reason, Reply,
-    Request, ResourceScopeWire, SystemPath,
+    Admission, FacadeEnvelope, MAX_SUBMIT_GROUP, ManagedOperation, ManagedPolicy, ManagedSource,
+    NoteWire, Reason, Reply, Request, ResourceScopeWire, SnapshotSubmit, SystemPath,
 };
 use fabric_client::facade::{Refusal, RefusalCode, Submit};
 use fabric_core::harness::HarnessKind;
@@ -132,6 +132,7 @@ impl Node {
                     .await?;
                 Ok(Reply::ManagedSubmit(Box::new(operation)))
             }
+            Request::ManagedSubmitGroup { jobs } => self.submit_snapshot_group(jobs).await,
             Request::ManagedConsumerPlan(request) => {
                 self.reserve_checkpoint_consumer(*request).await?;
                 Ok(Reply::ManagedConsumerPlan)
@@ -148,6 +149,23 @@ impl Node {
                 let review = self.review_checkpoint(*request).await?;
                 Ok(Reply::ManagedReviewPreview(Box::new(review)))
             }
+            Request::ManagedReviewBatchDiff {
+                requests,
+                edit_budget,
+            } => {
+                let changes = self.review_batch_diff(&requests, edit_budget).await?;
+                Ok(Reply::ManagedReviewBatchDiff {
+                    selections: requests.into_iter().map(Into::into).collect(),
+                    changes,
+                })
+            }
+            Request::ManagedReviewDiff {
+                request,
+                edit_budget,
+            } => Ok(Reply::ManagedReviewDiff {
+                selection: (*request).into(),
+                changes: self.review_diff(*request, edit_budget).await?,
+            }),
             Request::ManagedCancel {
                 operation_key,
                 job,
@@ -464,6 +482,56 @@ impl Node {
         }
     }
 
+    async fn submit_snapshot_group(&self, jobs: Vec<SnapshotSubmit>) -> Result<Reply, NodeError> {
+        if !(1..=MAX_SUBMIT_GROUP).contains(&jobs.len()) {
+            return Err(refused(Reason::BadRequest, "invalid snapshot group length"));
+        }
+        let mut keys = Vec::with_capacity(jobs.len());
+        let mut ready = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let key = job.operation_key;
+            if keys.contains(&key) {
+                return Err(refused(
+                    Reason::BadRequest,
+                    "duplicate key in snapshot group",
+                ));
+            }
+            refuse_secret_kind(&job.harness)?;
+            crate::managed::refuse_facade_key(&key)?;
+            keys.push(key.clone());
+            let source = SourceBinding::Snapshot {
+                snapshot: job.snapshot,
+            };
+            ready.push(
+                self.prepare_create(
+                    key,
+                    job.goal,
+                    job.harness,
+                    job.acceptance,
+                    source,
+                    job.policy,
+                )
+                .await?,
+            );
+        }
+        let answers = self.authority.submit_group(ready).await?;
+        let mut jobs = Vec::with_capacity(answers.len());
+        for (operation_key, answer) in keys.into_iter().zip(answers) {
+            let fabric_core::managed::StoredResult::Accepted(op) = answer.result else {
+                return Err(refused(
+                    Reason::Internal,
+                    "unexpected rejected group member",
+                ));
+            };
+            jobs.push(Admission {
+                operation_key,
+                job: op.job,
+                replayed: answer.replayed,
+            });
+        }
+        Ok(Reply::ManagedSubmitGroup { jobs })
+    }
+
     async fn submit_create(
         &self,
         key: OperationKey,
@@ -473,6 +541,21 @@ impl Node {
         source: SourceBinding,
         policy: Option<ManagedPolicy>,
     ) -> Result<ManagedOperation, NodeError> {
+        let envelope = self
+            .prepare_create(key, goal, harness, acceptance, source, policy)
+            .await?;
+        self.managed_submit(envelope).await
+    }
+
+    async fn prepare_create(
+        &self,
+        key: OperationKey,
+        goal: String,
+        harness: HarnessKind,
+        acceptance: Vec<String>,
+        source: SourceBinding,
+        policy: Option<ManagedPolicy>,
+    ) -> Result<Envelope<Command>, NodeError> {
         let submit = Submit {
             goal,
             harness,
@@ -503,13 +586,12 @@ impl Node {
                 return Err(refused(Reason::BadRequest, reason));
             }
         }
-        self.managed_submit(Envelope {
+        Ok(Envelope {
             key,
             job: None,
             expected: None,
             body,
         })
-        .await
     }
 
     async fn recorded_operation(&self, key: OperationKey) -> Result<bool, NodeError> {
@@ -595,6 +677,122 @@ mod tests {
     use fabric_core::id::{ChunkId, SnapshotId};
     use fabric_core::managed::launch::{DIRECT_CAPSULE_AUTO, DIRECT_CODEX_MODEL};
     use fabric_core::managed::{ExitOutcome, Observation};
+
+    #[tokio::test]
+    async fn snapshot_group_retries_in_order_and_never_partially_accepts_a_conflict() {
+        let (_dir, node) = crate::ops::tests::node();
+        let item = |key: &str, goal: &str| SnapshotSubmit {
+            operation_key: OperationKey::parse(key).unwrap(),
+            goal: goal.into(),
+            harness: HarnessKind::Codex,
+            acceptance: vec![],
+            snapshot: SnapshotId::of(b"source"),
+            policy: None,
+        };
+        let request = Request::ManagedSubmitGroup {
+            jobs: vec![item("group1", "one"), item("group2", "two")],
+        };
+        let wire = serde_json::to_vec(&request).unwrap();
+        let request = fabric_client::frame::parse::<Request>(&wire).unwrap();
+        let Reply::ManagedSubmitGroup { jobs } = node.managed_m5(request.clone()).await.unwrap()
+        else {
+            panic!("missing admissions")
+        };
+        assert_eq!(jobs.len(), 2);
+        assert_ne!(jobs[0].job, jobs[1].job);
+        assert!(jobs.iter().all(|a| !a.replayed));
+        let Reply::ManagedSubmitGroup { jobs: repeated } = node.managed_m5(request).await.unwrap()
+        else {
+            panic!("missing replay")
+        };
+        assert_eq!(jobs.len(), repeated.len());
+        for (first, retry) in jobs.iter().zip(repeated) {
+            assert_eq!(retry.operation_key, first.operation_key);
+            assert_eq!(retry.job, first.job);
+            assert!(retry.replayed);
+        }
+        for jobs in [
+            vec![],
+            vec![item("group3", "three"), item("group2", "different")],
+            vec![item("group3", "three"), item("group3", "three")],
+            vec![item("group3", "three"), item("facade:x:y", "reserved")],
+            vec![item("group3", "three"); MAX_SUBMIT_GROUP + 1],
+        ] {
+            assert!(
+                node.managed_m5(Request::ManagedSubmitGroup { jobs })
+                    .await
+                    .is_err()
+            );
+            assert!(
+                !node
+                    .recorded_operation(OperationKey::parse("group3").unwrap())
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_group_identifies_a_refused_member_and_rolls_back_new_keys() {
+        let (_dir, node) = crate::ops::tests::node();
+        let first = SnapshotSubmit {
+            operation_key: OperationKey::parse("first").unwrap(),
+            goal: "Edit".into(),
+            harness: HarnessKind::Codex,
+            acceptance: vec![],
+            snapshot: SnapshotId::of(b"source"),
+            policy: None,
+        };
+        let refused = SnapshotSubmit {
+            operation_key: OperationKey::parse("refused").unwrap(),
+            acceptance: vec!["x".repeat(fabric_core::managed::TEXT_MAX_BYTES + 1)],
+            ..first.clone()
+        };
+        for replayed in [false, true] {
+            if replayed {
+                // A single submission durably records the refusal.
+                let single = Request::ManagedSubmit {
+                    operation_key: refused.operation_key.clone(),
+                    goal: refused.goal.clone(),
+                    harness: refused.harness.clone(),
+                    acceptance: refused.acceptance.clone(),
+                    source: ManagedSource::Snapshot {
+                        snapshot: refused.snapshot,
+                    },
+                    policy: None,
+                };
+                assert!(node.managed_m5(single).await.is_err());
+            }
+            let group = Request::ManagedSubmitGroup {
+                jobs: vec![first.clone(), refused.clone()],
+            };
+            let error = node.managed_m5(group).await.unwrap_err();
+            assert!(
+                !node
+                    .recorded_operation(first.operation_key.clone())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                node.recorded_operation(refused.operation_key.clone())
+                    .await
+                    .unwrap(),
+                replayed
+            );
+            let NodeError::Managed { reason, .. } = error else {
+                panic!("missing managed refusal");
+            };
+            assert_eq!(
+                *reason,
+                Reason::ManagedRefused {
+                    refusal: "bad_policy".into(),
+                    job: None,
+                    operation_key: refused.operation_key.clone(),
+                    replayed,
+                }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn removed_pool_permits_only_identical_automatic_replays() {

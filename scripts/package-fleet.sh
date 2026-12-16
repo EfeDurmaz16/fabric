@@ -48,7 +48,11 @@ cp dashboard/licenses/efe-mono.txt dashboard/licenses/efe-sans.txt dashboard/lic
 install -m 755 scripts/fleet-ready.mjs "$bundle/fleet-ready.mjs"
 install -m 755 scripts/fleet-ready-bridge.sh "$bundle/fleet-ready-bridge.sh"
 cp scripts/fleet_forecast.py scripts/fleet_capacity.py scripts/fleet_usage.py "$bundle/"
-for part in worker guest transport stop_cadence stop_webhook; do
+cp scripts/fleet-workspace-smoke.mjs scripts/fleet_identity.mjs scripts/psf_check.py "$bundle/"
+for tool in image cache schedule context events; do
+  cp "scripts/fleet_$tool.py" "$bundle/"
+done
+for part in auth worker guest transport stop_cadence stop_webhook; do
   cp "scripts/capsule_vercel_$part.mjs" "$bundle/"
 done
 printf '%s\n' "$revision" > "$bundle/REVISION"

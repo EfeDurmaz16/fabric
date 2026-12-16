@@ -1,6 +1,6 @@
 //! Push and pull.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -70,7 +70,20 @@ impl Home {
         let root = self.dir.join("store");
         match Store::open(&root) {
             Ok(store) => Ok(store),
-            Err(StoreError::NotAStore { .. }) => Ok(Store::create(&root, ChunkParams::DEFAULT)?),
+            Err(StoreError::NotAStore { .. }) => {
+                let profile = crate::env_var("CHUNK_PROFILE");
+                let params = match std::env::var_os(&profile) {
+                    None => ChunkParams::DEFAULT,
+                    Some(value) if value == "default" => ChunkParams::DEFAULT,
+                    Some(value) if value == "delta" => ChunkParams::DELTA,
+                    Some(_) => {
+                        return Err(SyncError::Refused {
+                            reason: format!("{profile} must be default or delta for a new store"),
+                        });
+                    }
+                };
+                Ok(Store::create(&root, params)?)
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -352,22 +365,22 @@ fn new_job(tree: &Path) -> JobId {
 
 /// True when `ancestor` is `from` or one of its parents in `store`.
 fn descends(store: &Store, from: SnapshotId, ancestor: SnapshotId) -> Result<bool, SyncError> {
-    let parents: HashMap<SnapshotId, Option<SnapshotId>> = store
-        .snapshots()?
-        .into_iter()
-        .map(|row| (row.id, row.parent))
-        .collect();
+    // A repeat push normally has matching heads. Walk only this tree's
+    // outstanding snapshots on retry, without scanning unrelated snapshots.
+    let mut seen = HashSet::new();
     let mut at = Some(from);
-    let mut steps = 0usize;
     while let Some(id) = at {
         if id == ancestor {
             return Ok(true);
         }
-        steps += 1;
-        if steps > parents.len() {
+        if !seen.insert(id) {
             break;
         }
-        at = parents.get(&id).copied().flatten();
+        at = match store.snapshot(id) {
+            Ok(row) => row.parent,
+            Err(StoreError::UnknownSnapshot(_)) => break,
+            Err(e) => return Err(e.into()),
+        };
     }
     Ok(false)
 }

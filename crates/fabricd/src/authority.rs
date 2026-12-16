@@ -168,6 +168,7 @@ struct LossEvidence {
 
 enum Call {
     Submit(Envelope<Command>, Reply<Answer>),
+    SubmitGroup(Vec<Envelope<Command>>, Reply<Vec<Answer>>),
     PrepareConsumer(
         OperationKey,
         CheckpointConsumerPlan,
@@ -198,6 +199,8 @@ enum Call {
     Fenced(GrantToken, CoveredPath, Option<NodeId>, Write),
     /// The authority's acceptance of a checkpoint it fetched and verified.
     Acknowledge(JobId, CheckpointAck, Reply<Transition>),
+    PlanLaunch(JobId, AttemptId, Reply<crate::dispatch::CurrentLaunch>),
+    RefusedCapacity(NodeId, GrantToken, Reply<()>),
     /// A heartbeat from an executor node: never a journal write by itself.
     Heartbeat(NodeId, Heartbeat, Reply<HeartbeatAnswer>),
     /// One tick of the authority's clock: overdue attempts become
@@ -598,6 +601,31 @@ impl Authority {
         answer
     }
 
+    /// A single writer turn for an explicitly assembled group. Ordinary
+    /// submissions never coalesce with it or wait for a batching timer.
+    pub(crate) async fn submit_group(
+        &self,
+        group: Vec<Envelope<Command>>,
+    ) -> Result<Vec<Answer>, AuthorityError> {
+        let spans = self.trace.on().then(|| {
+            group
+                .iter()
+                .map(crate::otel::hooks::command_begin)
+                .collect::<Vec<_>>()
+        });
+        let result = self.call(|reply| Call::SubmitGroup(group, reply)).await;
+        if let Some(spans) = spans {
+            for (i, mut span) in spans.into_iter().enumerate() {
+                crate::otel::hooks::command_end(
+                    &mut span,
+                    result.as_ref().map(|answers| &answers[i]),
+                );
+                self.trace.emit(span);
+            }
+        }
+        result
+    }
+
     /// Applies a command whose body `derive` makes from `job`'s state (a
     /// checkpoint names the live attempt, a continue its task) once per
     /// request: `request` is the digest of what the caller asked
@@ -826,6 +854,26 @@ impl Authority {
             self.trace.emit(span);
         }
         recorded
+    }
+
+    /// Arm the silence timer in the same writer call that checks the grant.
+    pub(crate) async fn plan_launch(
+        &self,
+        job: JobId,
+        attempt: AttemptId,
+    ) -> Result<crate::dispatch::CurrentLaunch, AuthorityError> {
+        self.call(|reply| Call::PlanLaunch(job, attempt, reply))
+            .await
+    }
+
+    /// Only the authenticated launch RPC can report this refusal.
+    pub(crate) async fn refused_capacity(
+        &self,
+        from: NodeId,
+        token: GrantToken,
+    ) -> Result<(), AuthorityError> {
+        self.call(|reply| Call::RefusedCapacity(from, token, reply))
+            .await
     }
 
     /// Answers a heartbeat from `from` with the verdict of each grant it
@@ -1187,6 +1235,29 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
+            Call::SubmitGroup(group, reply) => {
+                let result = submit_group(place, &mut holder, group);
+                if let Ok(answers) = &result {
+                    ids.send_modify(|ids| {
+                        if let Ids::Known(set) = ids {
+                            for answer in answers {
+                                if let StoredResult::Accepted(op) = &answer.result {
+                                    set.insert(op.job);
+                                }
+                            }
+                        }
+                    });
+                    for answer in answers {
+                        if let StoredResult::Accepted(op) = &answer.result {
+                            note(place, &mut presence, op.job, &op.events, mono_ms());
+                        }
+                    }
+                    if answers.iter().any(|a| !a.replayed) {
+                        bump();
+                    }
+                }
+                let _ = reply.send(result);
+            }
             Call::Submit(envelope, reply) => {
                 let answer = submit(place, &mut holder, &envelope);
                 bump();
@@ -1273,6 +1344,30 @@ fn serve(
                 bump();
                 let _ = reply.send(answer);
             }
+            Call::PlanLaunch(job, attempt, reply) => {
+                let answer = open(&mut holder, job)
+                    .and_then(|journal| crate::dispatch::current_launch(journal, job, attempt));
+                if matches!(&answer, Ok(crate::dispatch::CurrentLaunch::Send(_))) {
+                    presence.sending(attempt, mono_ms());
+                }
+                let _ = reply.send(answer);
+            }
+            Call::RefusedCapacity(from, token, reply) => {
+                let answer = open(&mut holder, token.job).and_then(|journal| {
+                    let state = journal.job(token.job)?;
+                    if from != place.node
+                        && fence(state.as_ref(), &token, Some(from)) == FenceVerdict::Live
+                        && state
+                            .as_ref()
+                            .and_then(|s| s.attempt(token.attempt))
+                            .is_some_and(|a| a.status == AttemptStatus::Granted)
+                    {
+                        presence.refused_capacity(token.attempt);
+                    }
+                    Ok(())
+                });
+                let _ = reply.send(answer);
+            }
             // A heartbeat or a tick moves the counter only when it wrote,
             // so an idle authority wakes no facade watch (ADR 0028). Each
             // call moves it before it answers, so a caller that saw its
@@ -1315,13 +1410,19 @@ fn serve(
                 let _ = reply.send(list(&holder));
             }
             Call::Pending(fair_dispatch, reply) => {
-                let _ = reply.send(list(&holder).and_then(|mut jobs| {
+                let _ = reply.send((|| {
+                    if let Holder::Open(journal) = &holder
+                        && !journal.has_accepted_operations()?
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let mut jobs = list(&holder)?;
                     if fair_dispatch && let Holder::Open(journal) = &holder {
                         fair::order(journal, &mut jobs)?;
                     }
                     fair::restricted_first(&mut jobs);
                     Ok(pending(&jobs))
-                }));
+                })());
             }
         }
     }
@@ -1367,17 +1468,22 @@ fn open(holder: &mut Holder, job: JobId) -> Result<&mut Journal, AuthorityError>
 fn list(holder: &Holder) -> Result<Vec<ManagedState>, AuthorityError> {
     match holder {
         Holder::Absent => Ok(Vec::new()),
-        Holder::Open(journal) => {
-            let mut out = Vec::new();
-            for job in journal.jobs()? {
-                if let Some(state) = journal.job(job)? {
-                    out.push(state);
-                }
-            }
-            Ok(out)
-        }
+        Holder::Open(journal) => job_states(journal, journal.jobs()?),
         Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
     }
+}
+
+pub(crate) fn job_states(
+    journal: &Journal,
+    ids: Vec<JobId>,
+) -> Result<Vec<ManagedState>, AuthorityError> {
+    let mut out = Vec::with_capacity(ids.len());
+    for job in ids {
+        if let Some(state) = journal.job(job)? {
+            out.push(state);
+        }
+    }
+    Ok(out)
 }
 
 fn ulid() -> [u8; 16] {
@@ -1425,6 +1531,21 @@ fn note(place: &Place, presence: &mut Presence, job: JobId, events: &[ManagedEve
                 ..
             } if *node != place.node => {
                 presence.track(job, *attempt, *generation, *node, now);
+                // Only placement creates grants owned by dispatch. Manual
+                // StartAttempt and replayed grants may already be running.
+                if events
+                    .iter()
+                    .any(|e| matches!(e, ManagedEvent::PlacementDecided { .. }))
+                {
+                    presence.queued(*attempt);
+                }
+            }
+            ManagedEvent::AttemptObserved {
+                attempt,
+                status: AttemptStatus::Running,
+                ..
+            } => {
+                presence.started(*attempt, now);
             }
             ManagedEvent::AttemptObserved {
                 attempt, status, ..
@@ -1903,6 +2024,29 @@ fn submit(
     };
     let ids = new_ids(place, journal)?;
     Ok(journal.submit(envelope, ids)?)
+}
+
+fn submit_group(
+    place: &Place,
+    holder: &mut Holder,
+    group: Vec<Envelope<Command>>,
+) -> Result<Vec<Answer>, AuthorityError> {
+    if let Holder::Stopped(reason) = holder {
+        return Err(AuthorityError::Unavailable(reason.clone()));
+    }
+    if matches!(holder, Holder::Absent) {
+        *holder = Holder::Open(create(place)?);
+    }
+    let Holder::Open(journal) = holder else {
+        return Err(AuthorityError::Unavailable(
+            "the journal did not open".into(),
+        ));
+    };
+    let mut ready = Vec::with_capacity(group.len());
+    for envelope in group {
+        ready.push((envelope, new_ids(place, journal)?));
+    }
+    Ok(journal.submit_group(&ready)?)
 }
 
 fn new_ids(place: &Place, journal: &Journal) -> Result<NewIds, AuthorityError> {

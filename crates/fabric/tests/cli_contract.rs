@@ -235,6 +235,8 @@ goals = ["demo"]
             .unwrap();
             path.display().to_string()
         }
+        "name" => "project".to_owned(),
+        "branch" => "trial".to_owned(),
         "job" | "jobs" | "JOB" => JOB.to_owned(),
         "node" | "to" | "on" | "peer" | "NODE" | "authority" | "pin_a" | "NODE_A" => node(),
         "pin_b" | "NODE_B" => NodeId::from_bytes([8; 32]).to_string(),
@@ -266,7 +268,7 @@ goals = ["demo"]
             sample("JOB_B", sandbox),
             "ef".repeat(32),
         ),
-        "base" | "SNAPSHOT" => "cd".repeat(32),
+        "base" | "SNAPSHOT" | "VERSION" => "cd".repeat(32),
         "target" => "de".repeat(32),
         "input" | "CHECKPOINT_INPUT" => {
             format!("{JOB}:01JABCDEFGHJKMNPQRSTVWXYZ3:1:{}", "ab".repeat(32))
@@ -361,7 +363,11 @@ fn runnable(path: &[String], sandbox: &Sandbox) -> Vec<String> {
             args.push("--".to_owned());
         }
         if arg.get_action().takes_values() {
-            args.push(sample(id, sandbox));
+            if path == ["workspace", "create"] && id == "path" {
+                args.push(sandbox.path("absent").display().to_string());
+            } else {
+                args.push(sample(id, sandbox));
+            }
         }
     }
     args
@@ -677,6 +683,12 @@ fn asks_no_node(path: &[String]) -> bool {
     matches!(path, [group, _] if group == "psf")
 }
 
+fn sample_fails_locally(path: &[String]) -> bool {
+    path == ["checkpoint-fork"]
+        || path == ["accept"]
+        || path.first().is_some_and(|name| name == "workspace")
+}
+
 /// The commands that run a harness; `--json` there is a usage error,
 /// because the harness owns standard output.
 fn runs_a_harness(path: &[String]) -> bool {
@@ -751,7 +763,7 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             continue;
         }
 
-        if path == ["checkpoint-fork"] || path == ["accept"] {
+        if sample_fails_locally(&path) {
             let doc = error_document(&sandbox.run(&args), &name);
             assert_eq!(doc["reason"], "failed", "{name}: {doc}");
             continue;

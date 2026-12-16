@@ -36,6 +36,56 @@ edits are excluded. Each job can incur model and worker costs. Repeating
 the same approval reconnects to the same batch. If the staged input changed,
 preview again. Keep the plan files in your private Fabric home.
 
+## See managed Codex activity
+
+For managed Codex jobs on the owner node, `fabric run --follow` and
+`fabric ps "$BATCH" --watch` show the first observed tool start, tool completion
+or nonempty agent message on stderr. The CLI polls owner inspection. With
+`--json` the final outcome has an optional `first_activity` object with
+`kind` and `launch_elapsed_ms`. The runner starts its monotonic timer when
+it begins launching the harness. This excludes queueing and workspace setup.
+A tool completion can be the first observable event. It says nothing about
+whether the tool succeeded.
+
+The event omits the prompt, message, tool arguments and output. The runner
+skips malformed records and lines over 256 KiB. It keeps the latest 1,024
+local milestones in memory across all jobs. A restart, eviction or fast exit
+can leave the field absent.
+
+For a remote runner, get the exact job, attempt and generation from
+`fabric inspect "$JOB" --timings --json` on the owner node. Run this filter
+on the worker with its private, plain-text Fabric daemon log. Keep the log
+on that worker. Only the filter's output should cross a trusted connection.
+
+```sh
+tail -n 1000 -F "$DAEMON_LOG" | python3 scripts/fleet_events.py "$JOB" "$ATTEMPT" "$GENERATION"
+```
+
+The filter prints one JSON line and exits on the first exact match. It
+requires the daemon's default INFO format. With finite input it exits 1
+when no record matches. Stop the tail if the attempt ends without a match.
+A retry has a new grant and needs new selectors. These logs can be replayed
+and do not prove successful execution or current ownership. The runner
+does not relay these records through the authority protocol.
+
+### Follow more than one event
+
+Set `FABRIC_ACTIVITY_STREAM=1` in the local or remote runner daemon's
+environment before starting it. This opts all managed Codex attempts on
+that runner into extra INFO records. The CLI and owner inspection still
+show only the first event. For a live stream, run this on that runner.
+
+```sh
+tail -n 1000 -F "$DAEMON_LOG" | python3 scripts/fleet_events.py --follow "$JOB" "$ATTEMPT" "$GENERATION"
+```
+
+The filter flushes one JSON line per event, including a `sequence` from 1
+through 128. A missing sequence means the log reader missed a record.
+It ignores unrelated grants, duplicate or decreasing sequences and
+decreasing elapsed times. Both runner and filter stop emitting after
+event 128. A finite input ends at EOF. Stop a live tail when the job
+ends since the activity stream has no terminal event.
+
 ## Limit each job to named files
 
 Automatic cloud placement requires a file list for each goal. Prepare it

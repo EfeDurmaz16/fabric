@@ -15,6 +15,18 @@
 - [First move](start/first-move.md)
 - [What moves and what does not](start/what-moves.md)
 
+# Fluid fleet
+
+- [Fluid sprint](fluid-sprint.md)
+- [Local versioned workspaces](workspaces.md)
+- [Hand a reviewed checkpoint to a fresh harness](fleet-context.md)
+- [Which goal should get the next free slot?](fleet-schedule.md)
+- [Prepare dependencies for independent jobs](fleet-cache.md)
+- [Build a pinned Fabric worker image](fleet-images.md)
+- [Local workload identity for managed attempts](fleet-identity.md)
+- [Fluid placement lab](fluid-lab.md)
+- [Incremental snapshot transfer](delta-transfer.md)
+
 # Concepts
 
 - [Job](concepts/job.md)

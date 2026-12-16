@@ -116,6 +116,7 @@ struct DataFetchTiming {
     requests: u64,
     chunks: u64,
     bytes: u64,
+    compressed_bytes: u64,
 }
 
 impl DataFetchTiming {
@@ -133,6 +134,7 @@ impl DataFetchTiming {
             requests = self.requests,
             chunks = self.chunks,
             bytes = self.bytes,
+            compressed_bytes = self.compressed_bytes,
             complete,
             "managed checkpoint data phases"
         );
@@ -380,18 +382,22 @@ async fn fetch_batch(
         }
         match next {
             Ok(Some(chunk)) => {
-                let (id, bytes) = chunk.into_bytes();
-                let len = bytes.len() as u64;
+                let len = chunk.bytes().len() as u64;
+                let (id, frame) = chunk.into_stored();
                 if let Some(timing) = timing.as_deref_mut() {
                     timing.chunks += 1;
                     timing.bytes += len;
+                    timing.compressed_bytes += frame.len() as u64;
                 }
                 if room.is_some_and(|room| len > room) {
                     return Err(BatchError::PastLimit);
                 }
                 let persist_start = timing.as_ref().map(|_| Instant::now());
                 let stored = with_store(store, move |store| {
-                    Ok(store.objects().put(&bytes).map_err(StoreError::from)?)
+                    Ok(store
+                        .objects()
+                        .put_stored(id, &frame)
+                        .map_err(StoreError::from)?)
                 })
                 .await;
                 if let Some((timing, start)) = timing.as_deref_mut().zip(persist_start) {
@@ -567,6 +573,7 @@ mod tests {
         let here = Store::create(&dir.path().join("here"), ChunkParams::DEFAULT).unwrap();
         let sent = b"only this object crosses the link";
         let id = source.objects().put(sent).unwrap().id;
+        let frame = source.objects().read_stored(id).unwrap();
         let held = here.objects().put(b"already cached").unwrap().id;
         let session = ask_liar(source, vec![id]).await;
         let mut timing = DataFetchTiming::default();
@@ -586,6 +593,8 @@ mod tests {
             (timing.requests, timing.chunks, timing.bytes),
             (1, 1, sent.len() as u64)
         );
+        assert_eq!(timing.compressed_bytes, frame.len() as u64);
+        assert_eq!(here.objects().read_stored(id).unwrap(), frame);
         assert_eq!(here.objects().read(id).unwrap(), sent);
     }
 

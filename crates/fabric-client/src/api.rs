@@ -37,6 +37,9 @@ use crate::text;
 /// kinds grew by `opencode`, `pi`, `gemini_cli` and `cursor_agent`.
 pub const API_VERSION: u32 = 2;
 
+/// Maximum number of selections the owner accepts in one review diff request.
+pub const MAX_REVIEW_BATCH: usize = 128;
+
 /// The client's first frame on a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -158,12 +161,18 @@ pub enum Op {
     ManagedPlacementPlan,
     /// [`Request::ManagedSubmit`].
     ManagedSubmit,
+    /// [`Request::ManagedSubmitGroup`].
+    ManagedSubmitGroup,
     /// Reserve a checkpoint consumer plan.
     ManagedConsumerPlan,
     /// Admit a reserved checkpoint consumer.
     ManagedConsumerAdmit,
     /// Preview an accepted result on the local owner node.
     ManagedReviewPreview,
+    /// Compare an acknowledged child with its target on the local owner node.
+    ManagedReviewDiff,
+    /// Compare multiple exact selections on the local owner node.
+    ManagedReviewBatchDiff,
     /// Approve one exact clean Git review.
     ManagedReviewApprove,
     /// [`Request::ManagedImport`].
@@ -192,7 +201,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 47] = [
+    pub const ALL: [Op; 50] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -225,9 +234,12 @@ impl Op {
         Op::ManagedDrain,
         Op::ManagedPlacementPlan,
         Op::ManagedSubmit,
+        Op::ManagedSubmitGroup,
         Op::ManagedConsumerPlan,
         Op::ManagedConsumerAdmit,
         Op::ManagedReviewPreview,
+        Op::ManagedReviewDiff,
+        Op::ManagedReviewBatchDiff,
         Op::ManagedReviewApprove,
         Op::ManagedImport,
         Op::FacadeMint,
@@ -278,9 +290,12 @@ impl Op {
             Op::ManagedDrain => "managed_drain",
             Op::ManagedPlacementPlan => "managed_placement_plan",
             Op::ManagedSubmit => "managed_submit",
+            Op::ManagedSubmitGroup => "managed_submit_group",
             Op::ManagedConsumerPlan => "managed_consumer_plan",
             Op::ManagedConsumerAdmit => "managed_consumer_admit",
             Op::ManagedReviewPreview => "managed_review_preview",
+            Op::ManagedReviewDiff => "managed_review_diff",
+            Op::ManagedReviewBatchDiff => "managed_review_batch_diff",
             Op::ManagedReviewApprove => "managed_review_approve",
             Op::ManagedImport => "managed_import",
             Op::FacadeMint => "facade_mint",
@@ -654,7 +669,7 @@ pub struct ManagedReviewApproveRequest {
     pub candidate: ReviewCandidateId,
 }
 
-/// Exact provenance echoed in an approval reply.
+/// Exact provenance echoed in a diff or approval reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedReviewApprovalPreview {
     /// The child's starting snapshot.
@@ -663,7 +678,7 @@ pub struct ManagedReviewApprovalPreview {
     /// The immutable target snapshot reviewed.
     #[serde(with = "text")]
     pub target: SnapshotId,
-    /// The approved source result and grant.
+    /// The selected source result and grant.
     pub input: ManagedReviewSelection,
 }
 
@@ -692,6 +707,42 @@ pub struct ManagedReviewApproval {
     /// Unix milliseconds when the approval was recorded.
     pub approved_ms: u64,
     /// Whether this answer was replayed from the journal.
+    pub replayed: bool,
+}
+
+/// Upper bound on the number of entries in one managed submission transaction.
+pub const MAX_SUBMIT_GROUP: usize = 100;
+
+/// A managed submission whose source snapshot is already known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotSubmit {
+    /// The same key used for individual retries.
+    pub operation_key: OperationKey,
+    /// Goal as passed to the harness.
+    #[serde(deserialize_with = "launchable::argument")]
+    pub goal: String,
+    /// Primary harness.
+    #[serde(with = "launchable")]
+    pub harness: HarnessKind,
+    /// Conditions for accepting the work.
+    pub acceptance: Vec<String>,
+    /// Immutable source for this job.
+    #[serde(with = "text")]
+    pub snapshot: SnapshotId,
+    /// Policy understood by nodes advertising this operation, including platform.
+    pub policy: Option<ManagedPolicy>,
+}
+
+/// Durable identity returned without loading the mutable job projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    /// The caller's operation key.
+    pub operation_key: OperationKey,
+    /// The job created by this operation.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// Whether a prior answer was returned.
     pub replayed: bool,
 }
 
@@ -969,6 +1020,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<ManagedPolicy>,
     },
+    /// Admit already prepared snapshot jobs together. No directory imports.
+    ManagedSubmitGroup {
+        /// Between one and [`MAX_SUBMIT_GROUP`] creates in admission order.
+        jobs: Vec<SnapshotSubmit>,
+    },
     /// Cancels a managed job, or one task of it (M5). With a live attempt
     /// the cancel is accepted and dispatched to stop it.
     ManagedCancel {
@@ -1215,6 +1271,20 @@ pub enum Request {
     ManagedConsumerAdmit(Box<ManagedConsumerAdmitRequest>),
     /// Materialize a local preview of one acknowledged child result.
     ManagedReviewPreview(Box<ManagedReviewPreviewRequest>),
+    /// Compare plain snapshots without materializing a review directory.
+    ManagedReviewDiff {
+        /// Exact selection checked by the local authority.
+        request: Box<ManagedReviewPreviewRequest>,
+        /// Remaining bytes for text excerpts across changed paths, capped at 1 MiB.
+        edit_budget: u32,
+    },
+    /// Compare up to [`MAX_REVIEW_BATCH`] selections in request order.
+    ManagedReviewBatchDiff {
+        /// Exact selections to recheck together before returning the changes.
+        requests: Vec<ManagedReviewPreviewRequest>,
+        /// One shared byte budget for excerpts across all selections, capped at 1 MiB.
+        edit_budget: u32,
+    },
     /// Approve an exact clean Git review through the local owner socket.
     ManagedReviewApprove(Box<ManagedReviewApproveRequest>),
     /// Captures a directory on this node into a snapshot a managed job can
@@ -1480,9 +1550,12 @@ impl Request {
             | Request::ManagedStatus { .. }
             | Request::ManagedList
             | Request::ManagedSubmit { .. }
+            | Request::ManagedSubmitGroup { .. }
             | Request::ManagedConsumerPlan(_)
             | Request::ManagedConsumerAdmit(_)
             | Request::ManagedReviewPreview(_)
+            | Request::ManagedReviewDiff { .. }
+            | Request::ManagedReviewBatchDiff { .. }
             | Request::ManagedReviewApprove(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }
@@ -1547,9 +1620,12 @@ impl Request {
             Request::ManagedDrain { .. } => Op::ManagedDrain,
             Request::ManagedPlacementPlan { .. } => Op::ManagedPlacementPlan,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
+            Request::ManagedSubmitGroup { .. } => Op::ManagedSubmitGroup,
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
             Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Request::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
+            Request::ManagedReviewDiff { .. } => Op::ManagedReviewDiff,
+            Request::ManagedReviewBatchDiff { .. } => Op::ManagedReviewBatchDiff,
             Request::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
             Request::ManagedImport { .. } => Op::ManagedImport,
             Request::FacadeMint { .. } => Op::FacadeMint,
@@ -1945,6 +2021,11 @@ pub enum Reply {
     ManagedDrain(DrainReport),
     /// For [`Request::ManagedPlacementPlan`].
     ManagedPlacementPlan(Box<PlacementPlan>),
+    /// For [`Request::ManagedSubmitGroup`]. Emitted only after commit.
+    ManagedSubmitGroup {
+        /// The durable identities in request order.
+        jobs: Vec<Admission>,
+    },
     /// For [`Request::ManagedSubmit`].
     ManagedSubmit(Box<ManagedOperation>),
     /// The plan was reserved.
@@ -1953,6 +2034,22 @@ pub enum Reply {
     ManagedConsumerAdmit(Box<ManagedOperation>),
     /// The local review's provenance, status and path.
     ManagedReviewPreview(Box<ManagedReviewPreviewResult>),
+    /// Owner-only comparison of the target and acknowledged child.
+    ManagedReviewDiff {
+        /// The exact selection the authority compared.
+        selection: ManagedReviewApprovalPreview,
+        /// All changed paths, or none when the caller needs a materialized preview.
+        changes: Option<Vec<fabric_core::managed::review_diff::Change>>,
+    },
+    /// Owner-only comparisons with shared object verification.
+    ManagedReviewBatchDiff {
+        /// Exact selections in request order.
+        selections: Vec<ManagedReviewApprovalPreview>,
+        /// One list per selection, or explicit null for individual comparisons.
+        /// An omitted field is a malformed response, never a fallback.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        changes: Option<Vec<Vec<fabric_core::managed::review_diff::Change>>>,
+    },
     /// The locally recorded approval or its exact replay.
     ManagedReviewApprove(Box<ManagedReviewApproval>),
     /// For [`Request::ManagedImport`].
@@ -2014,9 +2111,12 @@ impl Reply {
             Reply::ManagedDrain(_) => Op::ManagedDrain,
             Reply::ManagedPlacementPlan(_) => Op::ManagedPlacementPlan,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
+            Reply::ManagedSubmitGroup { .. } => Op::ManagedSubmitGroup,
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
             Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Reply::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
+            Reply::ManagedReviewDiff { .. } => Op::ManagedReviewDiff,
+            Reply::ManagedReviewBatchDiff { .. } => Op::ManagedReviewBatchDiff,
             Reply::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
             Reply::ManagedImport(_) => Op::ManagedImport,
             Reply::FacadeMint(_) => Op::FacadeMint,
@@ -2441,6 +2541,27 @@ impl From<&fabric_core::managed::Program> for ProgramWire {
     }
 }
 
+/// A structured milestone from a managed harness. Contains no harness text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    /// A completed, nonempty message from the agent.
+    AgentMessage,
+    /// The harness reported starting a tool.
+    ToolStarted,
+    /// A completed tool was seen before any start or message.
+    ToolCompleted,
+}
+
+/// Best-effort metadata for the first meaningful event seen on this runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstActivity {
+    /// What the harness reported.
+    pub kind: ActivityKind,
+    /// Monotonic milliseconds since the runner began launching the harness.
+    pub launch_elapsed_ms: u64,
+}
+
 /// One attempt of a managed job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedAttempt {
@@ -2470,6 +2591,9 @@ pub struct ManagedAttempt {
         with = "text::option"
     )]
     pub running_observation_seq: Option<EventSeq>,
+    /// Recent local activity, only on owner inspection. Never journal evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_activity: Option<FirstActivity>,
     /// The snapshot this attempt started from, when recorded.
     #[serde(
         default,
@@ -3546,6 +3670,7 @@ impl From<&ManagedState> for ManagedJob {
                         fabric_core::managed::ResourceRef::Node { node } => node,
                     }),
                     running_observation_seq: None,
+                    first_activity: None,
                     initial_checkpoint: attempt.initial_checkpoint,
                     snapshot: match attempt.status {
                         AttemptStatus::Checkpointed { snapshot } => Some(snapshot),
