@@ -2655,6 +2655,22 @@ oversized reply. Clients can also use the preview when the capability is
 absent. A refusal is an error and must not trigger a retry via preview.
 See [Compare two agent outputs](fleet-diff.md) for the change fields.
 
+#### Compare a group of plain snapshots
+
+The owner socket capability `managed_review_batch_diff` takes `requests`
+with 1 to 128 preview selections and one shared `edit_budget` in bytes
+(0 to 1,048,576). It checks all grants together before reading the store
+and again before returning. A stale grant rejects the entire request.
+A successful reply echoes the exact `selections` in order. Each element
+of `changes` is the list of changes for the corresponding selection.
+
+If the batch needs individual comparisons, the daemon returns the full
+selection list and a single null `changes`. Check the selection list
+even on this path. Clients may fall back to `managed_review_diff` in
+order on that response or when the batch capability is absent. Keep
+the same remaining excerpt budget across groups. Never retry a refusal,
+a malformed reply or a selection mismatch via a different operation.
+
 #### Compare competing Git checkpoints
 
 On the authority, with this branch's `fabric` on PATH, pass two acknowledged
