@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import selectors
 import signal
 import subprocess as sp
@@ -75,20 +76,21 @@ def verify(output, adm, result, goals, node):
         require(payload == f'{goal}:{int(stamp)}\n', 'wrong fixture diff')
 
 
-def run(a, home):
+def environment(home):
+    return dict(HOME=str(home), FABRIC_HOME=str(home/'state'), PATH=str(home/'bin')+':/usr/bin:/bin',
+                GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_NO_LAZY_FETCH='1')
+
+
+def prepare(a, home):
     require(os.access(HERE/'codex', os.X_OK), 'compile fixture.c first')
-    binaries = {'before': a.before, 'after': a.after}
-    hashes = {k: digest(binary) for k, binary in binaries.items()}
-    fixture = digest(HERE/'codex')
     (home/'bin').mkdir()
     (home/'bin/codex').symlink_to(HERE/'codex')
-    env = dict(HOME=str(home), FABRIC_HOME=str(home/'state'), PATH=str(home/'bin')+':/usr/bin:/bin',
-               GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_NO_LAZY_FETCH='1')
+    env = environment(home)
     src = home/'src'
     source = project(a.repo, a.rev, src, env)
     goals = [f'fixture-{i}' for i in range(a.jobs)]
     with daemon(a.before, home, env) as (cli, node):
-        args = ['run', '--repo', src, '--operation-key', 'review']
+        args = ['run', '--repo', src, '--operation-key', f'batch-{a.jobs}']
         for goal in goals:
             args.extend(['--goal', goal])
         plan = json.loads(cli(*args, '--plan'))
@@ -99,10 +101,27 @@ def run(a, home):
         adm = json.loads(cli(*args))
         result = json.loads(cli('ps', adm['batch'], '--watch'))
         require(result['jobs'] == adm['jobs'] and result['succeeded'] == a.jobs, 'fixture failed')
+    return source, goals, adm, result, node
+
+
+def child_cpu():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def run(a, home, prepared=None):
+    env = environment(home)
+    src = home/'src'
+    binaries = {'before': a.before, 'after': a.after}
+    hashes = {k: digest(binary) for k, binary in binaries.items()}
+    fixture = digest(HERE/'codex')
+    source, goals, adm, result, node = prepared or prepare(a, home)
     raw = None
     samples = []
+    sessions = []
     for i in range(a.pairs):
         for key in list(binaries)[::(-1)**i]:
+            start_cpu = child_cpu()
             with daemon(binaries[key], home, env) as (cli, runner):
                 require(runner == node, 'runner changed')
                 for j in range(a.repeats):
@@ -115,15 +134,22 @@ def run(a, home):
                         verify(raw, adm, result, goals, node)
                     require(raw == output, 'diff output differs')
                     samples.append(dict(binary=key, pair=i+1, repeat=j+1, ms=elapsed))
+            # Reaping the daemon makes its CPU usage visible here, including startup and shutdown.
+            sessions.append(dict(binary=key, pair=i+1, cpu_ms=round(1000*(child_cpu()-start_cpu), 3)))
     require(not sp.check_output(['git', 'status', '--porcelain', '--untracked-files=all', '--ignored'], cwd=src, env=env),
             'checkout changed')
     require(sp.check_output(['git', 'rev-parse', 'HEAD^{tree}'], cwd=src, env=env).decode().strip()
             == source['tree'], 'source tree changed')
     require(digest(HERE/'codex') == fixture, 'fixture changed')
     require(hashes == {k: digest(binary) for k, binary in binaries.items()}, 'binary changed')
-    return dict(source=source, jobs=a.jobs, samples=samples, diff_sha256=hashlib.sha256(raw).hexdigest(),
-                fixture_sha256=fixture, binaries=hashes,
-                timings_ms={k: dist([s['ms'] for s in samples if s['binary'] == k]) for k in binaries})
+
+    def timings(rows):
+        return {k: dist([s['ms'] for s in rows if s['binary'] == k]) for k in binaries}
+
+    return dict(source=source, jobs=len(goals), samples=samples, diff_sha256=hashlib.sha256(raw).hexdigest(),
+                fixture_sha256=fixture, binaries=hashes, sessions=sessions, timings_ms=timings(samples),
+                first_ms=timings([s for s in samples if s['repeat'] == 1]),
+                warm_ms=timings([s for s in samples if s['repeat'] > 1]) if a.repeats > 1 else None)
 
 
 def main():
@@ -135,14 +161,15 @@ def main():
     parser.add_argument('--repeats', type=int, default=2)
     parser.add_argument('--jobs', type=int, default=1)
     a = parser.parse_args()
-    require(not a.output.exists() and a.pairs > 0 and a.repeats > 0 and 1 <= a.jobs <= 3, 'check arguments')
+    require(not a.output.exists() and a.pairs > 0 and a.repeats > 0 and 1 <= a.jobs <= 10, 'check arguments')
     a.before, a.after = a.before.resolve(), a.after.resolve()
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='fabric-review-') as temp:
         report = run(a, Path(temp))
     with a.output.open('x') as f:
         json.dump(report, f, indent=2)
         f.write('\n')
-    print(report['timings_ms'])
+    print('First diff', report['first_ms'])
+    print('Repeated diffs', report['warm_ms'])
 
 
 if __name__ == '__main__':
