@@ -111,8 +111,15 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
     assert.doesNotMatch(rejected.stdout + rejected.stderr, /secret|header\./);
   }
   assert.deepEqual(times(home), before);
+  const freshCI = { ...ci, FABRIC_HOME: join(root, 'ci'), FABRIC_DASHBOARD_CAPSULE_PRIMARY: undefined };
+  const prepared = run(freshCI, '--setup', '--check');
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.doesNotMatch(prepared.stdout + prepared.stderr, /secret|header\./);
+  for (const file of ['route.json', 'workers.json', 'capsule-pool.toml', 'authority.toml']) {
+    assert.doesNotMatch(readFileSync(join(freshCI.FABRIC_HOME, file), 'utf8'), /secret|header\./);
+  }
 
-  // A relocated preview can prepare a separate, forecast-enabled route
+  // A relocated bundle can prepare a separate, forecast-enabled route
   // without referring to a Capsule checkout or inheriting the caller's token.
   const bundled = { ...env, FABRIC_HOME: join(root, 'second'), FABRIC_FORECAST: '1',
     FABRIC_LINUX_BINARY: undefined, FABRIC_LINUX_SHA256: undefined, FABRIC_CAPSULE_ENTRIES: undefined };
@@ -137,8 +144,23 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
   writeFileSync(join(capsule, 'REVISION'), '6c95e51a8f434219d1447bd18f819998999398d8');
   assert.equal(run({ ...bundled, FABRIC_LINUX_BINARY: linux }, '--setup').status, 1);
   assert.equal(run({ ...bundled, FABRIC_FORECAST: 'yes' }, '--setup').status, 1);
-  const ready = run(bundled, '--setup');
+  assert.equal(run(bundled, '--setup', '--check').status, 1); // previous primary still pinned
+  delete bundled.FABRIC_DASHBOARD_CAPSULE_PRIMARY;
+  assert.equal(run(bundled, '--setup', '--setup').status, 1);
+  for (const credential of [undefined, token({ ...claims, exp: 1 }), token({ ...claims, project_id: 'other' })]) {
+    const rejected = run({ ...bundled, VERCEL_OIDC_TOKEN: credential }, '--setup', '--check');
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /OIDC/);
+    assert.doesNotMatch(rejected.stdout + rejected.stderr, /secret|header\.|PRIMARY=/);
+  }
+  assert.ok(!readdirSync(root).includes('second'));
+  const ready = run(bundled, '--setup', '--check');
   assert.equal(ready.status, 0, ready.stderr);
+  assert.match(ready.stdout, /claims are unverified/);
+  assert.doesNotMatch(ready.stdout + ready.stderr, /secret|header\./);
+  for (const file of ['route.json', 'workers.json', 'capsule-pool.toml', 'authority.toml']) {
+    assert.doesNotMatch(readFileSync(join(bundled.FABRIC_HOME, file), 'utf8'), /secret|header\./);
+  }
   const pool = join(bundled.FABRIC_HOME, 'capsule-pool.toml');
   const contents = readFileSync(pool, 'utf8');
   assert.match(contents, /forecast_file = "forecast\.json"/);
@@ -146,8 +168,13 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
   assert.equal(installed.capsuleBridgeEntry, realpathSync(entry));
   assert.equal(installed.linuxBinary, realpathSync(join(root, 'linux/fabric')));
   bundled.FABRIC_DASHBOARD_CAPSULE_PRIMARY = ready.stdout.match(/PRIMARY=(fab1[a-z2-7]+)/)[1];
-  const checked = run({ ...bundled, FABRIC_FORECAST: undefined });
+  const paired = times(bundled.FABRIC_HOME);
+  const duplicate = run({ ...bundled, FABRIC_DASHBOARD_CAPSULE_PRIMARY: undefined }, '--setup', '--check');
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /Existing state/);
+  const checked = run({ ...bundled, FABRIC_FORECAST: undefined }, '--check');
   assert.equal(checked.status, 0, checked.stderr);
+  assert.deepEqual(times(bundled.FABRIC_HOME), paired);
   writeFileSync(pool, contents.replace('forecast.json', 'alternate.json'));
   assert.equal(run(bundled).status, 1);
 

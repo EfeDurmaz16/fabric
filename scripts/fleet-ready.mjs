@@ -131,7 +131,7 @@ async function checkCredentials(config) {
   check(result === 'ready');
 }
 
-// The preview includes a pinned bridge and a verified guest. Operators
+// The bundle includes a pinned bridge and a verified guest. Operators
 // building from source can still supply both paths and their own digest.
 function setupConfig(account, project, model) {
   const entries = env.FABRIC_CAPSULE_ENTRIES ?? execFileSync(join(bundle, 'fleet-ready-bridge.sh'), [],
@@ -148,9 +148,11 @@ function setupConfig(account, project, model) {
 async function run() {
   const [major, minor] = process.versions.node.split('.').map(Number);
   check(major > 22 || (major === 22 && minor >= 19));
-  const setup = process.argv[2] === '--setup';
-  step = 'Usage: fleet-ready.mjs [--setup]';
-  check(process.argv.length === (setup ? 3 : 2));
+  const args = process.argv.slice(2);
+  const setup = args.includes('--setup');
+  const verify = args.includes('--check');
+  step = 'Usage: fleet-ready.mjs [--setup] [--check]';
+  check(args.length === Number(setup) + Number(verify));
   step = 'Run in a trusted Git project root with a commit.';
   const git = (...args) => execFileSync('git', ['rev-parse', ...args],
     { ...io, env: { PATH: env.PATH, GIT_NO_LAZY_FETCH: '1' } }).toString().trim();
@@ -183,6 +185,12 @@ async function run() {
   artifacts(config);
   const dirs = [home, ...names.map(name => join(home, name))];
   if (setup) {
+    if (verify) {
+      step = 'Unset FABRIC_DASHBOARD_CAPSULE_PRIMARY before creating a new route.';
+      check(env.FABRIC_DASHBOARD_CAPSULE_PRIMARY === undefined);
+      // A bad token should not consume a fresh home. Check it again after pairing.
+      await checkCredentials(config);
+    }
     step = 'Setup requires a new FABRIC_HOME. Existing state is never replaced.';
     mkdirSync(home, { mode: 0o700 });
     step = 'Check the matching Fabric binary, local loopback and socket path length.';
@@ -192,22 +200,31 @@ async function run() {
     const nodes = [authority, ...workers];
     step = 'Incomplete setup. Inspect the new home and retry with a fresh path.';
     mkdirSync(join(home, 'adapter'), { mode: 0o700 });
-    save('route.json', JSON.stringify({ config, nodes, forecast }));
+    const generated = { config, nodes, forecast };
+    save('route.json', JSON.stringify(generated));
     for (const [name, data] of Object.entries(files(config, nodes, forecast))) save(name, data);
+    if (verify) {
+      const persisted = JSON.parse(owned(join(home, 'route.json')));
+      check(isDeepStrictEqual(persisted, generated));
+      await verifyRoute(dirs, persisted, workers[0].id);
+    }
     console.log('Prepared an offline route. The authority is stopped.');
     console.log('export FABRIC_DASHBOARD_CAPSULE_PRIMARY=' + workers[0].id);
     return;
   }
 
+  await verifyRoute(dirs, route, env.FABRIC_DASHBOARD_CAPSULE_PRIMARY);
+}
+
+async function verifyRoute(dirs, { config, nodes, forecast = false }, primary) {
   step = 'Check the private state directories, generated node keys and pinned primary.';
-  const { nodes } = route;
   check(nodes.length === 3 && new Set(nodes.map(node => node.id)).size === 3);
   privateDir(join(home, 'adapter'));
   dirs.forEach((dir, i) => {
     privateDir(dir);
     check(/^fab1[a-z2-7]{51}[aq]$/.test(nodes[i].id) && digest(owned(key(dir), 4096)) === nodes[i].sha256);
   });
-  check(env.FABRIC_DASHBOARD_CAPSULE_PRIMARY === nodes[1].id);
+  check(primary === nodes[1].id);
   step = 'Check both paired loopback peers, slots, pool and worker configuration for drift.';
   const peers = owned(join(home, 'peers')).toString().trim().split('\n');
   check(peers.length === 2 && nodes.slice(1).every(({ id }, i) =>
@@ -220,7 +237,7 @@ async function run() {
     check(owned(join(home, name)).toString() === data);
   }
   await checkCredentials(config);
-  console.log('Local configuration matches. OIDC claims are unverified. No daemon, provider or model was contacted.');
+  console.log('Local configuration matches. OIDC claims are unverified. No provider or model was contacted.');
 }
 
 run().catch(() => {
