@@ -1102,6 +1102,7 @@ Commands:
   supersede       Take the grant from the job's unknown attempt and grant nothing; its writes are refused from then on
   recover         Recover the job's unknown attempt from an acknowledged checkpoint on another node, whatever its policy
   inspect         Everything the journal holds about a job: placements, continuations, notes, provider operations
+  permission      Record one decision for a waiting agent on the local authority
   drain           Stop new managed grants to a runner and list the attempts still blocking maintenance
   placement-plan  Preview initial placement among registered nodes without scheduling or provisioning
   import          Capture a directory on this node into a snapshot a job can start from, untouched
@@ -1558,6 +1559,34 @@ Examples:
     fabric managed inspect <JOB>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-inspect
+```
+
+#### `fabric managed permission`
+
+```text
+Usage: fabric managed permission --attempt <ATTEMPT> --generation <GENERATION> --request <REQUEST> <--deny|--allow-once> <JOB>
+Record one decision for a waiting agent on the local authority
+
+Arguments:
+  <JOB>  The managed job
+
+Options:
+      --allow-once               Allow this request once, after reviewing the proposed action
+      --attempt <ATTEMPT>        The running primary attempt from managed inspect
+      --deny                     Reject this request
+      --generation <GENERATION>  The generation of that grant
+      --request <REQUEST>        The exact pending request ID (32 lowercase hex characters)
+
+Global Options: See `fabric --help`
+
+Examples:
+  Deny one pending request on this authority
+    fabric managed permission <JOB> --attempt <ATTEMPT> --generation <GENERATION> --request <REQUEST> --deny
+
+  Allow that exact request once
+    fabric managed permission <JOB> --attempt <ATTEMPT> --generation <GENERATION> --request <REQUEST> --allow-once
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-managed-permission
 ```
 
 #### `fabric managed drain`

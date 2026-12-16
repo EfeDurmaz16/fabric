@@ -187,7 +187,9 @@ impl Node {
                 Ok(Reply::ManagedCancel(Box::new(operation)))
             }
             Request::ManagedStatus { job } => {
-                Ok(Reply::ManagedStatus(Box::new(self.managed_job(job).await?)))
+                let mut value = self.managed_job(job).await?;
+                self.runner.annotate_activity(self.id, &mut value);
+                Ok(Reply::ManagedStatus(Box::new(value)))
             }
             Request::ManagedList => {
                 let mut jobs: Vec<ManagedJob> = self
@@ -195,7 +197,11 @@ impl Node {
                     .list()
                     .await?
                     .iter()
-                    .map(ManagedJob::from)
+                    .map(|state| {
+                        let mut value = ManagedJob::from(state);
+                        self.runner.annotate_activity(self.id, &mut value);
+                        value
+                    })
                     .collect();
                 let mut start = jobs.len();
                 let mut bytes = 0_usize;

@@ -1,6 +1,6 @@
 //! A minimal Agent Client Protocol client over stdio JSON-RPC.
 //!
-//! Invariant: the client speaks only the baseline of ACP schema v1
+//! Invariant: the client speaks ACP v1 by default or negotiated v2 preview
 //! (`initialize`, `session/new`, `session/load`, `session/resume`,
 //! `session/prompt`, `session/cancel`, `session/update`), answers every
 //! agent request so the agent never blocks, and grants a permission only
@@ -21,10 +21,11 @@
 //! does an agent that stops reading its stdin while `OUTGOING_BUFFER`
 //! lines wait for it.
 //!
-//! Field names follow `schema/v1/schema.json` of
-//! `agentclientprotocol/agent-client-protocol` at schema v1.26.0
-//! (2026-10-16), read on 2026-10-19.
+//! See `docs/agent-acp.md` for wire versions and lifecycle boundaries.
 
+use super::activity::{Observer, Options, Shared};
+use super::permissions::Approvals;
+use crate::TurnEvent;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,7 +41,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-/// The protocol version this client speaks.
+/// The default protocol version. Preview v2 requires an explicit opt-in.
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// How long `initialize` and the session handshake may take.
@@ -130,7 +131,7 @@ pub enum StopReason {
 }
 
 impl StopReason {
-    fn parse(text: &str) -> Self {
+    pub(super) fn parse(text: &str) -> Self {
         match text {
             "end_turn" => StopReason::EndTurn,
             "max_tokens" => StopReason::MaxTokens,
@@ -168,7 +169,16 @@ impl PermissionPolicy {
             options
                 .iter()
                 .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
-                .and_then(|o| o.get("optionId").cloned())
+                .and_then(|o| o["optionId"].as_str())
+                .filter(|id| {
+                    !id.is_empty()
+                        && id.len() <= 256
+                        && options
+                            .iter()
+                            .filter(|o| o["optionId"].as_str() == Some(*id))
+                            .count()
+                            == 1
+                })
         };
         let reject = || find("reject_once").or_else(|| find("reject_always"));
         let picked = match self {
@@ -186,9 +196,9 @@ impl PermissionPolicy {
 
 type Waiter = oneshot::Sender<Result<Value, AcpError>>;
 type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
-type Outgoing = mpsc::Sender<String>;
+pub(super) type Outgoing = mpsc::Sender<String>;
 /// The sessions whose turn was cancelled and has not been prompted since.
-type Cancelled = Arc<Mutex<HashSet<String>>>;
+pub(super) type Cancelled = Arc<Mutex<HashSet<String>>>;
 
 struct Inner {
     outgoing: Outgoing,
@@ -199,6 +209,9 @@ struct Inner {
     /// The bytes of the lines of the updates that wait.
     queued_bytes: Arc<AtomicUsize>,
     dropped_updates: Arc<AtomicU64>,
+    observer: Shared,
+    preview: bool,
+    controlled: bool,
     reader: JoinHandle<()>,
 }
 
@@ -239,7 +252,7 @@ struct RpcErrorBody {
 }
 
 /// Queues one message for the writer task as a whole line.
-fn write_line(outgoing: &Outgoing, value: &Value) -> Result<(), AcpError> {
+pub(super) fn write_line(outgoing: &Outgoing, value: &Value) -> Result<(), AcpError> {
     let mut text = serde_json::to_string(value).map_err(|e| AcpError::Protocol(e.to_string()))?;
     text.push('\n');
     outgoing.try_send(text).map_err(|e| match e {
@@ -326,7 +339,7 @@ fn parse_update(params: &Value) -> Option<SessionUpdate> {
     let session = match SessionId::parse(raw) {
         Ok(session) => session,
         Err(e) => {
-            warn!(session = raw, error = %e, "acp: update names an invalid session; dropped");
+            warn!(error = %e, "acp: update names an invalid session; dropped");
             return None;
         }
     };
@@ -415,7 +428,11 @@ impl UpdateSink {
 
 /// The answer to a `session/request_permission` with `params`: cancelled
 /// for a session whose turn was cancelled, else what `policy` picks.
-fn permission_answer(policy: PermissionPolicy, cancelled: &Cancelled, params: &Value) -> Value {
+pub(super) fn permission_answer(
+    policy: PermissionPolicy,
+    cancelled: &Cancelled,
+    params: &Value,
+) -> Value {
     let session = params.get("sessionId").and_then(Value::as_str);
     // A poisoned set cannot say the session is live; answer cancelled.
     let is_cancelled = cancelled
@@ -424,12 +441,8 @@ fn permission_answer(policy: PermissionPolicy, cancelled: &Cancelled, params: &V
     if is_cancelled {
         return json!({ "outcome": { "outcome": "cancelled" } });
     }
-    let options = params
-        .get("options")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    policy.choose(&options)
+    let options = params["options"].as_array().map_or(&[][..], Vec::as_slice);
+    policy.choose(options)
 }
 
 async fn read_loop(
@@ -438,7 +451,7 @@ async fn read_loop(
     pending: Pending,
     cancelled: Cancelled,
     updates: UpdateSink,
-    policy: PermissionPolicy,
+    mut approvals: Approvals,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -475,10 +488,14 @@ async fn read_loop(
         match (message.id, message.method) {
             (Some(id), Some(method)) => {
                 let response = if method == "session/request_permission" {
-                    let answer = permission_answer(policy, &cancelled, &message.params);
+                    let Some(answer) =
+                        approvals.answer(&id, &message.params, &cancelled, &outgoing)
+                    else {
+                        continue;
+                    };
                     json!({ "jsonrpc": "2.0", "id": id, "result": answer })
                 } else {
-                    debug!(%method, "acp: agent request not supported; answering method not found");
+                    debug!("acp: agent request not supported; answering method not found");
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -510,62 +527,78 @@ async fn read_loop(
                 let _ = sender.send(outcome);
             }
             (None, Some(method)) => {
-                if method == "session/update" {
+                if method == "$/cancel_request" {
+                    approvals.cancel(&message.params["requestId"]);
+                } else if method == "session/update" {
                     if let Some(update) = parse_update(&message.params) {
+                        if let Ok(mut observer) = approvals.observer.lock() {
+                            observer.observe(&update);
+                        }
                         updates.offer(update, line.len());
                     }
                 } else {
-                    debug!(%method, "acp: notification ignored");
+                    debug!("acp: notification ignored");
                 }
             }
             (None, None) => warn!("acp: message with neither id nor method; ignored"),
         }
     }
+    if let Ok(mut observer) = approvals.observer.lock() {
+        observer.prompting = false;
+        observer.completion.take();
+    }
     fail_pending(&pending);
+}
+
+struct PromptGuard<'a>(&'a Shared, u64);
+
+impl Drop for PromptGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut observer) = self.0.lock()
+            && self.1 == observer.generation
+        {
+            observer.prompting = false;
+            observer.completion.take();
+        }
+    }
 }
 
 impl AcpClient {
     /// Takes over the agent's pipes and starts reading.
     #[must_use]
     pub fn attach(stdin: ChildStdin, stdout: ChildStdout, policy: PermissionPolicy) -> Self {
-        Self::attach_with(stdin, stdout, policy, None)
+        Self::attach_with(stdin, stdout, policy, None, Options::default())
     }
 
-    /// `attach` for an agent `process::spawn` holds: nothing reaches its
-    /// stdin before `go` fires, and then the line its trampoline waits
-    /// for comes first.
-    pub(crate) fn attach_held(
-        stdin: ChildStdin,
-        stdout: ChildStdout,
-        policy: PermissionPolicy,
-        go: oneshot::Receiver<()>,
-    ) -> Self {
-        Self::attach_with(stdin, stdout, policy, Some(go))
-    }
-
-    fn attach_with(
+    pub(super) fn attach_with(
         stdin: ChildStdin,
         stdout: ChildStdout,
         policy: PermissionPolicy,
         go: Option<oneshot::Receiver<()>>,
+        options: Options,
     ) -> Self {
+        let observer = Arc::new(Mutex::new(Observer::default()));
         let (outgoing, lines) = mpsc::channel(OUTGOING_BUFFER);
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let cancelled: Cancelled = Arc::new(Mutex::new(HashSet::new()));
         tokio::spawn(write_loop(stdin, lines, Arc::clone(&pending), go));
         let (sink, (rx, queued_bytes, dropped_updates)) =
             UpdateSink::new(UPDATE_BUFFER, UPDATE_BUFFER_BYTES);
+        let controlled = options.handler.is_some();
         let reader = tokio::spawn(read_loop(
             stdout,
             outgoing.clone(),
             Arc::clone(&pending),
             Arc::clone(&cancelled),
             sink,
-            policy,
+            Approvals::new(observer.clone(), policy, options.handler),
         ));
         AcpClient {
             inner: Arc::new(Inner {
                 outgoing,
+                observer,
+                preview: options.preview,
+                controlled,
                 pending,
                 cancelled,
                 next_id: AtomicU64::new(1),
@@ -616,6 +649,33 @@ impl AcpClient {
 
     /// Sends `initialize` and returns what the agent can do.
     pub async fn initialize(&self) -> Result<AgentCapabilities, AcpError> {
+        if self.inner.preview {
+            let response = self
+                .handshake(
+                    "initialize",
+                    json!({
+                        "protocolVersion": 2,
+                        "capabilities": {},
+                        "info": {"name":"fabric", "version":env!("CARGO_PKG_VERSION")}
+                    }),
+                )
+                .await?;
+            match response["protocolVersion"].as_u64() {
+                Some(2) if response["capabilities"]["session"].is_object() => {
+                    self.observer()?.preview = true;
+                    return Ok(AgentCapabilities {
+                        load_session: false,
+                        resume: true,
+                    });
+                }
+                Some(1) => {} // Reinitialize with the selected version's capabilities.
+                _ => {
+                    return Err(AcpError::Protocol(
+                        "expected ACP v2 session capability or v1 selection".into(),
+                    ));
+                }
+            }
+        }
         let result = self
             .handshake(
                 "initialize",
@@ -623,7 +683,7 @@ impl AcpClient {
                     "protocolVersion": PROTOCOL_VERSION,
                     "clientCapabilities": {
                         "fs": { "readTextFile": false, "writeTextFile": false },
-                        "terminal": false
+                        "terminal": false, "plan": {}, "subagents": {}
                     },
                     "clientInfo": { "name": "fabric", "version": env!("CARGO_PKG_VERSION") },
                 }),
@@ -666,11 +726,18 @@ impl AcpClient {
             .get("sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| AcpError::Protocol("session/new result has no sessionId".to_owned()))?;
-        SessionId::parse(id).map_err(|e| AcpError::Protocol(format!("sessionId {id:?}: {e}")))
+        let session =
+            SessionId::parse(id).map_err(|_| AcpError::Protocol("invalid sessionId".into()))?;
+        self.observer()?.select(&session);
+        Ok(session)
     }
 
-    /// Sends `session/load`; the agent replays history as updates.
+    /// Requests history using v1 `session/load` or v2 `session/resume` with replay.
     pub async fn load_session(&self, session: &SessionId, cwd: &AbsPath) -> Result<(), AcpError> {
+        if self.observer()?.preview {
+            return self.resume_preview(session, cwd, true).await;
+        }
+        self.observer()?.select(session);
         self.handshake(
             "session/load",
             json!({ "sessionId": session.as_str(), "cwd": cwd.as_str(), "mcpServers": [] }),
@@ -681,6 +748,10 @@ impl AcpClient {
 
     /// Sends `session/resume`; no replay.
     pub async fn resume_session(&self, session: &SessionId, cwd: &AbsPath) -> Result<(), AcpError> {
+        if self.observer()?.preview {
+            return self.resume_preview(session, cwd, false).await;
+        }
+        self.observer()?.select(session);
         self.handshake(
             "session/resume",
             json!({ "sessionId": session.as_str(), "cwd": cwd.as_str(), "mcpServers": [] }),
@@ -689,9 +760,86 @@ impl AcpClient {
         Ok(())
     }
 
+    async fn resume_preview(
+        &self,
+        session: &SessionId,
+        cwd: &AbsPath,
+        replay: bool,
+    ) -> Result<(), AcpError> {
+        {
+            let mut observer = self.observer()?;
+            observer.select(session);
+            observer.current = None;
+        }
+        let mut params = json!({"sessionId":session.as_str(), "cwd":cwd.as_str()});
+        if replay {
+            params["replayFrom"] = json!({"type":"start"});
+        }
+        self.handshake("session/resume", params).await?;
+        if self.observer()?.current.is_none() {
+            return Err(AcpError::Protocol("resume omitted current state".into()));
+        }
+        Ok(())
+    }
+
+    fn observer(&self) -> Result<std::sync::MutexGuard<'_, Observer>, AcpError> {
+        self.inner.observer.lock().map_err(|_| AcpError::Closed)
+    }
+
+    pub(super) async fn watch_turn(&self, session: &SessionId, events: &mpsc::Sender<TurnEvent>) {
+        // History streamed by session/load precedes its response. Only the
+        // managed driver discards it. Raw clients still receive all updates.
+        let mut updates = self.inner.updates.lock().await;
+        let queued = updates.len();
+        for _ in 0..queued {
+            if let Ok(old) = updates.try_recv() {
+                self.inner
+                    .queued_bytes
+                    .fetch_sub(old.bytes, Ordering::AcqRel);
+            }
+        }
+        if let Ok(mut observer) = self.observer() {
+            observer.select(session);
+            observer.events = Some(events.clone());
+        }
+    }
+
+    pub(super) fn stop_watching(&self) {
+        if let Ok(mut observer) = self.observer() {
+            observer.events = None;
+        }
+    }
+
     /// Sends one text prompt and waits for the turn to end. A new turn
     /// lifts an earlier cancel of the session.
     pub async fn prompt(&self, session: &SessionId, text: &str) -> Result<StopReason, AcpError> {
+        // Preserve the raw v1 client's ability to multiplex prompts. The
+        // managed feed, approval broker and preview lifecycle are scoped
+        // to one foreground prompt on this connection.
+        let (_scope, completion) = {
+            let mut observer = self.observer()?;
+            if observer.preview || observer.events.is_some() || self.inner.controlled {
+                if observer.prompting || observer.completion.is_some() {
+                    return Err(AcpError::Protocol("a prompt is already active".into()));
+                }
+                observer.select(session);
+                if observer.preview && observer.current.is_some_and(|s| s != "idle") {
+                    return Err(AcpError::Protocol("session is not confirmed idle".into()));
+                }
+                observer.begin(session);
+                let completion = observer.preview.then(|| {
+                    let (tx, rx) = oneshot::channel();
+                    observer.completion = Some(tx);
+                    rx
+                });
+                (
+                    Some(PromptGuard(&self.inner.observer, observer.generation)),
+                    completion,
+                )
+            } else {
+                (None, None)
+            }
+        };
         self.inner
             .cancelled
             .lock()
@@ -706,6 +854,14 @@ impl AcpClient {
                 }),
             )
             .await?;
+        if let Some(idle) = completion {
+            if !result["messageId"].is_string() {
+                return Err(AcpError::Protocol(
+                    "session/prompt result has no messageId".into(),
+                ));
+            }
+            return idle.await.map_err(|_| AcpError::Closed);
+        }
         let reason = result
             .get("stopReason")
             .and_then(Value::as_str)

@@ -346,6 +346,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "data-encoding",
  "fabric",
  "fabric-client",
  "fabric-core",
@@ -361,6 +362,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nix",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

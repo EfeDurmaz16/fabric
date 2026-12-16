@@ -13,11 +13,13 @@
 //! it is applied. A report or a heartbeat from the node an `unknown`
 //! attempt was granted to is presence: the attempt is observed reachable
 //! before the fence runs. A heartbeat is answered with the fence's
-//! verdict per grant and writes nothing else.
+//! verdict per grant. Only a single live grant may relay agent activity
+//! and receive a decision. Neither enters the journal.
 
 use fabric_core::id::NodeId;
 use fabric_core::managed::launch::{
-    Heartbeat, HeartbeatAnswer, MAX_HEARTBEAT_ATTEMPTS, Report, ReportAnswer, ReportRefusal,
+    AgentActivity, GrantToken, Heartbeat, HeartbeatAnswer, MAX_HEARTBEAT_ATTEMPTS, Report,
+    ReportAnswer, ReportRefusal,
 };
 use fabric_core::managed::{DomainError, Observation, OperationId};
 use fabric_journal::CommitError;
@@ -80,6 +82,8 @@ pub(crate) async fn heartbeat(
 ) -> HeartbeatAnswer {
     let sender = from.unwrap_or(own);
     let beat = Heartbeat {
+        // Only the runner reads activity, after the authority judged the grant.
+        activity: None,
         attempts: beat
             .attempts
             .iter()
@@ -93,10 +97,28 @@ pub(crate) async fn heartbeat(
         Err(e) => {
             tracing::warn!(error = %e, "a heartbeat was not judged: the journal cannot be read");
             HeartbeatAnswer {
+                decision: None,
                 verdicts: Vec::new(),
             }
         }
     }
+}
+
+/// An activity belongs to one token. An attempt id alone cannot bind it
+/// to a job and generation when a batch presents several grants.
+fn live_activity<'a>(
+    beat: &'a Heartbeat,
+    answer: &HeartbeatAnswer,
+) -> Option<(GrantToken, &'a AgentActivity)> {
+    let ([token], [(attempt, verdict)]) = (beat.attempts.as_slice(), answer.verdicts.as_slice())
+    else {
+        return None;
+    };
+    if !beat.running || *attempt != token.attempt || !verdict.allows() {
+        return None;
+    }
+    let activity = beat.activity.as_ref()?;
+    activity.valid().then_some((*token, activity))
 }
 
 impl Node {
@@ -230,7 +252,7 @@ impl Node {
         beat: &Heartbeat,
     ) -> HeartbeatAnswer {
         let received = tokio::time::Instant::now();
-        let answer = heartbeat(&self.authority, self.id, from, beat).await;
+        let mut answer = heartbeat(&self.authority, self.id, from, beat).await;
         if !beat.running {
             // A presentation: the node runs nothing of these grants, so
             // nothing of theirs can be fetched from it on its word.
@@ -238,6 +260,11 @@ impl Node {
         }
         if let Some(peer) = from {
             self.capacity_index.observe_running(peer, received, &answer);
+        }
+        if let Some((token, activity)) = live_activity(beat, &answer)
+            && self.runner.observe_activity(token, activity.clone())
+        {
+            answer.decision = self.runner.approval_for(token, activity);
         }
         let mut jobs: Vec<_> = beat
             .attempts
@@ -261,7 +288,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use fabric_core::id::JobId;
-    use fabric_core::managed::launch::GrantToken;
+    use fabric_core::managed::launch::AgentState;
     use fabric_core::managed::{
         AttemptStatus, FenceVerdict, Generation, ManagedEvent, ManagedState, Observation,
         OperationStatus,
@@ -501,6 +528,7 @@ mod tests {
             ..live
         };
         let beat = Heartbeat {
+            activity: None,
             attempts: vec![live, stranger],
             running: true,
         };
@@ -537,6 +565,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn only_one_live_running_grant_can_relay_activity() {
+        let world = World::new();
+        let job = world.created("create").await;
+        let attempt = world.granted(job, REMOTE).await;
+        world.started(job, attempt).await;
+        let grant = token(&world.state(job).await, attempt);
+        let activity = AgentActivity {
+            state: AgentState::Running,
+            seq: 1,
+            ..AgentActivity::default()
+        };
+        let mut beat = Heartbeat {
+            attempts: vec![grant],
+            running: true,
+            activity: Some(activity.clone()),
+        };
+        let answer = heartbeat(&world.authority, OWN, Some(REMOTE), &beat).await;
+        assert_eq!(live_activity(&beat, &answer), Some((grant, &activity)));
+        let wrong_node = heartbeat(&world.authority, OWN, Some(OTHER), &beat).await;
+        assert_eq!(live_activity(&beat, &wrong_node), None);
+        beat.running = false;
+        assert_eq!(live_activity(&beat, &answer), None);
+        beat.running = true;
+        beat.attempts.push(grant);
+        let batch = heartbeat(&world.authority, OWN, Some(REMOTE), &beat).await;
+        assert_eq!(live_activity(&beat, &batch), None);
+        beat.attempts.truncate(1);
+        beat.activity = Some(AgentActivity::default());
+        assert_eq!(live_activity(&beat, &answer), None);
+        beat.activity = Some(activity);
+        world.cut(job, attempt, REMOTE).await;
+        world.continued_to(job, OTHER).await;
+        let stale = heartbeat(&world.authority, OWN, Some(REMOTE), &beat).await;
+        assert_eq!(live_activity(&beat, &stale), None);
+    }
+
     /// An authority whose journal it cannot open answers a heartbeat with
     /// no verdict for the tokens it cannot read, never `UnknownJob`: a
     /// node obeys `UnknownJob` by stopping the attempt, and a journal that
@@ -567,6 +632,7 @@ mod tests {
             OWN,
             Some(REMOTE),
             &Heartbeat {
+                activity: None,
                 attempts: vec![token],
                 running: true,
             },

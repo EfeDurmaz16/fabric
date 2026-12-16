@@ -783,3 +783,46 @@ async fn e2e_a_checkpoint_cuts_a_live_attempt_and_it_goes_on() -> Fallible {
 }
 
 mod standby;
+
+/// A clean process exit cannot erase an ACP prompt error.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_managed_acp_turn_respects_the_protocol_outcome() -> Fallible {
+    for failed in [true, false] {
+        let env = Env::new()?;
+        let mut node = Node::new(&env, "a", Wire::TcpTls)?;
+        if failed {
+            node.daemon_env("FAKE_PROMPT_ERROR", std::ffi::OsString::from("1"));
+        }
+        node.start(None)?;
+        let client = Client::new(node.state().join("fabric.sock"));
+        let made = node.ok(&[
+            "managed",
+            "create",
+            "--empty",
+            "--goal",
+            "hello",
+            "--harness",
+            crate::AGENT,
+            "--operation-key",
+            "test-turn",
+        ])?;
+        let job: JobId = made.lines().next().ok_or("missing job")?.parse()?;
+        let started = std::time::Instant::now();
+        loop {
+            let inspection = client.managed_inspect(job, |_| {}).await?;
+            if let Some(attempt) = inspection.job.attempts.last()
+                && matches!(attempt.status.as_str(), "succeeded" | "failed")
+            {
+                assert_eq!(attempt.status, if failed { "failed" } else { "succeeded" });
+                break;
+            }
+            assert!(
+                started.elapsed().as_secs() < 20,
+                "{inspection:?} {}",
+                node.log()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
+}

@@ -20,6 +20,7 @@ pub(crate) mod batch;
 pub(crate) mod diff;
 pub(crate) mod fleet;
 pub(crate) mod follow;
+pub(crate) mod permission;
 pub(crate) mod planner;
 pub(crate) mod ps;
 mod scope;
@@ -685,6 +686,8 @@ pub(crate) enum ManagedCommand {
         /// The job.
         job: JobId,
     },
+    /// Record one decision for a waiting agent on the local authority.
+    Permission(permission::Args),
     /// Stop new managed grants to a runner and list the attempts still blocking maintenance.
     Drain {
         /// Runner identity at this authority.
@@ -1198,6 +1201,9 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
             reason,
         },
         ManagedCommand::Inspect { job } => Request::ManagedInspect { job },
+        ManagedCommand::Permission(_) => {
+            return Err(anyhow!("permission requires a local owner decision"));
+        }
         ManagedCommand::Drain {
             node,
             status,

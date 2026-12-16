@@ -286,6 +286,25 @@ pub struct LaunchSettings {
     pub not_carried: Vec<NotCarried>,
 }
 
+/// Structural progress on a live turn. No agent-supplied labels or content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnActivity {
+    /// The observed entity: turn, agent, tool, plan or permission.
+    pub kind: &'static str,
+    /// Normalized foreground state, or unknown when unconfirmed.
+    pub state: &'static str,
+    /// Opaque digest identifying the entity within this turn.
+    pub id: Option<String>,
+    /// Digest of the owning child session. Absent for the root.
+    pub parent: Option<String>,
+    /// Number of completed plan items, if described.
+    pub completed: Option<u32>,
+    /// Number of plan items, if described.
+    pub total: Option<u32>,
+    /// Number of background tasks. Absence means unreported.
+    pub background: Option<u32>,
+}
+
 /// What an adapter that speaks to its harness over a protocol on its
 /// stdio says about the turn a launch started, as the turn goes on
 /// (`Running::take_turn`). An ACP agent is one: its standard output is
@@ -295,6 +314,8 @@ pub enum TurnEvent {
     /// The session the turn runs in, once the harness has opened or
     /// continued it. A new session is known only then, after `release`.
     Session(SessionId),
+    /// Best-effort structural progress, never a permission grant.
+    Activity(TurnActivity),
     /// The turn ended: its session, its answer, and why it failed when it
     /// did. Nothing follows it.
     Ended(TurnReport),
@@ -310,8 +331,8 @@ impl TurnFeed {
     /// A feed and the sender its adapter's driver writes to.
     #[cfg(feature = "acp")]
     pub(crate) fn channel() -> (tokio::sync::mpsc::Sender<TurnEvent>, Self) {
-        // A turn sends a session and an end, so the driver never waits here.
-        let (sender, events) = tokio::sync::mpsc::channel(4);
+        // Progress leaves one slot for Ended even if nobody consumes the feed.
+        let (sender, events) = tokio::sync::mpsc::channel(128);
         (sender, TurnFeed { events })
     }
 

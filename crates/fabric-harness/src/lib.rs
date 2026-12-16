@@ -70,5 +70,5 @@ pub use error::{BadRule, HarnessError, Input, IoOp};
 pub use harness::{
     Fidelity, Harness, Installed, Launch, LaunchSettings, MAX_ANSWER, MAX_MODEL_NAME_LEN,
     ModelName, ModelNameError, NotCarried, Origin, PassedSetting, Restored, Running, SettingName,
-    TurnEvent, TurnFeed, TurnReport,
+    TurnActivity, TurnEvent, TurnFeed, TurnReport,
 };

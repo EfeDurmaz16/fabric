@@ -26,6 +26,7 @@
 mod ab;
 mod accept;
 mod acp_cli;
+mod awareness;
 mod bench;
 mod budget;
 mod checkpoint_consumer_git;

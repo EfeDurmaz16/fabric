@@ -1,13 +1,17 @@
 //! Experimental local admission for dedicated hosts. `FABRIC_RUNNER_ADAPTIVE=1`
 //! only applies with both a resource budget and multiple local slots. Host
 //! signals include unrelated activity and cannot attribute a wait to a job.
+//! With an explicit busy-attempt budget, only fresh, grant-scoped waits
+//! can leave room in that budget. Each attempt keeps its full reservation.
 
+use fabric_core::managed::launch::{AgentActivity, AgentState};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
-use super::Runner;
+use super::{AttemptId, BTreeMap, Ctl, Runner};
 
 #[cfg(any(target_os = "linux", test))]
 mod linux;
@@ -74,15 +78,63 @@ type Window = (Reading, usize, &'static str);
 pub(super) struct Monitor {
     latest: OnceLock<watch::Receiver<Window>>,
     wake: Arc<Notify>,
+    active_slots: Option<NonZeroU16>,
 }
 
 impl Monitor {
+    pub(super) fn configured() -> Self {
+        let active_slots = std::env::var_os("FABRIC_RUNNER_ACTIVE_SLOTS").and_then(|raw| {
+            let slots = raw.to_str().and_then(|s| s.parse::<NonZeroU16>().ok());
+            if slots.is_none() {
+                tracing::warn!("ignoring invalid FABRIC_RUNNER_ACTIVE_SLOTS (expected 1 to 65535)");
+            }
+            slots
+        });
+        Self {
+            active_slots,
+            ..Self::default()
+        }
+    }
+
+    fn activity_limit(
+        &self,
+        host_limit: usize,
+        observations: impl Iterator<Item = Option<AgentActivity>>,
+    ) -> usize {
+        let Some(budget) = self.active_slots else {
+            return host_limit;
+        };
+        let budget = usize::from(budget.get());
+        // No activity lookup under pressure when the host is already stricter.
+        if budget >= host_limit {
+            return host_limit;
+        }
+        let waiting = observations
+            .flatten()
+            .filter(|a| {
+                a.background == 0
+                    && a.children.is_empty()
+                    && a.valid()
+                    && matches!(
+                        a.state,
+                        AgentState::WaitingForModel
+                            | AgentState::WaitingForPermission
+                            | AgentState::WaitingForInput
+                            | AgentState::WaitingForAuth
+                            | AgentState::WaitingForDependency
+                    )
+            })
+            .take(host_limit - budget)
+            .count();
+        budget + waiting
+    }
+
     // A launch record may not exist yet. Check the state volume directly
     // under the attempts lock, independently of the background readings.
     pub(super) fn permits(
         &self,
         runner: &Arc<Runner>,
-        active: usize,
+        attempts: &BTreeMap<AttemptId, Arc<Ctl>>,
         cap: usize,
         disk: u64,
     ) -> bool {
@@ -103,13 +155,33 @@ impl Monitor {
         } else {
             None
         };
-        let (effective, reason) = limit(reading, cap, disk, available);
-        let (effective, reason) = if window < effective {
+        let (host_limit, host_reason) = limit(reading, cap, disk, available);
+        let (host_limit, host_reason) = if window < host_limit {
             (window, signal)
         } else {
-            (effective, reason)
+            (host_limit, host_reason)
         };
-        tracing::info!(active, cap, effective, reason, "runner adaptive admission");
+        let active = attempts.len();
+        let effective = self.activity_limit(
+            host_limit,
+            attempts
+                .values()
+                .map(|ctl| runner.first_activity.current(&ctl.token)),
+        );
+        let reason = if effective < host_limit {
+            "active_slots"
+        } else {
+            host_reason
+        };
+        tracing::info!(
+            active,
+            cap,
+            host_limit,
+            host_reason,
+            effective,
+            reason,
+            "runner adaptive admission"
+        );
         active < effective
     }
 }
@@ -171,6 +243,11 @@ async fn host() -> Sample {
 
 #[cfg(test)]
 impl Monitor {
+    pub(super) fn with_active_slots(mut self, slots: NonZeroU16) -> Self {
+        self.active_slots = Some(slots);
+        self
+    }
+
     pub(super) fn controlled() -> (Self, impl Fn(u64)) {
         let (tx, rx) = watch::channel((None, 1, "cold_or_stale"));
         let monitor = Self {
@@ -193,6 +270,75 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_activity(state: AgentState) -> AgentActivity {
+        AgentActivity {
+            seq: 1,
+            state,
+            ..AgentActivity::default()
+        }
+    }
+
+    #[test]
+    fn only_explicit_waits_can_leave_a_busy_slot_available() {
+        let monitor = Monitor::default().with_active_slots(NonZeroU16::MIN);
+        let limit_for = |activity| monitor.activity_limit(4, std::iter::once(activity));
+        // Missing, expired or wrong-grant readings all resolve to None.
+        assert_eq!(limit_for(None), 1);
+        for state in [
+            AgentState::Idle,
+            AgentState::Unknown,
+            AgentState::Running,
+            AgentState::Generating,
+            AgentState::ExecutingTool,
+            AgentState::RequiresAction,
+            AgentState::Restoring,
+            AgentState::Checkpointing,
+        ] {
+            assert_eq!(limit_for(Some(sample_activity(state))), 1);
+        }
+        for state in [
+            AgentState::WaitingForModel,
+            AgentState::WaitingForInput,
+            AgentState::WaitingForPermission,
+            AgentState::WaitingForAuth,
+            AgentState::WaitingForDependency,
+        ] {
+            let mut wait = sample_activity(state);
+            assert_eq!(limit_for(Some(wait.clone())), 2);
+            wait.background = 1;
+            assert_eq!(limit_for(Some(wait)), 1);
+        }
+        let mut wait = sample_activity(AgentState::WaitingForInput);
+        wait.children
+            .push(fabric_core::managed::launch::AgentChild {
+                id: "e".repeat(32),
+                parent: None,
+                state: AgentState::ExecutingTool,
+            });
+        assert!(wait.valid());
+        assert_eq!(limit_for(Some(wait)), 1);
+        let mut invalid = sample_activity(AgentState::WaitingForPermission);
+        invalid.seq = 0;
+        assert_eq!(limit_for(Some(invalid)), 1);
+    }
+
+    #[test]
+    fn activity_never_increases_the_host_limit_and_is_opt_in() {
+        let monitor = Monitor::default().with_active_slots(NonZeroU16::MIN);
+        for host in 0..=6 {
+            for waiting in 0..=6 {
+                let readings = (0..waiting)
+                    .map(|_| Some(sample_activity(AgentState::WaitingForModel)))
+                    .chain([None, Some(sample_activity(AgentState::Generating))]);
+                assert_eq!(
+                    monitor.activity_limit(host, readings.clone()),
+                    host.min(1 + waiting)
+                );
+                assert_eq!(Monitor::default().activity_limit(host, readings), host);
+            }
+        }
+    }
 
     #[test]
     fn one_slot_can_reopen_after_io_pressure() {

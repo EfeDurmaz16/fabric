@@ -18,6 +18,12 @@
 # Fluid fleet
 
 - [Fluid sprint](fluid-sprint.md)
+- [Observe agent activity](agent-awareness.md)
+  - [ACP sessions](agent-acp.md)
+  - [Permission decisions](agent-permission.md)
+  - [Watch in Rex](agent-rex.md)
+  - [Admit work during waits](agent-scheduling.md)
+  - [Measure activity and yield capacity](fleet-activity.md)
 - [Local versioned workspaces](workspaces.md)
 - [Hand a reviewed checkpoint to a fresh harness](fleet-context.md)
 - [Which goal should get the next free slot?](fleet-schedule.md)

@@ -18,7 +18,12 @@
 //! #17). A handshake that fails kills the agent's process group, so no
 //! agent runs on without a session.
 
+mod activity;
 pub mod client;
+mod permissions;
+#[cfg(test)]
+mod protocol_tests;
+pub use activity::{ApprovalHandler, PermissionRequest};
 
 use std::ffi::OsString;
 use std::num::NonZeroU32;
@@ -81,6 +86,7 @@ pub struct AcpHarness {
     home: AbsPath,
     state_dir: Option<PathBuf>,
     policy: PermissionPolicy,
+    options: activity::Options,
     path_var: OsString,
 }
 
@@ -117,6 +123,7 @@ impl AcpHarness {
             home,
             state_dir: None,
             policy: PermissionPolicy::Deny,
+            options: activity::Options::default(),
             path_var,
         }
     }
@@ -164,6 +171,20 @@ impl AcpHarness {
     #[must_use]
     pub fn with_policy(mut self, policy: PermissionPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Offer ACP v2 preview and negotiate v1 when selected by the agent.
+    #[must_use]
+    pub fn with_v2_preview(mut self) -> Self {
+        self.options.preview = true;
+        self
+    }
+
+    /// Ask the caller for individual live tool grants. Overrides the fixed policy.
+    #[must_use]
+    pub fn with_approval_handler(mut self, handler: ApprovalHandler) -> Self {
+        self.options.handler = Some(handler);
         self
     }
 
@@ -370,10 +391,13 @@ impl AcpHarness {
                 source: std::io::Error::other("agent started without stdio pipes"),
             });
         };
-        let client = match spawned.go.take() {
-            Some(go) => AcpClient::attach_held(stdin, stdout, self.policy, go),
-            None => AcpClient::attach(stdin, stdout, self.policy),
-        };
+        let client = AcpClient::attach_with(
+            stdin,
+            stdout,
+            self.policy,
+            spawned.go.take(),
+            self.options.clone(),
+        );
         Ok((Running::new(None, spawned), client))
     }
 
@@ -542,7 +566,9 @@ impl Driver {
         report.session = Some(session.clone());
         // The receiver may be gone, as when the caller never asked; the turn runs on.
         let _ = events.send(TurnEvent::Session(session.clone())).await;
+        client.watch_turn(&session, &events).await;
         let (answer, outcome) = turn(&client, &session, &prompt).await;
+        client.stop_watching();
         if answer.left_out > 0 {
             warn!(agent = %program, left_out = answer.left_out, "acp: the answer ran past {MAX_ANSWER} bytes; the rest was left out");
         }
@@ -554,7 +580,7 @@ impl Driver {
                 None
             }
             Ok(reason) => {
-                warn!(agent = %program, ?reason, "acp: turn stopped early");
+                warn!(agent = %program, reason = stop_words(&reason), "acp: turn stopped early");
                 Some(format!(
                     "{program} stopped the turn: {}",
                     stop_words(&reason)
@@ -613,6 +639,7 @@ async fn turn(
     prompt: &str,
 ) -> (Answer, Result<StopReason, AcpError>) {
     let mut answer = Answer::default();
+    let mut messages = Messages::default();
     let asked = client.prompt(session, prompt);
     tokio::pin!(asked);
     let outcome = loop {
@@ -621,7 +648,7 @@ async fn turn(
             // prompt, and the client queues them in that order.
             biased;
             update = client.next_update() => match update {
-                Some(update) if &update.session == session => note_chunk(&mut answer, &update.update),
+                Some(update) if &update.session == session => messages.note(&mut answer, &update.update),
                 Some(_) => {}
                 None => break (&mut asked).await,
             },
@@ -631,24 +658,74 @@ async fn turn(
     // Updates queued before the answer, read while it was being taken.
     while let Ok(Some(update)) = tokio::time::timeout(Duration::ZERO, client.next_update()).await {
         if &update.session == session {
-            note_chunk(&mut answer, &update.update);
+            messages.note(&mut answer, &update.update);
         }
     }
+    for (_, message) in messages.parts {
+        answer.keep(&message.text, MAX_ANSWER);
+        answer.left_out += message.left_out;
+    }
+    answer.left_out += messages.omitted;
     (answer, outcome)
 }
 
-/// Appends the text of an `agent_message_chunk` update to `answer`, as
-/// far as `MAX_ANSWER` allows; leaves out every other update and content
-/// that is not text.
-fn note_chunk(answer: &mut Answer, update: &Value) {
-    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
-        return;
+/// Preview messages can arrive as interleaved chunks, then be replaced
+/// with a snapshot. Bound both their combined size and the index itself.
+#[derive(Default)]
+struct Messages {
+    parts: Vec<(blake3::Hash, Answer)>,
+    bytes: usize,
+    omitted: u64,
+}
+
+impl Messages {
+    fn note(&mut self, answer: &mut Answer, update: &Value) {
+        let snapshot = match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => false,
+            Some("agent_message") if update["content"].is_array() => true,
+            _ => return,
+        };
+        let Some(id) = update["messageId"].as_str() else {
+            if let Some(text) = block_text(&update["content"]) {
+                answer.keep(text, MAX_ANSWER);
+            }
+            return;
+        };
+        let key = blake3::hash(id.as_bytes());
+        let index = self.parts.iter().position(|(k, _)| k == &key);
+        let blocks = update["content"]
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(&update["content"]), Vec::as_slice);
+        let i = match index {
+            Some(i) => i,
+            None if self.parts.len() < 256 => {
+                self.parts.push((key, Answer::default()));
+                self.parts.len() - 1
+            }
+            None => {
+                for text in blocks.iter().filter_map(block_text) {
+                    self.omitted += text.len() as u64;
+                }
+                return;
+            }
+        };
+        let message = &mut self.parts[i].1;
+        self.bytes -= message.text.len();
+        if snapshot {
+            *message = Answer::default();
+        }
+        for text in blocks.iter().filter_map(block_text) {
+            message.keep(text, MAX_ANSWER - self.bytes);
+        }
+        self.bytes += message.text.len();
     }
-    let content = update.get("content");
-    if content.and_then(|c| c.get("type")).and_then(Value::as_str) == Some("text")
-        && let Some(text) = content.and_then(|c| c.get("text")).and_then(Value::as_str)
-    {
-        answer.keep(text, MAX_ANSWER);
+}
+
+fn block_text(block: &Value) -> Option<&str> {
+    if block["type"] == "text" {
+        block["text"].as_str()
+    } else {
+        None
     }
 }
 
@@ -660,7 +737,8 @@ fn stop_words(reason: &StopReason) -> &str {
         StopReason::MaxTurnRequests => "max_turn_requests",
         StopReason::Refusal => "refusal",
         StopReason::Cancelled => "cancelled",
-        StopReason::Other(other) => other,
+        StopReason::Other(other) if other == "error" => "error",
+        StopReason::Other(_) => "unknown",
     }
 }
 

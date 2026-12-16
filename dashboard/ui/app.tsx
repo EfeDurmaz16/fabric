@@ -6,6 +6,16 @@ import { Review } from "./Review"
 import { NewRun } from "./NewRun"
 import type { Capsule } from "./approvals"
 
+type Activity = {
+  state: string
+  seq: number
+  elapsed_ms: number
+  background: number
+  children: { id: string; parent?: string; state: string }[]
+  plan_done?: number
+  plan_total?: number
+}
+
 type Job = {
   job: string
   state: string
@@ -19,6 +29,7 @@ type Job = {
   route_reason?: string | null
   cleanup?: string | null
   cost_usd?: number | null
+  activity?: Activity
   diagnostic?: { reason: string; hint: string }
 }
 type Page = {
@@ -84,6 +95,19 @@ const elapsed = (ms?: number | null) =>
       ? `${ms} ms`
       : `${(ms / 1000).toFixed(1)} s`
 
+function activitySummary(activity: Activity) {
+  const { state, plan_done, plan_total, background, children } = activity
+  return [
+    state.replaceAll("_", " "),
+    plan_done != null && plan_total != null && `Plan ${plan_done}/${plan_total}`,
+    background > 0 && `${background} in background`,
+    children.length > 0 &&
+      `${children.length} child agent${children.length === 1 ? "" : "s"}`,
+  ]
+    .filter(Boolean)
+    .join(" · ")
+}
+
 function JobDetails({
   detail,
   batch,
@@ -98,6 +122,33 @@ function JobDetails({
   return (
     <>
       <h2>Job details</h2>
+      {detail.activity && (
+        <dl className="decision">
+          <dt>Last activity</dt>
+          <dd aria-live="polite">{activitySummary(detail.activity)}</dd>
+          <dt>Report</dt>
+          <dd>
+            #{detail.activity.seq} at {elapsed(detail.activity.elapsed_ms)} into
+            the attempt
+          </dd>
+          {detail.activity.children.length > 0 && (
+            <>
+              <dt>Child agents</dt>
+              <dd>
+                {detail.activity.children.map((child) => (
+                  <div key={child.id}>
+                    <code>{short(child.id)}</code> ·{" "}
+                    {child.state.replaceAll("_", " ")}
+                    {child.parent && (
+                      <> · parent <code>{short(child.parent)}</code></>
+                    )}
+                  </div>
+                ))}
+              </dd>
+            </>
+          )}
+        </dl>
+      )}
       {[
         "job",
         "harness",
@@ -199,11 +250,15 @@ function JobTable({
           ) : (
             <span className="muted">No batch</span>
           )}
-          {(job.route_reason ||
+          {(job.activity ||
+            job.route_reason ||
             job.queue_ms != null ||
             job.active_ms != null ||
             job.cleanup) && (
             <div className="placement muted">
+              {job.activity && (
+                <span>Last activity · {activitySummary(job.activity)}</span>
+              )}
               {job.route_reason && <span>{job.route_reason}</span>}
               {job.queue_ms != null && (
                 <span>Queue {elapsed(job.queue_ms)}</span>

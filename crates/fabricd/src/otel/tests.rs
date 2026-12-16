@@ -535,6 +535,7 @@ async fn loss_recovery_gets_spans_under_the_same_rules() {
         .heartbeat(
             RUNNER,
             Heartbeat {
+                activity: None,
                 attempts: vec![token],
                 running: true,
             },

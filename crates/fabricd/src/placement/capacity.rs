@@ -374,6 +374,7 @@ mod running_tests {
         let first = AttemptId::from_bytes([1; 16]);
         let other = AttemptId::from_bytes([2; 16]);
         let live = HeartbeatAnswer {
+            decision: None,
             verdicts: vec![
                 (first, FenceVerdict::Live),
                 (first, FenceVerdict::Live),
@@ -391,6 +392,7 @@ mod running_tests {
             peer,
             now,
             &HeartbeatAnswer {
+                decision: None,
                 verdicts: vec![(other, FenceVerdict::UnknownJob)],
             },
         );
@@ -409,6 +411,7 @@ mod running_tests {
             peer,
             at,
             &HeartbeatAnswer {
+                decision: None,
                 verdicts: vec![(first, FenceVerdict::Live), (other, FenceVerdict::Live)],
             },
         );

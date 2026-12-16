@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 use fabric_core::id::NodeId;
 use fabric_core::managed::GrantToken;
-use fabric_core::managed::launch::{Heartbeat, MAX_HEARTBEAT_ATTEMPTS};
+use fabric_core::managed::launch::{
+    AgentActivity, Heartbeat, HeartbeatAnswer, MAX_HEARTBEAT_ATTEMPTS,
+};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout_at};
 
-use super::{LINK_DEADLINE, Runner};
+use super::{Host, LINK_DEADLINE, Runner};
 use crate::node::lock;
 
 #[derive(Default)]
@@ -84,8 +86,21 @@ impl Runner {
         }
         // No slow chunk can delay another. A grant has at most one RPC
         // outstanding, even while its authority is unreachable.
+        // An activity envelope binds exactly one grant to a permission
+        // decision. Keep ordinary grants batched on the same cadence.
+        due.retain(|weak| {
+            let Some(grant) = weak.upgrade() else {
+                return false;
+            };
+            let activity = self.first_activity.outgoing(&grant.token);
+            if activity.is_none() {
+                return true;
+            }
+            tokio::spawn(Arc::clone(self).send_beat(to, vec![weak.clone()], activity, deadline));
+            false
+        });
         for chunk in due.chunks(MAX_HEARTBEAT_ATTEMPTS) {
-            tokio::spawn(Arc::clone(self).send_beat(to, chunk.to_vec(), deadline));
+            tokio::spawn(Arc::clone(self).send_beat(to, chunk.to_vec(), None, deadline));
         }
         true
     }
@@ -94,6 +109,7 @@ impl Runner {
         self: Arc<Self>,
         to: Option<NodeId>,
         group: Vec<Weak<Grant>>,
+        activity: Option<AgentActivity>,
         deadline: Instant,
     ) {
         let attempts: Vec<_> = group
@@ -106,11 +122,9 @@ impl Runner {
                 let beat = Heartbeat {
                     attempts,
                     running: true,
+                    activity,
                 };
-                timeout_at(deadline, host.heartbeat(to, beat))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
+                exchange(host.as_ref(), to, beat, deadline).await
             }
             _ => None,
         };
@@ -126,6 +140,13 @@ impl Runner {
                     let _ = grant.stale.send(Some(verdict.name()));
                     continue;
                 }
+                if let [(id, verdict)] = answer.verdicts.as_slice()
+                    && *id == attempt
+                    && verdict.allows()
+                    && let Some(decision) = &answer.decision
+                {
+                    self.first_activity.answer(grant.token, decision);
+                }
                 // Any answer, including an omitted verdict, lets a waiting
                 // report go again. A link error or timeout cannot do so.
                 grant.retry.notify_one();
@@ -133,4 +154,32 @@ impl Runner {
             grant.pending.store(false, Ordering::Relaxed);
         }
     }
+}
+
+async fn exchange(
+    host: &dyn Host,
+    to: Option<NodeId>,
+    mut beat: Heartbeat,
+    deadline: Instant,
+) -> Option<HeartbeatAnswer> {
+    if beat.activity.is_some() {
+        if let Ok(answer) = timeout_at(deadline, host.heartbeat(to, beat.clone()))
+            .await
+            .ok()?
+        {
+            return Some(answer);
+        }
+        // A legacy peer may reject the extended heartbeat. Retry under
+        // the original deadline without accepting a plain decision.
+        if Instant::now() >= deadline {
+            return None;
+        }
+        beat.activity = None;
+    }
+    let mut answer = timeout_at(deadline, host.heartbeat(to, beat))
+        .await
+        .ok()?
+        .ok()?;
+    answer.decision = None;
+    Some(answer)
 }
