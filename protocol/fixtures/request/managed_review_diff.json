@@ -1,0 +1,14 @@
+{
+  "op": "managed_review_diff",
+  "request": {
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "input": {
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+      "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+      "generation": "1",
+      "result": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "edit_budget": 1048576
+}

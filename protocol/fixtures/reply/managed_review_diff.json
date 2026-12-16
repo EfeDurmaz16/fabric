@@ -1,0 +1,39 @@
+{
+  "kind": "managed_review_diff",
+  "selection": {
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "input": {
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+      "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+      "generation": "1",
+      "result": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "changes": [
+    {
+      "path": "README.md",
+      "before": null,
+      "after": {
+        "kind": "file",
+        "mode": 420,
+        "blake3": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "edit": {
+        "line": 1,
+        "removed": "",
+        "added": "hello\n"
+      }
+    },
+    {
+      "path": "old",
+      "before": {
+        "kind": "directory",
+        "mode": 493,
+        "blake3": null
+      },
+      "after": null,
+      "edit": null
+    }
+  ]
+}

@@ -1032,6 +1032,7 @@ fn consumer_launch(message: &Value, pointer: &str) -> bool {
                 .strip_prefix("/jobs/")
                 .is_some_and(|n| n.parse::<usize>().is_ok()))
         || (op == Some("managed_review_preview") && matches!(pointer, "" | "/input"))
+        || (op == Some("managed_review_diff") && matches!(pointer, "/request" | "/request/input"))
         || (op == Some("managed_review_approve")
             && matches!(pointer, "" | "/preview" | "/preview/input"))
 }
@@ -1048,6 +1049,25 @@ fn an_owner_cannot_provide_a_consumer_source_snapshot() {
         "snapshot": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     });
     assert!(parse_as("request", &admit).is_err());
+}
+
+#[test]
+fn a_review_diff_uses_an_unsigned_budget_on_the_owner_socket_only() {
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../../../protocol/fixtures/request/managed_review_diff.json"
+    ))
+    .unwrap();
+    for budget in [-1_i64, 1 << 32] {
+        request["edit_budget"] = budget.into();
+        assert!(parse_as("request", &request).is_err());
+    }
+    request["edit_budget"] = 0.into();
+    assert!(parse_as("request", &request).is_ok());
+    request["type"] = request["op"].take();
+    request["facade"] = 1.into();
+    request["token"] = "a".repeat(64).into();
+    let refusal = fabric_client::facade::ClientMessage::from_json(&request).unwrap_err();
+    assert_eq!(refusal.reason, "unknown_variant");
 }
 
 #[test]

@@ -2639,6 +2639,22 @@ directory. The owner removes it when finished. This operation leaves source
 workspaces and the journal intact. It records no review decision and pushes
 no changes.
 
+#### Read a plain snapshot diff on the owner socket
+
+An API v2 authority advertising `managed_review_diff` accepts the same
+selection as `managed_review_preview` under `request`, plus an `edit_budget`
+of 0 to 1,048,576 bytes. Zero requests metadata only. The authority checks
+the grant before and after comparing the target with the acknowledged child.
+It returns `selection` and `changes` without creating a preview directory.
+Text excerpts can include private file contents. This operation is available
+only on the owner socket and has no facade equivalent.
+
+An empty array means the files match. A null `changes` means the comparison
+needs a materialized preview, for example for native Git checkpoints or an
+oversized reply. Clients can also use the preview when the capability is
+absent. A refusal is an error and must not trigger a retry via preview.
+See [Compare two agent outputs](fleet-diff.md) for the change fields.
+
 #### Compare competing Git checkpoints
 
 On the authority, with this branch's `fabric` on PATH, pass two acknowledged
