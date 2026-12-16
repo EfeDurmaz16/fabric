@@ -59,6 +59,7 @@ export const OPS = [
   "managed_consumer_admit",
   "managed_review_preview",
   "managed_review_diff",
+  "managed_review_batch_diff",
   "managed_review_approve",
   "managed_import",
   "facade_mint",
@@ -1436,6 +1437,11 @@ export const Request = z.discriminatedUnion("op", [
     request: z.strictObject(reviewSelection),
     edit_budget: count.max(U32_MAX),
   }),
+  z.object({
+    op: z.literal("managed_review_batch_diff"),
+    requests: z.array(z.strictObject(reviewSelection)),
+    edit_budget: count.max(U32_MAX),
+  }),
   z.strictObject({
     op: z.literal("managed_review_approve"),
     operation_key: OperationKey,
@@ -1741,6 +1747,11 @@ export const Reply = z.discriminatedUnion("kind", [
     kind: z.literal("managed_review_diff"),
     selection: z.object(reviewProvenance),
     changes: z.array(ReviewChange).nullish(),
+  }),
+  z.object({
+    kind: z.literal("managed_review_batch_diff"),
+    selections: z.array(z.object(reviewProvenance)),
+    changes: z.array(z.array(ReviewChange)).nullish(),
   }),
   z.object({
     kind: z.literal("managed_review_approve"),
