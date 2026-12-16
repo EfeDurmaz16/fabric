@@ -11,6 +11,7 @@ use super::{ChunkId, ObjectError, ObjectStore};
 const MAX_PROOFS: usize = 16_384;
 const MAX_READERS: usize = 4;
 const WINDOW: usize = 4096;
+const BLOCK: usize = 32;
 
 // Only review verification takes this gate. Limit the number of concurrent
 // readers across all callers and stores, including separate daemon handles.
@@ -77,31 +78,53 @@ impl ObjectStore {
         if ids.len() < 128 {
             return verify(ids);
         }
-        // The calling thread verifies the first slice. Report failures in
-        // input order, even if a later reader fails first.
-        thread::scope(|scope| {
-            let width = ids.len().div_ceil(MAX_READERS);
-            let (first, rest) = ids.split_at(width);
-            let readers: Vec<_> = rest
-                .chunks(width)
-                .map(|part| {
-                    let reader = thread::Builder::new().spawn_scoped(scope, move || verify(part));
-                    (part, reader)
-                })
-                .collect();
-            let mut proofs = verify(first)?;
-            for (part, reader) in readers {
-                let more = match reader {
-                    Ok(handle) => handle
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                    Err(_) => verify(part),
-                };
-                proofs.extend(more?);
-            }
-            Ok(proofs)
-        })
+        let mut proofs = Vec::with_capacity(ids.len());
+        for result in map_blocks(ids, BLOCK, verify) {
+            proofs.extend(result?);
+        }
+        Ok(proofs)
     }
+}
+
+/// Bound concurrent manifest loads together with data verification. The
+/// caller must release this window before requesting any object lengths.
+pub(crate) fn read_siblings<T: Sync, R: Send>(
+    items: &[T],
+    read: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let _group = READ_GROUP.lock().unwrap_or_else(PoisonError::into_inner);
+    map_blocks(items, 1, |part| read(&part[0]))
+}
+
+fn map_blocks<T: Sync, R: Send>(
+    items: &[T],
+    width: usize,
+    verify: impl Fn(&[T]) -> R + Sync,
+) -> Vec<R> {
+    // File sizes vary. Let idle readers take another small block instead
+    // of waiting on the largest quarter of the input. Only handing out
+    // disjoint slots takes a lock. The caller participates even if no
+    // helper thread can start, and errors stay in input order.
+    let blocks = items.len().div_ceil(width);
+    let mut slots = Vec::with_capacity(blocks);
+    slots.resize_with(blocks, || None);
+    let work = Mutex::new(items.chunks(width).zip(slots.iter_mut()));
+    let drain = || loop {
+        let next = work.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some((part, slot)) = next else { break };
+        *slot = Some(verify(part));
+    };
+    thread::scope(|scope| {
+        for _ in 1..MAX_READERS.min(blocks) {
+            let _ = thread::Builder::new().spawn_scoped(scope, drain);
+        }
+        drain();
+    });
+    items
+        .chunks(width)
+        .zip(slots)
+        .map(|(part, slot)| slot.unwrap_or_else(|| verify(part)))
+        .collect()
 }
 
 #[cfg(test)]

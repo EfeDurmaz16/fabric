@@ -42,6 +42,8 @@ A successful process exit alone cannot identify a result. Fabric requires
 a checkpoint acknowledgement for the same current primary attempt. The
 authority checks the selected grant before and after reading the snapshots.
 The CLI checks each selected result again after comparing the batch.
+It overlaps up to four local inspections at a time in both passes and
+keeps the original job order.
 A result can still change after the report is printed. Always use the exact
 selection when requesting a separate review.
 
@@ -56,7 +58,11 @@ needed for hashes and excerpts. A missing or corrupt object fails the diff.
 
 For a batch, the CLI groups up to 128 acknowledged results per owner
 request. Shared data objects are verified once per group. The daemon can
-use up to four readers across concurrent reviews. It still checks each
+use up to four readers across concurrent reviews. Readers take blocks of
+32 objects as capacity frees up. For a shared target, the daemon verifies
+its layout once and loads up to eight small result manifests (at most
+256 KiB encoded each) per window. Larger results stay sequential. It
+applies the excerpt budget in submission order and still checks each
 file's size and permissions in each manifest. For edited files, the request
 can reuse up to 4 MiB of small excerpt inputs (at most 4,096 chunks). The
 daemon drops them before replying. Large edits, content first needed by a

@@ -42,26 +42,41 @@ pub fn verified_batch_changes(
     // resident and preserve the submitted order for the shared edit budget.
     for group in selections.chunk_by(|a, b| a.1 == b.1) {
         let target = store.manifest(group[0].1)?;
-        for (pair, target_id) in group {
-            // Limit retained state across comparisons. A single comparison
-            // remains subject to the existing manifest limits.
-            if batch.lengths.len() > 1 << 20 {
-                return Ok(None);
+        // Decode at most eight small (256 KiB encoded) results together.
+        // Large manifests and catalog errors stay on the ordered path. The
+        // catalog hint only selects concurrency, never proves integrity.
+        let mut first = true;
+        for window in group.chunks(8) {
+            let results = crate::objects::read_siblings(window, |(pair, _)| {
+                (window.len() > 1
+                    && store
+                        .snapshot(pair.result())
+                        .is_ok_and(|row| row.manifest_len <= 256 << 10))
+                .then(|| verified_result(store, pair.result(), pair.token().job))
+            });
+            for ((pair, target_id), loaded) in window.iter().zip(results) {
+                // Limit retained state across comparisons. A single comparison
+                // remains subject to the existing manifest limits.
+                if batch.lengths.len() > 1 << 20 {
+                    return Ok(None);
+                }
+                let result = loaded
+                    .unwrap_or_else(|| verified_result(store, pair.result(), pair.token().job))?;
+                let retry;
+                let base = if pair.base() == *target_id {
+                    &target
+                } else if pair.base() == pair.result() {
+                    &result
+                } else {
+                    retry = store.manifest(pair.base())?;
+                    &retry
+                };
+                let Some(changes) = batch.compare(store, base, &target, &result, first)? else {
+                    return Ok(None);
+                };
+                rows.push(changes);
+                first = false;
             }
-            let result = verified_result(store, pair.result(), pair.token().job)?;
-            let retry;
-            let base = if pair.base() == *target_id {
-                &target
-            } else if pair.base() == pair.result() {
-                &result
-            } else {
-                retry = store.manifest(pair.base())?;
-                &retry
-            };
-            let Some(changes) = batch.compare(store, base, &target, &result)? else {
-                return Ok(None);
-            };
-            rows.push(changes);
         }
     }
     Ok(Some(rows))
@@ -93,6 +108,7 @@ impl Batch {
         base: &SnapshotManifest,
         target: &SnapshotManifest,
         result: &SnapshotManifest,
+        first_in_group: bool,
     ) -> Result<Option<Vec<Change>>, CheckpointDiffError> {
         if [base, target, result].iter().any(|m| m.git.is_some()) {
             return Ok(None);
@@ -111,8 +127,12 @@ impl Batch {
         // base, but the CLI only ever read whole files from target and result.
         let retry = (!std::ptr::eq(base, target) && !std::ptr::eq(base, result)).then_some(base);
         let mut needs_preview = false;
-        for (manifest, compared) in [(target, true), (result, true)]
+        // The immutable target is borrowed from the same manifest for the
+        // entire group. Results and independent retry bases still vary.
+        for (manifest, compared) in first_in_group
+            .then_some((target, true))
             .into_iter()
+            .chain([(result, true)])
             .chain(retry.map(|base| (base, false)))
         {
             needs_preview |= !self.verify(store, manifest, compared)?;
