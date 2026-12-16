@@ -19,7 +19,7 @@ The profile affects newly captured content. It can reuse unchanged regions when 
 
 ## SSH push metadata
 
-The `codex/incremental-sync` branch adds negotiated metadata compression to standalone `fabric-sync push`. Use the same source home and named SSH target for both pushes. Run `fabric-sync push box:sync --json` again after an edit. A positive `sync.wire.dictionary_frames` shows that the sender used the last shared snapshot. Either side can set `FABRIC_SYNC_INCREMENTAL=0` to use the original messages. Older peers keep working.
+Fabric 0.3.0 adds negotiated metadata compression to standalone `fabric-sync push`. Use the same source home and named SSH target for both pushes. Run `fabric-sync push box:sync --json` again after an edit. A positive `sync.wire.dictionary_frames` shows that the sender used the last shared snapshot. Either side can set `FABRIC_SYNC_INCREMENTAL=0` to use the original messages. Older peers keep working.
 
 `sync.bytes_sent` still counts stored objects and the uncompressed manifest. For the full exchange use `sync.wire.sent_bytes + sync.wire.received_bytes`. These include requests, replies and retries between hello and bye. See [ADR 0032](adr/0032-incremental-ssh-metadata.md) for bounds and fallback.
 

@@ -55,7 +55,7 @@ A second push sends only missing objects. In a directory test with 2,313 files, 
 {"outcome":"pushed","sync":{"bytes_sent":174325,"files":2313,"hit_ratio":0.9990059642147118,"left_behind":[".env"],"name":"app","objects_needed":2012,"objects_sent":2,"snapshot":"<SNAPSHOT>","snapshot_bytes":5543843,"snapshots":1,"tracked_secrets":[],"warnings":[]}}
 ```
 
-For SSH, add `sync.wire.sent_bytes` and `sync.wire.received_bytes` to measure application traffic in both directions. This includes all frames through the final reply. SSH encryption and connection setup are outside these counters. On the `codex/incremental-sync` branch compatible peers automatically [compress push metadata](../delta-transfer.md#ssh-push-metadata). Set `FABRIC_SYNC_INCREMENTAL=0` on either end to disable it.
+For SSH, add `sync.wire.sent_bytes` and `sync.wire.received_bytes` to measure application traffic in both directions. This includes all frames through the final reply. SSH encryption and connection setup are outside these counters. From 0.3.0, compatible peers automatically [compress push metadata](../delta-transfer.md#ssh-push-metadata). Set `FABRIC_SYNC_INCREMENTAL=0` on either end to disable it.
 
 ## Targets
 
