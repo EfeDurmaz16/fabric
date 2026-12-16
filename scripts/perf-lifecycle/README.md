@@ -52,7 +52,7 @@ and submodules. Fabric applies its usual source policy. The report counts
 selected files and bytes before adding the fixture input. The original checkout
 and its uncommitted files are never used as a job workspace.
 
-The baseline runs one to ten fixture jobs once. Each adds a tiny result
+The baseline runs one to 100 fixture jobs once. Each adds a tiny result
 file. Each pair then runs both versions on the same snapshots, alternating
 order across pairs. Each version starts its matching daemon and repeats
 `fabric --json diff` on that daemon. Wall time includes CLI startup, IPC,
@@ -79,3 +79,8 @@ covers the next five calls on each daemon, 30 samples in total. The first
 call p95 is the maximum of six values. `sessions[].cpu_ms` sums user and
 system CPU time for the CLI calls and daemon, including daemon startup and
 shutdown. Compare CPU separately from elapsed time.
+
+For 100 outputs, change the output path and use `--jobs 100`. Allow space
+for 100 isolated workspaces. The script allows up to 20 minutes for
+execution. These local processes run the fixture, with no
+model or cloud access. Job count does not imply simultaneous execution.

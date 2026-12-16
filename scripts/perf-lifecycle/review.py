@@ -40,7 +40,8 @@ def project(repo, rev, src, env):
 @contextmanager
 def daemon(binary, home, env):
     def cli(*args):
-        return sp.check_output([binary, '--json', *args], cwd=home, env=env, timeout=300)
+        timeout = 1200 if args[0] == 'ps' and '--watch' in args else 300
+        return sp.check_output([binary, '--json', *args], cwd=home, env=env, timeout=timeout)
     with sp.Popen([binary, '--json', 'serve', '--listen', '127.0.0.1:0', '--wire', 'tcp-tls'],
                   cwd=home, env=env, stdout=sp.PIPE, start_new_session=True) as p:
         try:
@@ -161,7 +162,7 @@ def main():
     parser.add_argument('--repeats', type=int, default=2)
     parser.add_argument('--jobs', type=int, default=1)
     a = parser.parse_args()
-    require(not a.output.exists() and a.pairs > 0 and a.repeats > 0 and 1 <= a.jobs <= 10, 'check arguments')
+    require(not a.output.exists() and a.pairs > 0 and a.repeats > 0 and 1 <= a.jobs <= 100, 'check arguments')
     a.before, a.after = a.before.resolve(), a.after.resolve()
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='fabric-review-') as temp:
         report = run(a, Path(temp))
