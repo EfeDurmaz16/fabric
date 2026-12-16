@@ -153,7 +153,8 @@ async fn overflow_waits_for_release_and_reuses_the_original_intent() {
                 &link,
                 effect,
                 Some(&pool),
-                &mut OverflowWait::default()
+                &mut OverflowWait::default(),
+                &mut batch::Slots::default(),
             )
             .await
             .unwrap(),
@@ -173,6 +174,7 @@ async fn overflow_waits_for_release_and_reuses_the_original_intent() {
         &first,
         Some(&pool),
         &mut OverflowWait::default(),
+        &mut batch::Slots::default(),
     )
     .await
     .unwrap();
@@ -251,11 +253,12 @@ async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
             &link,
             &first,
             Some(&pool),
-            &mut OverflowWait::default()
+            &mut OverflowWait::default(),
+            &mut batch::Slots::default(),
         )
         .await
         .unwrap(),
-        PlacementProgress::Settled
+        PlacementProgress::Granted(node, _) if node == OWN
     ));
     assert!(!pool.has_leases());
     assert!(matches!(
@@ -264,7 +267,8 @@ async fn overflow_provisions_only_after_steady_grant_capacity_is_exhausted() {
             &link,
             &second,
             Some(&pool),
-            &mut OverflowWait::default()
+            &mut OverflowWait::default(),
+            &mut batch::Slots::default(),
         )
         .await
         .unwrap(),

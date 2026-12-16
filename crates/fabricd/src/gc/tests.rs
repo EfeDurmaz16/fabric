@@ -151,7 +151,13 @@ async fn worker(reached: oneshot::Sender<Value>, release: oneshot::Receiver<()>)
         let destroy = frames::read(&mut reader, 1 << 20).await.unwrap().unwrap();
         assert_eq!(destroy["action"], "sandbox.destroy", "{destroy}");
         reached.send(destroy.clone()).unwrap();
-        release.await.unwrap();
+        tokio::select! {
+            released = release => released.unwrap(),
+            eof = frames::read(&mut reader, 1 << 20) => {
+                assert!(eof.unwrap().is_none());
+                return;
+            }
+        }
         let frame = frames::encode(&completed(&destroy, &json!({})), 1 << 20).unwrap();
         frames::write(&mut writer, &frame).await.unwrap();
         // Kept open until the bridge closes.
@@ -167,13 +173,13 @@ async fn worker(reached: oneshot::Sender<Value>, release: oneshot::Receiver<()>)
 
 /// The create the attempt makes through `bridge`, recorded through the
 /// authority as gc's cleanup records.
-async fn create(node: &Node, bridge: &Bridge, g: &Granted) -> OperationId {
-    let id = OperationId::from_bytes([0x61; 16]);
+async fn create(node: &Node, bridge: &Bridge, g: &Granted, tag: u8) -> OperationId {
+    let id = OperationId::from_bytes([tag; 16]);
     let effect = Effect {
         operation: OperationRef {
             id,
-            key: OperationKey::parse("gc-sandbox").unwrap(),
-            digest: Digest([0x61; 32]),
+            key: OperationKey::parse(&format!("gc-sandbox-{tag}")).unwrap(),
+            digest: Digest([tag; 32]),
         },
         scope: Scope {
             job: g.job,
@@ -231,7 +237,7 @@ async fn a_destroy_leaves_the_authority_serving_while_the_worker_acts() {
     let (reached, held) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let bridge = worker(reached, released).await;
-    let made = create(&node, &bridge, &g).await;
+    let made = create(&node, &bridge, &g, 0x61).await;
 
     let live = node.gc_with(false, Vec::new(), None).await.unwrap();
     assert_eq!(providers(&live), [], "the attempt is live: {live:?}");
@@ -482,4 +488,126 @@ async fn an_unreadable_job_record_keeps_that_job_and_the_run_goes_on() {
         .collect();
     assert_eq!(kept, [("harness_record", "unreadable")], "{removed:?}");
     assert!(state.harness().exists(), "an unreadable record is kept");
+}
+
+#[tokio::test]
+async fn cancelling_a_destroy_closes_the_bridge_without_replaying_it() {
+    let (_dir, node) = recovered_node().await;
+    let g = granted(&node).await;
+    let (reached, held) = oneshot::channel();
+    let (mut release, released) = oneshot::channel();
+    let bridge = worker(reached, released).await;
+    let operation = create(&node, &bridge, &g, 0x61).await;
+    end(&node, &g).await;
+    let task = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move {
+            node.gc_with(
+                true,
+                vec![GcApproval {
+                    operation,
+                    approval: "fresh".into(),
+                }],
+                Some(Worker::Ready(Box::new(bridge))),
+            )
+            .await
+        }
+    });
+    held.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(3), release.closed())
+        .await
+        .unwrap();
+    assert!(node.gc_worker.retirement().await.is_none());
+}
+
+#[tokio::test]
+#[ignore = "set CAPSULE_BRIDGE_WORKER to the local Capsule executable"]
+async fn capsule_worker_reuses_one_session_until_the_configuration_changes() {
+    use fabric_client::api::{GcWorker, SystemPath};
+    const PAIRS: usize = 10;
+
+    let (dir, node) = recovered_node().await;
+    let g = granted(&node).await;
+    let path = dir.path().join("fixture.json");
+    let program = std::env::var("CAPSULE_BRIDGE_WORKER").unwrap();
+    let spec = GcWorker {
+        program: SystemPath::parse(&program).unwrap(),
+        profile: "fixture".into(),
+        config: Some(SystemPath::parse(path.to_str().unwrap()).unwrap()),
+    };
+    let mut config = json!({
+        "binding": {"account": "acct-a", "project": "proj-1"},
+        "approvals": [],
+        "sandboxes": [],
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    let bridge = Bridge::spawn(super::resident::command(&spec), Config::new("fixture"))
+        .await
+        .unwrap();
+    let mut approvals = Vec::new();
+    let revoke = PAIRS * 2;
+    for tag in 1..=u8::try_from(revoke + 2).unwrap() {
+        let operation = create(&node, &bridge, &g, tag).await;
+        let approval = format!("grant-{tag}");
+        let native = format!("fx-gc-sandbox-{tag}");
+        config["sandboxes"].as_array_mut().unwrap().push(json!({
+            "native_id": native, "owner_job": g.job.to_string(), "project": "proj-1",
+            "operation": operation.to_string(),
+        }));
+        config["approvals"].as_array_mut().unwrap().push(json!({
+            "ref": approval, "action": "sandbox.destroy", "native_id": native,
+        }));
+        approvals.push(GcApproval {
+            operation,
+            approval,
+        });
+    }
+    bridge.close().await;
+    end(&node, &g).await;
+    std::fs::write(&path, config.to_string()).unwrap();
+
+    let mut retire = None;
+    for (i, approval) in approvals.into_iter().enumerate() {
+        if i == revoke {
+            // A stale worker would still accept this grant.
+            config["approvals"].as_array_mut().unwrap().remove(i);
+            std::fs::write(&path, config.to_string()).unwrap();
+        } else if i.is_multiple_of(2) {
+            // Force a cold start for each pair, even with identical grants.
+            let next = path.with_extension("next");
+            std::fs::write(&next, config.to_string()).unwrap();
+            std::fs::rename(next, &path).unwrap();
+        }
+        let operation = approval.operation;
+        let start = std::time::Instant::now();
+        let report = node
+            .gc(true, vec![approval], Some(spec.clone()))
+            .await
+            .unwrap();
+        eprintln!("gc {i}: {:?}", start.elapsed());
+        let expected = if i == revoke { "failed" } else { "removed" };
+        assert!(
+            providers(&report).contains(&(expected, Some(operation))),
+            "{report:?}"
+        );
+        let current = node.gc_worker.retirement().await;
+        if i == revoke {
+            assert!(current.is_none(), "never keep a failed session");
+        } else if i.is_multiple_of(2) || i > revoke {
+            assert!(current.is_some() && current != retire);
+            retire = current;
+        } else {
+            assert_eq!(current, retire, "keep the original worker deadline");
+        }
+    }
+    // No subsequent request should be needed to reap a parked child.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while node.gc_worker.retirement().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

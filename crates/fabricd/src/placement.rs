@@ -2,7 +2,8 @@
 //! for a job, how the authority probes candidates within the bound, and
 //! the decision the pure `place` function makes from the probes.
 //!
-//! Invariant: facts used for a placement are measured at placement time;
+//! Invariant: only local initial placement may reuse a version hint for
+//! the same freshly checked executable. All other facts are measured now;
 //! a short-lived index may defer unlikely peers on unpinned initial
 //! placements but never supplies facts to a decision. A silent peer stays
 //! in the peer book. A secret is checked on the node that would run the
@@ -10,8 +11,10 @@
 //! that cannot resolve one is excluded before anything launches.
 
 mod capacity;
+mod versions;
 
 pub(crate) use capacity::CapacityIndex;
+pub(crate) use versions::Versions;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -220,21 +223,23 @@ impl Node {
     /// answers a peer's `Advertise` and what it enters as a candidate
     /// for its own placements.
     pub(crate) async fn own_advert(&self, ask: &Advertise) -> AdvertWire {
+        self.measure_advert(ask, false).await
+    }
+
+    /// Keep peer adverts, native continuation and recovery on fresh full probes.
+    async fn measure_advert(&self, ask: &Advertise, initial_local: bool) -> AdvertWire {
         let env = self.node_env();
-        let facts = NodeFacts::measure(
+        let inventory = self.placement_versions.inventory(
             &self.cfg.home,
             &env,
-            Probes::NONE.with(Tool::Claude).with(Tool::Codex),
-        )
-        .await;
-        let platform = facts.platform();
-        let mut harnesses: Vec<(HarnessKind, VersionText)> = Vec::new();
-        if let Some(version) = facts.get(name::CLAUDE) {
-            harnesses.push((HarnessKind::ClaudeCode, advertised_version(version)));
-        }
-        if let Some(version) = facts.get(name::CODEX) {
-            harnesses.push((HarnessKind::Codex, advertised_version(version)));
-        }
+            initial_local.then_some(&ask.harness),
+        );
+        let (mut harnesses, early_load) = if initial_local {
+            let (inventory, load) = tokio::join!(inventory, load_1m_milli());
+            (inventory, Some(load))
+        } else {
+            (inventory.await, None)
+        };
         if let HarnessKind::Acp { program, .. } = &ask.harness
             && find_on_path(program.as_str(), env.path_var()).is_some()
         {
@@ -257,12 +262,15 @@ impl Node {
         let root = AbsPath::parse(&root.to_string_lossy()).unwrap_or_else(|_| ask.root.clone());
         AdvertWire {
             node: self.id,
-            os: PlatformText::truncated(&platform.os),
-            arch: PlatformText::truncated(&platform.arch),
+            os: PlatformText::truncated(std::env::consts::OS),
+            arch: PlatformText::truncated(std::env::consts::ARCH),
             harnesses: BoundedList::new(harnesses).unwrap_or_default(),
             home,
             root,
-            load_1m_milli: load_1m_milli().await,
+            load_1m_milli: match early_load {
+                Some(load) => load,
+                None => load_1m_milli().await,
+            },
             free_disk_bytes: free_disk_bytes(self.cfg.state.root()),
             bundle_chain,
             workspace,
@@ -324,20 +332,20 @@ impl Node {
             }
             true
         };
+        let indexed = matches!(peer_scope, ProbePeers::DialIfNeeded)
+            && placement.kind == PlacementKind::Initial
+            && pin.is_none()
+            && placement.capsule_lease.is_none()
+            && placement.current.is_none();
         let mut asks: Vec<PendingProbe> = Vec::with_capacity(peers.len() + 1);
         if permits(self.id) && should_probe(self.id) {
             let own = Arc::clone(self);
             let own_ask = ask.clone();
             asks.push((
                 self.id,
-                Box::pin(async move { Some(own.own_advert(&own_ask).await) }),
+                Box::pin(async move { Some(own.measure_advert(&own_ask, indexed).await) }),
             ));
         }
-        let indexed = matches!(peer_scope, ProbePeers::DialIfNeeded)
-            && placement.kind == PlacementKind::Initial
-            && pin.is_none()
-            && placement.capsule_lease.is_none()
-            && placement.current.is_none();
         for peer in peers {
             // As in place(), keep the authority's first observation on self-pair.
             if peer == self.id || !should_probe(peer) {
@@ -412,19 +420,20 @@ impl Node {
         &'a self,
         locality: Option<RouteEstimate<'a>>,
         round: &Round,
+        batch: Option<&mut crate::dispatch::batch::Slots>,
     ) -> Weights<'a> {
         let routing = self.authority.routing.as_deref();
         let slots = if routing.is_some() {
             let nodes = round.probes.iter().map(|p| p.node).collect();
-            self.authority.read_journal(move |journal| {
-                match journal {
-                    Some(journal) => Ok(journal.routing_slots(nodes)?),
-                    None => Ok(SlotUsage::default()),
-                }
-            }).await.unwrap_or_else(|error| {
-                tracing::warn!(%error, "slot estimates unavailable, retaining atomic admission checks");
-                SlotUsage::default()
-            })
+            crate::dispatch::batch::Slots::read(batch, &self.authority, nodes)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        %error,
+                        "slot estimates unavailable, retaining atomic admission checks"
+                    );
+                    SlotUsage::default()
+                })
         } else {
             SlotUsage::default()
         };
@@ -441,7 +450,7 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
-        self.place_with_peers(job, ask, ProbePeers::DialIfNeeded)
+        self.place_with_peers(job, ask, ProbePeers::DialIfNeeded, None)
             .await
     }
 
@@ -452,7 +461,18 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
     ) -> PlacementDecision {
-        self.place_with_peers(job, ask, ProbePeers::ExistingSessions)
+        self.place_with_peers(job, ask, ProbePeers::ExistingSessions, None)
+            .await
+    }
+
+    /// Refresh eligibility on every create, sharing only slot pressure hints.
+    pub(crate) async fn place_in_batch(
+        self: &Arc<Self>,
+        job: &ManagedJob,
+        ask: &PlacementAsk,
+        batch: &mut crate::dispatch::batch::Slots,
+    ) -> PlacementDecision {
+        self.place_with_peers(job, ask, ProbePeers::DialIfNeeded, Some(batch))
             .await
     }
 
@@ -461,10 +481,11 @@ impl Node {
         job: &ManagedJob,
         ask: &PlacementAsk,
         peers: ProbePeers,
+        batch: Option<&mut crate::dispatch::batch::Slots>,
     ) -> PlacementDecision {
         let locality = self.locality_estimate(ask).await;
         let round = self.placement_probes(job, ask, peers).await;
-        let weights = self.weights(locality, &round).await;
+        let weights = self.weights(locality, &round, batch).await;
         let mut decision = ask.decide(job, round.probes, round.decided_at_ms, weights);
         if !round.pin_exclusions.is_empty() {
             decision.candidates.extend(round.pin_exclusions);
@@ -497,7 +518,7 @@ impl Node {
         let round = self
             .placement_probes(job, &ask, ProbePeers::ExistingSessions)
             .await;
-        let weights = self.weights(locality, &round).await;
+        let weights = self.weights(locality, &round, None).await;
         Ok(preview(
             job,
             &ask,
