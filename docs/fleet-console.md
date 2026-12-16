@@ -244,6 +244,11 @@ fabric accept "$BATCH" --job "$A" --job "$B" --verify "$PREVIEW_DIGEST"
 fabric accept "$BATCH" --job "$A" --job "$B" --apply "$VERIFIED_DIGEST"
 ```
 
+Replace the repeated `--job` options with `--all` in all three steps to
+review a complete batch. In JSON, use `digest` from the previous step,
+not the independent `patch_digest`. Incomplete jobs, empty changes or
+overlapping paths stop a complete selection.
+
 A failed check leaves the checkout untouched. A passing check returns a
 separate digest for application. If the script, selection or base changes,
 preview and verify again. Without a configured script the ordinary preview

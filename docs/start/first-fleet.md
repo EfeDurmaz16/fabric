@@ -13,6 +13,11 @@ A fresh node listens on loopback. An existing running node keeps its
 configuration and can send jobs to eligible peers. For a stopped node, start
 it deliberately with `fabric serve`. Use `fabric init --check` to diagnose setup.
 
+A manual preview also asks the local daemon for its slot ceiling and current
+blockers. The estimate describes a fresh batch on this machine. It does not
+reserve slots or predict remote placement. A missing daemon or an unset
+limit can leave the estimate unknown. JSON consumers can read `capacity`.
+
 By default Fabric reads committed files at HEAD. Check the preview for
 private data. Exclusions such as `.fabricignore` filter paths, not file
 contents. To use uncommitted or non Git files, add `--include README.md`
@@ -46,7 +51,13 @@ model selection. Other harnesses and TOML manifests reject this flag.
 fabric run --goal "Shorten the README opening" --goal "Add a README example" --follow
 ```
 
-Save the printed batch ID. With two free slots you can see both attempts
+Save the printed batch ID. In a terminal, Fabric shows a unique 12-character
+prefix when possible. Use it with `ps`, `diff`, or `accept` on this authority.
+Ambiguous prefixes are rejected. Use `--json` for full IDs. Short job and
+runner labels in watch output are for display only. A parked job appears
+after two seconds of continuous waiting. Use `fabric ps` for an immediate check.
+
+With two free slots you can see both attempts
 running at once. With one slot they can queue. Once submitted, interrupting
 the watcher leaves the jobs running. On the submitting machine, replace
 the value below with your batch ID.
@@ -62,6 +73,14 @@ A failed attempt can leave the job open. Read the suggested next action in
 After correcting a failed run, use a new operation key for a fresh attempt.
 
 Use `fabric ps` for a single listing or add `--json` for scripts.
+For a single batch, `fabric ps "$BATCH"` reports primary attempts, retries
+and distinct assigned runners. Its JSON `usage` separates elapsed authority
+time from summed running time, which can overlap. Unavailable cost is null.
+
+Use `fabric accept "$BATCH" --all` to preview all successful edits together.
+Every job must contribute a verified change to a separate set of paths.
+Use repeated `--job` for a subset. See [combined checks](../fleet-console.md#check-the-edits-together)
+and the [ten task example](https://github.com/EfeDurmaz16/fabric/tree/main/examples/capsule-fleet).
 [Compare edits](../fleet-diff.md) before accepting anything. Overlapping
 edits stay separate. A successful exit alone cannot supply a diff.
 

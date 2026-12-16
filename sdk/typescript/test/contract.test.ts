@@ -645,3 +645,18 @@ describe("the shared fixtures", () => {
     expect(decoder.buffered()).toBe(0);
   });
 });
+
+test("drain reports preserve the optional runner limit", () => {
+  const base = {
+    kind: "managed_drain",
+    node: "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq",
+    cordoned: false,
+    blockers: [],
+    left_out: 0,
+  };
+  expect(Reply.safeParse(base).success).toBe(true);
+  expect(Reply.parse({ ...base, configured_slots: 4 })).toMatchObject({ configured_slots: 4 });
+  for (const configured_slots of [0, 1.5, 65536]) {
+    expect(Reply.safeParse({ ...base, configured_slots }).success).toBe(false);
+  }
+});

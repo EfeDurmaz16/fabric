@@ -1,6 +1,6 @@
 //! Observe admitted jobs without reissuing placement or mutating their attempts.
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
 use fabric_client::api::{
@@ -212,9 +212,10 @@ impl Observation {
         &self,
         index: usize,
         previous: Option<&Self>,
+        compact: bool,
         run: &contract::Run,
     ) -> Result<()> {
-        let id = &self.job;
+        let id = display_id(&self.job, compact);
         if let Some(notice) = self.permission_notice(previous) {
             run.notes().print(&[format!("[{index}] {notice}")])?;
         }
@@ -224,12 +225,7 @@ impl Observation {
         if previous.is_none_or(|prev| {
             prev.state != self.state || prev.attempt != self.attempt || prev.runner != self.runner
         }) {
-            let runner = self
-                .runner
-                .as_ref()
-                .map_or(String::new(), |r| format!(" runner {r}"));
-            run.notes()
-                .print(&[format!("[{index}] {id} {}{runner}", self.state)])?;
+            run.notes().print(&[progress(index, self, compact)])?;
         }
         if let Some(hint) = self.guidance() {
             run.notes().print(&[hint])?;
@@ -298,6 +294,43 @@ impl Observation {
                 .map(|id| id.to_string()),
         })
     }
+}
+
+const PARKED_GRACE: Duration = Duration::from_secs(2);
+
+// A new job can be parked until the first scheduler tick. Keep inspecting it,
+// but only announce a stall if it persists, even if its diagnostic is unchanged.
+fn pending_placement(since: &mut Option<Instant>, state: &str, now: Instant) -> bool {
+    if state != "parked" {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) < PARKED_GRACE
+}
+
+fn display_id(id: &str, compact: bool) -> &str {
+    if compact {
+        // Job IDs begin with a timestamp. Show the random tail to distinguish siblings.
+        &id[id.len().saturating_sub(8)..]
+    } else {
+        id
+    }
+}
+
+fn progress(index: usize, next: &Observation, compact: bool) -> String {
+    let id = display_id(&next.job, compact);
+    if compact {
+        let runner = next
+            .runner
+            .as_deref()
+            .map_or(String::new(), |r| format!("  runner {r:.12}"));
+        return format!("[{index}] {id}  {}{runner}", next.state);
+    }
+    let runner = next
+        .runner
+        .as_ref()
+        .map_or(String::new(), |r| format!(" runner {r}"));
+    format!("[{index}] {id} {}{runner}", next.state)
 }
 
 fn delay_after(delay: Duration, changed: bool) -> Duration {
@@ -398,6 +431,8 @@ async fn observe(
         .collect::<Result<Vec<_>, _>>()?;
     let mut rows: Vec<Option<Observation>> = ids.iter().map(|_| None).collect();
     let mut clock = PollClock::new();
+    let compact = run.modes.rich && run.modes.stdout_tty && !run.modes.debug && !run.modes.json;
+    let mut parked_since = vec![None; ids.len()];
     let mut remaining = ids.len();
     while remaining > 0 {
         let previous = remaining;
@@ -428,6 +463,12 @@ async fn observe(
                 failure
             })?;
             let next = Observation::read(id, &inspection)?;
+            if compact && pending_placement(&mut parked_since[index], next.state, Instant::now()) {
+                // Poll at the initial cadence during the short grace period.
+                changed = true;
+                *row = None;
+                continue;
+            }
             awaiting_activity |= next.state == "running"
                 && next.first_activity.is_none()
                 && inspection.job.harness == HarnessKind::Codex;
@@ -438,7 +479,7 @@ async fn observe(
             if next.terminal() {
                 remaining -= 1;
             }
-            next.print_changes(index, row.as_ref(), run)?;
+            next.print_changes(index, row.as_ref(), compact, run)?;
             *row = Some(next);
         }
         // Wait for every job to pass Observation::read's identity check.
@@ -474,7 +515,9 @@ async fn observe(
         contract::print_document(run.modes, &doc)?;
     } else {
         run.notes().print(&[message])?;
-        write_lines(&mut std::io::stdout().lock(), jobs)?;
+        if !compact || batch.is_none() {
+            write_lines(&mut std::io::stdout().lock(), jobs)?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -500,6 +543,44 @@ mod tests {
             }, "parked":false, "placements":[], "continuations":[], "notes":[],
             "provider_operations":[], "blockers":[], "residuals":[]
         }))?)
+    }
+
+    #[test]
+    fn transient_placement_is_silent_but_a_stall_is_reported() {
+        let now = Instant::now();
+        let mut since = None;
+        assert!(pending_placement(&mut since, "parked", now));
+        assert!(pending_placement(&mut since, "parked", now + INITIAL));
+        assert!(!pending_placement(&mut since, "parked", now + PARKED_GRACE));
+        assert!(!pending_placement(
+            &mut since,
+            "running",
+            now + PARKED_GRACE
+        ));
+        assert!(pending_placement(&mut since, "parked", now + PARKED_GRACE));
+        assert!(!pending_placement(&mut since, "failed", now + PARKED_GRACE));
+    }
+
+    #[test]
+    fn compact_progress_only_changes_presentation() -> Result<()> {
+        let data = inspection()?;
+        let mut row = Observation::read(data.job.job, &data)?;
+        row.runner = Some("fab1abcdefghijklmnop".into());
+        let full = progress(1, &row, false);
+        let short = progress(1, &row, true);
+        assert_eq!(
+            full,
+            format!("[1] {} lost runner fab1abcdefghijklmnop", row.job)
+        );
+        assert_eq!(
+            short,
+            format!("[1] {}  lost  runner fab1abcdefgh", &row.job[18..])
+        );
+        assert_eq!(
+            serde_json::to_value(&row)?["runner"],
+            "fab1abcdefghijklmnop"
+        );
+        Ok(())
     }
 
     #[test]

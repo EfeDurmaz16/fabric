@@ -1,0 +1,72 @@
+[
+  {
+    "path": "packages/azure/src/cancel-status.test.ts",
+    "impl": "packages/azure/src/azure-container-apps-adapter.ts",
+    "needle": "    case \"Canceled\":",
+    "replace": "",
+    "prompt": "Add only packages/azure/src/cancel-status.test.ts in this Capsule source snapshot. Exercise Azure Container Apps Job status with ARM Canceled and Cancelled, both must report cancelled. Add a Running control. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/ecs/src/cancel-reason.test.ts",
+    "impl": "packages/ecs/src/ecs-adapter.ts",
+    "needle": " || task.stoppedReason?.toLowerCase().includes(\"stopped by user\")",
+    "replace": "",
+    "prompt": "Add only packages/ecs/src/cancel-reason.test.ts in this Capsule source snapshot. Exercise ECS job status when a STOPPED task has no stopCode but a mixed case Stopped by user reason and a zero exit. Expect cancelled. Contrast normal exit 0. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/cloud-run/src/cancel-count.test.ts",
+    "impl": "packages/cloud-run/src/cloud-run-adapter.ts",
+    "needle": "if ((execution.cancelledCount ?? 0) > 0) return \"cancelled\";",
+    "replace": "",
+    "prompt": "Add only packages/cloud-run/src/cancel-count.test.ts in this Capsule source snapshot. Exercise Cloud Run execution status with no completionStatus, no running tasks and a positive cancelledCount. Expect cancelled. Also check reconciling takes precedence. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/vercel/src/cancel-status.test.ts",
+    "impl": "packages/vercel/src/vercel-adapter.ts",
+    "needle": " || readyState === \"CANCELED\"",
+    "replace": "",
+    "prompt": "Add only packages/vercel/src/cancel-status.test.ts in this Capsule source snapshot. Test the edge deployment status path for Vercel CANCELED. Expect failed with original deployment ID, not a pending deployment. Contrast READY. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/neon/src/cancel-progress.test.ts",
+    "impl": "packages/neon/src/neon-adapter.ts",
+    "needle": "[\"finished\", \"skipped\", \"cancelled\"]",
+    "replace": "[\"finished\", \"skipped\"]",
+    "prompt": "Add only packages/neon/src/cancel-progress.test.ts in this Capsule source snapshot. Use the Neon branch adapter. For a ready branch with no pending state, a cancelled operation is settled. Contrast a cancelling operation that must still be pending. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/daytona/src/exec-timeout.test.ts",
+    "impl": "packages/daytona/src/daytona-adapter.ts",
+    "needle": "spec.env, timeoutSeconds(spec.timeoutMs)",
+    "replace": "spec.env, undefined",
+    "prompt": "Add only packages/daytona/src/exec-timeout.test.ts in this Capsule source snapshot. Test Daytona sandbox exec passes 1501 ms to executeCommand as 2 seconds, 1 ms as 1 second, and an omitted timeout remains undefined. Inspect arguments on the injected client. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/e2b/src/exec-timeout.test.ts",
+    "impl": "packages/e2b/src/e2b-adapter.ts",
+    "needle": "timeoutMs: spec.timeoutMs,\n        background: false",
+    "replace": "timeoutMs: undefined,\n        background: false",
+    "prompt": "Add only packages/e2b/src/exec-timeout.test.ts in this Capsule source snapshot. Test E2B sandbox exec forwards an explicit 1501 ms unchanged to commands.run, independently of the sandbox creation timeout. Check exec without a timeout as a control. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/modal/src/create-timeout.test.ts",
+    "impl": "packages/modal/src/modal-adapter.ts",
+    "needle": "timeoutMs: spec.timeoutMs,\n            workdir:",
+    "replace": "timeoutMs: undefined,\n            workdir:",
+    "prompt": "Add only packages/modal/src/create-timeout.test.ts in this Capsule source snapshot. Test Modal sandbox creation forwards a user timeout of 1501 milliseconds to sandboxes.create without conversion. Inspect the injected client options and check the omitted case. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/docker/src/timeout-reap-race.test.ts",
+    "impl": "packages/docker/src/docker-adapter.ts",
+    "needle": "  if (removed.exitCode !== 0 && !isNoSuchContainer(removed.stderr)) {\n    return fail(dockerCliError(",
+    "replace": "  if (removed.exitCode !== 0) {\n    return fail(dockerCliError(",
+    "prompt": "Add only packages/docker/src/timeout-reap-race.test.ts in this Capsule source snapshot. Test Docker job timeout cleanup when ps finds the job container but rm returns No such container after concurrent removal. Expect removal treated as successful cleanup, not a residual error. Use the injected runner. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  },
+  {
+    "path": "packages/azure/src/job-timeout.test.ts",
+    "impl": "packages/azure/src/azure-container-apps-adapter.ts",
+    "needle": "replicaTimeout: spec.timeoutMs ? Math.ceil(spec.timeoutMs / 1000)",
+    "replace": "replicaTimeout: spec.timeoutMs ? Math.floor(spec.timeoutMs / 1000)",
+    "prompt": "Add only packages/azure/src/job-timeout.test.ts in this Capsule source snapshot. Exercise Azure manual Container Apps job creation: a timeout of 1501 ms must round up to replicaTimeout 2 seconds, and 1 ms to 1 second. Assert the submitted ARM body. Write a small offline Vitest regression through the public adapter, following the sibling tests and types. Use strict TypeScript, no any or ts-ignore. Do not modify other files, call live services, install anything, run tests, or use external tools. The owner runs verification centrally. Use only local file reads and edits. Report the file path when done."
+  }
+]

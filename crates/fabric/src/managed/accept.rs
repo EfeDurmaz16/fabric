@@ -18,12 +18,16 @@ use super::{diff, fleet, source};
 use crate::{Refused, contract};
 
 #[derive(Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("selection").required(true).args(["jobs", "all"])))]
 pub(crate) struct Args {
     /// Batch ID from fabric run.
     batch: String,
     /// Verified job to include. Repeat for disjoint edits.
-    #[arg(long = "job", required = true, value_name = "JOB")]
+    #[arg(long = "job", value_name = "JOB")]
     jobs: Vec<String>,
+    /// Include every job. Each must have a verified, nonempty, disjoint edit.
+    #[arg(long)]
+    all: bool,
     /// Run the owner's Git-local fabric-verify script on the previewed changes.
     /// Only verify trusted code. The disposable copy is not a sandbox.
     #[arg(long, value_name = "DIGEST", conflicts_with = "apply")]
@@ -31,6 +35,26 @@ pub(crate) struct Args {
     /// Apply only the exact digest from a previous preview.
     #[arg(long, value_name = "DIGEST")]
     apply: Option<String>,
+}
+
+impl Args {
+    fn resolve_jobs(&mut self, jobs: &[String]) -> Result<Vec<usize>> {
+        if self.all {
+            self.jobs.extend_from_slice(jobs);
+        }
+        let mut selected = BTreeSet::new();
+        self.jobs
+            .iter()
+            .map(|job| {
+                let index = jobs
+                    .iter()
+                    .position(|j| j == job)
+                    .context("job is outside the selected batch")?;
+                ensure!(selected.insert(index), "duplicate job");
+                Ok(index)
+            })
+            .collect()
+    }
 }
 
 fn git(root: &Path) -> Result<Command> {
@@ -455,7 +479,8 @@ struct Review {
     hash: String,
 }
 
-pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Result<ExitCode> {
+pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) -> Result<ExitCode> {
+    args.batch = super::batch::resolve_id(&args.batch)?;
     let project = std::env::current_dir()?.canonicalize()?;
     let head = clean_head(&project)?;
     client.node_id(|_| {}).await.map_err(Refused::from_client)?;
@@ -464,22 +489,19 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
     let stage = patch_directory()?;
     let mut files = BTreeSet::new();
     let mut requests = Vec::new();
-    let mut selected = BTreeSet::new();
     let mut checkout = scoped_checkout(&project, &args.batch, &sources)?;
-    for job in &args.jobs {
-        let index = jobs
-            .iter()
-            .position(|j| j == job)
-            .context("job is outside the selected batch")?;
-        ensure!(selected.insert(index), "duplicate job");
+    for index in args.resolve_jobs(&jobs)? {
+        let job = &jobs[index];
         let (base, scope) = sources.goal(index)?;
         let request = diff::selection(client, job.parse()?, base, &args.batch, index)
             .await?
-            .context("job has no verified output")?;
+            .with_context(|| format!("job {job} has no verified output"))?;
+        let prior = files.len();
         let local = diff::with_preview(client, request, |root| {
             collect(root, &project, stage.path(), &mut files, scope)
         })
         .await?;
+        ensure!(!args.all || files.len() > prior, "job {job} has no edits");
         if args.verify.is_some() && checkout.is_none() {
             checkout = Some(local);
         }
@@ -510,8 +532,9 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
             diff::confirm(request.input, fresh)?;
         }
         ensure!(
-            review_sources(&project, &args.batch, jobs.len())? == sources,
-            "goal scopes changed during review"
+            fleet::batch_jobs(&args.batch)? == jobs
+                && review_sources(&project, &args.batch, jobs.len())? == sources,
+            "batch jobs or goal scopes changed during review"
         );
         ensure!(
             clean_head(&project)? == head
@@ -601,6 +624,12 @@ fn report(
             writeln!(out, "Applied to the working tree. Review with git status.")?;
         } else {
             write_patch(&mut out, &bytes)?;
+            let selection = if args.all {
+                "--all".to_owned()
+            } else {
+                format!("--job {}", args.jobs.join(" --job "))
+            };
+            let command = format!("fabric accept {} {selection}", args.batch);
             match check {
                 Some(c) if !passed => {
                     writeln!(
@@ -608,15 +637,18 @@ fn report(
                         "Git-local fabric-verify {} runs on this host in a disposable copy without sandboxing.",
                         c.script_digest
                     )?;
-                    writeln!(out, "For trusted code only, repeat with --verify {digest}")?;
+                    writeln!(
+                        out,
+                        "For trusted code only, run {command} --verify {digest}"
+                    )?;
                 }
                 Some(_) => writeln!(
                     out,
-                    "Verification passed. Replace --verify and its digest with --apply {digest}"
+                    "Verification passed. To apply, run {command} --apply {digest}"
                 )?,
                 None => writeln!(
                     out,
-                    "Preview only. Repeat this command with --apply {digest}"
+                    "Preview only. To apply, run {command} --apply {digest}"
                 )?,
             }
         }

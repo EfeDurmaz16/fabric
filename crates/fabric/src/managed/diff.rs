@@ -431,44 +431,92 @@ struct Alternative {
     changes: Vec<Change>,
 }
 
-fn render(base: SnapshotId, rows: &[Alternative], overlaps: &[&str]) -> Result<()> {
-    let mut out = std::io::stdout().lock();
-    writeln!(out, "Base {base}")?;
+fn describe(version: Option<&Version>, compact: bool) -> String {
+    let Some(v) = version else {
+        return "absent".to_owned();
+    };
+    let hash = v.blake3.as_deref().unwrap_or("");
+    if compact {
+        format!("{} {:03o} {hash:.10}", v.kind, v.mode)
+    } else {
+        format!("{} {:03o} {hash}", v.kind, v.mode)
+    }
+}
+
+fn render(
+    out: &mut impl Write,
+    base: SnapshotId,
+    rows: &[Alternative],
+    overlaps: &[&str],
+    compact: bool,
+) -> Result<()> {
+    let snapshot = |id: SnapshotId| {
+        let mut value = id.to_string();
+        if compact {
+            value.truncate(10);
+        }
+        value
+    };
+    writeln!(out, "Base {}", snapshot(base))?;
     for (index, row) in rows.iter().enumerate() {
         if row.base != base {
-            writeln!(out, "[{index}] scoped base {}", row.base)?;
+            writeln!(out, "[{index}] scoped base {}", snapshot(row.base))?;
         }
         let Some(input) = row.input else {
             writeln!(out, "[{index}] {} no verified output yet", row.job)?;
             continue;
         };
-        writeln!(out, "[{index}] {} checkpoint {}", row.job, input.result)?;
-        for change in &row.changes {
-            let describe = |v: &Option<Version>| {
-                v.as_ref().map_or_else(
-                    || "absent".to_owned(),
-                    |v| {
-                        format!(
-                            "{} {:03o} {}",
-                            v.kind,
-                            v.mode,
-                            v.blake3.as_deref().unwrap_or("")
-                        )
-                    },
-                )
-            };
+        if !compact || row.changes.is_empty() {
             writeln!(
                 out,
-                "  {:?} {} -> {}",
-                change.path,
-                describe(&change.before),
-                describe(&change.after)
+                "[{index}] {} checkpoint {}",
+                row.job,
+                snapshot(input.result)
             )?;
+        }
+        for change in &row.changes {
+            let before = change.before.as_ref();
+            let after = change.after.as_ref();
+            if compact {
+                write!(out, "[{index}] {:?}", change.path)?;
+                if let Some(edit) = &change.edit {
+                    write!(out, ":{}", edit.line)?;
+                }
+                writeln!(out, "  checkpoint {}", snapshot(input.result))?;
+            }
+            // Only elide metadata when the text itself explains the entire change.
+            let text_only = change.edit.is_some()
+                && before
+                    .zip(after)
+                    .is_some_and(|(a, b)| a.kind == b.kind && a.mode == b.mode);
+            if !compact || !text_only {
+                if !compact {
+                    write!(out, "  {:?}", change.path)?;
+                }
+                writeln!(
+                    out,
+                    " {} -> {}",
+                    describe(before, compact),
+                    describe(after, compact)
+                )?;
+            }
             if let Some(edit) = &change.edit {
-                writeln!(out, "  line {}", edit.line)?;
+                if !compact {
+                    writeln!(out, "  line {}", edit.line)?;
+                }
                 for (sign, text) in [('-', &edit.removed), ('+', &edit.added)] {
                     for line in text.lines() {
-                        writeln!(out, "  {sign} {}", line.escape_debug())?;
+                        if compact {
+                            // Keep shell quotes readable while escaping terminal controls.
+                            let escaped = line
+                                .escape_debug()
+                                .to_string()
+                                .replace("\\'", "'")
+                                .replace("\\\"", "\"");
+                            writeln!(out, "{sign} {escaped}")?;
+                        } else {
+                            writeln!(out, "  {sign} {}", line.escape_debug())?;
+                        }
                     }
                 }
             }
@@ -514,7 +562,8 @@ async fn selections(
     Ok(results)
 }
 
-pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Result<ExitCode> {
+pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) -> Result<ExitCode> {
+    args.batch = super::batch::resolve_id(&args.batch)?;
     client.node_id(|_| {}).await.map_err(Refused::from_client)?;
     let jobs = super::fleet::batch_jobs(&args.batch)?;
     let sources = Sources::load(&args.batch, jobs.len())?;
@@ -571,7 +620,13 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
             }),
         )?;
     } else {
-        render(base, &rows, &overlaps)?;
+        render(
+            &mut std::io::stdout().lock(),
+            base,
+            &rows,
+            &overlaps,
+            run.modes.stdout_tty,
+        )?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -579,7 +634,63 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fabric_core::managed::review_diff::Edit;
     use fabric_core::managed::{AttemptId, Generation, TaskId};
+
+    #[test]
+    fn terminal_groups_text_by_job_but_preserves_mode_changes_and_control_escaping() -> Result<()> {
+        let base = SnapshotId::from_bytes([1; 32]);
+        let job = JobId::from_bytes([2; 16]);
+        let result = SnapshotId::from_bytes([3; 32]);
+        let version = |mode, byte| {
+            Some(Version {
+                kind: "file".into(),
+                mode,
+                blake3: Some(ChunkId::of(&[byte]).to_string()),
+            })
+        };
+        let mut rows = [Alternative {
+            base,
+            job: job.to_string(),
+            input: Some(ManagedConsumerSelection {
+                job,
+                attempt: AttemptId::from_bytes([4; 16]),
+                generation: Generation::new(1).unwrap(),
+                result,
+            }),
+            changes: vec![Change {
+                path: "doc.md".into(),
+                before: version(0o644, 1),
+                after: version(0o644, 2),
+                edit: Some(Edit {
+                    line: 3,
+                    removed: "old\n".into(),
+                    added: "run 'example' \"hello\"\n\x1b[2J\n".into(),
+                }),
+            }],
+        }];
+        let show = |rows: &[Alternative], compact| -> Result<String> {
+            let mut bytes = Vec::new();
+            render(&mut bytes, base, rows, &["doc.md"], compact)?;
+            Ok(String::from_utf8(bytes)?)
+        };
+        let tty = show(&rows, true)?;
+        assert!(
+            tty.contains(
+                "[0] \"doc.md\":3  checkpoint 0303030303\n- old\n+ run 'example' \"hello\""
+            )
+        );
+        assert!(!tty.contains("file 644") && !tty.contains('\x1b'));
+        assert!(tty.contains("Changed by multiple jobs: \"doc.md\""));
+        let piped = show(&rows, false)?;
+        assert!(piped.contains(&format!("[0] {job} checkpoint {result}")));
+        assert!(piped.contains(&format!("file 644 {}", ChunkId::of(&[1]))));
+        assert!(piped.contains("  line 3\n  - old\n  + run \\'example\\'"));
+        rows[0].changes[0].after = version(0o755, 2);
+        let mode = show(&rows, true)?;
+        assert!(mode.contains("file 644") && mode.contains("-> file 755"));
+        Ok(())
+    }
 
     #[test]
     fn batch_replies_pin_each_selection_and_share_one_budget() -> Result<()> {

@@ -3,11 +3,12 @@ use std::fs::{self, File};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use fabric_client::{
     Client,
-    api::{ManagedPolicy, ManagedSource, RecoveryName, Request},
+    api::{DrainAction, DrainReport, ManagedPolicy, ManagedSource, RecoveryName, Request},
 };
 use fabric_core::{
     id::{ChunkId, JobId, NodeId, SnapshotId},
@@ -283,6 +284,47 @@ fn directory() -> Result<PathBuf> {
     Ok(crate::state_dir(&crate::home()?)?.root().join("batches"))
 }
 
+const SHORT_ID: usize = 12;
+
+// Only resolve batch filenames. Lock files and temporary journals are not IDs.
+fn resolve_prefix(dir: &Path, prefix: &str) -> Result<String> {
+    ensure!(
+        (SHORT_ID..64).contains(&prefix.len())
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid batch ID"
+    );
+    let mut found = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(prefix)
+            && name.len() == 64
+            && name
+                .parse::<ChunkId>()
+                .is_ok_and(|id| id.to_string() == name)
+            && entry.file_type()?.is_file()
+        {
+            ensure!(
+                found.is_none(),
+                "ambiguous batch prefix, use the full batch ID"
+            );
+            found = Some(name.to_owned());
+        }
+    }
+    found.context("no matching local batch, check the ID on the submitting authority")
+}
+
+pub(super) fn resolve_id(batch: &str) -> Result<String> {
+    if batch.len() == 64 {
+        // The existing index reader validates canonical full IDs.
+        return Ok(batch.to_owned());
+    }
+    resolve_prefix(&directory()?, batch)
+}
+
 fn read(batch: &str) -> Result<Index> {
     ensure!(
         batch.parse::<ChunkId>()?.to_string() == batch,
@@ -383,14 +425,70 @@ pub(super) fn fingerprint(
     Ok(base)
 }
 
-fn offline_plan(
+// A snapshot of local pressure for a fresh batch, never a reservation or a
+// forecast of peer placement. Keep it out of the batch fingerprint.
+#[derive(Serialize)]
+struct Capacity {
+    requested: usize,
+    local_slot_ceiling: Option<usize>,
+    estimated_available_local_slots: Option<usize>,
+    local_queue_lower_bound: Option<usize>,
+}
+
+impl Capacity {
+    fn estimate(requested: usize, report: Option<&DrainReport>) -> Self {
+        let free = report.and_then(DrainReport::estimated_available_slots);
+        Self {
+            requested,
+            local_slot_ceiling: report
+                .and_then(|r| r.configured_slots)
+                .map(|n| usize::from(n.get())),
+            estimated_available_local_slots: free,
+            local_queue_lower_bound: free.map(|n| requested.saturating_sub(n)),
+        }
+    }
+
+    fn summary(&self) -> String {
+        let Some(free) = self.estimated_available_local_slots else {
+            return "Local slots and queue estimate unknown.".into();
+        };
+        let ceiling = self
+            .local_slot_ceiling
+            .map_or_else(|| "unknown".into(), |v| v.to_string());
+        let queue = match self.local_queue_lower_bound {
+            Some(n) if n > 0 => format!("At least {n} would wait if all run locally."),
+            _ => "All fit by slot count.".into(),
+        };
+        format!("Local slots: {free} free (estimate), ceiling {ceiling}. {queue}")
+    }
+}
+
+async fn manual_plan(
+    client: &Client,
     run: &contract::Run,
     args: &Direct,
     staged: &source::Staged,
     batch: &str,
     scope: Option<&Scope>,
 ) -> Result<ExitCode> {
-    let mut doc = json!({"batch":batch,"files":staged.files,"goals":args.goals.len(),"mode":"automatic","submitted":false});
+    // Only read the local control socket. A missing or unresponsive daemon
+    // must not prevent file preview or trigger any harness or login probes.
+    let report = tokio::time::timeout(Duration::from_secs(1), async {
+        let node = client.hello().await.ok()?.node;
+        let report = client
+            .managed_drain(node, DrainAction::Status, |_| {})
+            .await
+            .ok()?;
+        (report.node == node).then_some(report)
+    })
+    .await
+    .ok()
+    .flatten();
+    let capacity = Capacity::estimate(args.goals.len(), report.as_ref());
+    let mut doc = json!({
+        "batch":batch, "files":staged.files, "goals":args.goals.len(),
+        "mode":"automatic", "submitted":false, "capacity":capacity,
+    });
     if let Some(scope) = scope {
         doc["scope"] = json!(scope);
     }
@@ -400,11 +498,14 @@ fn offline_plan(
     if run.modes.json {
         contract::print_document(run.modes, &doc)?;
     } else {
-        Notes::Stdout.print(&[format!(
-            "Offline plan for {} jobs, {} files. Nothing submitted.",
-            args.goals.len(),
-            staged.files.len()
-        )])?;
+        Notes::Stdout.print(&[
+            format!(
+                "Plan for {} jobs, {} files. Nothing submitted.",
+                args.goals.len(),
+                staged.files.len()
+            ),
+            capacity.summary(),
+        ])?;
         if let Some(model) = &args.model {
             Notes::Stdout.print(&[format!("Codex model: {}", model.as_str())])?;
         }
@@ -480,7 +581,7 @@ pub(crate) async fn direct(
         |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
     );
     if plan {
-        return offline_plan(run, &args, &staged, &batch, scope.as_ref());
+        return manual_plan(client, run, &args, &staged, &batch, scope.as_ref()).await;
     }
     submit_staged(
         client,
@@ -702,7 +803,19 @@ async fn submit_staged(
     };
     drop(staged);
     let snapshot = index.base.parse::<SnapshotId>()?;
-    run.notes().print(&[format!("Batch {batch}")])?;
+    let label = if run.modes.rich
+        && run.modes.stdout_tty
+        && !run.modes.json
+        && !run.modes.debug
+        && resolve_prefix(&dir, &batch[..SHORT_ID])
+            .as_ref()
+            .is_ok_and(|id| id == batch)
+    {
+        &batch[..SHORT_ID]
+    } else {
+        batch
+    };
+    run.notes().print(&[format!("Batch {label}")])?;
     let count = goals.len();
     let mut ordered: Vec<_> = goals.into_iter().enumerate().collect();
     if identity.automatic.is_some() {
@@ -762,6 +875,75 @@ async fn submit_staged(
 #[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn missing_capacity_never_implies_free_slots() {
+        let capacity = Capacity::estimate(3, None);
+        assert_eq!(
+            json!(capacity),
+            json!({
+                "requested": 3,
+                "local_slot_ceiling": null,
+                "estimated_available_local_slots": null,
+                "local_queue_lower_bound": null,
+            })
+        );
+        assert!(capacity.summary().contains("unknown"));
+    }
+
+    #[test]
+    fn local_queue_counts_truncated_claims_and_cordons() -> Result<()> {
+        let mut report: DrainReport = serde_json::from_value(json!({
+            "node": NodeId::from_bytes([1; 32]).to_string(),
+            "cordoned": false,
+            "blockers": [{
+                "job": "01JABCDEFGHJKMNPQRSTVWXYZ1", "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ4",
+                "reason": "private-canary",
+            }],
+            "left_out": 0,
+        }))?;
+        // Older nodes omit the ceiling.
+        assert_eq!(
+            Capacity::estimate(3, Some(&report)).local_queue_lower_bound,
+            None
+        );
+        report.configured_slots = std::num::NonZeroU16::new(2);
+        assert_eq!(
+            Capacity::estimate(3, Some(&report)).local_queue_lower_bound,
+            Some(2)
+        );
+        report.left_out = 1;
+        let full = Capacity::estimate(3, Some(&report));
+        assert_eq!(full.estimated_available_local_slots, Some(0));
+        assert_eq!(full.local_queue_lower_bound, Some(3));
+        assert!(full.summary().contains("At least 3"));
+        assert!(!json!(full).to_string().contains("private-canary"));
+        report.left_out = 0;
+        report.cordoned = true;
+        assert_eq!(
+            Capacity::estimate(3, Some(&report)).local_queue_lower_bound,
+            Some(3)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_prefix_requires_one_canonical_match() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let id = "a".repeat(64);
+        let prefix = &id[..SHORT_ID];
+        fs::write(dir.join(format!("{id}.lock")), "")?;
+        assert!(resolve_prefix(dir, prefix).is_err());
+        fs::write(dir.join(&id), "")?;
+        assert_eq!(resolve_prefix(dir, prefix)?, id);
+        assert!(resolve_prefix(dir, &prefix[..11]).is_err());
+        assert!(resolve_prefix(dir, "../aaaaaaaaa").is_err());
+        fs::write(dir.join(format!("{prefix}{}", "b".repeat(52))), "")?;
+        assert!(resolve_prefix(dir, prefix).is_err());
+        assert_eq!(resolve_prefix(dir, &id[..13])?, id);
+        Ok(())
+    }
 
     #[test]
     fn never_guess_a_paid_route_or_echo_the_command() -> Result<()> {
