@@ -55,7 +55,7 @@ This page describes the behaviour, not the names: the command vocabulary (`job n
 - `job run` and `job resume` refuse `--json` as a usage error (exit 2), because the harness owns standard output. This is a recorded exception to "every command that reads or changes a resource supports it".
 - Help is text under `--json` too: `fabric help --json`, `fabric job --help --json` and a bare group with `--json` print the help and exit 0. Help as JSON waits for the rename (below).
 - `managed create` and `managed cancel` without `--operation-key` run under a key the CLI makes. In words it is on standard error before the request; under `--json` it is the answer's `operation.operation_key`, and every failure carries it as `data.operation_key`. When the answer was lost (`unknown_outcome`) the failure's `next` is the same command with `--operation-key <key>`, which the node answers with its first answer and never runs twice; the same command without it would make a second job.
-- `--version --json` prints `{"version":"0.2.0"}`.
+- `--version --json` prints `{"version":"0.3.0"}`.
 - Keys are the client API's `snake_case`, not the guide's `camelCase`, because the guide's first JSON rule is to mirror the API and never to rewrite its keys; the SDK and the CLI then read the same names. The error document's own fields (`userActionRequired`) follow the guide.
 
 ## Exit codes
@@ -134,7 +134,7 @@ Every command takes these at any depth, before or after the command path:
 | Option | Meaning |
 |---|---|
 | `-h, --help` | Print help |
-| `-v, --version` | Print the version alone (`0.2.0`), and exit 0, even where the command's required input is missing; an unknown option or an invalid value beside it still fails |
+| `-v, --version` | Print the version alone (`0.3.0`), and exit 0, even where the command's required input is missing; an unknown option or an invalid value beside it still fails |
 | `--json` | One JSON document on standard output; a failure as one JSON line on standard error |
 | `--non-interactive` | Never prompt; fail with what is needed instead |
 | `--no-color` | Disable color |

@@ -36,7 +36,7 @@ without reviewing it.
   16 KiB have no excerpt. Total excerpt bytes are capped at 1 MiB.
 * `overlaps` lists paths changed by more than one job. Two jobs editing
   different lines of the same file appear here too. This is a review hint.
-  Fabric does not try to resolve a conflict.
+  Use [the acceptance preview](fleet-console.md#apply-a-selection) to see whether Git can combine separate edits.
 
 A successful process exit alone cannot identify a result. Fabric requires
 a checkpoint acknowledgement for the same current primary attempt. The

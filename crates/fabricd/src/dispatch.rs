@@ -822,7 +822,7 @@ pub(crate) fn capsule_replacement(
     task: TaskId,
     lost: NodeId,
 ) -> Option<NodeId> {
-    // The automatic grant never approves a second node, even a warm spare.
+    // The automatic grant never approves a second Capsule node, even a warm spare.
     if state.automatic_placement().is_some() {
         return None;
     }
@@ -899,11 +899,15 @@ async fn place_failover(
         capsule_lease: None,
         prewarmed_replacement: None,
     };
-    if let Some(auto) = state.automatic_placement()
-        && lost == auto.primary
+    // The original approval includes the steady pool. After a burst wait for
+    // durable release before probing it. With no Capsule lease or spare in
+    // this ask, placement excludes every pool identity, including warm ones.
+    if state
+        .automatic_placement()
+        .is_some_and(|auto| lost == auto.primary)
+        && !pool.is_some_and(|pool| pool.released(lost, effect.job))
     {
-        tracing::warn!(job = %effect.job, batch = %auto.batch, "Capsule batch start limit exhausted, no replacement approved");
-        return park_route(authority, effect, &ask, lost, Exclusion::Unavailable).await;
+        return Ok(PlacementProgress::PendingWorker);
     }
     let mut job = state.job.clone();
     job.intent.harness = state.task_harness(task).clone();

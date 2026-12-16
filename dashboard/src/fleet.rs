@@ -201,6 +201,18 @@ fn project_batch(ps: &Value, batch: &str) -> Option<Value> {
     for row in fleet["outcomes"].as_array_mut()? {
         row["batch"] = json!(batch);
     }
+    // Only an exact batch has an authority span. Summing the visible jobs
+    // would miss earlier attempts and double count concurrent intervals.
+    let usage = &ps["usage"];
+    if usage.is_object() {
+        fleet["usage"] = json!({
+            "attempts": usage["attempts"].as_u64(),
+            "retries": usage["retries"].as_u64(),
+            "assigned_runners": usage["assigned_runners"].as_u64(),
+            "authority_span_ms": usage["authority_span_ms"].as_u64(),
+            "attempt_running_ms": usage["attempt_running_ms"].as_u64(),
+        });
+    }
     Some(fleet)
 }
 
@@ -254,6 +266,43 @@ mod tests {
         ] {
             assert!(!batch_id(value));
         }
+    }
+
+    #[test]
+    fn batch_usage_preserves_unknown_and_excludes_private_fields() {
+        let batch = "a".repeat(64);
+        let mut ps = json!({
+            "batch": batch, "jobs":["A","B"], "left_out":0, "outcomes":[
+                {"job":"A","state":"running","job_state":"active","harness":"codex"},
+                {"job":"B","state":"running","job_state":"active","harness":"codex"}
+            ],
+            "usage":{"attempts":3,"retries":1,"assigned_runners":2,
+                     "authority_span_ms":100,"attempt_running_ms":125,
+                     "cost_usd":0,"token":"private"}
+        });
+        assert!(
+            project(&ps, &HashMap::new())
+                .unwrap()
+                .get("usage")
+                .is_none()
+        );
+        assert_eq!(
+            project_batch(&ps, &batch).unwrap()["usage"],
+            json!({
+                "attempts":3,"retries":1,"assigned_runners":2,
+                "authority_span_ms":100,"attempt_running_ms":125
+            })
+        );
+        ps["usage"] = json!({"retries":0,"attempt_running_ms":-1,"assigned_runners":"private"});
+        assert_eq!(
+            project_batch(&ps, &batch).unwrap()["usage"],
+            json!({
+                "attempts":null,"retries":0,"assigned_runners":null,
+                "authority_span_ms":null,"attempt_running_ms":null
+            })
+        );
+        ps["usage"] = Value::Null;
+        assert!(project_batch(&ps, &batch).unwrap().get("usage").is_none());
     }
 
     #[test]

@@ -196,8 +196,12 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
         assert fab("ps", batch["batch"], "--watch")["succeeded"] == 2
         _, overview = request("/api/fleet", 200, auth)
         assert len(json.loads(overview)["fleet"]["outcomes"]) == 2
+        assert "usage" not in json.loads(overview)["fleet"]
         _, results = request("/api/fleet?batch=" + batch["batch"], 200, auth)
-        rows = json.loads(results)["fleet"]["outcomes"]
+        fleet = json.loads(results)["fleet"]
+        usage = fab("ps", batch["batch"])["usage"]
+        assert fleet["usage"] == {k: v for k, v in usage.items() if k != "cost_usd"}
+        rows = fleet["outcomes"]
         assert len(rows) == 2 and all(o["batch"] == batch["batch"] for o in rows)
         for row in rows:
             assert row["runner"] and row["route_reason"]

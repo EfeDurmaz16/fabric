@@ -10,13 +10,14 @@ A release is a git tag `v<version>` on a commit on `main`; the `plan` job refuse
 | `fabric-x86_64-apple-darwin.tar.gz` | macOS on Intel |
 | `fabric-x86_64-unknown-linux-gnu.tar.gz` | Linux on x86_64, built on Ubuntu 22.04, so it needs glibc 2.35 or newer |
 | `fabric-sync-<target>.tar.gz` | The same three targets for `fabric-sync` ([sync alone](guides/sync-alone.md)) |
-| `*.tar.gz.sha256`, `sha256.sum` | The sha256 of each archive, and all of them in one file |
+| `fabric-fleet-<target>.zip` | [CLI, dashboard and Capsule](fleet-install.md) plus installer and inner archive checksum for each host |
+| `*.tar.gz.sha256`, `sha256.sum` | Individual tarball digests and a combined list including the three ZIPs |
 | `fabric.cdx.xml`, `fabric-sync.cdx.xml` | A CycloneDX SBOM of each shipped crate's dependency tree, made by `cargo-cyclonedx` from `Cargo.lock` |
 | `fabric-node.rb` | The Homebrew formula: a url and a sha256 for each archive. It is not `fabric.rb` because homebrew-core has a `fabric` formula (the Python SSH tool), and two formulae with one name cannot both be installed; the binary is still `fabric` |
 | `fabric-sync.rb` | The Homebrew formula of `fabric-sync`, named for its binary |
 | `source.tar.gz` | The source at the tag |
 
-Each archive holds one binary, `fabric` or `fabric-sync`, with `README.md` and `LICENSE`. The test doubles that `crates/fabric` also builds are not shipped.
+Each standalone binary archive holds one binary, `fabric` or `fabric-sync`, with `README.md` and `LICENSE`. The test doubles that `crates/fabric` also builds are not shipped.
 
 Linux is gnu, not musl: musl's allocator is measurably slower for a daemon that hashes and copies snapshots, and the time budget is measured on gnu.
 
@@ -29,10 +30,10 @@ What is attested is provenance. Each archive a tag builds gets a GitHub artifact
 ```sh
 gh attestation verify fabric-aarch64-apple-darwin.tar.gz -R EfeDurmaz16/fabric \
   --signer-workflow EfeDurmaz16/fabric/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.2.0
+  --source-ref refs/tags/v0.3.0
 ```
 
-The attestation proves where an archive was built, not that the code is safe; the SBOM says what went into it.
+The attestation proves where the archive was built. The two crate SBOMs cover the standalone binaries only. The fleet ZIP also contains the dashboard, a Linux guest and the pinned Capsule runtime.
 
 ## How a release is cut
 
@@ -41,11 +42,11 @@ The attestation proves where an archive was built, not that the code is safe; th
 
    ```sh
    git fetch origin main
-   git tag v0.2.0 MERGE_COMMIT_SHA
-   git push origin refs/tags/v0.2.0
+   git tag v0.3.0 MERGE_COMMIT_SHA
+   git push origin refs/tags/v0.3.0
    ```
 
-3. The workflow runs `plan`, builds the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.2.0-rc.1`, is published as a prerelease.
+3. The workflow runs `plan`, builds the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. In parallel, `fleet-preview.yml` builds and tests the fleet installer on each target. The `fleet-archives` job packages the three tested bundles and attests the ZIPs on tags. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.3.0-rc.1`, is published as a prerelease.
 4. Once the release is published, the GitHub archives are ready to install. Homebrew also needs the [tap setup](https://github.com/EfeDurmaz16/fabric/tree/main/packaging/homebrew-tap). After setup, the tap workflow checks the release checksums and attestations before updating the tap. A separate job installs both formulae on a clean Mac. The workflow runs hourly and can be run manually.
 
 ## Changing the pipeline

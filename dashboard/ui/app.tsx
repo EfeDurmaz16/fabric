@@ -32,9 +32,16 @@ type Job = {
   activity?: Activity
   diagnostic?: { reason: string; hint: string }
 }
+type Usage = {
+  attempts: number | null
+  retries: number | null
+  assigned_runners: number | null
+  authority_span_ms: number | null
+  attempt_running_ms: number | null
+}
 type Page = {
   capsule?: Capsule
-  fleet: { outcomes: Job[]; left_out: number } | null
+  fleet: { outcomes: Job[]; left_out: number; usage?: Usage } | null
   project: string
   writable: boolean
   error: string | null
@@ -323,6 +330,7 @@ function Dashboard(initial: Page) {
   const jobs = (data.fleet?.outcomes ?? []).filter(
     (j) => !batch || j.batch === batch,
   )
+  const usage = batch && jobs.length && !data.error ? data.fleet?.usage : null
   const states = ["All states", ...new Set(jobs.map((j) => j.state))]
   const visible = jobs.filter(
     (j) =>
@@ -416,6 +424,15 @@ function Dashboard(initial: Page) {
             </div>
           ))}
         </div>
+        {usage && (
+          <p className="placement muted">
+            <span>Batch elapsed {elapsed(usage.authority_span_ms)}</span>
+            <span>Summed running time {elapsed(usage.attempt_running_ms)}</span>
+            <span>Attempts {usage.attempts ?? "Unknown"}</span>
+            <span>Retries {usage.retries ?? "Unknown"}</span>
+            <span>Assigned runners {usage.assigned_runners ?? "Unknown"}</span>
+          </p>
+        )}
         <div className="bar tools">
           <input
             aria-label="Search fleet"

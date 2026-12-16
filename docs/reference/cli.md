@@ -1049,9 +1049,9 @@ Arguments:
   <BATCH>  Batch ID from fabric run
 
 Options:
-      --all              Include every job. Each must have a verified, nonempty, disjoint edit
+      --all              Include every job. Each must have a verified, nonempty edit
       --apply <DIGEST>   Apply only the exact digest from a previous preview
-      --job <JOB>        Verified job to include. Repeat for disjoint edits
+      --job <JOB>        Verified job to include. Repeat to combine compatible edits
       --verify <DIGEST>  Run the owner's Git-local fabric-verify script on the previewed changes. Only verify trusted code. The disposable copy is not a sandbox
 
 Global Options: See `fabric --help`

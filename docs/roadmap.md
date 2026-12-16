@@ -1,10 +1,10 @@
 # Roadmap
 
-The next fifteen pull requests. They were selected on 2026-11-08 under Efe's delegation and approved by him the same day. They run as parallel workstreams, a few at a time, and each one merges only with CI green, review findings resolved and an adversarial review done.
+This page records the original November plan for fifteen pull requests. They were selected on 2026-11-08 under Efe's delegation and approved by him the same day. They run as parallel workstreams, a few at a time, and each one merges only with CI green, review findings resolved and an adversarial review done.
 
 The direction: Fabric goes from a tool that moves a job between two Macs to a portable format for coding-agent sessions, with a reference runtime that runs that format on any machine you own. Capsule, a separate project with its own name, is how a job reaches a sandbox: it performs provider actions for Fabric with policy and receipts.
 
-None of the fifteen is on `main` yet, this one included until it merges. A row's acceptance line is what must be true for it to merge; until then, nothing on this page is a claim about what Fabric does. The rest of these docs describe `main`.
+These acceptance criteria are historical. See the [current guide](README.md) for available features.
 
 | # | Pull request | What changes | Acceptance |
 |---|---|---|---|

@@ -1,12 +1,12 @@
 name: Fleet preview
 
 on:
-  pull_request:
+  workflow_call:
   push:
     branches: [main]
   workflow_dispatch:
 
-# Preview artifacts stay in Actions. No tags, tap changes or release credentials.
+# Releases consume these tested bundles. This workflow cannot publish.
 permissions:
   contents: read
 

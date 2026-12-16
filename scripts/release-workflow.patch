@@ -86,16 +86,79 @@
        # Get all the local artifacts for the global tasks to use (for e.g. checksums)
        - name: Fetch local artifacts
          uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-@@ -258,8 +268,10 @@
+@@ -251,6 +261,44 @@
+     with:
+       plan: ${{ needs.plan.outputs.val }}
+     secrets: inherit
++  fleet:
++    needs: plan
++    uses: ./.github/workflows/fleet-preview.yml
++
++  # Keep attestation permissions out of the package builds and smoke tests.
++  fleet-archives:
++    needs: [plan, fleet]
++    runs-on: ubuntu-22.04
++    permissions:
++      contents: read
++      attestations: write
++      id-token: write
++    steps:
++      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
++        with:
++          pattern: fabric-fleet-*
++      - name: Package exactly the three tested installers
++        run: |
++          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
++            name="fabric-fleet-$target"
++            (
++              cd "$name"
++              sha256sum --check "$name.tar.gz.sha256"
++              test -s install-fleet.sh
++              zip -0 "../$name.zip" install-fleet.sh "$name.tar.gz" "$name.tar.gz.sha256"
++            )
++            unzip -t "$name.zip"
++          done
++      - name: Attest fleet bundles
++        if: ${{ needs.plan.outputs.publishing == 'true' }}
++        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
++        with:
++          subject-path: "fabric-fleet-*.zip"
++      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
++        with:
++          name: fleet-archives
++          path: fabric-fleet-*.zip
++          if-no-files-found: error
+   # Determines if we should publish/announce
+   host:
+     needs:
+@@ -258,8 +306,11 @@
        - build-local-artifacts
        - build-global-artifacts
        - custom-release-smoke
 -    # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
 -    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-release-smoke.result == 'skipped' || needs.custom-release-smoke.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
++      - fleet-archives
 +    # A public release requires all builds and the clean runner smoke tests.
-+    if: ${{ needs.plan.outputs.publishing == 'true' && needs.plan.result == 'success' && needs.build-global-artifacts.result == 'success' && needs.custom-release-smoke.result == 'success' && needs.build-local-artifacts.result == 'success' }}
++    if: ${{ needs.plan.outputs.publishing == 'true' && needs.plan.result == 'success' && needs.build-global-artifacts.result == 'success' && needs.custom-release-smoke.result == 'success' && needs.fleet-archives.result == 'success' && needs.build-local-artifacts.result == 'success' }}
 +    permissions:
 +      "contents": "write"
      env:
        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
      runs-on: "ubuntu-22.04"
+@@ -303,6 +354,16 @@
+           pattern: artifacts-*
+           path: artifacts
+           merge-multiple: true
++      - name: Download tested fleet bundles
++        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
++        with:
++          name: fleet-archives
++          path: artifacts
++      - name: Add fleet bundles to the release checksums
++        working-directory: artifacts
++        run: |
++          test -s sha256.sum
++          sha256sum fabric-fleet-{aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu}.zip >> sha256.sum
+       - name: Cleanup
+         run: |
+           # Remove the granular manifests

@@ -1,33 +1,46 @@
-# Install the fleet preview
+# Install Fabric with the dashboard and Capsule
 
 One download includes the CLI, dashboard, a matching Linux x86_64 guest,
 the pinned Capsule bridge and its Sandbox SDK. No checkout or package
 manager is needed. Local jobs need Git and a signed-in Codex. Cloud jobs
 also require Node 22.19 or newer and a separate approval.
 
-## Choose a build
+## Install a release
 
-Open [Fleet preview](https://github.com/EfeDurmaz16/fabric/actions/workflows/fleet-preview.yml)
-and choose a successful **main** run at a commit you trust. Download its
-artifact for your host and unzip it in an empty directory. The run page
-shows the commit. Ignore intermediate artifacts named `native-pair-*`, `fleet-runtime` and `fleet-test-fixtures`. These temporary Actions builds
-are unsigned and have no release attestation. The checksum detects damage
-during transfer. Do not install artifacts from an untrusted PR.
+Pick the ZIP for your host from [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases).
+The smaller CLI archives and Homebrew formula do not include the dashboard.
 
-| Host | Artifact |
+| Host | ZIP |
 | --- | --- |
-| Apple silicon | `fabric-fleet-aarch64-apple-darwin` |
-| Intel Mac | `fabric-fleet-x86_64-apple-darwin` |
-| Linux x86_64, glibc 2.35 or later | `fabric-fleet-x86_64-unknown-linux-gnu` |
+| Apple silicon | `fabric-fleet-aarch64-apple-darwin.zip` |
+| Intel Mac | `fabric-fleet-x86_64-apple-darwin.zip` |
+| Linux x86_64, glibc 2.35 or later | `fabric-fleet-x86_64-unknown-linux-gnu.zip` |
 
-From the unzipped directory, replace the placeholder with the full
-40-character commit ID from the trusted run. The installer checks the
-archive against the digest embedded at build time, checks both revisions
-and the Linux executable digest, then prints a new private directory.
-It does not edit your shell configuration or start any services.
+Run this in an empty directory with the GitHub CLI. The commands select
+your host and verify provenance before extracting anything. The installer
+checks the archive digest, both Fabric revisions and the Linux executable
+digest.
 
 ```sh
-dest=$(sh install-fleet.sh REPLACE_WITH_COMMIT_ID) && export PATH="$dest:$PATH"
+install_fabric() (
+  repo=EfeDurmaz16/fabric
+  tag=v0.3.0
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64)   host=aarch64-apple-darwin ;;
+    Darwin-x86_64)  host=x86_64-apple-darwin ;;
+    Linux-x86_64)   host=x86_64-unknown-linux-gnu ;;
+    *) echo "Unsupported host" >&2; exit 1 ;;
+  esac
+  file=fabric-fleet-$host.zip
+  gh release download "$tag" -R "$repo" -p "$file" >&2 || exit 1
+  revision=$(gh api "repos/$repo/commits/$tag" --jq '.sha') || exit 1
+  gh attestation verify "$file" -R "$repo" \
+    --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/$tag" --source-digest "$revision" >&2 || exit 1
+  unzip -q "$file" || exit 1
+  sh install-fleet.sh "$revision"
+)
+dest=$(install_fabric) && export PATH="$dest:$PATH"
 ```
 
 To check the installed pair without signing in, run the following with
@@ -66,9 +79,18 @@ The tab can run jobs and apply changes to this project. Never share the
 link or forward the port. Ctrl+C stops the dashboard. The node keeps running.
 To reconnect, reuse the installation directory and the same `FABRIC_HOME`.
 
-[Plan and review local jobs](fleet-console.md) first. A preview can incur
+[Plan and review local jobs](fleet-console.md) first. Agent jobs can incur
 model charges. To [prepare a Capsule route](fleet-readiness.md), use a new
 home separate from the node above. The bundle includes no credentials.
+
+## Try an unreleased build
+
+Choose a trusted main run in [Fleet preview](https://github.com/EfeDurmaz16/fabric/actions/workflows/fleet-preview.yml).
+Download the matching artifact named like the ZIP above without the
+`.zip` suffix and unzip it in an empty directory. Run
+`dest=$(sh install-fleet.sh REPLACE_WITH_COMMIT_ID) && export PATH="$dest:$PATH"`
+with the full commit SHA from that run. These temporary artifacts lack
+release attestations. Do not install artifacts from an untrusted PR.
 
 ## Reproduce the install test
 

@@ -340,6 +340,13 @@ if [ "$1" = exec ]; then
     for arg do goal=$arg; done
     case "$FABRIC_HOME/$goal" in
         */authority/Write\ greetings) file=src/greet.txt; model=local ;;
+        */authority/Document\ greetings)
+            [ "$(cat README.md)" = "$goal" ] && [ ! -e after-cut ] || exit 1
+            [ ! -e src/greet.txt ] && [ ! -e package.json ] || exit 1
+            printf '%s\n' "$@" | grep -Fxq 'model="local"'
+            touch "$FABRIC_HOME/restored"
+            export FAKE_CODEX_BURST_DELAY=0
+            exec fixture-codex "$@" ;;
         */burst/Document\ greetings) file=README.md; model=BURST_MODEL ;;
         *) exit 1 ;;
     esac
