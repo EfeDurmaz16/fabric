@@ -5,7 +5,7 @@
 # Start here
 
 - [Install](start/install.md)
-- [Install the fleet preview](fleet-install.md)
+- [Install the fleet bundle](fleet-install.md)
 - [Prepare a Capsule route](fleet-readiness.md)
 - [First fleet](start/first-fleet.md)
 - [Test a fleet archive](zero-fleet-smoke.md)

@@ -1,6 +1,13 @@
 # Fabric
 
-Fabric moves a coding-agent job from one machine to another and lets you pick it up where it stopped: the uncommitted work, the dependency caches and the agent's own conversation go with it, and at most one machine can run the job at a time. Fabric is a working name; it will change.
+[Run two agents](start/first-fleet.md) on independent copies of a project.
+Fabric picks eligible workers, tracks progress and lets you
+[review the combined changes](fleet-console.md#apply-a-selection) before
+applying them. The [fleet bundle](fleet-install.md) includes the dashboard
+and Capsule for optional cloud workers.
+
+For an existing session, [move a job](start/first-move.md) between trusted
+machines. The table below describes what a session move can carry.
 
 ## What moves, what does not
 
@@ -26,6 +33,6 @@ Both nodes need the same user name and the same home path, and `git` on the `PAT
 2. [First move](start/first-move.md): one job, suspended and resumed on one Mac, then moved to a second one.
 3. [What moves and what does not](start/what-moves.md): the table above, row by row.
 
-Then the [concepts](concepts/job.md), the [guides](guides/two-macs.md), the [CLI reference](reference/cli.md), generated from the binary, and the [decisions](adr/README.md) behind all of it. The [roadmap](roadmap.md) says what comes next and what is only on a branch.
+Then the [concepts](concepts/job.md), the [guides](guides/two-macs.md), the [CLI reference](reference/cli.md), generated from the binary, and the [decisions](adr/README.md) behind all of it. The [November roadmap](roadmap.md) records the original plan.
 
 These pages describe `main`. A claim that holds only on a branch says so.

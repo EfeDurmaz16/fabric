@@ -78,11 +78,11 @@ and distinct assigned runners. Its JSON `usage` separates elapsed authority
 time from summed running time, which can overlap. Unavailable cost is null.
 
 Use `fabric accept "$BATCH" --all` to preview all successful edits together.
-Every job must contribute a verified change to a separate set of paths.
+Every job must contribute a verified change. The preview can combine
+separate edits to one text file using their common source.
 Use repeated `--job` for a subset. See [combined checks](../fleet-console.md#check-the-edits-together)
 and the [ten task example](https://github.com/EfeDurmaz16/fabric/tree/main/examples/capsule-fleet).
-[Compare edits](../fleet-diff.md) before accepting anything. Overlapping
-edits stay separate. A successful exit alone cannot supply a diff.
+[Compare edits](../fleet-diff.md) before accepting anything. Conflicts stop the preview. A successful exit alone cannot supply a diff.
 
 Repeating the same command with identical selected files, harness, model selection
 and ordered goals recovers the same job IDs. For a fresh run add a new
@@ -109,7 +109,7 @@ The first handshake checks the pinned identity. Reported slots are estimates.
 
 Use a manifest for [paid overflow](../fleet-budget.md). Manual `--goal` jobs do
 not request new Capsule workers. A [planned batch](../fleet-console.md#send-the-last-job-to-capsule)
-can explicitly route its last job to Capsule. This local example uses an existing
+can pin its last job or [allow automatic overflow](../fleet-console.md#let-a-selected-job-use-spare-capacity). This local example uses an existing
 node and a repository at `./project`. The [Vercel pilot](../evidence/zero-cloud/README.md)
 documents a separate paid run including the manual reconnect it required.
 

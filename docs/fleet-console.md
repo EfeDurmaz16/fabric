@@ -1,7 +1,6 @@
 # Plan, run and accept
 
-Use the [matching CLI and dashboard preview](fleet-install.md) or build from source.
-They are not in v0.2.0. Work at the root of a trusted Git repository. Run
+Use the [0.3.0 fleet bundle](fleet-install.md) or build from source. Work at the root of a trusted Git repository. Run
 `fabric init` and `fabric doctor` first. The dashboard is optional.
 
 ## Ask Codex to split a goal
@@ -289,7 +288,9 @@ leaving submitted jobs with the daemon.
 * **New run** previews a plan. **Approve and run** submits it.
 * **Review** opens the batch. Expand files, select jobs, preview changes and
   check the destination before applying. Only the launch checkout is writable.
-  Reload a batch link to revisit its specific jobs.
+  Reload a batch link to revisit its specific jobs. The batch view compares
+  elapsed time with summed running time across attempts. Concurrent work
+  can make the sum larger. Neither value measures savings or a cloud bill.
 
 The dashboard uses Laravel Rust and Inertia with React. Its assets ship inside
 the optional binary. It binds to loopback and requires a session cookie and
