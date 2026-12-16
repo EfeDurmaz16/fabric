@@ -52,7 +52,7 @@ and submodules. Fabric applies its usual source policy. The report counts
 selected files and bytes before adding the fixture input. The original checkout
 and its uncommitted files are never used as a job workspace.
 
-The baseline runs one to three fixture jobs once. Each adds a tiny result
+The baseline runs one to ten fixture jobs once. Each adds a tiny result
 file. Each pair then runs both versions on the same snapshots, alternating
 order across pairs. Each version starts its matching daemon and repeats
 `fabric --json diff` on that daemon. Wall time includes CLI startup, IPC,
@@ -61,3 +61,21 @@ These are repeated reads with a shared filesystem cache. The script requires
 identical output bytes, the expected job, attempt and file contents, and a
 clean temporary checkout with the original tree. The report contains raw
 timings and hashes, without source or diff contents.
+
+### Ten outputs from the same source
+
+Use the Fabric repository as the source to compare a single CLI request
+across ten alternatives. Keep both executables outside the temporary checkout.
+
+```sh
+python3 -B review.py /absolute/before /absolute/after /absolute/fabric review10.json \
+  --rev f7535db82e7050d4f307ee4d69ab1a8a4c3ce5ae --jobs 10 --pairs 6 --repeats 6
+```
+
+This revision stages 2,447 source files plus the fixture input. One sample
+covers the entire batch. For each binary, `first_ms` includes six first
+calls on fresh daemons. The OS file cache can remain warm. `warm_ms`
+covers the next five calls on each daemon, 30 samples in total. The first
+call p95 is the maximum of six values. `sessions[].cpu_ms` sums user and
+system CPU time for the CLI calls and daemon, including daemon startup and
+shutdown. Compare CPU separately from elapsed time.

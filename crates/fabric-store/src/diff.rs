@@ -1,6 +1,6 @@
 //! Compare the workspace files carried by an accepted checkpoint.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use fabric_core::id::{JobId, SnapshotId};
 use fabric_core::managed::AcceptedCheckpointPair;
@@ -10,7 +10,7 @@ use fabric_core::snapshot::{Entry, EntryKind, Mode, SnapshotManifest};
 pub mod git;
 mod plain;
 
-pub use plain::verified_changes;
+pub use plain::{verified_batch_changes, verified_changes};
 
 use crate::store::{Store, StoreError};
 
@@ -80,10 +80,11 @@ pub fn workspace_entries(manifest: &SnapshotManifest) -> impl Iterator<Item = &E
         .collect();
     manifest.files.iter().filter(move |entry| {
         let path = entry.rel_path.as_str();
-        !roots.contains(path)
-            && !path
-                .match_indices('/')
-                .any(|(end, _)| roots.contains(&path[..end]))
+        roots.is_empty()
+            || !roots.contains(path)
+                && !path
+                    .match_indices('/')
+                    .any(|(end, _)| roots.contains(&path[..end]))
     })
 }
 
@@ -140,28 +141,36 @@ fn compare_entries<'a>(
     base: impl Iterator<Item = &'a Entry>,
     result: impl Iterator<Item = &'a Entry>,
 ) -> Vec<PathChange> {
-    let mut paths = BTreeMap::new();
-    for entry in base {
-        paths.entry(&entry.rel_path).or_insert((None, None)).0 = Some(entry);
+    // Both iterators filter validated manifests already sorted by path.
+    // Walk them in lockstep without allocating a tree for every sibling.
+    let (mut base, mut result) = (base.peekable(), result.peekable());
+    let mut paths = Vec::new();
+    while let Some(&left) = base.peek() {
+        let right = result.next_if(|r| r.rel_path <= left.rel_path);
+        if let Some(r) = right
+            && r.rel_path < left.rel_path
+        {
+            paths.push(PathChange {
+                path: r.rel_path.clone(),
+                before: None,
+                after: Some(r.into()),
+            });
+            continue;
+        }
+        base.next();
+        if right.is_some_and(|r| r.mode == left.mode && r.kind == left.kind) {
+            continue;
+        }
+        paths.push(PathChange {
+            path: left.rel_path.clone(),
+            before: Some(left.into()),
+            after: right.map(PathVersion::from),
+        });
     }
-    for entry in result {
-        paths.entry(&entry.rel_path).or_insert((None, None)).1 = Some(entry);
-    }
-
+    paths.extend(result.map(|entry| PathChange {
+        path: entry.rel_path.clone(),
+        before: None,
+        after: Some(entry.into()),
+    }));
     paths
-        .into_iter()
-        .filter_map(|(path, (before, after))| {
-            if let (Some(before), Some(after)) = (before, after)
-                && before.mode == after.mode
-                && before.kind == after.kind
-            {
-                return None;
-            }
-            Some(PathChange {
-                path: path.clone(),
-                before: before.map(PathVersion::from),
-                after: after.map(PathVersion::from),
-            })
-        })
-        .collect()
 }

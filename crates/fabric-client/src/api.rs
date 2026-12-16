@@ -37,6 +37,9 @@ use crate::text;
 /// kinds grew by `opencode`, `pi`, `gemini_cli` and `cursor_agent`.
 pub const API_VERSION: u32 = 2;
 
+/// Maximum number of selections the owner accepts in one review diff request.
+pub const MAX_REVIEW_BATCH: usize = 128;
+
 /// The client's first frame on a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -168,6 +171,8 @@ pub enum Op {
     ManagedReviewPreview,
     /// Compare an acknowledged child with its target on the local owner node.
     ManagedReviewDiff,
+    /// Compare multiple exact selections on the local owner node.
+    ManagedReviewBatchDiff,
     /// Approve one exact clean Git review.
     ManagedReviewApprove,
     /// [`Request::ManagedImport`].
@@ -196,7 +201,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 49] = [
+    pub const ALL: [Op; 50] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -234,6 +239,7 @@ impl Op {
         Op::ManagedConsumerAdmit,
         Op::ManagedReviewPreview,
         Op::ManagedReviewDiff,
+        Op::ManagedReviewBatchDiff,
         Op::ManagedReviewApprove,
         Op::ManagedImport,
         Op::FacadeMint,
@@ -289,6 +295,7 @@ impl Op {
             Op::ManagedConsumerAdmit => "managed_consumer_admit",
             Op::ManagedReviewPreview => "managed_review_preview",
             Op::ManagedReviewDiff => "managed_review_diff",
+            Op::ManagedReviewBatchDiff => "managed_review_batch_diff",
             Op::ManagedReviewApprove => "managed_review_approve",
             Op::ManagedImport => "managed_import",
             Op::FacadeMint => "facade_mint",
@@ -1271,6 +1278,13 @@ pub enum Request {
         /// Remaining bytes for text excerpts across changed paths, capped at 1 MiB.
         edit_budget: u32,
     },
+    /// Compare up to [`MAX_REVIEW_BATCH`] selections in request order.
+    ManagedReviewBatchDiff {
+        /// Exact selections to recheck together before returning the changes.
+        requests: Vec<ManagedReviewPreviewRequest>,
+        /// One shared byte budget for excerpts across all selections, capped at 1 MiB.
+        edit_budget: u32,
+    },
     /// Approve an exact clean Git review through the local owner socket.
     ManagedReviewApprove(Box<ManagedReviewApproveRequest>),
     /// Captures a directory on this node into a snapshot a managed job can
@@ -1541,6 +1555,7 @@ impl Request {
             | Request::ManagedConsumerAdmit(_)
             | Request::ManagedReviewPreview(_)
             | Request::ManagedReviewDiff { .. }
+            | Request::ManagedReviewBatchDiff { .. }
             | Request::ManagedReviewApprove(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }
@@ -1610,6 +1625,7 @@ impl Request {
             Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Request::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
             Request::ManagedReviewDiff { .. } => Op::ManagedReviewDiff,
+            Request::ManagedReviewBatchDiff { .. } => Op::ManagedReviewBatchDiff,
             Request::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
             Request::ManagedImport { .. } => Op::ManagedImport,
             Request::FacadeMint { .. } => Op::FacadeMint,
@@ -2025,6 +2041,15 @@ pub enum Reply {
         /// All changed paths, or none when the caller needs a materialized preview.
         changes: Option<Vec<fabric_core::managed::review_diff::Change>>,
     },
+    /// Owner-only comparisons with shared object verification.
+    ManagedReviewBatchDiff {
+        /// Exact selections in request order.
+        selections: Vec<ManagedReviewApprovalPreview>,
+        /// One list per selection, or explicit null for individual comparisons.
+        /// An omitted field is a malformed response, never a fallback.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        changes: Option<Vec<Vec<fabric_core::managed::review_diff::Change>>>,
+    },
     /// The locally recorded approval or its exact replay.
     ManagedReviewApprove(Box<ManagedReviewApproval>),
     /// For [`Request::ManagedImport`].
@@ -2091,6 +2116,7 @@ impl Reply {
             Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Reply::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
             Reply::ManagedReviewDiff { .. } => Op::ManagedReviewDiff,
+            Reply::ManagedReviewBatchDiff { .. } => Op::ManagedReviewBatchDiff,
             Reply::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
             Reply::ManagedImport(_) => Op::ManagedImport,
             Reply::FacadeMint(_) => Op::FacadeMint,

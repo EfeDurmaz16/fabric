@@ -6,8 +6,9 @@ use std::path::Path;
 
 use fabric_client::Client;
 use fabric_client::api::{
-    ManagedConsumerSelection, ManagedReviewFormat, ManagedReviewPreviewRequest,
-    ManagedReviewPreviewResult, ManagedReviewStatus, Reply, Request, SystemPath,
+    MAX_REVIEW_BATCH, ManagedConsumerSelection, ManagedReviewApprovalPreview, ManagedReviewFormat,
+    ManagedReviewPreviewRequest, ManagedReviewPreviewResult, ManagedReviewStatus, Reply, Request,
+    SystemPath,
 };
 use fabric_core::id::SnapshotId;
 use fabric_core::managed::AcceptedCheckpointPair;
@@ -110,15 +111,9 @@ fn review_count(node: &Node) -> std::io::Result<usize> {
         .count())
 }
 
-async fn check_manifest_diff(
-    node: &Node,
-    client: &Client,
-    pair: AcceptedCheckpointPair,
-    target: SnapshotId,
-) -> Fallible {
-    let base = pair.base();
-    let selection = ManagedReviewPreviewRequest {
-        base,
+fn request_for(pair: AcceptedCheckpointPair, target: SnapshotId) -> ManagedReviewPreviewRequest {
+    ManagedReviewPreviewRequest {
+        base: pair.base(),
         target,
         input: ManagedConsumerSelection {
             job: pair.token().job,
@@ -126,7 +121,81 @@ async fn check_manifest_diff(
             generation: pair.token().generation,
             result: pair.result(),
         },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_batch_review_keeps_order_budget_and_refuses_one_invalid_result() -> Fallible {
+    let env = Env::new()?;
+    install_checkpoint_harness(&env)?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    node.start(None)?;
+    let client = Client::new(node.state().join("fabric.sock"));
+    let source = env.root.join("plain");
+    fs::create_dir(&source)?;
+    fs::write(source.join("base.txt"), "shared")?;
+    let base = import(&client, &source).await?;
+    let a = produce(&env, &node, &client, base, "a", b"answer-a\n").await?;
+    let b = produce(&env, &node, &client, base, "b", b"answer-b\n").await?;
+    let first = request_for(b, base);
+    let second = request_for(a, base);
+    let batch = |requests| Request::ManagedReviewBatchDiff {
+        requests,
+        edit_budget: 9,
     };
+    let mut wrong = second;
+    wrong.input.result = base;
+    let mut stale = second;
+    stale.input.generation = second.input.generation.next().ok_or("generation")?;
+    for bad in [
+        batch(vec![first, wrong]),
+        batch(vec![first, stale]),
+        batch(Vec::new()),
+        batch(vec![first; MAX_REVIEW_BATCH + 1]),
+        Request::ManagedReviewBatchDiff {
+            requests: vec![first, second],
+            edit_budget: 1_048_577,
+        },
+    ] {
+        assert!(matches!(
+            client.call(&bad, |_| {}).await,
+            Err(fabric_client::ClientError::Refused(_))
+        ));
+    }
+    let Reply::ManagedReviewBatchDiff {
+        selections,
+        changes: Some(groups),
+    } = client.call(&batch(vec![first, second]), |_| {}).await?
+    else {
+        return Err("expected batch diff".into());
+    };
+    assert_eq!(
+        selections,
+        [first, second].map(ManagedReviewApprovalPreview::from)
+    );
+    assert_eq!(groups.len(), 2);
+    let answer = groups[0]
+        .iter()
+        .find(|c| c.path == "answer.bin")
+        .ok_or("missing answer")?;
+    assert_eq!(
+        answer.edit.as_ref().ok_or("missing excerpt")?.added,
+        "answer-b\n"
+    );
+    assert!(groups[1].iter().any(|c| c.path == "answer.bin"));
+    assert!(groups[1].iter().all(|c| c.edit.is_none()));
+    assert_eq!(review_count(&node)?, 0);
+    Ok(())
+}
+
+async fn check_manifest_diff(
+    node: &Node,
+    client: &Client,
+    pair: AcceptedCheckpointPair,
+    target: SnapshotId,
+) -> Fallible {
+    let base = pair.base();
+    let selection = request_for(pair, target);
     let compare = |request, edit_budget| Request::ManagedReviewDiff {
         request: Box::new(request),
         edit_budget,

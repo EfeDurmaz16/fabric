@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail, ensure};
 use fabric_client::Client;
 use fabric_client::api::{
-    EvidenceRecord, ManagedConsumerSelection, ManagedJob, ManagedReviewFormat,
-    ManagedReviewPreviewRequest, Reply, Request,
+    EvidenceRecord, MAX_REVIEW_BATCH, ManagedConsumerSelection, ManagedJob,
+    ManagedReviewApprovalPreview, ManagedReviewFormat, ManagedReviewPreviewRequest, Op, Reply,
+    Request,
 };
 use fabric_core::id::{ChunkId, JobId, SnapshotId};
 use fabric_core::managed::GrantToken;
@@ -228,21 +229,89 @@ async fn compare(
         Ok(Reply::ManagedReviewDiff { selection, changes }) => {
             ensure!(selection == expected.into(), "review selection changed");
             if let Some(rows) = changes {
-                for span in rows.iter().filter_map(|row| row.edit.as_ref()) {
-                    *budget = budget
-                        .checked_sub(span.bytes())
-                        .context("review exceeded excerpt budget")?;
-                }
+                debit_excerpts(&rows, budget)?;
                 return Ok(rows);
             }
         }
         Err(fabric_client::ClientError::Unsupported {
-            op: fabric_client::api::Op::ManagedReviewDiff,
+            op: Op::ManagedReviewDiff,
         }) => {}
         Err(error) => return Err(Refused::from_client(error)),
         Ok(_) => bail!("review diff reply missing"),
     }
     with_preview(client, expected, |root| changes(root, budget)).await
+}
+
+fn debit_excerpts(rows: &[Change], budget: &mut usize) -> Result<()> {
+    for span in rows.iter().filter_map(|row| row.edit.as_ref()) {
+        *budget = budget
+            .checked_sub(span.bytes())
+            .context("review exceeded excerpt budget")?;
+    }
+    Ok(())
+}
+
+// Even an explicit fallback must echo the exact selections in order. A
+// refusal, truncated response or a stale selection aborts the entire diff.
+fn batch_reply(
+    expected: &[(usize, ManagedReviewPreviewRequest)],
+    reply: Result<Reply, fabric_client::ClientError>,
+    budget: &mut usize,
+) -> Result<Option<Vec<Vec<Change>>>> {
+    match reply {
+        Ok(Reply::ManagedReviewBatchDiff {
+            selections,
+            changes,
+        }) => {
+            ensure!(
+                selections.into_iter().eq(expected
+                    .iter()
+                    .map(|(_, r)| ManagedReviewApprovalPreview::from(*r))),
+                "review selections changed"
+            );
+            if let Some(groups) = &changes {
+                ensure!(
+                    groups.len() == expected.len(),
+                    "review result count changed"
+                );
+                for group in groups {
+                    debit_excerpts(group, budget)?;
+                }
+            }
+            Ok(changes)
+        }
+        Err(fabric_client::ClientError::Unsupported {
+            op: Op::ManagedReviewBatchDiff,
+        }) => Ok(None),
+        Err(error) => Err(Refused::from_client(error)),
+        Ok(_) => bail!("batch review diff reply missing"),
+    }
+}
+
+// The index belongs to the original batch, including unfinished jobs.
+async fn compare_group(
+    client: &Client,
+    group: &[(usize, ManagedReviewPreviewRequest)],
+    rows: &mut [Alternative],
+    budget: &mut usize,
+) -> Result<()> {
+    if group.len() > 1 {
+        let request = Request::ManagedReviewBatchDiff {
+            requests: group.iter().map(|(_, r)| *r).collect(),
+            edit_budget: u32::try_from(*budget)?,
+        };
+        let reply = client.call(&request, |_| {}).await;
+        if let Some(changes) = batch_reply(group, reply, budget)? {
+            for ((index, _), paths) in group.iter().zip(changes) {
+                rows[*index].changes = paths;
+            }
+            return Ok(());
+        }
+    }
+    for &(index, expected) in group {
+        rows[index].changes = compare(client, expected, budget).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn selection(
@@ -428,20 +497,23 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
     let sources = Sources::load(&args.batch, jobs.len())?;
     let base = sources.base;
     let mut rows = Vec::new();
-    let mut budget = EDIT_BUDGET;
+    let mut selected = Vec::new();
     for (index, job) in jobs.into_iter().enumerate() {
         let (goal_base, _) = sources.goal(index)?;
         let request = selection(client, job.parse()?, goal_base, &args.batch, index).await?;
-        let changes = match request {
-            Some(expected) => compare(client, expected, &mut budget).await?,
-            None => Vec::new(),
-        };
+        if let Some(expected) = request {
+            selected.push((index, expected));
+        }
         rows.push(Alternative {
             base: goal_base,
             job,
             input: request.map(|r| r.input),
-            changes,
+            changes: Vec::new(),
         });
+    }
+    let mut budget = EDIT_BUDGET;
+    for group in selected.chunks(MAX_REVIEW_BATCH) {
+        compare_group(client, group, &mut rows, &mut budget).await?;
     }
     // An earlier sibling may be superseded while a later one is restored.
     let mut counts = BTreeMap::new();
@@ -477,6 +549,68 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
 mod tests {
     use super::*;
     use fabric_core::managed::{AttemptId, Generation, TaskId};
+
+    #[test]
+    fn batch_replies_pin_each_selection_and_share_one_budget() -> Result<()> {
+        let request = |n| ManagedReviewPreviewRequest {
+            base: SnapshotId::from_bytes([1; 32]),
+            target: SnapshotId::from_bytes([2; 32]),
+            input: ManagedConsumerSelection {
+                job: JobId::from_bytes([n; 16]),
+                attempt: AttemptId::from_bytes([n; 16]),
+                generation: Generation::FIRST,
+                result: SnapshotId::from_bytes([n; 32]),
+            },
+        };
+        let (a, b) = (request(3), request(4));
+        let selected = [(0, a), (2, b)];
+        let selections = vec![a.into(), b.into()];
+        let reply = |selections, changes| {
+            Ok(Reply::ManagedReviewBatchDiff {
+                selections,
+                changes,
+            })
+        };
+        let mut budget = 4;
+        for invalid in [
+            reply(vec![b.into(), a.into()], None),
+            reply(vec![a.into()], None),
+            reply(selections.clone(), Some(vec![Vec::new()])),
+            Err(fabric_client::ClientError::Unsupported {
+                op: Op::ManagedReviewDiff,
+            }),
+        ] {
+            assert!(batch_reply(&selected, invalid, &mut budget).is_err());
+        }
+        for fallback in [
+            reply(selections.clone(), None),
+            Err(fabric_client::ClientError::Unsupported {
+                op: Op::ManagedReviewBatchDiff,
+            }),
+        ] {
+            assert!(batch_reply(&selected, fallback, &mut budget)?.is_none());
+        }
+        assert_eq!(budget, 4);
+        let mut source_budget = EDIT_BUDGET;
+        let change = Change {
+            path: "new".into(),
+            before: None,
+            after: None,
+            edit: edit("", "é", &mut source_budget),
+        };
+        let rows = vec![vec![change]; 2];
+        assert_eq!(
+            batch_reply(
+                &selected,
+                reply(selections.clone(), Some(rows.clone())),
+                &mut budget
+            )?,
+            Some(rows.clone())
+        );
+        assert_eq!(budget, 0);
+        assert!(batch_reply(&selected, reply(selections, Some(rows)), &mut budget).is_err());
+        Ok(())
+    }
 
     #[test]
     fn scoped_goals_do_not_fall_back_to_the_full_batch() -> Result<()> {

@@ -194,6 +194,7 @@ impl Node {
             | Request::ManagedConsumerAdmit(_)
             | Request::ManagedReviewPreview(_)
             | Request::ManagedReviewDiff { .. }
+            | Request::ManagedReviewBatchDiff { .. }
             | Request::ManagedReviewApprove(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }

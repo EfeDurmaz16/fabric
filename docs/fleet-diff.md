@@ -54,6 +54,22 @@ checks the objects referenced by the starting, target and child snapshots,
 including files that did not change. It only reconstructs changed content
 needed for hashes and excerpts. A missing or corrupt object fails the diff.
 
+For a batch, the CLI groups up to 128 acknowledged results per owner
+request. Shared data objects are verified once per group. The daemon can
+use up to four readers across concurrent reviews. It still checks each
+file's size and permissions in each manifest. For edited files, the request
+can reuse up to 4 MiB of small excerpt inputs (at most 4,096 chunks). The
+daemon drops them before replying. Large edits, content first needed by a
+later sibling and inputs beyond those bounds can require additional reads.
+
+Between requests, the daemon keeps a bounded set of verified lengths.
+It reopens every distinct object and hashes the stored frame. A matching
+object ID and frame digest allow reuse without decompression. Missing
+objects fail even on a warm cache. The daemon keeps no file contents in
+this cache.
+
+If the daemon cannot return a batch, the CLI compares the selections
+individually. It never retries a refused selection via an older operation.
 Older daemons, unusual filesystem layouts and comparisons too large for a
 control message use a private preview instead. This needs local space for
 all three trees. Fabric removes them after comparison. An interruption can
