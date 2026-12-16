@@ -266,9 +266,13 @@ fn passes_requirements(
         };
     }
     let Some(advert) = &probe.advert else {
-        exclude!(Exclusion::NoAnswer {
-            within_ms: PROBE_BOUND_MS
-        });
+        // A silent probe has exactly one requirement failure. A first
+        // push would reserve four large Exclusion values for every miss.
+        if let Some(out) = reasons {
+            *out = vec![Exclusion::NoAnswer {
+                within_ms: PROBE_BOUND_MS,
+            }];
+        }
         return false;
     };
     let age_ms = input.now_ms.saturating_sub(advert.measured_at_ms);
