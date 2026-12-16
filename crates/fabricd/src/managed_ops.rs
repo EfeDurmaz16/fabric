@@ -149,6 +149,16 @@ impl Node {
                 let review = self.review_checkpoint(*request).await?;
                 Ok(Reply::ManagedReviewPreview(Box::new(review)))
             }
+            Request::ManagedReviewBatchDiff {
+                requests,
+                edit_budget,
+            } => {
+                let changes = self.review_batch_diff(&requests, edit_budget).await?;
+                Ok(Reply::ManagedReviewBatchDiff {
+                    selections: requests.into_iter().map(Into::into).collect(),
+                    changes,
+                })
+            }
             Request::ManagedReviewDiff {
                 request,
                 edit_budget,

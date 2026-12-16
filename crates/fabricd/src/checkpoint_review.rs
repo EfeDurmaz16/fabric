@@ -1,4 +1,4 @@
-//! The owner-local review path for one accepted result.
+//! Owner-local review of authority-acknowledged results.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -258,9 +258,23 @@ impl Node {
         &self,
         request: ManagedReviewPreviewRequest,
     ) -> Result<AcceptedCheckpointPair, NodeError> {
+        Ok(self.read_review_pairs(vec![request]).await?[0].0)
+    }
+
+    // All selections are checked in one authority read. A superseded grant
+    // invalidates the whole reply, even if that job would need a preview.
+    async fn read_review_pairs(
+        &self,
+        requests: Vec<ManagedReviewPreviewRequest>,
+    ) -> Result<Vec<(AcceptedCheckpointPair, SnapshotId)>, NodeError> {
         match self
             .authority
-            .read_journal(move |journal| Ok(require_review_pair(journal, request)?))
+            .read_journal(move |journal| {
+                requests
+                    .into_iter()
+                    .map(|request| Ok((require_review_pair(journal, request)?, request.target)))
+                    .collect()
+            })
             .await
         {
             Ok(pair) => Ok(pair),
@@ -279,27 +293,40 @@ impl Node {
         request: ManagedReviewPreviewRequest,
         edit_budget: u32,
     ) -> Result<Option<Vec<Change>>, NodeError> {
+        Ok(self
+            .review_batch_diff(&[request], edit_budget)
+            .await?
+            .and_then(|mut changes| changes.pop()))
+    }
+
+    pub(crate) async fn review_batch_diff(
+        &self,
+        requests: &[ManagedReviewPreviewRequest],
+        edit_budget: u32,
+    ) -> Result<Option<Vec<Vec<Change>>>, NodeError> {
+        if requests.is_empty() || requests.len() > fabric_client::api::MAX_REVIEW_BATCH {
+            return Err(refused("invalid review batch size"));
+        }
         if edit_budget as usize > EDIT_BUDGET {
             return Err(refused("review excerpt budget exceeds 1 MiB"));
         }
-        let pair = self.read_review_pair(request).await?;
+        let pairs = self.read_review_pairs(requests.to_vec()).await?;
         let changes = with_store(&self.store, move |store| {
-            let changes =
-                fabric_store::diff::verified_changes(store, &pair, request.target, edit_budget)
-                    .map_err(refused)?;
-            // Leave room for the control envelope and the fixed-size selection.
-            // An unusually large diff can still use the on-disk preview.
+            let changes = fabric_store::diff::verified_batch_changes(store, &pairs, edit_budget)
+                .map_err(refused)?;
+            // Reserve envelope space and a conservative bound for each
+            // fixed-width selection. Never return a truncated comparison.
+            let overhead = 4096 + pairs.len() * 1024;
             if let Some(rows) = &changes
                 && serde_json::to_vec(rows).map_err(refused)?.len()
-                    > fabric_client::frame::MAX_FRAME - 4096
+                    > fabric_client::frame::MAX_FRAME - overhead
             {
                 return Ok(None);
             }
             Ok(changes)
         })
         .await?;
-        // The grant may have been superseded while verifying the objects.
-        self.read_review_pair(request).await?;
+        self.read_review_pairs(requests.to_vec()).await?;
         Ok(changes)
     }
 
