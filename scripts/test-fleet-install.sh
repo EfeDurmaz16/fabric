@@ -58,7 +58,7 @@ test -s "$bundle/fleet_schedule.py"
 if python3 -c 'import tomllib' 2>/dev/null; then
   python3 -B "$bundle/fleet_schedule.py" --help >/dev/null
 fi
-for tool in image cache context events; do
+for tool in image cache context events activity; do
   python3 -B "$bundle/fleet_$tool.py" --help >/dev/null
 done
 cd "$work"

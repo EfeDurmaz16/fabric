@@ -2,7 +2,8 @@
 
 Watch one job on its authority. These reads call `fabric managed inspect
 JOB --json` once per sample, with a one-second pause between calls.
-By default the script only observes.
+By default the script only observes. With the [fleet bundle](fleet-install.md),
+replace `scripts/fleet_activity.py` below with `"$dest/fleet_activity.py"`.
 
 ```sh
 python3 scripts/fleet_activity.py --job "$JOB" --samples 65
