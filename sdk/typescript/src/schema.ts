@@ -54,6 +54,7 @@ export const OPS = [
   "managed_drain",
   "managed_placement_plan",
   "managed_submit",
+  "managed_submit_group",
   "managed_consumer_plan",
   "managed_consumer_admit",
   "managed_review_preview",
@@ -1390,6 +1391,17 @@ export const Request = z.discriminatedUnion("op", [
     source: ManagedSource,
     policy: optional(ManagedPolicy),
   }),
+  z.object({
+    op: z.literal("managed_submit_group"),
+    jobs: z.array(z.strictObject({
+      operation_key: OperationKey,
+      goal: Goal,
+      harness: RequestHarness,
+      acceptance: z.array(UnicodeText),
+      snapshot: SnapshotId,
+      policy: ManagedPolicy.nullable().optional(),
+    })),
+  }),
   z.strictObject({
     op: z.literal("managed_consumer_plan"),
     operation_key: OperationKey,
@@ -1690,6 +1702,10 @@ export const Reply = z.discriminatedUnion("kind", [
     })),
   }),
   z.object({ kind: z.literal("managed_submit"), ...managedOperation }),
+  z.object({
+    kind: z.literal("managed_submit_group"),
+    jobs: z.array(z.object({ operation_key: OperationKey, job: JobId, replayed: z.boolean() })),
+  }),
   z.object({ kind: z.literal("managed_consumer_plan") }),
   z.object({ kind: z.literal("managed_consumer_admit"), ...managedOperation }),
   z.object({
@@ -1769,6 +1785,8 @@ export type ManagedOperation = ReplyTo<
   | "managed_submit"
   | "managed_consumer_admit"
 >;
+export type SnapshotSubmit = RequestOf<"managed_submit_group">["jobs"][number];
+export type ManagedSubmitGroup = ReplyTo<"managed_submit_group">;
 export type ManagedInspection = ReplyTo<"managed_inspect">;
 export type ManagedPlacementPlan = ReplyTo<"managed_placement_plan">;
 export type Imported = ReplyTo<"managed_import">;

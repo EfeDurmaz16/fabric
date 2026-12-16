@@ -250,6 +250,7 @@ function launched(message: unknown, pointer: string): boolean {
   const approval = op === "managed_review_approve" && ["", "/preview", "/preview/input"].includes(pointer);
   return (
     consumer || review || approval ||
+    (op === "managed_submit_group" && /^\/jobs\/\d+$/.test(pointer)) ||
     isHarness(at(message, pointer)) ||
     isPlan(message) ||
     steps.some((_, index) => isPlan(at(message, `/${steps.slice(0, index + 1).join("/")}`)))
