@@ -14,6 +14,8 @@ use fabric_client::api::{
 };
 use fabric_core::id::{ChunkId, JobId, SnapshotId};
 use fabric_core::managed::GrantToken;
+pub(super) use fabric_core::managed::review_diff::Version;
+use fabric_core::managed::review_diff::{Change, EDIT_BUDGET, edit};
 use fabric_store::capture::LARGE_UNTRACKED_LIMIT;
 use serde::Serialize;
 use serde_json::json;
@@ -101,29 +103,6 @@ fn select(
     }))
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize)]
-pub(super) struct Version {
-    pub(super) kind: &'static str,
-    pub(super) mode: u32,
-    pub(super) blake3: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct Change {
-    path: String,
-    before: Option<Version>,
-    after: Option<Version>,
-    /// One changed span, omitted for binary and large edits.
-    edit: Option<Edit>,
-}
-
-#[derive(Debug, Serialize)]
-struct Edit {
-    line: usize,
-    removed: String,
-    added: String,
-}
-
 type Tree = BTreeMap<String, Version>;
 
 pub(super) fn file_bytes(path: &Path) -> Result<Vec<u8>> {
@@ -170,7 +149,7 @@ pub(super) fn tree(root: &Path) -> Result<Tree> {
             paths.insert(
                 name.to_owned(),
                 Version {
-                    kind,
+                    kind: kind.to_owned(),
                     mode: meta.permissions().mode() & 0o777,
                     blake3: digest.map(|v| v.to_string()),
                 },
@@ -216,31 +195,14 @@ fn changes(root: &Path, budget: &mut usize) -> Result<Vec<Change>> {
         if before == after {
             continue;
         }
-        let mut edit = None;
-        if *budget > 0
+        let edit = if *budget > 0
             && let Some(left) = excerpt(&target, &path, before.as_ref())?
             && let Some(right) = excerpt(&child, &path, after.as_ref())?
-            && left != right
         {
-            let mut a: Vec<_> = left.split_inclusive('\n').collect();
-            let mut b: Vec<_> = right.split_inclusive('\n').collect();
-            let shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-            while a.len() > shared && b.len() > shared && a.last() == b.last() {
-                a.pop();
-                b.pop();
-            }
-            let removed = a[shared..].concat();
-            let added = b[shared..].concat();
-            let size = removed.len() + added.len();
-            if size <= (*budget).min(16 * 1024) {
-                *budget -= size;
-                edit = Some(Edit {
-                    line: shared + 1,
-                    removed,
-                    added,
-                });
-            }
-        }
+            edit(&left, &right, budget)
+        } else {
+            None
+        };
         result.push(Change {
             path,
             before,
@@ -249,6 +211,38 @@ fn changes(root: &Path, budget: &mut usize) -> Result<Vec<Change>> {
         });
     }
     Ok(result)
+}
+
+// Older daemons can only materialize reviews. Never retry a refused or
+// corrupt selection via the legacy operation.
+async fn compare(
+    client: &Client,
+    expected: ManagedReviewPreviewRequest,
+    budget: &mut usize,
+) -> Result<Vec<Change>> {
+    let request = Request::ManagedReviewDiff {
+        request: Box::new(expected),
+        edit_budget: u32::try_from(*budget)?,
+    };
+    match client.call(&request, |_| {}).await {
+        Ok(Reply::ManagedReviewDiff { selection, changes }) => {
+            ensure!(selection == expected.into(), "review selection changed");
+            if let Some(rows) = changes {
+                for span in rows.iter().filter_map(|row| row.edit.as_ref()) {
+                    *budget = budget
+                        .checked_sub(span.bytes())
+                        .context("review exceeded excerpt budget")?;
+                }
+                return Ok(rows);
+            }
+        }
+        Err(fabric_client::ClientError::Unsupported {
+            op: fabric_client::api::Op::ManagedReviewDiff,
+        }) => {}
+        Err(error) => return Err(Refused::from_client(error)),
+        Ok(_) => bail!("review diff reply missing"),
+    }
+    with_preview(client, expected, |root| changes(root, budget)).await
 }
 
 pub(super) async fn selection(
@@ -434,14 +428,12 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
     let sources = Sources::load(&args.batch, jobs.len())?;
     let base = sources.base;
     let mut rows = Vec::new();
-    let mut budget = 1024 * 1024;
+    let mut budget = EDIT_BUDGET;
     for (index, job) in jobs.into_iter().enumerate() {
         let (goal_base, _) = sources.goal(index)?;
         let request = selection(client, job.parse()?, goal_base, &args.batch, index).await?;
         let changes = match request {
-            Some(expected) => {
-                with_preview(client, expected, |root| changes(root, &mut budget)).await?
-            }
+            Some(expected) => compare(client, expected, &mut budget).await?,
             None => Vec::new(),
         };
         rows.push(Alternative {
