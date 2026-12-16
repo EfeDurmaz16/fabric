@@ -9,6 +9,10 @@
 //! the store that keeps it, and a manifest against its snapshot id, so the
 //! other side's word decides nothing that is not checked.
 
+mod codec;
+mod incremental;
+
+use incremental::{Base, INVENTORY_LIMIT};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -20,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 use crate::objects::{MAX_BATCH_BYTES, MAX_MANIFEST_LEN, Objects, max_stored_len};
 use crate::target::{DirTarget, Head, Heads, Remote, TreeName};
-use crate::{NAME, SyncError};
+use crate::{NAME, SyncError, WireStats};
 
 /// The protocol version both sides speak.
 const VERSION: u64 = 1;
@@ -43,14 +47,15 @@ fn bad(reason: impl Into<String>) -> SyncError {
     }
 }
 
-fn write_frame(out: &mut dyn Write, header: &Value, blob: &[u8]) -> io::Result<()> {
+fn write_frame(out: &mut dyn Write, header: &Value, blob: &[u8]) -> io::Result<u64> {
     let header = header.to_string();
     let len = |n: usize| u32::try_from(n).map_err(|_| io::Error::other("frame too long"));
     out.write_all(&len(header.len())?.to_be_bytes())?;
     out.write_all(header.as_bytes())?;
     out.write_all(&len(blob.len())?.to_be_bytes())?;
     out.write_all(blob)?;
-    out.flush()
+    out.flush()?;
+    Ok(8 + header.len() as u64 + blob.len() as u64)
 }
 
 /// A header and its blob.
@@ -80,15 +85,20 @@ fn read_frame(input: &mut dyn Read) -> Result<Option<Frame>, SyncError> {
     input.read_exact(&mut header).map_err(cut("a header"))?;
     input.read_exact(&mut len).map_err(cut("a frame"))?;
     let blob_len = u32::from_be_bytes(len) as usize;
-    if blob_len > max_blob() {
+    let Ok(Value::Object(header)) = serde_json::from_slice(&header) else {
+        return Err(bad("a header that is not a JSON object"));
+    };
+    let limit = match header.get("op").and_then(Value::as_str) {
+        Some("missing_z") => zstd::zstd_safe::compress_bound(INVENTORY_LIMIT) + 69,
+        Some("publish_z") => codec::MAX_RAW,
+        _ => max_blob(),
+    };
+    if blob_len > limit {
         return Err(bad(format!("a blob of {blob_len} bytes")));
     }
     let mut blob = vec![0u8; blob_len];
     input.read_exact(&mut blob).map_err(cut("a blob"))?;
-    match serde_json::from_slice(&header) {
-        Ok(Value::Object(map)) => Ok(Some((map, blob))),
-        _ => Err(bad("a header that is not a JSON object")),
-    }
+    Ok(Some((header, blob)))
 }
 
 fn text<'a>(header: &'a Map<String, Value>, key: &str) -> Result<&'a str, SyncError> {
@@ -187,6 +197,7 @@ pub fn serve(path: &str, input: impl Read, output: impl Write) -> Result<(), Syn
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let dir = expand(path, home.as_deref())?;
     let mut target: Option<DirTarget> = None;
+    let mut base = None;
     while let Some((header, blob)) = read_frame(&mut input)? {
         let op = text(&header, "op")?.to_owned();
         if op == "bye" {
@@ -194,9 +205,9 @@ pub fn serve(path: &str, input: impl Read, output: impl Write) -> Result<(), Syn
             return Ok(());
         }
         let answered = if op == "hello" {
-            hello(&header, &dir, &mut target)
+            hello(&header, &dir, &mut target, &mut base)
         } else if let Some(target) = target.as_mut() {
-            answer(target, &op, &header, &blob)
+            answer(target, &op, &header, &blob, base.as_mut())
         } else {
             Err(bad("a request before hello"))
         };
@@ -239,6 +250,7 @@ fn hello(
     header: &Map<String, Value>,
     dir: &Path,
     target: &mut Option<DirTarget>,
+    base: &mut Option<Base>,
 ) -> Result<(Value, Vec<u8>), SyncError> {
     let version = header.get("version").and_then(Value::as_u64);
     if version != Some(VERSION) {
@@ -248,7 +260,13 @@ fn hello(
     }
     let create = header.get("create").and_then(Value::as_bool) == Some(true);
     *target = Some(DirTarget::open(dir, create)?);
-    Ok((json!({ "ok": true, "version": VERSION }), Vec::new()))
+    let mut reply = json!({ "ok": true, "version": VERSION });
+    *base = None;
+    if create && header.get("delta") == Some(&Value::Bool(true)) && incremental::enabled() {
+        *base = Some(Base::default());
+        reply["delta"] = Value::Bool(true);
+    }
+    Ok((reply, Vec::new()))
 }
 
 fn answer(
@@ -256,6 +274,7 @@ fn answer(
     op: &str,
     header: &Map<String, Value>,
     blob: &[u8],
+    base: Option<&mut Base>,
 ) -> Result<(Value, Vec<u8>), SyncError> {
     let snapshot =
         || -> Result<SnapshotId, SyncError> { parse(text(header, "id")?, "snapshot id") };
@@ -266,6 +285,19 @@ fn answer(
         "manifest_chunks" => {
             let (len, ids) = target.manifest_chunks(snapshot()?)?;
             done(json!({ "ok": true, "len": len, "ids": id_list(&ids) }))
+        }
+        "missing_z" => {
+            let base = base.ok_or_else(|| bad("incremental push not negotiated"))?;
+            let index = header
+                .get("n")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| bad("missing inventory index"))?;
+            let Some(raw) = codec::decode(blob, base.batch(index), INVENTORY_LIMIT)? else {
+                return done(json!({"ok":true,"retry":true}));
+            };
+            let missing = target.missing(&incremental::unpack(&raw)?)?;
+            done(json!({"ok":true,"missing":id_list(&missing)}))
         }
         "missing" => {
             let missing = target.missing(&ids(header, "ids")?)?;
@@ -283,11 +315,25 @@ fn answer(
             target.put(&chunks)?;
             done(json!({ "ok": true }))
         }
+        "publish_z" => {
+            let base = base.ok_or_else(|| bad("incremental push not negotiated"))?;
+            let Some(raw) = codec::decode(blob, base.manifest.as_deref(), codec::MAX_RAW)? else {
+                return done(json!({"ok":true,"retry":true}));
+            };
+            let id = target.publish(&raw)?;
+            done(json!({"ok":true,"id":id.to_string()}))
+        }
         "publish" => {
             let id = target.publish(blob)?;
             done(json!({ "ok": true, "id": id.to_string() }))
         }
-        "head" => done(json!({ "ok": true, "head": head_value(target.head(&name()?)?) })),
+        "head" => {
+            let head = target.head(&name()?)?;
+            if let Some(base) = base {
+                *base = head.map(|h| Base::load(target, h)).unwrap_or_default();
+            }
+            done(json!({ "ok": true, "head": head_value(head) }))
+        }
         "set_head" => {
             let expected = match header.get("expected") {
                 None | Some(Value::Null) => None,
@@ -295,6 +341,9 @@ fn answer(
             };
             let new = read_head(header.get("new"))?.ok_or_else(|| bad("no new head"))?;
             target.set_head(&name()?, expected, new)?;
+            if let Some(base) = base {
+                *base = Base::default();
+            }
             done(json!({ "ok": true }))
         }
         other => Err(bad(format!("an unknown request {other}"))),
@@ -332,6 +381,9 @@ const TAIL: usize = 4096;
 
 /// A target behind `ssh`.
 pub(crate) struct SshRemote {
+    stats: WireStats,
+    base: Base,
+    batch: usize,
     child: Child,
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
@@ -409,11 +461,17 @@ impl SshRemote {
             tail,
             reader: Some(reader),
             path: path.to_owned(),
+            stats: WireStats::default(),
+            base: Base::default(),
+            batch: 0,
         };
-        remote.call(
-            &json!({ "op": "hello", "version": VERSION, "create": create }),
-            &[],
-        )?;
+        let offer = create && incremental::enabled();
+        let mut hello = json!({ "op": "hello", "version": VERSION, "create": create });
+        if offer {
+            hello["delta"] = Value::Bool(true);
+        }
+        let (reply, _) = remote.call(&hello, &[])?;
+        remote.stats.incremental = offer && reply.get("delta") == Some(&Value::Bool(true));
         Ok(remote)
     }
 
@@ -436,7 +494,14 @@ impl SshRemote {
     fn call(&mut self, header: &Value, blob: &[u8]) -> Result<Frame, SyncError> {
         let sent = write_frame(&mut self.input, header, blob);
         let answer = match sent {
-            Ok(()) => read_frame(&mut self.output),
+            Ok(n) => {
+                self.stats.sent_bytes += n;
+                // Count exactly the bytes consumed, independent of read-ahead.
+                let mut input = self.output.by_ref().take(u64::MAX);
+                let result = read_frame(&mut input);
+                self.stats.received_bytes += u64::MAX - input.limit();
+                result
+            }
             Err(e) => Err(lost(e)),
         };
         let (answer, blob) = match answer {
@@ -500,7 +565,7 @@ impl Objects for SshRemote {
     }
 
     fn missing(&mut self, asked: &[ChunkId]) -> Result<Vec<ChunkId>, SyncError> {
-        let (answer, _) = self.call(&json!({ "op": "missing", "ids": id_list(asked) }), &[])?;
+        let answer = self.inventory(asked)?;
         let missing = ids(&answer, "missing")?;
         let asked: std::collections::HashSet<&ChunkId> = asked.iter().collect();
         if missing.iter().any(|id| !asked.contains(id)) {
@@ -538,7 +603,7 @@ impl Objects for SshRemote {
     }
 
     fn publish(&mut self, manifest: &[u8]) -> Result<SnapshotId, SyncError> {
-        let (answer, _) = self.call(&json!({ "op": "publish" }), manifest)?;
+        let answer = self.publish_metadata(manifest)?;
         parse(text(&answer, "id")?, "snapshot id")
     }
 }
@@ -565,14 +630,20 @@ impl Heads for SshRemote {
 }
 
 impl Remote for SshRemote {
-    fn close(mut self: Box<Self>) -> Result<(), SyncError> {
+    fn prepare_push(&mut self, store: &mut fabric_store::store::Store, head: Head) {
+        if self.stats.incremental {
+            self.base = Base::load(&mut crate::objects::StoreObjects(store), head);
+        }
+    }
+
+    fn close(mut self: Box<Self>) -> Result<Option<WireStats>, SyncError> {
         self.call(&json!({ "op": "bye" }), &[])?;
         let status = self.child.wait().map_err(lost)?;
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
         if status.success() {
-            Ok(())
+            Ok(Some(self.stats))
         } else {
             let said = self.said();
             Err(SyncError::Unreachable {
@@ -626,6 +697,29 @@ mod tests {
             );
         }
         assert!(read_frame(&mut &frame[..0]).unwrap().is_none());
+    }
+
+    #[test]
+    fn compressed_requests_require_negotiation_and_have_smaller_wire_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = DirTarget::open(dir.path(), true).unwrap();
+        for op in ["missing_z", "publish_z"] {
+            let request = json!({"op":op,"n":0});
+            let packet = codec::encode(&[1; 32], None).unwrap();
+            let error =
+                answer(&mut target, op, request.as_object().unwrap(), &packet, None).unwrap_err();
+            assert!(
+                matches!(error, SyncError::Protocol { reason } if reason.contains("negotiated"))
+            );
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &request, &[]).unwrap();
+            frame.truncate(frame.len() - 4);
+            frame.extend_from_slice(&(5u32 << 20).to_be_bytes());
+            assert!(matches!(
+                read_frame(&mut frame.as_slice()),
+                Err(SyncError::Protocol { .. })
+            ));
+        }
     }
 
     #[test]

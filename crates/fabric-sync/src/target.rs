@@ -17,7 +17,7 @@ use fabric_store::objects::ChunkParams;
 use fabric_store::store::{Store, StoreError};
 
 use crate::objects::{self, Objects};
-use crate::{SyncError, io_err};
+use crate::{SyncError, WireStats, io_err};
 
 /// A parsed `TARGET` argument.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,8 +174,11 @@ pub(crate) trait Heads {
 
 /// A target: its objects and its heads.
 pub(crate) trait Remote: Objects + Heads {
+    /// Offer the last shared head as a compression hint on normal pushes.
+    fn prepare_push(&mut self, _store: &mut Store, _head: Head) {}
+
     /// Lets the other side go; an SSH side is asked to exit and waited for.
-    fn close(self: Box<Self>) -> Result<(), SyncError>;
+    fn close(self: Box<Self>) -> Result<Option<WireStats>, SyncError>;
 }
 
 /// A target directory, opened with its store's lock held.
@@ -276,8 +279,8 @@ impl Heads for DirTarget {
 }
 
 impl Remote for DirTarget {
-    fn close(self: Box<Self>) -> Result<(), SyncError> {
-        Ok(())
+    fn close(self: Box<Self>) -> Result<Option<WireStats>, SyncError> {
+        Ok(None)
     }
 }
 

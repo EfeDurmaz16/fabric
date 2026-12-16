@@ -803,7 +803,7 @@ fn failure(error: &SyncError, argv: &[String]) -> Failure {
 /// The answer of a push or pull as the JSON document carries it.
 fn document(report: &SyncReport) -> Value {
     let c = report.counters;
-    json!({
+    let mut doc = json!({
         "sync": {
             "name": report.name.as_str(),
             "snapshot": report.snapshot.to_string(),
@@ -819,7 +819,18 @@ fn document(report: &SyncReport) -> Value {
             "warnings": report.warnings,
         },
         "outcome": report.outcome.as_str(),
-    })
+    });
+    if let Some(w) = c.wire {
+        doc["sync"]["wire"] = json!({
+            "mode": if w.incremental { "incremental" } else { "legacy" },
+            "sent_bytes": w.sent_bytes,
+            "received_bytes": w.received_bytes,
+            "compressed_frames": w.compressed_frames,
+            "dictionary_frames": w.dictionary_frames,
+            "retries": w.retries,
+        });
+    }
+    doc
 }
 
 #[expect(

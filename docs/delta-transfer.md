@@ -17,13 +17,62 @@ Keep using that home for subsequent pushes. Its catalog records the profile. Exi
 
 The profile affects newly captured content. It can reuse unchanged regions when the source edits one large file. It still reads and hashes the source. Smaller chunks mean more catalog entries, file operations and manifest bytes. A rewrite, a Git bundle repack or mismatched sender profiles can limit reuse. The daemon keeps its existing chunking policy.
 
+## SSH push metadata
+
+The `codex/incremental-sync` branch adds negotiated metadata compression to standalone `fabric-sync push`. Use the same source home and named SSH target for both pushes. Run `fabric-sync push box:sync --json` again after an edit. A positive `sync.wire.dictionary_frames` shows that the sender used the last shared snapshot. Either side can set `FABRIC_SYNC_INCREMENTAL=0` to use the original messages. Older peers keep working.
+
+`sync.bytes_sent` still counts stored objects and the uncompressed manifest. For the full exchange use `sync.wire.sent_bytes + sync.wire.received_bytes`. These include requests, replies and retries between hello and bye. See [ADR 0032](adr/0032-incremental-ssh-metadata.md) for bounds and fallback.
+
+### Reproduce a comparison
+
+With Cargo dependencies cached, run from the Fabric checkout on macOS or Linux.
+
+```sh
+python3 scripts/bench-incremental-sync.py > results.csv
+```
+
+To repeat the Capsule edit with an existing release binary and local checkout, run
+
+```sh
+python3 scripts/bench-incremental-sync.py --binary target/release/fabric-sync \
+  --repo ../capsule --ref f8540db8ed17f1f411781cd76f38addad6b327ec > capsule.csv
+```
+
+The script extracts a fresh Git archive per arm, with no Git history. Each pair alternates which arm runs first. The launcher directly executes the real server on the client's pipes. No intermediary reads or changes frames. It measures a cold push, an unchanged push, one edit and a fresh pull into a new home. It checks the snapshot ID and compares file contents and symlink targets. Only the files admitted by the normal capture policy are included.
+
+### Local measurements, 2026-12-16
+
+Three pairs per repository, release build on Apple silicon. The edit changed one CLI description in Capsule and appended one line to each other README. Each edit sent one data object. The first two byte columns are median Fabric protocol totals. The final column is a separate single pair per repository over real OpenSSH on 127.0.0.1, with a new connection for every command, pinned host keys and SSH compression disabled.
+
+| Archive | Files captured | Original bytes | Incremental bytes | Saved | OpenSSH bytes before / after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| laravel/rust d72b9ce | 65 | 12,499 | 2,496 | 80.03% | 20,312 / 10,296 |
+| EfeDurmaz16/capsule f8540db | 1,398 | 249,909 | 2,595 | 98.96% | 257,920 / 10,432 |
+| EfeDurmaz16/fabric 3ff85dee | 2,435 | 407,399 | 2,772 | 99.32% | 415,568 / 10,648 |
+| vercel/eve ffcdcc69 | 3,802 | 653,612 | 4,013 | 99.39% | 662,024 / 11,928 |
+
+One path each in Fabric and Eve was excluded. All 24 fresh pipe restores and eight SSH restores matched. OpenSSH totals sum the sent and received counters from `ssh -v`, including transport overhead. The SSH matrix used the final build after a retry optimization. The pipe measurements preceded it and had zero retries.
+
+| Edit | Median wall ms before / after | Median CPU ms before / after |
+| --- | ---: | ---: |
+| Laravel | 116 / 122 | 41 / 43 |
+| Capsule | 414 / 353 | 322 / 280 |
+| Fabric | 573 / 587 | 506 / 512 |
+| Eve | 861 / 1,045 | 770 / 905 |
+
+Wall time includes process startup. CPU sums user and system time for the client and its children on the pipe. Other builds overlapped with these tests. Timings varied in both directions. The evidence supports a reduction in bytes. It does not establish faster job recovery or a WAN speedup. Cold pushes saved 1.73% to 4.30% of application bytes. Fresh pulls used the original protocol and matched byte counts.
+
+In three extra OpenSSH runs per version on Capsule, the original 3ff85dee binary exchanged 257,912 bytes at the median for the edit. The candidate used 10,432. Moving aside one 1,064 byte object after an unchanged push caused exactly that object to be sent and restored in each run. A separate mixed version check with a Git commit verified HEAD, status and the uncommitted diff with either end upgraded first.
+
+[Raw samples](measurements/incremental-sync.csv) use `pipe` for application counters, `ssh` for the same binary with compression disabled and enabled, and `ssh-version` for the extra comparison between builds. The standalone script reproduces the pipe test. SSH measurements require a separate SSH server.
+
 ## Receiver guarantees
 
 - The standalone receiver hashes candidate data hits during the missing-object query. A damaged hit stops that copy before it publishes the new snapshot or advances its head. Repair the affected store before retrying. This check costs CPU on an unchanged push. It does not audit historical snapshots or override the existing shortcut for a snapshot already in the catalog.
 - Both standalone and daemon transfers use the same bounded object import. The store decompresses and verifies the BLAKE3 ID before linking an incoming single zstd frame. It normalizes valid encodings without a size, empty objects and padded frames through local compression. Bad hashes and oversized objects fail. Publication still uses the existing flush and catalog transaction.
-- The daemon retains the network verifier and the decompressed-byte budget. The store independently validates the frame again. Managed transfer logs include `compressed_bytes` alongside the original logical `bytes`. These count verified received data, including retries, before persistence. They exclude protocol overhead. The daemon's cache lookup still checks presence. No wire format or schema changed.
+- The daemon retains the network verifier and the decompressed-byte budget. The store independently validates the frame again. Managed transfer logs include `compressed_bytes` alongside the original logical `bytes`. These count verified received data, including retries, before persistence. They exclude protocol overhead. The daemon's cache lookup still checks presence. The daemon wire format and storage schema are unchanged.
 
-## Reproduce
+## Reproduce the chunk profile comparison
 
 ```sh
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=4

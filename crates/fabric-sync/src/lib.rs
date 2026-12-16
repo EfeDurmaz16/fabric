@@ -41,7 +41,7 @@ use std::path::PathBuf;
 
 use fabric_core::id::{JobId, SnapshotId};
 
-pub use crate::objects::Counters;
+pub use crate::objects::{Counters, WireStats};
 pub use crate::sync::{Home, Outcome, PullRequest, PushRequest, SyncReport, pull, push};
 pub use crate::target::{Target, TreeName};
 pub use crate::wire::serve;

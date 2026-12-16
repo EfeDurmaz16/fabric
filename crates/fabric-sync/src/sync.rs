@@ -434,7 +434,9 @@ pub fn push(home: &Home, req: &PushRequest) -> Result<SyncReport, SyncError> {
                     job: head.job,
                 });
             }
-            Some(state) if descends(&store, state.snapshot, head.snapshot)? => {}
+            Some(state) if descends(&store, state.snapshot, head.snapshot)? => {
+                remote.prepare_push(&mut store, head);
+            }
             _ => {
                 return Err(SyncError::TargetMoved {
                     name: name.to_string(),
@@ -476,7 +478,7 @@ pub fn push(home: &Home, req: &PushRequest) -> Result<SyncReport, SyncError> {
         head.map(|head| head.snapshot),
         Head { job, snapshot },
     )?;
-    remote.close()?;
+    counters.wire = remote.close()?;
     let (files, snapshot_bytes) = sizes(&store, &captured.manifest)?;
     let report = captured.report;
     let shown = |paths: Vec<fabric_core::path::RelPath>| -> Vec<String> {
@@ -518,7 +520,7 @@ pub fn pull(home: &Home, req: &PullRequest) -> Result<SyncReport, SyncError> {
     let empty = tree::is_empty(&tree)?;
     let state = home.state(&tree)?;
     if !empty && state.map(|state| state.snapshot) == Some(head.snapshot) {
-        remote.close()?;
+        let wire = remote.close()?;
         let manifest = store.manifest(head.snapshot)?;
         let (files, snapshot_bytes) = sizes(&store, &manifest)?;
         return Ok(report(
@@ -527,7 +529,10 @@ pub fn pull(home: &Home, req: &PullRequest) -> Result<SyncReport, SyncError> {
             head.snapshot,
             files,
             snapshot_bytes,
-            Counters::default(),
+            Counters {
+                wire,
+                ..Counters::default()
+            },
             &manifest,
         ));
     }
@@ -541,7 +546,7 @@ pub fn pull(home: &Home, req: &PullRequest) -> Result<SyncReport, SyncError> {
         head.snapshot,
         &mut counters,
     )?;
-    remote.close()?;
+    counters.wire = remote.close()?;
     let manifest = store.manifest(head.snapshot)?;
     let beside = Beside::of(&tree)?;
     let into = if empty {

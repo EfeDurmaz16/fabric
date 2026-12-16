@@ -49,11 +49,13 @@ pushed app to box:sync: 2313 files, sent 0.2 MiB of 5.3 MiB (2 of 2012 objects, 
 left behind: .env
 ```
 
-A second push sends only the objects the target does not have. In the bench tree (300 tracked files, 2,000 files in `node_modules`, a `dist`), after ten tracked files and one dependency changed, the second push sent 2 of 2,012 objects and 3% of the tree's bytes; most of what it sent was the snapshot's manifest, which lists every file (below). `--json` prints the counters as one document:
+A second push sends only missing objects. In a directory test with 2,313 files, ten tracked edits and one dependency change required two new objects. The existing `bytes_sent` counter includes the full serialized manifest and the stored object bytes. A directory report looks like this.
 
 ```json
 {"outcome":"pushed","sync":{"bytes_sent":174325,"files":2313,"hit_ratio":0.9990059642147118,"left_behind":[".env"],"name":"app","objects_needed":2012,"objects_sent":2,"snapshot":"<SNAPSHOT>","snapshot_bytes":5543843,"snapshots":1,"tracked_secrets":[],"warnings":[]}}
 ```
+
+For SSH, add `sync.wire.sent_bytes` and `sync.wire.received_bytes` to measure application traffic in both directions. This includes all frames through the final reply. SSH encryption and connection setup are outside these counters. On the `codex/incremental-sync` branch compatible peers automatically [compress push metadata](../delta-transfer.md#ssh-push-metadata). Set `FABRIC_SYNC_INCREMENTAL=0` on either end to disable it.
 
 ## Targets
 
@@ -99,7 +101,7 @@ This machine's side keeps a store and a small file per tree under `FABRIC_SYNC_H
 ## Known limits
 
 - **No node link yet.** v1 syncs to a directory and over SSH only. A paired Fabric node's authenticated link is not a target: the node's RPC carries chunks for a job it owns, and sync has no job or lease there. A target that speaks to a node is a follow-up.
-- **Every sync sends the whole manifest.** It lists every carried file, about 75 bytes each, so a tree with 100,000 files in `node_modules` sends a manifest of several MiB on every sync, even when nothing changed.
+- **Large manifests.** Manifests over 4 MiB use the original publish request. Every sync still builds or reads a complete manifest.
 - **Stores only grow.** Neither store forgets old snapshots yet; their objects are shared, so a store grows by what changed, not by the tree's size each time. A `gc` command is a follow-up.
 - **A pull survives a killed process, not a power loss.** Restore runs without a flush per file (the store's `ProcessCrash` durability), so a power loss during a pull can leave files whose bytes did not reach the drive; a node's resume flushes them.
 - **Large untracked files stop a push.** An untracked, not ignored file over 64 MiB is refused, as a suspend refuses it; ignore it or commit it.
