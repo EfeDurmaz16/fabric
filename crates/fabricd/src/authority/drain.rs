@@ -22,10 +22,15 @@ fn refuse(message: &str) -> NodeError {
     }
 }
 
-fn report(journal: Option<&Journal>, node: NodeId) -> Result<DrainReport, AuthorityError> {
+fn report(
+    journal: Option<&Journal>,
+    node: NodeId,
+    configured_slots: Option<std::num::NonZeroU16>,
+) -> Result<DrainReport, AuthorityError> {
     let mut report = DrainReport {
         node,
         cordoned: false,
+        configured_slots,
         blockers: Vec::new(),
         left_out: 0,
         requested: None,
@@ -106,13 +111,14 @@ impl Node {
         node: NodeId,
         action: DrainAction,
     ) -> Result<DrainReport, NodeError> {
+        let slots = self.authority.configured_slots(node);
         match action {
             DrainAction::Cordon | DrainAction::Resume => {
                 return Ok(self
                     .authority
                     .write_journal(true, move |journal| {
                         journal.set_runner_draining(node, action == DrainAction::Cordon)?;
-                        report(Some(journal), node)
+                        report(Some(journal), node, slots)
                     })
                     .await?);
             }
@@ -145,7 +151,7 @@ impl Node {
                 self.request_handoff(&state, node, attempt, to).await?;
                 let mut result = self
                     .authority
-                    .read_journal(move |journal| report(journal, node))
+                    .read_journal(move |journal| report(journal, node, slots))
                     .await?;
                 result.requested = Some(id);
                 return Ok(result);
@@ -153,7 +159,7 @@ impl Node {
         }
         Ok(self
             .authority
-            .read_journal(move |journal| report(journal, node))
+            .read_journal(move |journal| report(journal, node, slots))
             .await?)
     }
 

@@ -1703,6 +1703,7 @@ export const Reply = z.discriminatedUnion("kind", [
     kind: z.literal("managed_drain"),
     node: NodeId,
     cordoned: z.boolean(),
+    configured_slots: optional(z.number().int().min(1).max(0xffff)),
     blockers: z.array(z.object({ job: JobId, attempt: AttemptId, reason: UnicodeText })),
     left_out: z.number().int().min(0).max(U32_MAX),
     requested: optional(JobId),

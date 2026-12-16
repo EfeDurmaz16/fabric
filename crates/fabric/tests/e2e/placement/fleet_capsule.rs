@@ -122,7 +122,9 @@ case "$prompt" in"#,
     authority.start(None)?;
     let client = Client::new(authority.state().join("fabric.sock"));
     let jobs = admit(&env, &client, &authority, &runner, &spare).await?;
-    let checkpoint = cut_and_kill(&authority, &runner, jobs[0], &mut gate).await?;
+    wait_for(&runner.state().join("f7-ready-produce-a"), "primary output")?;
+    let checkpoint = checkpoint(&authority, &runner, jobs[0], 1).await?;
+    kill_primary(&runner, jobs[0], &mut gate)?;
     verify(&client, &authority, &runner, &spare, &jobs, checkpoint).await
 }
 
@@ -209,36 +211,39 @@ replay_safe = true
     Ok(jobs)
 }
 
-async fn cut_and_kill(
+async fn checkpoint(
     authority: &Node,
     runner: &Node,
     job: JobId,
-    gate: &mut fs::File,
+    count: usize,
 ) -> Fallible<SnapshotId> {
     let primary = &runner.id;
-    wait_for(&runner.state().join("f7-ready-produce-a"), "primary output")?;
     let journal = Journal::open(&authority.state().join("managed").join(FILE_NAME))?;
     authority.ok(&[
         "managed",
         "checkpoint",
         &job.to_string(),
         "--operation-key",
-        "cut",
+        &format!("cut-{count}"),
     ])?;
     let start = std::time::Instant::now();
-    let checkpoint = loop {
+    loop {
         let state = journal.job(job)?.ok_or("job missing")?;
-        if let [cut] = state.checkpoints.as_slice()
+        if state.checkpoints.len() == count
+            && let Some(cut) = state.checkpoints.last()
             && let Some(ack) = &cut.ack
         {
             assert_eq!(ack.fetched_from, primary.parse()?);
-            break cut.snapshot;
+            return Ok(cut.snapshot);
         }
         if start.elapsed() > Duration::from_secs(30) {
             return Err(format!("checkpoint missing {state:?}").into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    }
+}
+
+fn kill_primary(runner: &Node, job: JobId, gate: &mut fs::File) -> Fallible {
     fs::write(workspace(runner, job).join("after-cut"), "unprotected")?;
     let pid = rustix::process::Pid::from_raw(read_pid(&runner.state().join("actuator-pid"))?)
         .ok_or("invalid pid")?;
@@ -246,7 +251,7 @@ async fn cut_and_kill(
     // A failed signal must leave the actuator on its normal shutdown path.
     fs::write(runner.state().join("fault"), "SIGKILL")?;
     gate.write_all(b"release\n")?;
-    Ok(checkpoint)
+    Ok(())
 }
 
 async fn verify(
@@ -312,6 +317,7 @@ async fn verify(
 
 mod automatic;
 mod dual_loss;
+mod recovery;
 
 fn install_mixed_harness(env: &Env, goals: [&str; 2], burst_model: &str) -> Fallible {
     env.install_fake_codex()?;

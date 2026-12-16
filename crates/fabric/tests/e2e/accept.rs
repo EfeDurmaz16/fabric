@@ -23,7 +23,13 @@ fn setup(env: &Env) -> Fallible {
         r#"#!/bin/sh
 if [ "$1" = exec ]; then
     for arg do last=$arg; done
-    if [ "$last" = add ]; then
+    if [ "$last" = fail ]; then
+        exit 1
+    elif [ "$last" = noop ]; then
+        :
+    elif [ "${last#slot}" != "$last" ]; then
+        printf '%s' "$last" > "$last"
+    elif [ "$last" = add ]; then
         mkdir sub && printf 'new\000file' > 'sub/a b'
     else
         printf '%s\n' "$last" > hello.txt
@@ -227,5 +233,77 @@ touch build-artifact
     assert_eq!(applied["applied"], true);
     assert_eq!(fs::read_to_string(project.join("hello.txt"))?, "first\n");
     assert_eq!(fs::read(project.join("sub/a b"))?, b"new\0file");
+    Ok(())
+}
+
+#[test]
+fn all_verifies_ten_outputs_before_exact_approval_and_never_skips_a_job() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    setup(&env)?;
+    node.daemon_env("FAKE_CODEX_BURST_DELAY", "0".into());
+    node.start(None)?;
+    let repo = env.repo.to_str().ok_or("repo")?;
+    let accept = |batch: &str, args: &[&str], ok: bool| -> Fallible<String> {
+        let output = env
+            .command(env.fabric(), node.state())
+            .current_dir(&env.repo)
+            .args(["accept", batch, "--all"])
+            .args(args)
+            .output()?;
+        assert_eq!(output.status.success(), ok, "{output:?}");
+        Ok(String::from_utf8(if ok {
+            output.stdout
+        } else {
+            output.stderr
+        })?)
+    };
+    for (other, reason) in [
+        ("second", "conflicting job edits"),
+        ("noop", "has no edits"),
+        ("fail", "has no verified output"),
+    ] {
+        let result = answer(&node.ok(&[
+            "run", "--repo", repo, "--goal", "first", "--goal", other, "--json",
+        ])?)?;
+        let batch = result["batch"].as_str().ok_or("batch")?;
+        let watch = node.run(&["ps", batch, "--watch"])?;
+        assert_eq!(watch.status.success(), other != "fail", "{watch:?}");
+        let refusal = accept(batch, &[], false)?;
+        assert!(refusal.contains(reason), "{refusal}");
+        assert!(!env.repo.join("hello.txt").exists());
+    }
+
+    let script = env.repo.join(".git/fabric-verify");
+    fs::write(
+        &script,
+        r#"for i in 0 1 2 3 4 5 6 7 8 9; do test "$(cat slot$i)" = slot$i; done"#,
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o600))?;
+    let slots = (0..10).map(|i| format!("slot{i}")).collect::<Vec<_>>();
+    let mut args = vec!["run", "--repo", repo, "--json"];
+    for goal in &slots {
+        args.extend(["--goal", goal]);
+    }
+    let result = answer(&node.ok(&args)?)?;
+    let batch = result["batch"].as_str().ok_or("batch")?;
+    let watch = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(watch["succeeded"], 10, "{watch}");
+    let first = result["jobs"][0].as_str().ok_or("first")?;
+    accept(batch, &["--job", first], false)?;
+    let preview = answer(&accept(batch, &["--json"], true)?)?;
+    assert_eq!(preview["jobs"], result["jobs"]);
+    assert_eq!(preview["files"], serde_json::json!(slots));
+    let pending = preview["digest"].as_str().ok_or("pending")?;
+    let verified = answer(&accept(batch, &["--verify", pending, "--json"], true)?)?;
+    assert_eq!(verified["verification"]["status"], "passed");
+    let passed = verified["digest"].as_str().ok_or("passed")?;
+    accept(batch, &["--apply", pending], false)?;
+    assert!(git(&env, node.state(), &env.repo, &["status", "--porcelain"])?.is_empty());
+    let applied = answer(&accept(batch, &["--apply", passed, "--json"], true)?)?;
+    assert_eq!(applied["applied"], true);
+    for name in slots {
+        assert_eq!(fs::read_to_string(env.repo.join(&name))?, name);
+    }
     Ok(())
 }
