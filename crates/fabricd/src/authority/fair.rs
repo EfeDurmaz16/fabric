@@ -73,17 +73,29 @@ pub(super) fn order(journal: &Journal, jobs: &mut [ManagedState]) -> Result<(), 
     Ok(())
 }
 
-/// Equal creation times can scramble submission order on journal reload.
-/// Give a steady slot to the sibling that cannot burst. Only exchange
-/// siblings of one approved batch, preserving the actor's queue positions.
+/// Prioritize tight requirements only within a fixed window of eight
+/// sibling keys. A moving window would let a stream of new pinned creates
+/// keep passing the same flexible job after every grant or restart.
+/// Preserve actor turns and never cross a direct owner batch boundary.
 pub(super) fn restricted_first(jobs: &mut [ManagedState]) {
+    const WINDOW: usize = 8;
     let mut batches = HashMap::new();
     for (index, job) in jobs.iter().enumerate().filter(|(_, job)| waiting(job)) {
-        if let Some(batch) = direct_fleet_batch(job.operations[0].key.as_str()) {
+        let key = job.operations[0].key.as_str();
+        if let Some(batch) = direct_fleet_batch(key)
+            && let Some((_, ordinal)) = key.rsplit_once(':')
+            && let Ok(ordinal) = ordinal.parse::<usize>()
+        {
+            let policy = &job.job.policy.placement;
+            let priority = (
+                job.automatic_placement().is_some(),
+                policy.pin.is_none(),
+                policy.platform.is_none(),
+            );
             batches
-                .entry(batch)
+                .entry((batch, ordinal / WINDOW))
                 .or_insert_with(Vec::new)
-                .push((job.automatic_placement().is_some(), index));
+                .push((priority, index));
         }
     }
     let mut destinations = Vec::new();
@@ -110,5 +122,38 @@ fn permute(jobs: &mut [ManagedState], destinations: &mut [usize]) {
             jobs.swap(i, to);
             destinations.swap(i, to);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::fixture::{REMOTE, World};
+    use fabric_core::id::ChunkId;
+    use fabric_core::snapshot::Platform;
+
+    #[tokio::test]
+    async fn fixed_windows_preserve_actor_positions_even_after_a_grant() {
+        let world = World::new();
+        let key = |i| format!("direct-fleet-v1:{}:{i}", ChunkId::of(b"slots"));
+        let free = world.created(&key(0)).await;
+        let facade = world.created("facade:b:job").await;
+        let platform = world.created(&key(1)).await;
+        let pin = world.created_on(&key(7), Some(REMOTE)).await;
+        let late = world.created_on(&key(8), Some(REMOTE)).await;
+        let mut jobs = Vec::new();
+        for id in [free, facade, platform, pin, late] {
+            jobs.push(world.state(id).await);
+        }
+        jobs[2].job.policy.placement.platform = Some(Platform {
+            os: "linux".into(),
+            arch: "aarch64".into(),
+        });
+        restricted_first(&mut jobs);
+        let ids = |jobs: &[ManagedState]| jobs.iter().map(|j| j.job.id).collect::<Vec<_>>();
+        assert_eq!(ids(&jobs), [pin, facade, platform, free, late]);
+        jobs.remove(0);
+        restricted_first(&mut jobs);
+        assert_eq!(ids(&jobs), [facade, platform, free, late]);
     }
 }

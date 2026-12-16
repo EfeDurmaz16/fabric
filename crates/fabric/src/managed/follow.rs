@@ -308,6 +308,46 @@ fn delay_after(delay: Duration, changed: bool) -> Duration {
     }
 }
 
+// A completion near the end of a burst warrants one early look. At most
+// 4 + 3 + 2 + 1 additional inspections across the entire batch. An unchanged
+// early look must never postpone the regular poll or double its backoff.
+struct PollClock {
+    delay: Duration,
+    regular: Option<tokio::time::Instant>,
+}
+
+impl PollClock {
+    fn new() -> Self {
+        Self {
+            delay: INITIAL,
+            regular: None,
+        }
+    }
+
+    fn next(
+        &mut self,
+        changed: bool,
+        awaiting_activity: bool,
+        finished: bool,
+        remaining: usize,
+    ) -> Duration {
+        if let Some(at) = self.regular.take()
+            && !changed
+        {
+            return at.saturating_duration_since(tokio::time::Instant::now());
+        }
+        self.delay = delay_after(self.delay, changed);
+        if awaiting_activity {
+            self.delay = self.delay.min(Duration::from_secs(1));
+        }
+        if finished && remaining <= 4 {
+            self.regular = Some(tokio::time::Instant::now() + self.delay);
+            return INITIAL / 2;
+        }
+        self.delay
+    }
+}
+
 /// Observe the latest primary attempt through exit. A lost attempt can be
 /// replaced. A successful exit does not imply acceptance of its output.
 pub(crate) async fn follow(
@@ -357,9 +397,10 @@ async fn observe(
         .map(|id| id.parse::<JobId>())
         .collect::<Result<Vec<_>, _>>()?;
     let mut rows: Vec<Option<Observation>> = ids.iter().map(|_| None).collect();
-    let mut delay = INITIAL;
+    let mut clock = PollClock::new();
     let mut remaining = ids.len();
     while remaining > 0 {
+        let previous = remaining;
         let mut changed = false;
         let mut awaiting_activity = false;
         // One request at a time, never a thousand simultaneous socket opens.
@@ -405,11 +446,8 @@ async fn observe(
             reporter.update(&rows, remaining);
         }
         if remaining > 0 {
-            delay = delay_after(delay, changed);
-            if awaiting_activity {
-                delay = delay.min(Duration::from_secs(1));
-            }
-            tokio::time::sleep(delay).await;
+            let wait = clock.next(changed, awaiting_activity, remaining < previous, remaining);
+            tokio::time::sleep(wait).await;
         }
     }
     let outcomes: Vec<_> = rows.into_iter().flatten().collect();
@@ -656,6 +694,16 @@ mod tests {
             identify(old, Some("abc")),
             json!({"jobs": [], "batch": "abc"})
         );
+    }
+
+    #[test]
+    fn early_recheck_requires_new_completions_and_a_small_tail() {
+        let mut clock = PollClock::new();
+        assert_eq!(clock.next(true, false, true, 5), INITIAL);
+        assert_eq!(clock.next(true, false, true, 4), INITIAL / 2);
+        assert!(clock.next(false, false, false, 4) <= INITIAL);
+        assert_eq!(clock.next(false, false, false, 4), INITIAL * 2);
+        assert_eq!(clock.next(true, false, false, 1), INITIAL);
     }
 
     #[test]

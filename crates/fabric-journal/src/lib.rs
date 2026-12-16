@@ -149,6 +149,16 @@ pub enum CommitError {
     /// The domain refused it.
     #[error(transparent)]
     Domain(#[from] DomainError),
+    /// One member refused admission. New keys roll back with the group.
+    #[error("{reason}")]
+    GroupRejected {
+        /// Key of the refused member.
+        key: OperationKey,
+        /// The same domain refusal returned for an individual submission.
+        reason: Box<DomainError>,
+        /// Whether this refusal was already durable before the group.
+        replayed: bool,
+    },
     /// `SQLite` failed.
     #[error("journal: {0}")]
     Sqlite(SqliteError),
@@ -1101,6 +1111,41 @@ impl Journal {
             .collect())
     }
 
+    /// Check an idle alternative and every heartbeat saturation hint in one
+    /// grouped claim read. A released slot or unknown limit requires probing.
+    /// This never replaces admission under the write lock.
+    #[doc(hidden)]
+    pub fn can_defer_probes(
+        &self,
+        eligible: &[NodeId],
+        saturated: &[NodeId],
+    ) -> Result<bool, CommitError> {
+        let mut usage = eligible
+            .iter()
+            .chain(saturated)
+            .map(|node| (*node, 0))
+            .collect();
+        add_runner_usage(&self.conn, &mut usage)?;
+        for node in saturated {
+            let Some(limit) = self
+                .runner_limits
+                .as_ref()
+                .and_then(|limits| limits.get(node))
+            else {
+                return Ok(false);
+            };
+            if usage.get(node).is_none_or(|&n| n < u64::from(limit.get())) {
+                return Ok(false);
+            }
+        }
+        for &node in eligible {
+            if usage.get(&node) == Some(&0) && !self.runner_draining(node)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Keep only dedicated worker identities with no outstanding grants.
     /// Advisory before provisioning; grant admission still checks in its transaction.
     #[doc(hidden)]
@@ -1132,9 +1177,85 @@ impl Journal {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        provider::refuse_provider_key(&tx, &envelope.key)?;
-        checkpoint_consumer::refuse_reserved_key(&tx, &envelope.key)?;
-        review_approval::refuse_approval_key(&tx, &envelope.key)?;
+        let answer = Self::submit_in(
+            &tx,
+            envelope,
+            ids,
+            digest,
+            self.runner_limits.as_deref(),
+            self.resources.as_deref(),
+        )?;
+        if !answer.replayed {
+            Self::commit_submission(tx)?;
+        }
+        Ok(answer)
+    }
+
+    /// Admit an explicit group of ready creates in order, with one durability
+    /// barrier. A conflict or refusal rolls back every new key. Earlier committed
+    /// keys retain their original answers even across a lost group reply.
+    /// Independent calls to [`Self::submit`] never wait for a group.
+    pub fn submit_group(
+        &mut self,
+        group: &[(Envelope<Command>, NewIds)],
+    ) -> Result<Vec<Answer>, CommitError> {
+        if !(1..=100).contains(&group.len())
+            || group.iter().any(|(e, _)| {
+                e.job.is_some()
+                    || e.expected.is_some()
+                    || !matches!(e.body, Command::CreateJob { .. })
+            })
+        {
+            return Err(DomainError::BadEnvelope.into());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut answers = Vec::with_capacity(group.len());
+        for (envelope, ids) in group {
+            let digest =
+                request_digest(envelope).map_err(|e| CommitError::Encode(e.to_string()))?;
+            let answer = Self::submit_in(
+                &tx,
+                envelope,
+                *ids,
+                digest,
+                self.runner_limits.as_deref(),
+                self.resources.as_deref(),
+            )?;
+            if let StoredResult::Rejected(reason) = answer.result {
+                return Err(CommitError::GroupRejected {
+                    key: envelope.key.clone(),
+                    reason: Box::new(reason),
+                    replayed: answer.replayed,
+                });
+            }
+            answers.push(answer);
+        }
+        if answers.iter().any(|a| !a.replayed) {
+            Self::commit_submission(tx)?;
+        }
+        Ok(answers)
+    }
+
+    fn commit_submission(tx: rusqlite::Transaction<'_>) -> Result<(), CommitError> {
+        crashpoint::reached("submit.before_commit");
+        tx.commit()?;
+        crashpoint::reached("submit.after_commit");
+        Ok(())
+    }
+
+    fn submit_in(
+        tx: &rusqlite::Transaction<'_>,
+        envelope: &Envelope<Command>,
+        ids: NewIds,
+        digest: RequestDigest,
+        runner_limits: Option<&HashMap<NodeId, NonZeroU16>>,
+        resources: Option<&ResourceLimits>,
+    ) -> Result<Answer, CommitError> {
+        provider::refuse_provider_key(tx, &envelope.key)?;
+        checkpoint_consumer::refuse_reserved_key(tx, &envelope.key)?;
+        review_approval::refuse_approval_key(tx, &envelope.key)?;
         if let Some((stored_digest, bytes)) = tx
             .query_row(
                 "SELECT request_digest, result FROM operations WHERE op_key = ?1",
@@ -1143,7 +1264,6 @@ impl Journal {
             )
             .optional()?
         {
-            drop(tx);
             if RequestDigest::from_bytes(stored_digest) != digest {
                 return Err(DomainError::OperationConflict {
                     key: envelope.key.clone(),
@@ -1161,11 +1281,11 @@ impl Journal {
             });
         }
         let state = match envelope.job {
-            Some(job) => load_state(&tx, job)?,
+            Some(job) => load_state(tx, job)?,
             None => None,
         };
         let kind = envelope.body.kind();
-        let accepted = provider::accept(&tx, state.as_ref(), envelope, &ids)?;
+        let accepted = provider::accept(tx, state.as_ref(), envelope, &ids)?;
         let (result, bytes) = match accepted {
             Err(DomainError::Broken { reason }) => {
                 return Err(CommitError::Corrupt {
@@ -1197,16 +1317,13 @@ impl Journal {
                 (result, bytes)
             }
             Ok(transition) => {
-                check_runner_capacity(&tx, self.runner_limits.as_deref(), &transition)?;
-                if let Some(resources) = &self.resources {
-                    resources.check(&tx, state.as_ref(), &transition)?;
+                check_runner_capacity(tx, runner_limits, &transition)?;
+                if let Some(resources) = resources {
+                    resources.check(tx, state.as_ref(), &transition)?;
                 }
-                write_accepted(&tx, envelope, &ids, digest, state, &transition)?
+                write_accepted(tx, envelope, &ids, digest, state, &transition)?
             }
         };
-        crashpoint::reached("submit.before_commit");
-        tx.commit()?;
-        crashpoint::reached("submit.after_commit");
         Ok(Answer {
             result,
             bytes,
@@ -1542,6 +1659,45 @@ impl Journal {
             )
             .optional()?
             .is_some())
+    }
+
+    /// Only jobs that could have a launchable grant, in the same order as
+    /// `jobs`. A grant can still be cancelled or superseded. The authority
+    /// validates the operation and generation immediately before sending.
+    #[doc(hidden)]
+    pub fn jobs_with_grants(&self) -> Result<Vec<JobId>, CommitError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT j.job_id FROM attempts a JOIN jobs j ON j.job_id = a.job_id
+             WHERE a.status = 'granted' AND a.generation = j.generation
+             ORDER BY j.created_ms, j.job_id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+        Ok(rows
+            .map(|r| r.map(JobId::from_bytes))
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Avoid rebuilding historical projections on an idle dispatch pass.
+    #[doc(hidden)]
+    pub fn has_accepted_operations(&self) -> Result<bool, CommitError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'accepted')")?
+            .query_row([], |row| row.get(0))?)
+    }
+
+    /// A continue with a grant has already passed handoff placement.
+    #[doc(hidden)]
+    pub fn has_unplaced_continues(&self) -> Result<bool, CommitError> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM operations o
+             WHERE o.kind = 'continue' AND o.status = 'dispatched'
+             AND NOT EXISTS (SELECT 1 FROM attempts a
+                 WHERE a.job_id = o.job_id AND a.granted_by = o.operation_id))",
+            )?
+            .query_row([], |row| row.get(0))?)
     }
 
     /// Every managed job, oldest first.

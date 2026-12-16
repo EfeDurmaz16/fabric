@@ -812,6 +812,13 @@ fn an_entry_below_a_file_or_symlink_is_refused() {
         m.encode(),
         Err(ManifestError::UnderNonDir { index: 1 })
     ));
+    // A lexically intervening sibling need not be a descendant.
+    m.files.insert(1, dir("a.bin").unwrap());
+    m.files.push(dir("a/config/b").unwrap());
+    assert!(matches!(
+        m.encode(),
+        Err(ManifestError::UnderNonDir { index: 2 })
+    ));
     m.files[0].kind = EntryKind::Dir;
     assert!(m.encode().is_ok());
 }

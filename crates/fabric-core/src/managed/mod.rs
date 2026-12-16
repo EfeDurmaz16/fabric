@@ -97,6 +97,7 @@ pub mod package;
 pub mod place;
 pub mod placement;
 mod review_candidate;
+pub mod review_diff;
 pub mod secret_ref;
 pub mod source;
 mod transition;

@@ -163,14 +163,22 @@ pub fn git_source_checkpoint_diff(
     }
 
     let repo = CheckpointRepository::open(store, proof.result(), &result, git)?;
-    let base_items =
-        repo.tree(&commit)
-            .map_err(|source| GitCheckpointDiffError::SourceBaseUnavailable {
-                commit: proof.commit().clone(),
-                source,
-            })?;
-    let base = versions(&base_items, None)?;
-    let trees = Trees::read(&repo, git, None)?;
+    let head = head_commit(git);
+    let [committed, index, worktree] = checkpoint_commits(git, head.as_ref());
+    let [base, committed, index, worktree] = repo
+        .checkpoint_trees([&commit, committed, index, worktree])
+        .map_err(|(slot, source)| {
+            if slot == 0 {
+                GitCheckpointDiffError::SourceBaseUnavailable {
+                    commit: proof.commit().clone(),
+                    source,
+                }
+            } else {
+                GitCheckpointDiffError::Tree(source)
+            }
+        })?;
+    let base = versions(&base, None)?;
+    let trees = Trees::from_items(head, &committed, &index, &worktree, None)?;
     Ok(GitSourceCheckpointDiff {
         proof: proof.clone(),
         result_head: trees.head,
@@ -197,12 +205,26 @@ impl Trees {
         captured_modes: Option<&[(RelPath, Mode)]>,
     ) -> Result<Self, RestoreError> {
         let head = head_commit(state);
-        let committed = match &head {
-            Some(oid) => versions(&repo.tree(oid)?, None)?,
-            None => Versions::new(),
+        let [committed, index, worktree] = repo
+            .checkpoint_trees(checkpoint_commits(state, head.as_ref()))
+            .map_err(|(_, error)| error)?;
+        Self::from_items(head, &committed, &index, &worktree, captured_modes)
+    }
+
+    fn from_items(
+        head: Option<GitOid>,
+        committed: &[TreeItem],
+        index: &[TreeItem],
+        worktree: &[TreeItem],
+        captured_modes: Option<&[(RelPath, Mode)]>,
+    ) -> Result<Self, RestoreError> {
+        let committed = if head.is_some() {
+            versions(committed, None)?
+        } else {
+            Versions::new()
         };
-        let index = versions(&repo.tree(&state.index_commit)?, None)?;
-        let worktree = versions(&repo.tree(&state.worktree_commit)?, captured_modes)?;
+        let index = versions(index, None)?;
+        let worktree = versions(worktree, captured_modes)?;
         Ok(Self {
             head,
             committed,
@@ -210,6 +232,15 @@ impl Trees {
             worktree,
         })
     }
+}
+
+// An unborn branch has no committed files. Reuse the index slot in the batch.
+fn checkpoint_commits<'a>(state: &'a GitState, head: Option<&'a GitOid>) -> [&'a GitOid; 3] {
+    [
+        head.unwrap_or(&state.index_commit),
+        &state.index_commit,
+        &state.worktree_commit,
+    ]
 }
 
 pub(crate) fn head_commit(state: &GitState) -> Option<GitOid> {

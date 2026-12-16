@@ -21,6 +21,9 @@ use rustix::io::Errno;
 
 use crate::durable::{self, Published};
 
+mod lengths;
+pub(crate) use lengths::read_siblings;
+
 /// Why an object could not be written or read.
 #[derive(Debug, thiserror::Error)]
 pub enum ObjectError {
@@ -75,13 +78,18 @@ fn io_err(path: &Path, source: io::Error) -> ObjectError {
 /// wait on a FIFO, and the type is read from the open descriptor, so what
 /// the caller reads is the file that was checked.
 pub(crate) fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    Ok(open_regular_with_len(path)?.map(|(file, _)| file))
+}
+
+fn open_regular_with_len(path: &Path) -> io::Result<Option<(File, u64)>> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match rustix::fs::open(path, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(Errno::LOOP) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    Ok(file.metadata()?.is_file().then_some(file))
+    let meta = file.metadata()?;
+    Ok(meta.is_file().then_some((file, meta.len())))
 }
 
 /// The largest object a store writes: the bulk frame bound of ADR 0005.
@@ -234,6 +242,7 @@ pub struct ObjectStore {
     tmp_dir: PathBuf,
     params: ChunkParams,
     pending: Mutex<Pending>,
+    lengths: Mutex<lengths::Lengths>,
 }
 
 /// What the next `flush_shards` owes, behind one lock, so an object is
@@ -253,6 +262,7 @@ impl ObjectStore {
             tmp_dir: store_root.join("tmp"),
             params,
             pending: Mutex::new(Pending::default()),
+            lengths: Mutex::default(),
         }
     }
 
@@ -508,7 +518,7 @@ impl ObjectStore {
     pub fn read_stored(&self, id: ChunkId) -> Result<Vec<u8>, ObjectError> {
         let path = self.object_path(id);
         let bound = zstd::zstd_safe::compress_bound(MAX_OBJECT_LEN as usize);
-        let file = match open_regular(&path) {
+        let (file, len) = match open_regular_with_len(&path) {
             Ok(Some(file)) => file,
             Ok(None) => return Err(ObjectError::Corrupt { id }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -516,7 +526,6 @@ impl ObjectStore {
             }
             Err(e) => return Err(io_err(&path, e)),
         };
-        let len = file.metadata().map_err(|e| io_err(&path, e))?.len();
         if len > bound as u64 {
             return Err(ObjectError::Corrupt { id });
         }

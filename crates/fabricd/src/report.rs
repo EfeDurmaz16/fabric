@@ -251,11 +251,15 @@ impl Node {
         from: Option<NodeId>,
         beat: &Heartbeat,
     ) -> HeartbeatAnswer {
+        let received = tokio::time::Instant::now();
         let mut answer = heartbeat(&self.authority, self.id, from, beat).await;
         if !beat.running {
             // A presentation: the node runs nothing of these grants, so
             // nothing of theirs can be fetched from it on its word.
             return answer;
+        }
+        if let Some(peer) = from {
+            self.capacity_index.observe_running(peer, received, &answer);
         }
         if let Some((token, activity)) = live_activity(beat, &answer)
             && self.runner.observe_activity(token, activity.clone())

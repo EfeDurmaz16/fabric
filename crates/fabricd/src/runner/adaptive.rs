@@ -54,9 +54,29 @@ fn limit(reading: Reading, cap: usize, disk: u64, available: Option<u64>) -> (us
     }
 }
 
+/// One update per host sample, never per admission. A burst of retries must
+/// not open every slot on the first low CPU reading after saturation.
+#[derive(Default)]
+struct Recovery {
+    previous: Option<usize>,
+}
+
+impl Recovery {
+    fn sample(&mut self, reading: Reading, cap: usize) -> (usize, &'static str) {
+        let (limit, reason) = limit(reading, cap, 0, None);
+        let next = self
+            .previous
+            .map_or(limit, |prev| limit.min(prev.saturating_mul(2).max(1)));
+        self.previous = Some(next);
+        (next, if next < limit { "recovering" } else { reason })
+    }
+}
+
+type Window = (Reading, usize, &'static str);
+
 #[derive(Default)]
 pub(super) struct Monitor {
-    latest: OnceLock<watch::Receiver<Reading>>,
+    latest: OnceLock<watch::Receiver<Window>>,
     wake: Arc<Notify>,
     active_slots: Option<NonZeroU16>,
 }
@@ -119,12 +139,12 @@ impl Monitor {
         disk: u64,
     ) -> bool {
         let latest = self.latest.get_or_init(|| {
-            let (tx, rx) = watch::channel(None);
-            tokio::spawn(observe(Arc::downgrade(runner), self.wake.clone(), tx));
+            let (tx, rx) = watch::channel((None, 1, "cold_or_stale"));
+            tokio::spawn(observe(Arc::downgrade(runner), self.wake.clone(), tx, cap));
             rx
         });
         self.wake.notify_one();
-        let reading = *latest.borrow();
+        let (reading, window, signal) = *latest.borrow();
         let available = if disk > 0 {
             runner
                 .host
@@ -136,6 +156,11 @@ impl Monitor {
             None
         };
         let (host_limit, host_reason) = limit(reading, cap, disk, available);
+        let (host_limit, host_reason) = if window < host_limit {
+            (window, signal)
+        } else {
+            (host_limit, host_reason)
+        };
         let active = attempts.len();
         let effective = self.activity_limit(
             host_limit,
@@ -163,7 +188,8 @@ impl Monitor {
 
 // One sampler per opted-in runner. Stop probing when idle and do not keep
 // the runner alive. A launch wakes the loop even after a disk refusal.
-async fn observe(runner: Weak<Runner>, wake: Arc<Notify>, tx: watch::Sender<Reading>) {
+async fn observe(runner: Weak<Runner>, wake: Arc<Notify>, tx: watch::Sender<Window>, cap: usize) {
+    let mut recovery = Recovery::default();
     while let Some(owner) = runner.upgrade() {
         let idle = owner.attempts.lock().await.is_empty();
         let Some(path) = owner.host.get().and_then(|host| host.state_root()) else {
@@ -186,7 +212,9 @@ async fn observe(runner: Weak<Runner>, wake: Arc<Notify>, tx: watch::Sender<Read
             network_packets = sample.network_packets,
             "runner host sample"
         );
-        if tx.send(Some((at, sample))).is_err() {
+        let reading = Some((at, sample));
+        let (window, signal) = recovery.sample(reading, cap);
+        if tx.send((reading, window, signal)).is_err() {
             return;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -221,7 +249,7 @@ impl Monitor {
     }
 
     pub(super) fn controlled() -> (Self, impl Fn(u64)) {
-        let (tx, rx) = watch::channel(None);
+        let (tx, rx) = watch::channel((None, 1, "cold_or_stale"));
         let monitor = Self {
             latest: OnceLock::from(rx),
             ..Self::default()
@@ -233,7 +261,8 @@ impl Monitor {
                 disk_free_bytes: Some(u64::MAX),
                 ..Sample::default()
             };
-            tx.send(Some((Instant::now(), sample))).unwrap();
+            tx.send((Some((Instant::now(), sample)), usize::MAX, "test"))
+                .unwrap();
         })
     }
 }
@@ -309,6 +338,51 @@ mod tests {
                 assert_eq!(Monitor::default().activity_limit(host, readings), host);
             }
         }
+    }
+
+    #[test]
+    fn one_slot_can_reopen_after_io_pressure() {
+        let mut recovery = Recovery::default();
+        let sample = |wait| {
+            Some((
+                Instant::now(),
+                Sample {
+                    cpu_busy_pct: Some(5),
+                    memory_free_pct: Some(50),
+                    io_wait_pct: Some(wait),
+                    ..Sample::default()
+                },
+            ))
+        };
+        assert_eq!(recovery.sample(sample(30), 1), (0, "io_wait"));
+        assert_eq!(recovery.sample(sample(0), 1), (1, "headroom"));
+    }
+
+    #[test]
+    fn recovery_advances_once_per_fresh_sample_and_drops_immediately() {
+        let mut recovery = Recovery::default();
+        let mut read = |cpu| {
+            recovery.sample(
+                Some((
+                    Instant::now(),
+                    Sample {
+                        cpu_busy_pct: Some(cpu),
+                        memory_free_pct: Some(50),
+                        ..Sample::default()
+                    },
+                )),
+                7,
+            )
+        };
+        assert_eq!(read(5), (7, "headroom"));
+        assert_eq!(read(99), (1, "cpu"));
+        assert_eq!(read(5), (2, "recovering"));
+        assert_eq!(read(5), (4, "recovering"));
+        assert_eq!(read(90), (1, "cpu"));
+        assert_eq!(read(10).0, 2);
+        assert_eq!(read(10).0, 4);
+        assert_eq!(read(10), (7, "headroom"));
+        assert_eq!(recovery.sample(None, 7), (1, "cold_or_stale"));
     }
 
     #[test]

@@ -448,6 +448,14 @@ async function main(args) {
         await update('released', { reason: 'no_prior_lease' });
         return;
       }
+      // A terminal, unsent claim can close an unused lease. It cannot fence
+      // a writer or produce a verified provider stop receipt.
+      if (observation.status === 'absent' && observation.reason === 'never_started') {
+        requireValue(allowMissingLease && !providerStopped && !observation.id,
+          'An unused lease cannot prove provider stop');
+        await update('released', { reason: 'never_started' });
+        return;
+      }
       providerName = observation.id ?? null;
     }
     let result;
@@ -528,8 +536,8 @@ async function main(args) {
     let observation;
     while (!released && Date.now() < spec.expiresAtMs && observation?.status !== 'observed') {
       dispatched = true;
-      // Any failed create remains ambiguous. Capsule records the send before
-      // writing to Vercel and only observes it from this point on.
+      // Capsule reports definitive refusals as absent. An uncertain send
+      // stays under observation with the original operation key.
       observation = await pool.reconcile(spec.request).catch(() => null);
       providerName ??= observation?.id ?? null;
       if (observation?.status === 'absent') throw new Error('Capsule reports worker absent');

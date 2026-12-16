@@ -67,6 +67,33 @@ revision mismatch. Counters travel as decimal strings.
 The lower-level `FabricClient` exposes node-owner administration and raw
 `facadeCall` for existing callers. See the [facade wire contract](https://github.com/EfeDurmaz16/fabric/blob/main/docs/facade-protocol.md).
 
+## Admit several jobs on the local owner socket
+
+Use `FabricClient.managedSubmitGroup` for 1 to 100 jobs whose snapshots are
+already on the node. Keep the request within 1 MiB and save each operation
+key before sending. If the connection drops, retry with the same keys and
+payloads. The daemon commits the admissions together and returns job IDs
+in request order. Execution happens separately after admission.
+
+```js
+import { FabricClient, OperationKey, SnapshotId } from "@fabric-jobs/client";
+
+const client = new FabricClient({ socketPath });
+const { jobs } = await client.managedSubmitGroup(
+  ["Add tests", "Document usage"].map((goal, i) => ({
+    operation_key: OperationKey.parse(savedKeys[i]),
+    goal,
+    harness: { kind: "codex" },
+    acceptance: [],
+    snapshot: SnapshotId.parse(snapshot),
+  })),
+);
+```
+
+If an older daemon omits `managed_submit_group` from its welcome, the SDK
+raises `UnsupportedError` before sending any jobs. It never splits the group
+into individual submissions.
+
 ## Follow a job across reconnects
 
 ```js

@@ -168,6 +168,7 @@ struct LossEvidence {
 
 enum Call {
     Submit(Envelope<Command>, Reply<Answer>),
+    SubmitGroup(Vec<Envelope<Command>>, Reply<Vec<Answer>>),
     PrepareConsumer(
         OperationKey,
         CheckpointConsumerPlan,
@@ -598,6 +599,31 @@ impl Authority {
             self.trace.emit(span);
         }
         answer
+    }
+
+    /// A single writer turn for an explicitly assembled group. Ordinary
+    /// submissions never coalesce with it or wait for a batching timer.
+    pub(crate) async fn submit_group(
+        &self,
+        group: Vec<Envelope<Command>>,
+    ) -> Result<Vec<Answer>, AuthorityError> {
+        let spans = self.trace.on().then(|| {
+            group
+                .iter()
+                .map(crate::otel::hooks::command_begin)
+                .collect::<Vec<_>>()
+        });
+        let result = self.call(|reply| Call::SubmitGroup(group, reply)).await;
+        if let Some(spans) = spans {
+            for (i, mut span) in spans.into_iter().enumerate() {
+                crate::otel::hooks::command_end(
+                    &mut span,
+                    result.as_ref().map(|answers| &answers[i]),
+                );
+                self.trace.emit(span);
+            }
+        }
+        result
     }
 
     /// Applies a command whose body `derive` makes from `job`'s state (a
@@ -1212,6 +1238,29 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
+            Call::SubmitGroup(group, reply) => {
+                let result = submit_group(place, &mut holder, group);
+                if let Ok(answers) = &result {
+                    ids.send_modify(|ids| {
+                        if let Ids::Known(set) = ids {
+                            for answer in answers {
+                                if let StoredResult::Accepted(op) = &answer.result {
+                                    set.insert(op.job);
+                                }
+                            }
+                        }
+                    });
+                    for answer in answers {
+                        if let StoredResult::Accepted(op) = &answer.result {
+                            note(place, &mut presence, op.job, &op.events, mono_ms());
+                        }
+                    }
+                    if answers.iter().any(|a| !a.replayed) {
+                        bump();
+                    }
+                }
+                let _ = reply.send(result);
+            }
             Call::Submit(envelope, reply) => {
                 let answer = submit(place, &mut holder, &envelope);
                 bump();
@@ -1364,13 +1413,19 @@ fn serve(
                 let _ = reply.send(list(&holder));
             }
             Call::Pending(fair_dispatch, reply) => {
-                let _ = reply.send(list(&holder).and_then(|mut jobs| {
+                let _ = reply.send((|| {
+                    if let Holder::Open(journal) = &holder
+                        && !journal.has_accepted_operations()?
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let mut jobs = list(&holder)?;
                     if fair_dispatch && let Holder::Open(journal) = &holder {
                         fair::order(journal, &mut jobs)?;
                     }
                     fair::restricted_first(&mut jobs);
                     Ok(pending(&jobs))
-                }));
+                })());
             }
         }
     }
@@ -1416,17 +1471,22 @@ fn open(holder: &mut Holder, job: JobId) -> Result<&mut Journal, AuthorityError>
 fn list(holder: &Holder) -> Result<Vec<ManagedState>, AuthorityError> {
     match holder {
         Holder::Absent => Ok(Vec::new()),
-        Holder::Open(journal) => {
-            let mut out = Vec::new();
-            for job in journal.jobs()? {
-                if let Some(state) = journal.job(job)? {
-                    out.push(state);
-                }
-            }
-            Ok(out)
-        }
+        Holder::Open(journal) => job_states(journal, journal.jobs()?),
         Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
     }
+}
+
+pub(crate) fn job_states(
+    journal: &Journal,
+    ids: Vec<JobId>,
+) -> Result<Vec<ManagedState>, AuthorityError> {
+    let mut out = Vec::with_capacity(ids.len());
+    for job in ids {
+        if let Some(state) = journal.job(job)? {
+            out.push(state);
+        }
+    }
+    Ok(out)
 }
 
 fn ulid() -> [u8; 16] {
@@ -1973,6 +2033,29 @@ fn submit(
     };
     let ids = new_ids(place, journal)?;
     Ok(journal.submit(envelope, ids)?)
+}
+
+fn submit_group(
+    place: &Place,
+    holder: &mut Holder,
+    group: Vec<Envelope<Command>>,
+) -> Result<Vec<Answer>, AuthorityError> {
+    if let Holder::Stopped(reason) = holder {
+        return Err(AuthorityError::Unavailable(reason.clone()));
+    }
+    if matches!(holder, Holder::Absent) {
+        *holder = Holder::Open(create(place)?);
+    }
+    let Holder::Open(journal) = holder else {
+        return Err(AuthorityError::Unavailable(
+            "the journal did not open".into(),
+        ));
+    };
+    let mut ready = Vec::with_capacity(group.len());
+    for envelope in group {
+        ready.push((envelope, new_ids(place, journal)?));
+    }
+    Ok(journal.submit_group(&ready)?)
 }
 
 fn new_ids(place: &Place, journal: &Journal) -> Result<NewIds, AuthorityError> {

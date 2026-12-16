@@ -257,6 +257,10 @@ pub(crate) fn plan(
 /// of the launch path and the placement probe. The node's own link is
 /// [`NodeLink`]; the tests give one that records what it was asked.
 pub(crate) trait Link: Send + Sync {
+    /// True only for an in-process launch with no network wait.
+    fn is_local(&self, _target: NodeId) -> bool {
+        false
+    }
     /// Sends `request` to `target`.
     fn launch(
         &self,
@@ -276,6 +280,15 @@ pub(crate) trait Link: Send + Sync {
         job: &'a ManagedJob,
         ask: &'a PlacementAsk,
     ) -> BoxFuture<'a, PlacementDecision>;
+    /// Ordinary initial placement with optional pass-scoped slot hints.
+    fn place_in_batch<'a>(
+        &'a self,
+        job: &'a ManagedJob,
+        ask: &'a PlacementAsk,
+        _slots: &'a mut crate::dispatch::batch::Slots,
+    ) -> BoxFuture<'a, PlacementDecision> {
+        self.place(job, ask)
+    }
 }
 
 /// The node's link: a peer through its kept session, this node through
@@ -292,6 +305,10 @@ fn local_fault(node: NodeId, fault: &fabric_net::wire::Fault) -> NodeError {
 }
 
 impl Link for NodeLink {
+    fn is_local(&self, target: NodeId) -> bool {
+        target == self.0.id
+    }
+
     fn launch(
         &self,
         target: NodeId,
@@ -339,6 +356,15 @@ impl Link for NodeLink {
         ask: &'a PlacementAsk,
     ) -> BoxFuture<'a, PlacementDecision> {
         Box::pin(self.0.place_job(job, ask))
+    }
+
+    fn place_in_batch<'a>(
+        &'a self,
+        job: &'a ManagedJob,
+        ask: &'a PlacementAsk,
+        slots: &'a mut crate::dispatch::batch::Slots,
+    ) -> BoxFuture<'a, PlacementDecision> {
+        Box::pin(self.0.place_in_batch(job, ask, slots))
     }
 }
 

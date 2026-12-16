@@ -51,6 +51,8 @@ use crate::node::Node;
 use crate::package::build_for_continue;
 use crate::placement::PlacementAsk;
 
+pub(crate) mod batch;
+
 /// How long the loop waits before it tries a launch again whose node
 /// could not be reached, when no commit wakes it first.
 const RETRY: Duration = Duration::from_secs(2);
@@ -250,6 +252,7 @@ async fn pass_with_pool(
             // again in this pass. Releasing capacity commits to the journal
             // and wakes a new pass, even if it happens during this one.
             let mut full_pins = HashSet::new();
+            let mut slots = batch::Slots::default();
             for effect in effects {
                 let outcome = match effect.kind {
                     CommandKind::CreateJob | CommandKind::Recover => {
@@ -269,8 +272,15 @@ async fn pass_with_pool(
                         let placed = if effect.kind == CommandKind::Recover {
                             place_failover(authority, link, &effect, pool).await
                         } else {
-                            place_create(authority, link, &effect, pool, &mut seen.overflow_wait)
-                                .await
+                            place_create(
+                                authority,
+                                link,
+                                &effect,
+                                pool,
+                                &mut seen.overflow_wait,
+                                &mut slots,
+                            )
+                            .await
                         };
                         if matches!(&placed, Ok(PlacementProgress::PendingWorker)) {
                             seen.probe_again.insert(key, Instant::now() + RETRY);
@@ -306,6 +316,9 @@ async fn pass_with_pool(
                             }
                             seen.failed.insert((effect.job, effect.operation));
                         }
+                        if let Ok(placement) = &placed {
+                            launch_local(authority, link, seen, effect.job, placement).await;
+                        }
                         placed.map(|_| ())
                     }
                     CommandKind::Checkpoint
@@ -323,14 +336,7 @@ async fn pass_with_pool(
             }
         }
         Err(e) => {
-            // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
-            let next = Instant::now() + RETRY;
-            if let Some(at) = &mut seen.overflow_wait.wake {
-                *at = (*at).max(next);
-            }
-            for retry_at in seen.probe_again.values_mut() {
-                *retry_at = (*retry_at).max(next);
-            }
+            seen.back_off_pending_read();
             tracing::warn!(error = %e, "the pending effects could not be read");
         }
     }
@@ -339,6 +345,17 @@ async fn pass_with_pool(
 }
 
 impl Seen {
+    fn back_off_pending_read(&mut self) {
+        // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
+        let next = Instant::now() + RETRY;
+        if let Some(at) = &mut self.overflow_wait.wake {
+            *at = (*at).max(next);
+        }
+        for retry_at in self.probe_again.values_mut() {
+            *retry_at = (*retry_at).max(next);
+        }
+    }
+
     fn begin_pass(&mut self, effects: &[PendingEffect]) {
         self.overflow_wait.wake = None;
         self.overflow_wait.waiting.clear();
@@ -416,8 +433,30 @@ impl OverflowWait {
 
 enum PlacementProgress {
     Settled,
+    Granted(NodeId, AttemptId),
     WaitingForSteady,
     PendingWorker,
+}
+
+fn committed_placement(
+    job: JobId,
+    slots: &mut batch::Slots,
+    transition: &Transition,
+) -> PlacementProgress {
+    slots.committed(transition);
+    tracing::info!(%job, chosen = ?recorded_choice(transition).map(|n| n.to_string()), "placed");
+    transition
+        .events
+        .iter()
+        .find_map(|event| match event {
+            ManagedEvent::AttemptGranted {
+                attempt,
+                resource: ResourceRef::Node { node },
+                ..
+            } => Some(PlacementProgress::Granted(*node, *attempt)),
+            _ => None,
+        })
+        .unwrap_or(PlacementProgress::Settled)
 }
 
 /// A worker may come online asynchronously. An answered probe that
@@ -651,6 +690,21 @@ fn record_overflow_exclusions(
     }
 }
 
+async fn probe_create(
+    link: &dyn Link,
+    job: &fabric_core::managed::ManagedJob,
+    ask: &PlacementAsk,
+    slots: &mut batch::Slots,
+) -> PlacementDecision {
+    crate::faults::hit(crate::faults::Point::BeforePlacement).await;
+    if job.policy.placement.pin.is_none() && ask.capsule_lease.is_none() {
+        link.place_in_batch(job, ask, slots).await
+    } else {
+        *slots = batch::Slots::default();
+        link.place(job, ask).await
+    }
+}
+
 /// Places `effect`'s create once and records the decision.
 async fn place_create(
     authority: &Authority,
@@ -658,6 +712,7 @@ async fn place_create(
     effect: &PendingEffect,
     pool: Option<&Pool>,
     wait: &mut OverflowWait,
+    slots: &mut batch::Slots,
 ) -> Result<PlacementProgress, AuthorityError> {
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(PlacementProgress::Settled);
@@ -699,8 +754,7 @@ async fn place_create(
         job = &pinned;
         ask.capsule_lease = Some((pin, effect.operation));
     }
-    crate::faults::hit(crate::faults::Point::BeforePlacement).await;
-    let mut decision = link.place(job, &ask).await;
+    let mut decision = probe_create(link, job, &ask, slots).await;
     if let Some((pin, _)) = ask.capsule_lease
         && needs_capsule_worker(&decision, pin)
     {
@@ -722,8 +776,7 @@ async fn place_create(
                 .await;
             match result {
                 Ok(placed) => {
-                    tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed), "placed");
-                    return Ok(PlacementProgress::Settled);
+                    return Ok(committed_placement(effect.job, slots, &placed));
                 }
                 Err(error) if error.no_runner_grant() || error.runner_capacity() => {}
                 Err(error) => return Err(error),
@@ -759,8 +812,7 @@ async fn place_create(
             },
         )
         .await?;
-    tracing::info!(job = %effect.job, chosen = ?recorded_choice(&placed).map(|n| n.to_string()), "placed");
-    Ok(PlacementProgress::Settled)
+    Ok(committed_placement(effect.job, slots, &placed))
 }
 
 /// Finds the replacement this job can actually use under the owner route.
@@ -1149,7 +1201,18 @@ async fn switch_blocker(
 /// Every continue that is dispatched, whose attempt has ended at its cut
 /// and that granted nothing yet, placed once per process.
 async fn place_cut_continues(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
-    let jobs = match authority.list().await {
+    // Preemption still needs all beneficiaries when a cut is pending.
+    let jobs = match authority
+        .read_journal(|journal| {
+            if let Some(journal) = journal
+                && journal.has_unplaced_continues()?
+            {
+                return crate::authority::job_states(journal, journal.jobs()?);
+            }
+            Ok(Vec::new())
+        })
+        .await
+    {
         Ok(jobs) => jobs,
         Err(e) => {
             tracing::warn!(error = %e, "the jobs could not be read");
@@ -1561,7 +1624,15 @@ const MAX_LAUNCH_PEERS: usize = 8;
 /// Refill on each completion and drain all sends before instructions or
 /// another scan. No launch task can outlive the pass that owns its grant.
 async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
-    let jobs = match authority.list().await {
+    let jobs = match authority
+        .read_journal(|journal| {
+            let Some(journal) = journal else {
+                return Ok(Vec::new());
+            };
+            crate::authority::job_states(journal, journal.jobs_with_grants()?)
+        })
+        .await
+    {
         Ok(jobs) => jobs,
         Err(e) => {
             tracing::warn!(error = %e, "the jobs could not be read");
@@ -1618,27 +1689,60 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
         if queues.get(&node).is_some_and(|queue| !queue.is_empty()) {
             ready.push_back(node);
         }
-        let outcome = match result {
-            Ok(LaunchProgress::Skipped) => continue,
-            Ok(LaunchProgress::Deferred) => {
-                seen.deferred.insert(attempt);
-                seen.retry = true;
-                continue;
-            }
-            Ok(LaunchProgress::Launched) => {
-                seen.launched.insert(attempt);
-                continue;
-            }
-            Ok(LaunchProgress::Refused(reason)) => {
-                seen.launched.insert(attempt);
-                fail_attempt(authority, state, attempt, reason).await
-            }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = outcome {
-            tracing::warn!(job = %state.job.id, %attempt, error = %e, "a grant was not launched");
+        finish_launch(authority, seen, state.job.id, attempt, result).await;
+    }
+}
+
+/// Start local work while later creates are still being placed.
+/// Keep network waits in the bounded per-peer queues.
+async fn launch_local(
+    authority: &Authority,
+    link: &dyn Link,
+    seen: &mut Seen,
+    job: JobId,
+    placement: &PlacementProgress,
+) {
+    if let PlacementProgress::Granted(node, attempt) = *placement
+        && link.is_local(node)
+        && !seen.launched.contains(&attempt)
+        && !seen.deferred.contains(&attempt)
+    {
+        let result = launch_one(authority, link, job, attempt).await;
+        finish_launch(authority, seen, job, attempt, result).await;
+    }
+}
+
+async fn finish_launch(
+    authority: &Authority,
+    seen: &mut Seen,
+    job: JobId,
+    attempt: AttemptId,
+    result: Result<LaunchProgress, AuthorityError>,
+) {
+    let outcome = match result {
+        Ok(LaunchProgress::Skipped) => return,
+        Ok(LaunchProgress::Deferred) => {
+            seen.deferred.insert(attempt);
             seen.retry = true;
+            return;
         }
+        Ok(LaunchProgress::Launched) => {
+            seen.launched.insert(attempt);
+            return;
+        }
+        Ok(LaunchProgress::Refused(reason)) => match authority.job(job).await {
+            Ok(Some(state)) => fail_attempt(authority, &state, attempt, reason).await,
+            Ok(None) => return,
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    if let Err(e) = outcome {
+        tracing::warn!(%job, %attempt, error = %e, "a grant was not launched");
+        seen.deferred.insert(attempt);
+        seen.retry = true;
+    } else {
+        seen.launched.insert(attempt);
     }
 }
 

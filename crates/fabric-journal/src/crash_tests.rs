@@ -17,7 +17,7 @@ use fabric_core::managed::{
     OperationMark, OperationStatus, StoredResult,
 };
 
-use super::tests::{NODE, accepted, count, create, envelope, ids, start};
+use super::tests::{NODE, accepted, count, create, envelope, ids, ready_create, start};
 use super::*;
 
 const EFFECT: &str = "effect";
@@ -39,6 +39,11 @@ fn crash_child() {
         "submit-create" => {
             journal
                 .submit(&envelope("create", None, create()), ids(1))
+                .unwrap();
+        }
+        "submit-group" => {
+            journal
+                .submit_group(&[ready_create(1), ready_create(2)])
                 .unwrap();
         }
         "submit-start" => {
@@ -224,6 +229,36 @@ fn a_create_killed_before_its_rename_leaves_no_journal_and_create_can_finish() {
     let mut tmp = path.into_os_string();
     tmp.push(".tmp");
     assert!(!Path::new(&tmp).exists());
+}
+
+#[test]
+fn ready_group_killed_at_commit_has_no_partial_visibility_or_replay() {
+    for (point, committed) in [
+        ("submit.before_commit", false),
+        ("submit.after_commit", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        drop(Journal::create(&path, NODE, 1).unwrap());
+        run_child_and_kill(dir.path(), "submit-group", point);
+        let mut journal = Journal::open(&path).unwrap();
+        journal.verify().unwrap();
+        assert_eq!(count(&path, "operations"), if committed { 2 } else { 0 });
+        let retry = journal
+            .submit_group(&[
+                (ready_create(1).0, ready_create(11).1),
+                (ready_create(2).0, ready_create(12).1),
+            ])
+            .unwrap();
+        assert!(retry.iter().all(|a| a.replayed == committed));
+        for (answer, n) in retry.iter().zip([1, 2]) {
+            let expected = ready_create(if committed { n } else { n + 10 }).1;
+            assert_eq!(accepted(answer).job, expected.job);
+            assert_eq!(accepted(answer).operation, expected.operation);
+        }
+        assert_eq!(count(&path, "operations"), 2);
+        journal.verify().unwrap();
+    }
 }
 
 #[test]

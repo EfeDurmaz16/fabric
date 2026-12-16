@@ -26,7 +26,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fabric_bridge::{Bridge, Cleanup, Config};
+use fabric_bridge::{Bridge, Cleanup};
 use fabric_client::api::{
     GcApproval, GcKept, GcLabel, GcLive, GcReport, GcResidual, GcWorker, Reason,
 };
@@ -45,6 +45,9 @@ use crate::node::Node;
 use crate::ops::FENCE_GRACE;
 use crate::paths;
 use crate::runner::Taken;
+
+mod resident;
+pub(crate) use resident::Resident;
 
 /// What a residual is. `docs/concepts/residuals.md` is generated from
 /// these docs by `scripts/docs/gen.py`: the first line says what it is,
@@ -526,7 +529,7 @@ const CLEANUP_DEADLINE_MS: u64 = 60_000;
 
 /// The worker approved removals go through.
 pub(crate) enum Worker {
-    /// Started for this call from the request's spec.
+    /// Selected by the caller's worker spec.
     Spawn(GcWorker),
     /// Already connected: an in-process worker in a test.
     #[cfg(test)]
@@ -960,36 +963,6 @@ impl Node {
         }
     }
 
-    /// Removes each approved provider resource through `worker`, one
-    /// cleanup each, recorded through the authority one call at a time;
-    /// the outcome per approval, in order.
-    async fn gc_cleanup(
-        &self,
-        worker: Worker,
-        providers: &[Provider],
-        approved: &[(usize, String)],
-    ) -> Vec<Result<(), String>> {
-        let bridge = match worker {
-            Worker::Spawn(spec) => spawn(&spec).await,
-            #[cfg(test)]
-            Worker::Ready(bridge) => Ok(*bridge),
-        };
-        let bridge = match bridge {
-            Ok(bridge) => bridge,
-            Err(e) => {
-                let why = format!("the worker did not start: {e}");
-                return approved.iter().map(|_| Err(why.clone())).collect();
-            }
-        };
-        let mut outcomes = Vec::new();
-        for (at, approval) in approved {
-            let provider = &providers[*at];
-            outcomes.push(self.gc_destroy(&bridge, provider, approval.clone()).await);
-        }
-        bridge.close().await;
-        outcomes
-    }
-
     /// One approved destroy. The bridge awaits the worker on the runtime
     /// and records each step through the authority's queue, so the
     /// authority's thread is never held while the worker acts.
@@ -1354,28 +1327,6 @@ fn gc_taken(dir: &Path, managed: &Managed, found: &mut Found) {
         };
         found.keep(Kind::TakenRecord, Some(path), named, why);
     }
-}
-
-/// Starts the worker with basic process settings and only its provider's
-/// credentials. Harness credentials stay with the node.
-async fn spawn(spec: &GcWorker) -> Result<Bridge, fabric_bridge::BridgeError> {
-    let mut command = tokio::process::Command::new(spec.program.as_path());
-    command.env_clear();
-    for (name, value) in std::env::vars_os() {
-        let keep = name.to_str().is_some_and(|name| match name {
-            "PATH" | "HOME" => true,
-            "VERCEL_OIDC_TOKEN" | "VERCEL_TOKEN" => spec.profile == "vercel",
-            _ => spec.profile == "docker" && name.starts_with("DOCKER_"),
-        });
-        if keep {
-            command.env(name, value);
-        }
-    }
-    command.arg("--profile").arg(&spec.profile);
-    if let Some(config) = &spec.config {
-        command.arg("--config").arg(config.as_path());
-    }
-    Bridge::spawn(command, Config::new(&spec.profile)).await
 }
 
 /// Records how one removal ended.

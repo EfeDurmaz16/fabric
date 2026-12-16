@@ -537,12 +537,16 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 fn check_tree(list: &'static str, entries: &[Entry]) -> Result<(), ManifestError> {
     check_sorted(list, entries.iter().map(|e| &e.rel_path))?;
     let mut non_dirs = HashSet::new();
+    let mut previous_parent = None;
     for (index, entry) in entries.iter().enumerate() {
         let path = entry.rel_path.as_str();
-        let under_non_dir = ancestors(path).any(|a| non_dirs.contains(a));
-        if under_non_dir {
+        // Siblings share all ancestors. Strict ordering means no ancestor
+        // can appear after the first sibling, even with implicit parents.
+        let parent = path.rsplit_once('/').map(|(dir, _)| dir);
+        if parent != previous_parent && ancestors(path).any(|a| non_dirs.contains(a)) {
             return Err(ManifestError::UnderNonDir { index });
         }
+        previous_parent = parent;
         if !matches!(entry.kind, EntryKind::Dir) {
             non_dirs.insert(path);
         }

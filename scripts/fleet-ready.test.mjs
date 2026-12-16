@@ -134,7 +134,7 @@ test('fresh paired route, real local identities, offline adapter and synthetic O
   writeFileSync(hash, route.FABRIC_LINUX_SHA256);
   writeFileSync(join(capsule, 'REVISION'), 'wrong');
   assert.equal(run(bundled, '--setup').status, 1);
-  writeFileSync(join(capsule, 'REVISION'), 'd3faa485eb1df174724aa6959818b0a4305005da');
+  writeFileSync(join(capsule, 'REVISION'), '6c95e51a8f434219d1447bd18f819998999398d8');
   assert.equal(run({ ...bundled, FABRIC_LINUX_BINARY: linux }, '--setup').status, 1);
   assert.equal(run({ ...bundled, FABRIC_FORECAST: 'yes' }, '--setup').status, 1);
   const ready = run(bundled, '--setup');

@@ -84,6 +84,16 @@ impl From<AuthorityError> for NodeError {
         let reason = match error {
             AuthorityError::Unavailable(_) => Reason::ManagedUnavailable,
             AuthorityError::Standalone(job) => Reason::StandaloneJob { job },
+            AuthorityError::Commit(CommitError::GroupRejected {
+                key,
+                reason,
+                replayed,
+            }) => Reason::ManagedRefused {
+                refusal: refusal_code(&reason).to_owned(),
+                job: None,
+                operation_key: key,
+                replayed,
+            },
             AuthorityError::Commit(CommitError::Domain(DomainError::OperationConflict { key })) => {
                 Reason::OperationConflict { operation_key: key }
             }

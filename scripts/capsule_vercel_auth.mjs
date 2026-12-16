@@ -92,6 +92,9 @@ export function workerConnections(bridge, config, auth, modelToken = auth.modelT
       teamId: config.account, subjectToken: auth.subjectToken, policyId: auth.policyId,
     });
     const credentialProvider = {
+      invalidate(rejectedToken) {
+        provider.invalidate?.(rejectedToken);
+      },
       async get(minValidityMs) {
         const value = await provider.get(minValidityMs);
         if (value === modelToken) throw new Error('Model and compute credentials must be distinct');

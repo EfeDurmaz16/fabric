@@ -145,6 +145,8 @@ export {
   ManagedPolicy,
   ManagedSource,
   type ManagedStatus,
+  type ManagedSubmitGroup,
+  type SnapshotSubmit,
   type Minted,
   Note,
   Program,

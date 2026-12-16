@@ -1203,6 +1203,47 @@ pub(crate) fn second_capacity_job(
 }
 
 #[test]
+fn heartbeat_saturation_needs_an_idle_alternative_and_confirmed_claims() {
+    let mut f = Fixture::new();
+    let idle = NodeId::from_bytes([5; 32]);
+    let defer = |j: &Journal| j.can_defer_probes(&[idle], &[NODE]).unwrap();
+    assert!(!defer(&f.journal));
+    f.journal
+        .set_runner_limits(Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)]))));
+    assert!(!defer(&f.journal));
+    let job = accepted(&f.submit("hint-job", None, create())).job;
+    let task = f.journal.job(job).unwrap().unwrap().job.primary;
+    accepted(&f.submit("hint-start", Some(job), start(task)));
+    let attempt = f.journal.job(job).unwrap().unwrap().attempts.remove(0);
+    assert!(defer(&f.journal));
+    assert!(!f.journal.can_defer_probes(&[NODE], &[]).unwrap());
+    f.journal.set_runner_draining(idle, true).unwrap();
+    assert!(!defer(&f.journal));
+    f.journal.set_runner_draining(idle, false).unwrap();
+    f.journal.set_runner_limits(Some(Arc::new(HashMap::from([(
+        NODE,
+        NonZeroU16::new(2).unwrap(),
+    )]))));
+    assert!(!defer(&f.journal));
+    f.journal
+        .set_runner_limits(Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)]))));
+    assert!(defer(&f.journal));
+    f.journal
+        .observe_authority(
+            job,
+            &Observation::Exited {
+                attempt: attempt.id,
+                generation: attempt.generation,
+                outcome: fabric_core::managed::ExitOutcome::Failed { code: None },
+            },
+            2000,
+        )
+        .unwrap();
+    assert!(!defer(&f.journal));
+    assert!(f.journal.can_defer_probes(&[NODE], &[]).unwrap());
+}
+
+#[test]
 fn runner_capacity_survives_reopen_and_start_keys_remain_retryable() {
     let mut f = Fixture::new();
     let limits = Some(Arc::new(HashMap::from([(NODE, NonZeroU16::MIN)])));
@@ -2095,5 +2136,66 @@ fn model_gate_survives_restart_and_fences_only_an_idle_exact_grant() {
             .acknowledge(job, &ack(&token, late_snapshot, late_cut), 2_304)
             .is_err()
     );
+    f.journal.verify().unwrap();
+}
+
+pub(crate) fn ready_create(n: u8) -> (Envelope<Command>, NewIds) {
+    let mut fresh = ids(n);
+    fresh.job = JobId::from_bytes([n; 16]);
+    (envelope(&format!("ready-{n}"), None, create()), fresh)
+}
+
+#[test]
+fn ready_group_after_lost_reply_replays_the_same_individual_answers() {
+    let mut f = Fixture::new();
+    let group: Vec<_> = (1..=100).map(ready_create).collect();
+    let original = f.submit("ready-1", None, create());
+    let committed = f.journal.submit_group(&group).unwrap();
+    assert_eq!(committed[0].bytes, original.bytes);
+    assert!(committed[0].replayed);
+    assert!(committed[1..].iter().all(|a| !a.replayed));
+    f.reopen();
+    let retry = f.journal.submit_group(&group).unwrap();
+    assert_eq!(retry.len(), group.len());
+    for ((before, after), (request, fresh)) in committed.iter().zip(retry).zip(&group) {
+        assert_eq!(accepted(before).job, fresh.job);
+        assert!(after.replayed);
+        assert_eq!(before.bytes, after.bytes);
+        assert_eq!(
+            after.bytes,
+            f.journal.submit(request, *fresh).unwrap().bytes
+        );
+    }
+    assert_eq!(count(&f.path(), "operations"), 100);
+    f.journal.verify().unwrap();
+}
+
+#[test]
+fn ready_group_rejects_non_creates_and_rolls_back_a_late_conflict() {
+    let mut f = Fixture::new();
+    let mut conflict = ready_create(3);
+    conflict.0.key = ready_create(1).0.key;
+    if let Command::CreateJob { intent, .. } = &mut conflict.0.body {
+        intent.goal.push('!');
+    }
+    assert!(matches!(
+        f.journal
+            .submit_group(&[ready_create(1), ready_create(2), conflict]),
+        Err(CommitError::Domain(DomainError::OperationConflict { .. }))
+    ));
+    let mut other = ready_create(2);
+    other.0.body = Command::CancelJob {
+        reason: "cancel".into(),
+    };
+    assert!(f.journal.submit_group(&[ready_create(1), other]).is_err());
+    assert!(f.journal.submit_group(&[]).is_err());
+    assert!(
+        f.journal
+            .submit_group(&(1..=101).map(ready_create).collect::<Vec<_>>())
+            .is_err()
+    );
+    f.reopen();
+    assert_eq!(count(&f.path(), "operations"), 0);
+    assert_eq!(count(&f.path(), "events"), 0);
     f.journal.verify().unwrap();
 }

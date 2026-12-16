@@ -40,15 +40,49 @@ without reviewing it.
 
 A successful process exit alone cannot identify a result. Fabric requires
 a checkpoint acknowledgement for the same current primary attempt. The
-authority checks the selected grant before and after materializing a private
-preview. The CLI checks each selected result again after comparing the batch.
+authority checks the selected grant before and after reading the snapshots.
+The CLI checks each selected result again after comparing the batch.
+It overlaps up to four local inspections at a time in both passes and
+keeps the original job order.
 A result can still change after the report is printed. Always use the exact
 selection when requesting a separate review.
 
 The command compares direct batches staged as plain snapshots, including
 files selected from a Git repository. Native Git checkpoints have their own
-`fabric managed review-preview` workflow. Each comparison needs local space
-for the starting, target and child snapshots. Scratch copies are removed
-after comparison. An interrupted process may leave temporary review data
-inside the private node state. The command refuses files above 64 MiB or
-when it cannot verify the handoff history from available evidence.
+`fabric managed review-preview` workflow.
+
+The local daemon compares the target and child manifests directly. It
+checks the objects referenced by the starting, target and child snapshots,
+including files that did not change. It only reconstructs changed content
+needed for hashes and excerpts. A missing or corrupt object fails the diff.
+
+For a batch, the CLI groups up to 128 acknowledged results per owner
+request. Shared data objects are verified once per group. The daemon can
+use up to four readers across concurrent reviews. Readers take blocks of
+32 objects as capacity frees up. For a shared target, the daemon verifies
+its layout once and loads up to eight small result manifests (at most
+256 KiB encoded each) per window. Larger results stay sequential. It
+applies the excerpt budget in submission order and still checks each
+file's size and permissions in each manifest. For edited files, the request
+can reuse up to 4 MiB of small excerpt inputs (at most 4,096 chunks). The
+daemon drops them before replying. Large edits, content first needed by a
+later sibling and inputs beyond those bounds can require additional reads.
+
+Between requests, the daemon keeps a bounded set of verified lengths.
+It reopens every distinct object and hashes the stored frame. A matching
+object ID and frame digest allow reuse without decompression. Missing
+objects fail even on a warm cache. The daemon keeps no file contents in
+this cache.
+
+If the daemon cannot return a batch, the CLI compares the selections
+individually. It never retries a refused selection via an older operation.
+Older daemons, unusual filesystem layouts and comparisons too large for a
+control message use a private preview instead. This needs local space for
+all three trees. Fabric removes them after comparison. An interruption can
+leave scratch files in private node state. The 64 MiB file limit applies to
+the target and result. A large file present only in an intermediate retry
+snapshot is still verified. Fabric refuses an unverified handoff history.
+
+A diff shows captured names. Applying them still requires a compatible
+checkout. For example, a case-insensitive filesystem may reject two names
+that differ only by case.

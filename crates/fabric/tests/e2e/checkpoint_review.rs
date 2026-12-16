@@ -6,7 +6,9 @@ use std::path::Path;
 
 use fabric_client::Client;
 use fabric_client::api::{
-    ManagedReviewFormat, ManagedReviewPreviewResult, ManagedReviewStatus, SystemPath,
+    MAX_REVIEW_BATCH, ManagedConsumerSelection, ManagedReviewApprovalPreview, ManagedReviewFormat,
+    ManagedReviewPreviewRequest, ManagedReviewPreviewResult, ManagedReviewStatus, Reply, Request,
+    SystemPath,
 };
 use fabric_core::id::SnapshotId;
 use fabric_core::managed::AcceptedCheckpointPair;
@@ -109,6 +111,147 @@ fn review_count(node: &Node) -> std::io::Result<usize> {
         .count())
 }
 
+fn request_for(pair: AcceptedCheckpointPair, target: SnapshotId) -> ManagedReviewPreviewRequest {
+    ManagedReviewPreviewRequest {
+        base: pair.base(),
+        target,
+        input: ManagedConsumerSelection {
+            job: pair.token().job,
+            attempt: pair.token().attempt,
+            generation: pair.token().generation,
+            result: pair.result(),
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_batch_review_keeps_order_budget_and_refuses_one_invalid_result() -> Fallible {
+    let env = Env::new()?;
+    install_checkpoint_harness(&env)?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    node.start(None)?;
+    let client = Client::new(node.state().join("fabric.sock"));
+    let source = env.root.join("plain");
+    fs::create_dir(&source)?;
+    fs::write(source.join("base.txt"), "shared")?;
+    let base = import(&client, &source).await?;
+    let a = produce(&env, &node, &client, base, "a", b"answer-a\n").await?;
+    let b = produce(&env, &node, &client, base, "b", b"answer-b\n").await?;
+    let first = request_for(b, base);
+    let second = request_for(a, base);
+    let batch = |requests| Request::ManagedReviewBatchDiff {
+        requests,
+        edit_budget: 9,
+    };
+    let mut wrong = second;
+    wrong.input.result = base;
+    let mut stale = second;
+    stale.input.generation = second.input.generation.next().ok_or("generation")?;
+    for bad in [
+        batch(vec![first, wrong]),
+        batch(vec![first, stale]),
+        batch(Vec::new()),
+        batch(vec![first; MAX_REVIEW_BATCH + 1]),
+        Request::ManagedReviewBatchDiff {
+            requests: vec![first, second],
+            edit_budget: 1_048_577,
+        },
+    ] {
+        assert!(matches!(
+            client.call(&bad, |_| {}).await,
+            Err(fabric_client::ClientError::Refused(_))
+        ));
+    }
+    let Reply::ManagedReviewBatchDiff {
+        selections,
+        changes: Some(groups),
+    } = client.call(&batch(vec![first, second]), |_| {}).await?
+    else {
+        return Err("expected batch diff".into());
+    };
+    assert_eq!(
+        selections,
+        [first, second].map(ManagedReviewApprovalPreview::from)
+    );
+    assert_eq!(groups.len(), 2);
+    let answer = groups[0]
+        .iter()
+        .find(|c| c.path == "answer.bin")
+        .ok_or("missing answer")?;
+    assert_eq!(
+        answer.edit.as_ref().ok_or("missing excerpt")?.added,
+        "answer-b\n"
+    );
+    assert!(groups[1].iter().any(|c| c.path == "answer.bin"));
+    assert!(groups[1].iter().all(|c| c.edit.is_none()));
+    // Cross a full eight-result read window and a final singleton.
+    let inputs = [
+        first, second, first, first, second, second, first, second, first,
+    ];
+    let Reply::ManagedReviewBatchDiff {
+        selections,
+        changes: Some(many),
+    } = client.call(&batch(inputs.to_vec()), |_| {}).await?
+    else {
+        return Err("expected multi-window batch diff".into());
+    };
+    assert_eq!(selections, inputs.map(ManagedReviewApprovalPreview::from));
+    assert_eq!(many.len(), inputs.len());
+    assert_eq!(many[0], groups[0]);
+    assert_eq!(many[7], groups[1]);
+    assert!(many[8].iter().all(|c| c.edit.is_none()));
+    assert_eq!(
+        many[8]
+            .iter()
+            .find(|c| c.path == "answer.bin")
+            .and_then(|c| c.after.as_ref()),
+        answer.after.as_ref()
+    );
+    assert_eq!(review_count(&node)?, 0);
+    Ok(())
+}
+
+async fn check_manifest_diff(
+    node: &Node,
+    client: &Client,
+    pair: AcceptedCheckpointPair,
+    target: SnapshotId,
+) -> Fallible {
+    let base = pair.base();
+    let selection = request_for(pair, target);
+    let compare = |request, edit_budget| Request::ManagedReviewDiff {
+        request: Box::new(request),
+        edit_budget,
+    };
+    let mut wrong = selection;
+    wrong.input.result = base;
+    for bad in [compare(wrong, 0), compare(selection, 1_048_577)] {
+        assert!(client.call(&bad, |_| {}).await.is_err());
+    }
+    for budget in [0, 1024] {
+        let Reply::ManagedReviewDiff {
+            selection: echoed,
+            changes: Some(rows),
+        } = client.call(&compare(selection, budget), |_| {}).await?
+        else {
+            return Err("expected a manifest diff".into());
+        };
+        assert_eq!(echoed, selection.into());
+        let conflict = rows
+            .iter()
+            .find(|r| r.path == "conflict-1")
+            .ok_or("missing conflict")?;
+        if budget == 0 {
+            assert!(rows.iter().all(|r| r.edit.is_none()));
+        } else {
+            let edit = conflict.edit.as_ref().ok_or("missing edit")?;
+            assert_eq!((&*edit.removed, &*edit.added), ("target", "child"));
+        }
+        assert_eq!(review_count(node)?, 0);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_owner_preview_bounds_conflicts_and_refuses_invalid_evidence() -> Fallible {
     let env = Env::new()?;
@@ -153,6 +296,8 @@ async fn e2e_owner_preview_bounds_conflicts_and_refuses_invalid_evidence() -> Fa
     fs::write(original.join("conflict-1"), b"changed after checkpoint")?;
     let journal = Journal::open(&node.state().join("managed").join(FILE_NAME))?;
     let head = journal.head(pair.token().job)?;
+    check_manifest_diff(&node, &client, pair, target).await?;
+    assert_eq!(journal.head(pair.token().job)?, head);
     let preview = review(&node, pair, target)?;
     assert_eq!(preview.format, ManagedReviewFormat::Plain);
     assert_eq!(preview.status, ManagedReviewStatus::Conflicted);

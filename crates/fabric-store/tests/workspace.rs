@@ -504,6 +504,103 @@ fn a_second_snapshot_carries_only_new_objects_and_restores_through_the_chain() {
     store.forget(s1).unwrap();
 }
 
+/// Inspect which index the second capture used, then compare both commits
+/// with a fresh capture at the exact same time.
+#[test]
+fn incremental_tree_child() -> Fallible {
+    let Some(dir) = common::logged_git_dir() else {
+        return Ok(());
+    };
+    let root = dir.join("work");
+    one_commit_repo(&root)?;
+    let g = git(&root);
+    g.run(&["config", "core.filemode", "true"])?;
+    for i in 0..512 {
+        fs::write(root.join(format!("file {i}")), format!("value {i}\n"))?;
+    }
+    g.run(&["add", "-A"])?;
+    g.run(&["commit", "-qm", "many files"])?;
+    fs::write(root.join("untracked file"), "before\n")?;
+    fs::write(root.join(".env"), "secret\n")?;
+    set_mtime(&root.join("untracked file"), 1_600_000_000, 0)?;
+    let mut store = store_in(&dir)?;
+    let policy = IgnorePolicy::default();
+    let first = capture(&store, &request(&root, &policy, None))?;
+    let parent = store.publish(&first.manifest)?;
+
+    // Same inode, size and mtime as the parent. The bytes must still win.
+    fs::write(root.join("untracked file"), "edited\n")?;
+    set_mtime(&root.join("untracked file"), 1_600_000_000, 0)?;
+    fs::write(root.join("a"), "stage\n")?;
+    g.run(&["add", "a"])?;
+    fs::write(root.join("a"), "worktree\n")?;
+    fs::set_permissions(root.join("file 31"), fs::Permissions::from_mode(0o755))?;
+    let index = g.git_path("index")?;
+    let before = fs::read(&index)?;
+    let start = common::logged_git_calls().len();
+    let next = request(&root, &policy, Some(parent));
+    let second = capture(&store, &next)?;
+    let ran = common::git_commands(&common::logged_git_calls(), start);
+    assert!(ran.iter().any(|cmd| cmd == "update-index -z --stdin"));
+    assert!(!ran.iter().any(|cmd| cmd.starts_with("add -A")));
+    assert_eq!(fs::read(&index)?, before);
+    let state = second.manifest.git.as_ref().ok_or("missing git state")?;
+    let target = dir.join("restored");
+    let id = store.publish(&second.manifest)?;
+    restore_into(&store, id, &target)?;
+    assert_eq!(fs::read(target.join("untracked file"))?, b"edited\n");
+    assert_eq!(fs::read(target.join("a"))?, b"worktree\n");
+    assert_eq!(git_text(&target, &["show", ":a"])?, "stage");
+    assert_eq!(fs::metadata(target.join("file 31"))?.mode() & 0o777, 0o755);
+    assert!(!target.join(".env").exists());
+
+    let mut reference = request(&root, &policy, None);
+    reference.created_at = next.created_at;
+    let full = capture(&store, &reference)?;
+    let fresh = full.manifest.git.ok_or("missing full git state")?;
+    assert_eq!(state.worktree_commit, fresh.worktree_commit);
+    assert_eq!(state.index_commit, fresh.index_commit);
+
+    // Attributes outside the tree can change even when no paths did.
+    // Keep the raw bytes rather than the normalised check-in contents.
+    let attrs = g.git_path("info/attributes")?;
+    fs::write(&attrs, "a text eol=lf\n")?;
+    fs::write(root.join("a"), b"raw\r\n")?;
+    let start = common::logged_git_calls().len();
+    let converted = capture(&store, &request(&root, &policy, Some(id)))?;
+    let ran = common::git_commands(&common::logged_git_calls(), start);
+    assert!(ran.iter().any(|cmd| cmd.starts_with("add -A")));
+    let work = converted
+        .manifest
+        .git
+        .ok_or("missing git state")?
+        .worktree_commit;
+    assert_eq!(g.run(&["show", &format!("{work}:a")])?, b"raw\r\n");
+    fs::remove_file(attrs)?;
+
+    // Equal counts alone cannot prove membership. Replace the previously
+    // carried file with a new one while the old path becomes ignored.
+    fs::write(g.git_path("info/exclude")?, "untracked file\n")?;
+    fs::write(root.join("new file"), "new\n")?;
+    let start = common::logged_git_calls().len();
+    let third = capture(&store, &request(&root, &policy, Some(id)))?;
+    let ran = common::git_commands(&common::logged_git_calls(), start);
+    assert!(ran.iter().any(|cmd| cmd.starts_with("add -A")));
+    let paths = third.manifest.git.ok_or("no git state")?.worktree_mtimes;
+    assert!(paths.iter().any(|(path, _)| path.as_str() == "new file"));
+    assert!(
+        !paths
+            .iter()
+            .any(|(path, _)| path.as_str() == "untracked file")
+    );
+    Ok(())
+}
+
+#[test]
+fn incremental_tree_rechecks_bytes_modes_and_membership() {
+    common::run_with_logged_git("incremental_tree_child", LoggedGit::Plain).unwrap();
+}
+
 fn sample_for(pattern: &str) -> String {
     let name = pattern.replace('*', "x");
     if matches!(pattern, ".aws" | ".ssh" | ".gnupg") {
@@ -2106,6 +2203,10 @@ fn a_parent_tip_gone_from_the_repository_makes_a_full_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("work");
     one_commit_repo(&root).unwrap();
+    // Enough paths for the incremental worktree path to try a parent.
+    for i in 0..512 {
+        fs::write(root.join(format!("same-{i}")), "same").unwrap();
+    }
     let mut store = store_in(dir.path()).unwrap();
     let (first, _) = commit_and_capture(&mut store, &root, 0, None).unwrap();
 
@@ -2953,6 +3054,68 @@ fn a_config_file_the_repository_includes_counts_but_does_not_travel() {
     );
 }
 
+/// A retry at the same Git timestamp reuses parent objects only when
+/// *all* tips match. Changing the worktree must still produce a bundle.
+#[test]
+fn exact_tips_child() -> Fallible {
+    let Some(dir) = common::logged_git_dir() else {
+        return Ok(());
+    };
+    let root = dir.join("work");
+    one_commit_repo(&root)?;
+    let g = git(&root);
+    g.run(&["branch", "before"])?;
+    fs::write(root.join(".env"), "stashed\n")?;
+    g.run(&["add", ".env"])?;
+    g.run(&["stash", "push", "-q"])?;
+    fs::write(root.join("a"), "staged\n")?;
+    g.run(&["add", "a"])?;
+    fs::write(root.join("a"), "unstaged\n")?;
+    let mut store = store_in(&dir)?;
+    let policy = IgnorePolicy::default();
+    let first = capture(&store, &request(&root, &policy, None))?;
+    let parent = store.publish(&first.manifest)?;
+    g.run(&["branch", "-m", "before", "after"])?;
+    let mut retry = request(&root, &policy, Some(parent));
+    retry.created_at = T0;
+    let start = common::logged_git_calls().len();
+    let second = capture(&store, &retry)?;
+    let ran = common::git_commands(&common::logged_git_calls(), start);
+    assert_eq!(second.report.bundle, Some(BundleKind::Empty));
+    assert_eq!(second.report.stashed_secrets, vec![RelPath::parse(".env")?]);
+    assert!(
+        !ran.iter()
+            .any(|cmd| cmd.starts_with("rev-list ") || cmd.starts_with("bundle create "))
+    );
+    // One index listing, one scan for the identical stash and stash index.
+    assert_eq!(
+        ran.iter()
+            .filter(|cmd| cmd.starts_with("ls-tree -r -z --name-only "))
+            .count(),
+        2
+    );
+    let exact = store.publish(&second.manifest)?;
+    let target = dir.join("retry");
+    restore_into(&store, exact, &target)?;
+    assert_eq!(git_difference(&root, &target)?, None);
+    fs::write(root.join("a"), "new bytes\n")?;
+    retry.parent = Some(exact);
+    let third = capture(&store, &retry)?;
+    assert_eq!(third.report.bundle, Some(BundleKind::Incremental));
+    let changed = store.publish(&third.manifest)?;
+    for name in ["cold", "warm"] {
+        let target = dir.join(name);
+        restore_into(&store, changed, &target)?;
+        assert_eq!(git_difference(&root, &target)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_tips_skip_pack_and_walk_without_losing_staged_edits() {
+    common::run_with_logged_git("exact_tips_child", LoggedGit::Plain).unwrap();
+}
+
 /// The git processes a capture and a restore start. Each costs about 3 ms,
 /// and about 9 ms through the macOS `/usr/bin/git` stub; on 2026-10-24 a
 /// suspend ran 58 of them (issue #26). A change that adds one changes these.
@@ -2961,7 +3124,7 @@ fn a_config_file_the_repository_includes_counts_but_does_not_travel() {
 /// transaction more (`a_git_without_symref_update_sets_them_one_by_one_and_is_not_asked_again`).
 const GIT_RUNS: [(&str, usize); 3] = [
     ("first capture", 32),
-    ("second capture", 34),
+    ("second capture", 33),
     ("restore", 13),
 ];
 
