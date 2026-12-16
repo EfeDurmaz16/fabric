@@ -317,6 +317,20 @@ fn resolve_prefix(dir: &Path, prefix: &str) -> Result<String> {
     found.context("no matching local batch, check the ID on the submitting authority")
 }
 
+fn display_id<'a>(dir: &Path, batch: &'a str, modes: contract::Modes) -> &'a str {
+    if modes.rich
+        && modes.stdout_tty
+        && !modes.json
+        && !modes.debug
+        && let Some(prefix) = batch.get(..SHORT_ID)
+        && resolve_prefix(dir, prefix).is_ok_and(|id| id == batch)
+    {
+        prefix
+    } else {
+        batch
+    }
+}
+
 pub(super) fn resolve_id(batch: &str) -> Result<String> {
     if batch.len() == 64 {
         // The existing index reader validates canonical full IDs.
@@ -803,18 +817,7 @@ async fn submit_staged(
     };
     drop(staged);
     let snapshot = index.base.parse::<SnapshotId>()?;
-    let label = if run.modes.rich
-        && run.modes.stdout_tty
-        && !run.modes.json
-        && !run.modes.debug
-        && resolve_prefix(&dir, &batch[..SHORT_ID])
-            .as_ref()
-            .is_ok_and(|id| id == batch)
-    {
-        &batch[..SHORT_ID]
-    } else {
-        batch
-    };
+    let label = display_id(&dir, batch, run.modes);
     run.notes().print(&[format!("Batch {label}")])?;
     let count = goals.len();
     let mut ordered: Vec<_> = goals.into_iter().enumerate().collect();
