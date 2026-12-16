@@ -158,6 +158,8 @@ pub enum Op {
     ManagedPlacementPlan,
     /// [`Request::ManagedSubmit`].
     ManagedSubmit,
+    /// [`Request::ManagedSubmitGroup`].
+    ManagedSubmitGroup,
     /// Reserve a checkpoint consumer plan.
     ManagedConsumerPlan,
     /// Admit a reserved checkpoint consumer.
@@ -192,7 +194,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 47] = [
+    pub const ALL: [Op; 48] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -225,6 +227,7 @@ impl Op {
         Op::ManagedDrain,
         Op::ManagedPlacementPlan,
         Op::ManagedSubmit,
+        Op::ManagedSubmitGroup,
         Op::ManagedConsumerPlan,
         Op::ManagedConsumerAdmit,
         Op::ManagedReviewPreview,
@@ -278,6 +281,7 @@ impl Op {
             Op::ManagedDrain => "managed_drain",
             Op::ManagedPlacementPlan => "managed_placement_plan",
             Op::ManagedSubmit => "managed_submit",
+            Op::ManagedSubmitGroup => "managed_submit_group",
             Op::ManagedConsumerPlan => "managed_consumer_plan",
             Op::ManagedConsumerAdmit => "managed_consumer_admit",
             Op::ManagedReviewPreview => "managed_review_preview",
@@ -695,6 +699,42 @@ pub struct ManagedReviewApproval {
     pub replayed: bool,
 }
 
+/// Upper bound on the number of entries in one managed submission transaction.
+pub const MAX_SUBMIT_GROUP: usize = 100;
+
+/// A managed submission whose source snapshot is already known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotSubmit {
+    /// The same key used for individual retries.
+    pub operation_key: OperationKey,
+    /// Goal as passed to the harness.
+    #[serde(deserialize_with = "launchable::argument")]
+    pub goal: String,
+    /// Primary harness.
+    #[serde(with = "launchable")]
+    pub harness: HarnessKind,
+    /// Conditions for accepting the work.
+    pub acceptance: Vec<String>,
+    /// Immutable source for this job.
+    #[serde(with = "text")]
+    pub snapshot: SnapshotId,
+    /// Policy understood by nodes advertising this operation, including platform.
+    pub policy: Option<ManagedPolicy>,
+}
+
+/// Durable identity returned without loading the mutable job projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admission {
+    /// The caller's operation key.
+    pub operation_key: OperationKey,
+    /// The job created by this operation.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// Whether a prior answer was returned.
+    pub replayed: bool,
+}
+
 /// What a client asks a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -968,6 +1008,11 @@ pub enum Request {
         /// The job's policy; every field takes its default when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<ManagedPolicy>,
+    },
+    /// Admit already prepared snapshot jobs together. No directory imports.
+    ManagedSubmitGroup {
+        /// Between one and [`MAX_SUBMIT_GROUP`] creates in admission order.
+        jobs: Vec<SnapshotSubmit>,
     },
     /// Cancels a managed job, or one task of it (M5). With a live attempt
     /// the cancel is accepted and dispatched to stop it.
@@ -1480,6 +1525,7 @@ impl Request {
             | Request::ManagedStatus { .. }
             | Request::ManagedList
             | Request::ManagedSubmit { .. }
+            | Request::ManagedSubmitGroup { .. }
             | Request::ManagedConsumerPlan(_)
             | Request::ManagedConsumerAdmit(_)
             | Request::ManagedReviewPreview(_)
@@ -1547,6 +1593,7 @@ impl Request {
             Request::ManagedDrain { .. } => Op::ManagedDrain,
             Request::ManagedPlacementPlan { .. } => Op::ManagedPlacementPlan,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
+            Request::ManagedSubmitGroup { .. } => Op::ManagedSubmitGroup,
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
             Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Request::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
@@ -1945,6 +1992,11 @@ pub enum Reply {
     ManagedDrain(DrainReport),
     /// For [`Request::ManagedPlacementPlan`].
     ManagedPlacementPlan(Box<PlacementPlan>),
+    /// For [`Request::ManagedSubmitGroup`]. Emitted only after commit.
+    ManagedSubmitGroup {
+        /// The durable identities in request order.
+        jobs: Vec<Admission>,
+    },
     /// For [`Request::ManagedSubmit`].
     ManagedSubmit(Box<ManagedOperation>),
     /// The plan was reserved.
@@ -2014,6 +2066,7 @@ impl Reply {
             Reply::ManagedDrain(_) => Op::ManagedDrain,
             Reply::ManagedPlacementPlan(_) => Op::ManagedPlacementPlan,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
+            Reply::ManagedSubmitGroup { .. } => Op::ManagedSubmitGroup,
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
             Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Reply::ManagedReviewPreview(_) => Op::ManagedReviewPreview,

@@ -1,0 +1,15 @@
+{
+  "kind": "managed_submit_group",
+  "jobs": [
+    {
+      "operation_key": "group-first",
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+      "replayed": false
+    },
+    {
+      "operation_key": "group-second",
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ1",
+      "replayed": true
+    }
+  ]
+}

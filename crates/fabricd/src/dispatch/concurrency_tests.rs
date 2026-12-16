@@ -14,6 +14,7 @@ use crate::launch::fixture::{FakeLink, OTHER, REMOTE, World};
 type Start = (NodeId, AttemptId, oneshot::Sender<()>);
 
 struct GatedLink {
+    local: Option<NodeId>,
     starts: mpsc::UnboundedSender<Start>,
     inner: FakeLink,
     active: Mutex<HashSet<NodeId>>,
@@ -24,6 +25,7 @@ impl GatedLink {
         let (starts, calls) = mpsc::unbounded_channel();
         (
             Self {
+                local: None,
                 starts,
                 inner: FakeLink::new(),
                 active: Mutex::default(),
@@ -34,6 +36,10 @@ impl GatedLink {
 }
 
 impl Link for GatedLink {
+    fn is_local(&self, target: NodeId) -> bool {
+        self.local == Some(target)
+    }
+
     fn launch(
         &self,
         target: NodeId,
@@ -86,6 +92,30 @@ async fn jobs(world: &World, count: usize) -> Vec<JobId> {
         .into_iter()
         .map(|s| s.job.id)
         .collect()
+}
+
+#[tokio::test]
+async fn local_launch_precedes_the_next_placement_and_is_not_sent_twice() {
+    let world = World::new();
+    jobs(&world, 2).await;
+    let (mut link, mut calls) = GatedLink::new();
+    link.local = Some(REMOTE);
+    *link.inner.place_on.lock().unwrap() = Some(REMOTE);
+    let mut seen = Seen::default();
+    let drive = async {
+        for count in 1..=2 {
+            let (_, _, release) = calls.recv().await.unwrap();
+            assert_eq!(link.inner.placed_pins.lock().unwrap().len(), count);
+            release.send(()).unwrap();
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(pass(&world.authority, &link, &mut seen), drive);
+        pass(&world.authority, &link, &mut seen).await;
+    })
+    .await
+    .unwrap();
+    assert_eq!(link.inner.launches().len(), 2);
 }
 
 #[tokio::test]

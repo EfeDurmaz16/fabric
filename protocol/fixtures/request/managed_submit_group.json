@@ -1,0 +1,34 @@
+{
+  "op": "managed_submit_group",
+  "jobs": [
+    {
+      "operation_key": "group-first",
+      "goal": "Add a unit test",
+      "harness": {
+        "kind": "codex"
+      },
+      "acceptance": [
+        "cargo test"
+      ],
+      "snapshot": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "policy": {
+        "platform": "linux/x86_64",
+        "pin": null
+      }
+    },
+    {
+      "operation_key": "group-second",
+      "goal": "Document the change",
+      "harness": {
+        "kind": "acp",
+        "program": "my-agent",
+        "args": [
+          "--headless"
+        ]
+      },
+      "acceptance": [],
+      "snapshot": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "policy": null
+    }
+  ]
+}

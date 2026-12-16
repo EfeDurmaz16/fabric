@@ -1027,6 +1027,10 @@ fn consumer_launch(message: &Value, pointer: &str) -> bool {
     let op = message.get("op").and_then(Value::as_str);
     (matches!(op, Some("managed_consumer_plan" | "managed_consumer_admit"))
         && matches!(pointer, "" | "/plan" | "/inputs/0" | "/inputs/1"))
+        || (op == Some("managed_submit_group")
+            && pointer
+                .strip_prefix("/jobs/")
+                .is_some_and(|n| n.parse::<usize>().is_ok()))
         || (op == Some("managed_review_preview") && matches!(pointer, "" | "/input"))
         || (op == Some("managed_review_approve")
             && matches!(pointer, "" | "/preview" | "/preview/input"))

@@ -189,6 +189,7 @@ impl Node {
             request @ (Request::ManagedCreate { .. }
             | Request::ManagedCancel { .. }
             | Request::ManagedSubmit { .. }
+            | Request::ManagedSubmitGroup { .. }
             | Request::ManagedConsumerPlan(_)
             | Request::ManagedConsumerAdmit(_)
             | Request::ManagedReviewPreview(_)

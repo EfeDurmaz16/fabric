@@ -55,9 +55,26 @@ The manifest accepts 1 to 1000 nonempty goals and up to 4 MiB of UTF-8 TOML.
 Each position has its own durable operation key derived from `operation_key`
 and the zero based index. After interruption, repeat the identical manifest
 on the same authority. A failure after partial admission reports the IDs
-acknowledged so far in `data.jobs`. A lost response can leave another job
-committed. Replay returns its ID too. Changing an admitted request at the
+acknowledged so far in `data.jobs`. A lost response can leave an entire
+group committed. Replay returns those IDs too. Changing an admitted request at the
 same position causes a conflict. Use a fresh key for a new batch.
+
+For snapshot jobs, the CLI can submit up to 100 creates per transaction,
+subject to the 1 MiB request limit. An error rolls back new writes in that
+group. Earlier groups remain committed. An older daemon that rejects the
+group operation as unsupported gets individual submissions instead. A
+conflict or a lost response does not trigger this fallback. Manifests with
+explicit runners and plans or manifests with Capsule routes retain individual
+admission. This preserves the acknowledged prefix and lets restricted goals
+proceed when the approved overflow pool is unavailable.
+
+The scheduler can launch a local grant while placing the rest of the batch.
+Remote launches keep separate queues per peer. The placement cache covers
+successful local version probes for up to two seconds. A change of executable
+invalidates the entry. Launch still checks the current grant. During a burst,
+the authority checks capacity on each write even when consecutive placements
+share a recent slot count. Runner heartbeats share a timer and travel in
+groups of up to 64 attempts per authority.
 
 ## Local authority standby
 
@@ -1185,7 +1202,13 @@ concurrency limit for new launches. Existing attempts continue running.
 | No sample, sample older than five seconds, or unknown CPU or memory | 1 |
 | Available memory at most 10% or CPU busy at least 85% | 1 |
 | Linux CPU time waiting on I/O at least 20% | Half the configured slots, rounded down |
-| Otherwise | Configured slots |
+| Otherwise | Configured slots, subject to recovery below |
+
+The first healthy sample can use the configured slots. After pressure
+reduces concurrency, each new sample can at most double the previous
+window. For eight slots, a CPU spike followed by healthy readings gives
+limits of 1, 2, 4 and 8. A retry uses the current sample and cannot advance
+the window. Pressure, missing evidence and disk checks still apply immediately.
 
 The worker samples in the background while active, with a two-second
 pause between readings. Linux uses CPU tick deltas and `MemAvailable`.

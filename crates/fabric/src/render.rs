@@ -200,6 +200,7 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             .iter()
             .map(|record| serde_json::to_string(record).unwrap_or_default())
             .collect(),
+        Reply::ManagedSubmitGroup { jobs } => jobs.iter().map(|a| a.job.to_string()).collect(),
         Reply::ManagedConsumerPlan => vec!["reserved checkpoint consumer plan".to_owned()],
         Reply::ManagedReviewPreview(review) => {
             let mut lines = vec![format!(
@@ -1069,7 +1070,8 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         }
         // A read prints its data. No arm catches the rest, so a reply
         // added later fails to compile until it says which kind it is.
-        Reply::NodeList(_)
+        Reply::ManagedSubmitGroup { .. }
+        | Reply::NodeList(_)
         | Reply::NodePing(_)
         | Reply::JobList(_)
         | Reply::JobStatus(_)
@@ -1161,6 +1163,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
             };
             json!({ "operation": fields, "outcome": outcome })
         }
+        Reply::ManagedSubmitGroup { jobs } => json!({ "jobs": jobs }),
         Reply::ManagedConsumerPlan => json!({ "outcome": "reserved" }),
         Reply::ManagedReviewPreview(_) => json!({ "preview": fields }),
         Reply::ManagedReviewApprove(approval) => json!({

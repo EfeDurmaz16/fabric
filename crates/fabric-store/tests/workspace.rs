@@ -2953,6 +2953,68 @@ fn a_config_file_the_repository_includes_counts_but_does_not_travel() {
     );
 }
 
+/// A retry at the same Git timestamp reuses parent objects only when
+/// *all* tips match. Changing the worktree must still produce a bundle.
+#[test]
+fn exact_tips_child() -> Fallible {
+    let Some(dir) = common::logged_git_dir() else {
+        return Ok(());
+    };
+    let root = dir.join("work");
+    one_commit_repo(&root)?;
+    let g = git(&root);
+    g.run(&["branch", "before"])?;
+    fs::write(root.join(".env"), "stashed\n")?;
+    g.run(&["add", ".env"])?;
+    g.run(&["stash", "push", "-q"])?;
+    fs::write(root.join("a"), "staged\n")?;
+    g.run(&["add", "a"])?;
+    fs::write(root.join("a"), "unstaged\n")?;
+    let mut store = store_in(&dir)?;
+    let policy = IgnorePolicy::default();
+    let first = capture(&store, &request(&root, &policy, None))?;
+    let parent = store.publish(&first.manifest)?;
+    g.run(&["branch", "-m", "before", "after"])?;
+    let mut retry = request(&root, &policy, Some(parent));
+    retry.created_at = T0;
+    let start = common::logged_git_calls().len();
+    let second = capture(&store, &retry)?;
+    let ran = common::git_commands(&common::logged_git_calls(), start);
+    assert_eq!(second.report.bundle, Some(BundleKind::Empty));
+    assert_eq!(second.report.stashed_secrets, vec![RelPath::parse(".env")?]);
+    assert!(
+        !ran.iter()
+            .any(|cmd| cmd.starts_with("rev-list ") || cmd.starts_with("bundle create "))
+    );
+    // One index listing, one scan for the identical stash and stash index.
+    assert_eq!(
+        ran.iter()
+            .filter(|cmd| cmd.starts_with("ls-tree -r -z --name-only "))
+            .count(),
+        2
+    );
+    let exact = store.publish(&second.manifest)?;
+    let target = dir.join("retry");
+    restore_into(&store, exact, &target)?;
+    assert_eq!(git_difference(&root, &target)?, None);
+    fs::write(root.join("a"), "new bytes\n")?;
+    retry.parent = Some(exact);
+    let third = capture(&store, &retry)?;
+    assert_eq!(third.report.bundle, Some(BundleKind::Incremental));
+    let changed = store.publish(&third.manifest)?;
+    for name in ["cold", "warm"] {
+        let target = dir.join(name);
+        restore_into(&store, changed, &target)?;
+        assert_eq!(git_difference(&root, &target)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_tips_skip_pack_and_walk_without_losing_staged_edits() {
+    common::run_with_logged_git("exact_tips_child", LoggedGit::Plain).unwrap();
+}
+
 /// The git processes a capture and a restore start. Each costs about 3 ms,
 /// and about 9 ms through the macOS `/usr/bin/git` stub; on 2026-10-24 a
 /// suspend ran 58 of them (issue #26). A change that adds one changes these.
@@ -2961,7 +3023,7 @@ fn a_config_file_the_repository_includes_counts_but_does_not_travel() {
 /// transaction more (`a_git_without_symref_update_sets_them_one_by_one_and_is_not_asked_again`).
 const GIT_RUNS: [(&str, usize); 3] = [
     ("first capture", 32),
-    ("second capture", 34),
+    ("second capture", 33),
     ("restore", 13),
 ];
 

@@ -23,6 +23,8 @@ import {
   InvalidRequestError,
   JobId,
   type KnownEvent,
+  MalformedError,
+  type SnapshotSubmit,
   NoDaemonError,
   OperationKey,
   OPS,
@@ -164,6 +166,62 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
   }
   throw new Error("the call did not reject");
 }
+
+describe("managed snapshot groups", () => {
+  const first: SnapshotSubmit = {
+    operation_key: OperationKey.parse("group-first"),
+    goal: "Add tests",
+    harness: { kind: "codex" },
+    acceptance: [],
+    snapshot: SNAPSHOT,
+    policy: { platform: "linux/x86_64", pin: null },
+  };
+  const second = { ...first, operation_key: OperationKey.parse("group-second"), policy: null };
+  const admissions = [
+    { operation_key: first.operation_key, job: JOB, replayed: true },
+    { operation_key: second.operation_key, job: JobId.parse("01JABCDEFGHJKMNPQRSTVWXYZ1"), replayed: false },
+  ];
+
+  test("keeps admission order and replay flags, including the nested platform policy", async () => {
+    const reply = { kind: "managed_submit_group" as const, jobs: admissions };
+    const node = await fakeNode(answers({ type: "done", reply }));
+    const client = new FabricClient({ socketPath: node.socketPath });
+    expect(await client.managedSubmitGroup([first, second])).toStrictEqual(reply);
+    const [received] = await Promise.all(node.connections);
+    expect(received?.[1]).toStrictEqual({ op: "managed_submit_group", jobs: [first, second] });
+  });
+
+  test("never falls back to individual writes on a daemon missing group support", async () => {
+    const node = await fakeNode(async (connection) => {
+      await connection.read();
+      connection.send(welcome(OPS.filter((op) => op !== "managed_submit_group")));
+    });
+    const client = new FabricClient({ socketPath: node.socketPath });
+    expect(await rejection(client.managedSubmitGroup([first, second]))).toBeInstanceOf(UnsupportedError);
+    const [received] = await Promise.all(node.connections);
+    expect(received).toHaveLength(1);
+  });
+
+  test("rejects empty, duplicate, oversized and non-snapshot requests before connecting", async () => {
+    const client = new FabricClient({ socketPath: join(tempDir(), "missing.sock") });
+    const tooMany = Array.from({ length: 101 }, (_, i) => ({
+      ...first, operation_key: OperationKey.parse(`group-${i}`),
+    }));
+    const extra = { ...first, source: { kind: "directory", path: "/tmp" } };
+    for (const jobs of [[], [first, first], tooMany, [{ ...first, goal: "ç".repeat(1 << 19) }], [extra]]) {
+      expect(await rejection(client.managedSubmitGroup(jobs))).toBeInstanceOf(InvalidRequestError);
+    }
+    expect(await rejection(client.managedSubmitGroup(tooMany.slice(0, 100)))).toBeInstanceOf(NoDaemonError);
+  });
+
+  test("does not attribute a partial or reordered answer to the wrong job", async () => {
+    for (const jobs of [admissions.slice(0, 1), [...admissions].reverse()]) {
+      const node = await fakeNode(answers({ type: "done", reply: { kind: "managed_submit_group", jobs } }));
+      const client = new FabricClient({ socketPath: node.socketPath });
+      expect(await rejection(client.managedSubmitGroup([first, second]))).toBeInstanceOf(MalformedError);
+    }
+  });
+});
 
 describe("the client", () => {
   test("names this SDK and its version in the hello", async () => {

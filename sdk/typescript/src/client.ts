@@ -61,6 +61,8 @@ import {
   type ManagedJobs,
   type ManagedOperation,
   type ManagedStatus,
+  type ManagedSubmitGroup,
+  type SnapshotSubmit,
   type Minted,
   type Note,
   type Program,
@@ -175,6 +177,18 @@ export class FabricClient {
     if (!checked.success) {
       throw new InvalidRequestError(checked.error.message, checked.error);
     }
+    if (checked.data.op === "managed_submit_group") {
+      const { jobs } = checked.data;
+      if (jobs.length < 1 || jobs.length > 100) {
+        throw new InvalidRequestError("a group must contain 1 to 100 jobs", undefined);
+      }
+      if (new Set(jobs.map((job) => job.operation_key)).size !== jobs.length) {
+        throw new InvalidRequestError("duplicate operation key in snapshot group", undefined);
+      }
+      if (Buffer.byteLength(JSON.stringify(checked.data)) > (1 << 20)) {
+        throw new InvalidRequestError("snapshot group exceeds the 1 MiB request limit", undefined);
+      }
+    }
     const op: R["op"] = request.op;
     const { exchange, welcome } = await this.connect();
     try {
@@ -199,6 +213,14 @@ export class FabricClient {
             break;
           case "done": {
             const got = answer.reply.kind;
+            if (checked.data.op === "managed_submit_group" && answer.reply.kind === "managed_submit_group") {
+              const { jobs } = checked.data;
+              const admissions = answer.reply.jobs;
+              if (admissions.length !== jobs.length ||
+                  admissions.some((entry, i) => entry.operation_key !== jobs[i]?.operation_key)) {
+                throw new MalformedError("group admissions do not match the submitted operation keys in order");
+              }
+            }
             if (isReplyTo(answer.reply, op)) {
               return answer.reply;
             }
@@ -382,6 +404,11 @@ export class FabricClient {
     const { goal, harness, source, policy } = submit;
     const acceptance = submit.acceptance.length === 0 ? undefined : submit.acceptance;
     return this.call({ op: "managed_submit", operation_key, goal, harness, acceptance, source, policy }, options);
+  }
+
+  /** Admit a group of immutable snapshot jobs in one transaction. Retry using the original keys. */
+  managedSubmitGroup(jobs: readonly SnapshotSubmit[], options?: CallOptions): Promise<ManagedSubmitGroup> {
+    return this.call({ op: "managed_submit_group", jobs: [...jobs] }, options);
   }
 
   /** Records a note on a managed job (M5); the key as for `managedCreate`. */

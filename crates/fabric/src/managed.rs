@@ -367,6 +367,88 @@ pub(crate) async fn branch(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Bound both the writer turn and the encoded request. All members were
+/// prepared before contacting the daemon, so admission needs no batching delay.
+fn ready_prefix(requests: &[Request]) -> Result<Vec<fabric_client::api::SnapshotSubmit>> {
+    use fabric_client::api::{MAX_SUBMIT_GROUP, SnapshotSubmit};
+
+    let mut jobs = Vec::new();
+    let mut remaining = fabric_client::frame::MAX_REQUEST
+        - serde_json::to_vec(&Request::ManagedSubmitGroup { jobs: vec![] })?.len();
+    for request in requests.iter().take(MAX_SUBMIT_GROUP) {
+        let Request::ManagedSubmit {
+            operation_key,
+            goal,
+            harness,
+            acceptance,
+            source: ManagedSource::Snapshot { snapshot },
+            policy,
+        } = request
+        else {
+            break;
+        };
+        let job = SnapshotSubmit {
+            operation_key: operation_key.clone(),
+            goal: goal.clone(),
+            harness: harness.clone(),
+            acceptance: acceptance.clone(),
+            snapshot: *snapshot,
+            policy: policy.clone(),
+        };
+        let size = serde_json::to_vec(&job)?.len() + usize::from(!jobs.is_empty());
+        let Some(left) = remaining.checked_sub(size) else {
+            break;
+        };
+        remaining = left;
+        jobs.push(job);
+    }
+    Ok(jobs)
+}
+
+/// Return the acknowledged prefix only. An older daemon refuses the new
+/// op at hello, before any bytes are sent. Never fall back on a lost reply,
+/// conflict, policy refusal or other failure after admission may have begun.
+async fn submit_ready(
+    client: &Client,
+    requests: &[Request],
+    run: &contract::Run,
+    grouped: &mut bool,
+) -> Result<Vec<JobId>> {
+    let first = requests.first().ok_or_else(|| anyhow!("empty admission"))?;
+    if *grouped && requests.len() > 1 {
+        let jobs = ready_prefix(requests)?;
+        if jobs.len() > 1 {
+            let count = jobs.len();
+            let request = Request::ManagedSubmitGroup { jobs };
+            match ask(client, &request, run.notes()).await {
+                Ok(Reply::ManagedSubmitGroup { jobs }) => {
+                    ensure!(jobs.len() == count, "incomplete group admission");
+                    for (job, request) in jobs.iter().zip(requests) {
+                        ensure!(
+                            matches!(request, Request::ManagedSubmit { operation_key, .. } if operation_key == &job.operation_key),
+                            "authority changed admission order"
+                        );
+                    }
+                    return Ok(jobs.into_iter().map(|a| a.job).collect());
+                }
+                Ok(_) => return Err(anyhow!("authority did not return a managed group")),
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<fabric_client::ClientError>(),
+                        Some(fabric_client::ClientError::Unsupported {
+                            op: fabric_client::api::Op::ManagedSubmitGroup
+                        })
+                    ) =>
+                {
+                    *grouped = false;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(vec![submit_one(client, first, run).await?])
+}
+
 async fn submit_one(client: &Client, request: &Request, run: &contract::Run) -> Result<JobId> {
     match ask(client, request, run.notes()).await? {
         Reply::ManagedSubmit(operation) => Ok(operation.job.job),
