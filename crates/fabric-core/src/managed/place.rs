@@ -122,12 +122,16 @@ impl Routing {
     /// Unpriced nodes are forbidden even before a paid provisioning request.
     #[must_use]
     pub fn excludes(&self, node: NodeId) -> bool {
-        self.strict_price
-            && self
-                .runners
-                .get(&node)
-                .and_then(|r| r.estimated_cost_microusd)
-                .is_none()
+        self.strict_price && self.allowed_profile(node).is_none()
+    }
+
+    fn allowed_profile(&self, node: NodeId) -> Option<RunnerRoute> {
+        let profile = self.runners.get(&node).copied().unwrap_or_default();
+        if self.strict_price && profile.estimated_cost_microusd.is_none() {
+            None
+        } else {
+            Some(profile)
+        }
     }
 
     /// Rank unstarted overflow routes using their declared estimates. Preserve
@@ -147,6 +151,38 @@ impl Routing {
 /// Occupied grant counts and configured limits sampled by the authority.
 pub type SlotUsage = BTreeMap<NodeId, (u64, NonZeroU16)>;
 
+// A prefix miss proves this identity is new. On a hit, check the full
+// authenticated identity. The first probe wins, including a silent one.
+fn unique_probes(probes: &[Probe]) -> impl Iterator<Item = &Probe> {
+    let mut seen_prefix = [false; 256];
+    probes
+        .iter()
+        .take(MAX_CANDIDATES)
+        .enumerate()
+        .filter_map(move |(i, probe)| {
+            let prefix = usize::from(probe.node.to_bytes()[0]);
+            if seen_prefix[prefix] && probes[..i].iter().any(|p| p.node == probe.node) {
+                return None;
+            }
+            seen_prefix[prefix] = true;
+            Some(probe)
+        })
+}
+
+/// Unranked candidates that pass the same hard filters as live placement.
+/// Use only to decide whether to probe additional peers. An eligible node
+/// still requires an idle check and an authoritative grant before launch.
+#[must_use]
+pub fn eligible_nodes(input: &PlacementInput<'_>, routing: Option<&Routing>) -> Vec<NodeId> {
+    unique_probes(&input.candidates)
+        .filter(|probe| {
+            !routing.is_some_and(|policy| policy.excludes(probe.node))
+                && passes_requirements(input, probe, None)
+        })
+        .map(|probe| probe.node)
+        .collect()
+}
+
 /// Rank live candidates. Slot counts are hints, never authorization for a grant.
 #[must_use]
 pub fn place_with_routing(
@@ -158,25 +194,21 @@ pub fn place_with_routing(
 ) -> PlacementDecision {
     let mut eligible: Vec<(Key, Candidate)> = Vec::new();
     let mut excluded: Vec<Candidate> = Vec::new();
-    // A prefix miss proves this identity is new. On a hit, check the
-    // full authenticated identity, keeping the first probe as before.
-    let mut seen_prefix = [false; 256];
-    for (i, probe) in input.candidates.iter().take(MAX_CANDIDATES).enumerate() {
-        let prefix = usize::from(probe.node.to_bytes()[0]);
-        if seen_prefix[prefix] && input.candidates[..i].iter().any(|p| p.node == probe.node) {
-            continue;
-        }
-        seen_prefix[prefix] = true;
-        let mut reasons = exclusions(input, probe);
-        let route = routing.map(|policy| {
-            let profile = policy.runners.get(&probe.node).copied().unwrap_or_default();
-            if policy.excludes(probe.node) {
+    for probe in unique_probes(&input.candidates) {
+        let mut reasons = Vec::new();
+        passes_requirements(input, probe, Some(&mut reasons));
+        let profile = routing.and_then(|policy| {
+            if !policy.strict_price && !reasons.is_empty() {
+                return None;
+            }
+            let allowed = policy.allowed_profile(probe.node);
+            if allowed.is_none() {
                 reasons.push(Exclusion::UnknownPrice);
             }
-            (profile, usage.get(&probe.node).copied())
+            allowed
         });
         if reasons.is_empty() {
-            // `exclusions` is empty only when the advert answered.
+            // Only an answered probe can pass the hard filters.
             if let Some(advert) = &probe.advert {
                 let cost = locality.map(|mut model| {
                     // Use the authenticated peer, never the identity in the advert.
@@ -185,6 +217,7 @@ pub fn place_with_routing(
                     }
                     model.estimate(advert)
                 });
+                let route = profile.map(|profile| (profile, usage.get(&probe.node).copied()));
                 let key = Key::of(input.current, probe.node, advert, cost, route);
                 eligible.push((
                     key,
@@ -203,7 +236,8 @@ pub fn place_with_routing(
             });
         }
     }
-    eligible.sort_by_key(|(key, _)| *key);
+    // The authenticated identity makes each key unique.
+    eligible.sort_unstable_by_key(|(key, _)| *key);
     let chosen = eligible.first().map(|(_, c)| c.node);
     let mut candidates: Vec<Candidate> = eligible.into_iter().map(|(_, c)| c).collect();
     candidates.extend(excluded);
@@ -215,23 +249,37 @@ pub fn place_with_routing(
     }
 }
 
-/// Every reason `probe`'s node is not eligible; empty when it is.
-fn exclusions(input: &PlacementInput<'_>, probe: &Probe) -> Vec<Exclusion> {
+/// Collect every failure for a decision, or stop at the first failure
+/// for the advisory check without allocating its diagnostic payload.
+fn passes_requirements(
+    input: &PlacementInput<'_>,
+    probe: &Probe,
+    mut reasons: Option<&mut Vec<Exclusion>>,
+) -> bool {
+    macro_rules! exclude {
+        ($reason:expr) => {
+            if let Some(out) = &mut reasons {
+                out.push($reason);
+            } else {
+                return false;
+            }
+        };
+    }
     let Some(advert) = &probe.advert else {
-        return vec![Exclusion::NoAnswer {
-            within_ms: PROBE_BOUND_MS,
-        }];
+        exclude!(Exclusion::NoAnswer {
+            within_ms: PROBE_BOUND_MS
+        });
+        return false;
     };
-    let mut out = Vec::new();
     let age_ms = input.now_ms.saturating_sub(advert.measured_at_ms);
     if age_ms > u64::from(PROBE_BOUND_MS) {
-        out.push(Exclusion::Stale { age_ms });
+        exclude!(Exclusion::Stale { age_ms });
     }
     let policy = &input.job.policy.placement;
     if let Some(need) = &policy.platform
         && *need != advert.platform
     {
-        out.push(Exclusion::Platform {
+        exclude!(Exclusion::Platform {
             need: need.clone(),
             have: advert.platform.clone(),
         });
@@ -242,23 +290,23 @@ fn exclusions(input: &PlacementInput<'_>, probe: &Probe) -> Vec<Exclusion> {
         .iter()
         .any(|have| same_harness(&have.kind, harness))
     {
-        out.push(Exclusion::HarnessMissing {
+        exclude!(Exclusion::HarnessMissing {
             kind: harness.clone(),
         });
     }
     if let Some(need) = &input.required_layout
         && *need != advert.layout
     {
-        out.push(Exclusion::Layout {
+        exclude!(Exclusion::Layout {
             need: need.clone(),
             have: advert.layout.clone(),
         });
     }
     for name in &probe.secrets_unresolved {
-        out.push(Exclusion::Secret { name: name.clone() });
+        exclude!(Exclusion::Secret { name: name.clone() });
     }
     if advert.capacity.free_disk_bytes < policy.disk_bytes {
-        out.push(Exclusion::Disk {
+        exclude!(Exclusion::Disk {
             need: policy.disk_bytes,
             free: advert.capacity.free_disk_bytes,
         });
@@ -266,16 +314,16 @@ fn exclusions(input: &PlacementInput<'_>, probe: &Probe) -> Vec<Exclusion> {
     if let Some(pinned) = policy.pin
         && pinned != probe.node
     {
-        out.push(Exclusion::Pin { pinned });
+        exclude!(Exclusion::Pin { pinned });
     }
     if input.kind == PlacementKind::Failover
         && input
             .current
             .is_some_and(|c| !c.healthy && c.node == probe.node)
     {
-        out.push(Exclusion::Unavailable);
+        exclude!(Exclusion::Unavailable);
     }
-    out
+    reasons.is_none_or(|out| out.is_empty())
 }
 
 /// Whether an installed harness is the one a job runs under: the same
