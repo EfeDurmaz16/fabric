@@ -35,3 +35,29 @@ that daemon, so later batches see a longer journal.
 The fixture does no inference. Results measure orchestration with small
 file changes on a single machine. They cannot predict a cloud bill or
 model throughput. The parser depends on Fabric diagnostic fields.
+
+## Repeated diff on real sources
+
+In the same temporary directory, choose two release builds that can read
+the same store and a local, complete clone of a trusted public Git repository.
+
+```sh
+python3 -B review.py /absolute/before /absolute/after /absolute/repo review.json \
+  --rev HEAD --jobs 1 --pairs 2 --repeats 2
+```
+
+The script copies regular files from the pinned commit into a temporary
+checkout, preserving modes and borrowing Git objects read only. It skips links
+and submodules. Fabric applies its usual source policy. The report counts
+selected files and bytes before adding the fixture input. The original checkout
+and its uncommitted files are never used as a job workspace.
+
+The baseline runs one to three fixture jobs once. Each adds a tiny result
+file. Each pair then runs both versions on the same snapshots, alternating
+order across pairs. Each version starts its matching daemon and repeats
+`fabric --json diff` on that daemon. Wall time includes CLI startup, IPC,
+verification and output. It excludes staging, execution and daemon startup.
+These are repeated reads with a shared filesystem cache. The script requires
+identical output bytes, the expected job, attempt and file contents, and a
+clean temporary checkout with the original tree. The report contains raw
+timings and hashes, without source or diff contents.
