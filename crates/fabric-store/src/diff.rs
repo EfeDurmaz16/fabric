@@ -8,6 +8,9 @@ use fabric_core::path::RelPath;
 use fabric_core::snapshot::{Entry, EntryKind, Mode, SnapshotManifest};
 
 pub mod git;
+mod plain;
+
+pub use plain::verified_changes;
 
 use crate::store::{Store, StoreError};
 
@@ -66,6 +69,9 @@ pub enum CheckpointDiffError {
     /// Git worktree content lives in the captured Git tree.
     #[error("Git checkpoints require a Git tree comparison")]
     GitWorkspace,
+    /// The CLI cannot read files above its review limit.
+    #[error("review file exceeds 64 MiB")]
+    FileTooLarge,
 }
 
 /// The workspace entries outside cache roots, including when cache bytes were carried.
