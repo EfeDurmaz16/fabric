@@ -537,10 +537,18 @@ fn fresh_staging(
     Ok(tree)
 }
 
-/// Renames the staging tree onto the target, flushes the parent, then removes the emptied staging directory.
-fn move_into_place(tree: &Path, target: &Path) -> Result<(), RestoreError> {
+#[derive(Clone, Copy)]
+enum ParentFlush {
+    Immediate,
+    AtReviewCommit,
+}
+
+/// A private review flushes all three renames together before returning any side.
+fn move_into_place(tree: &Path, target: &Path, flush: ParentFlush) -> Result<(), RestoreError> {
     fs::rename(tree, target).map_err(|e| io_err(target, e))?;
-    if let Some(parent) = target.parent() {
+    if matches!(flush, ParentFlush::Immediate)
+        && let Some(parent) = target.parent()
+    {
         durable::fsync_dir(parent).map_err(|e| io_err(parent, e))?;
     }
     // The tree is in place, so the restore has succeeded; a staging
@@ -573,6 +581,7 @@ fn put_in_place(
     root: Option<PathMeta>,
     durability: Durability,
     before_rename: Option<&str>,
+    flush: ParentFlush,
 ) -> Result<(), RestoreError> {
     if let Some(meta) = root {
         writer.finish_root(meta)?;
@@ -583,7 +592,7 @@ fn put_in_place(
     if let Some(name) = before_rename {
         checkpoint::reached(name);
     }
-    move_into_place(tree, target)?;
+    move_into_place(tree, target, flush)?;
     if let Some(meta) = root {
         writer.settle_root(meta, durability == Durability::PowerLoss)?;
     }
@@ -1840,15 +1849,53 @@ fn skipped_caches(
 /// kill between the two renames finds the harness state complete and
 /// finishes the workspace.
 pub fn restore(store: &Store, req: &RestoreRequest<'_>) -> Result<RestoreReport, RestoreError> {
-    let manifest = store.manifest(req.snapshot)?;
+    restore_workspace(store, req, ParentFlush::Immediate)
+}
+
+/// Only for disposable plain previews. The caller owns the shared parent
+/// and must flush it before exposing the restored trees.
+pub(crate) fn restore_review_side(
+    store: &Store,
+    snapshot: SnapshotId,
+    target: &Path,
+) -> Result<RestoreReport, RestoreError> {
+    restore_workspace(
+        store,
+        &RestoreRequest {
+            snapshot,
+            target,
+            harness_state: None,
+            verify: Verify::All,
+            durability: Durability::ProcessCrash,
+            carry: &|_| false,
+            label: None,
+        },
+        ParentFlush::AtReviewCommit,
+    )
+}
+
+fn check_destinations(
+    store: &Store,
+    req: &RestoreRequest<'_>,
+    state: &HarnessState,
+) -> Result<Option<u64>, RestoreError> {
     if let Some(dir) = req.harness_state {
         refuse_nested(req.target, dir)?;
     }
     check_target_empty(req.target)?;
-    let harness_done = match req.harness_state {
-        Some(dir) => harness_state_complete(store, &manifest.harness_state, dir)?,
-        None => None,
-    };
+    match req.harness_state {
+        Some(dir) => harness_state_complete(store, state, dir),
+        None => Ok(None),
+    }
+}
+
+fn restore_workspace(
+    store: &Store,
+    req: &RestoreRequest<'_>,
+    flush: ParentFlush,
+) -> Result<RestoreReport, RestoreError> {
+    let manifest = store.manifest(req.snapshot)?;
+    let harness_done = check_destinations(store, req, &manifest.harness_state)?;
     let staging = fresh_staging(req.target, req.durability, req.label)?;
     let writer = TreeWriter::open(&staging)?;
     let mut report = RestoreReport::default();
@@ -1926,6 +1973,7 @@ pub fn restore(store: &Store, req: &RestoreRequest<'_>) -> Result<RestoreReport,
                 manifest.harness_state.root,
                 req.durability,
                 None,
+                ParentFlush::Immediate,
             )?;
             checkpoint::reached("restore.after_harness_rename");
         }
@@ -1941,6 +1989,7 @@ pub fn restore(store: &Store, req: &RestoreRequest<'_>) -> Result<RestoreReport,
         manifest.root_meta,
         req.durability,
         Some("restore.before_rename"),
+        flush,
     )?;
     checkpoint::reached("restore.after_rename");
     tracing::info!(snapshot = %req.snapshot, target = %req.target.display(), files = report.total().files, "restored");

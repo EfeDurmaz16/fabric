@@ -14,10 +14,8 @@ use fabric_core::snapshot::{Entry, EntryKind, Mode};
 use crate::diff::{
     CheckpointDiffError, PathChange, PathVersion, checkpoint_diff, workspace_entries,
 };
-use crate::durable::temp_path;
-use crate::restore::{
-    Durability, RestoreError, RestoreReport, RestoreRequest, Verify, open_up, restore,
-};
+use crate::durable::{fsync_dir, temp_path};
+use crate::restore::{RestoreError, RestoreReport, open_up, restore_review_side};
 use crate::store::{Store, StoreError};
 
 /// A pinned comparison with separate base, target and child workspaces.
@@ -181,27 +179,38 @@ pub fn preview_checkpoint_review(
         .collect();
 
     let root = temp_path(scratch_parent).with_extension("review");
+    let [base, target, child] = restore_sides(
+        store,
+        &root,
+        [pair.base(), target, pair.result()],
+        fsync_dir,
+    )?;
+    Ok(CheckpointReview {
+        pair: *pair,
+        root,
+        base,
+        target,
+        child,
+        changes,
+    })
+}
+
+fn restore_sides(
+    store: &Store,
+    root: &Path,
+    [base, target, child]: [SnapshotId; 3],
+    flush: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<[ReviewSide; 3], CheckpointReviewError> {
     fs::DirBuilder::new()
         .mode(0o700)
-        .create(&root)
+        .create(root)
         .map_err(|source| CheckpointReviewError::Directory {
-            path: root.clone(),
+            path: root.to_owned(),
             source,
         })?;
     let restore_side = |name: &str, snapshot| -> Result<ReviewSide, RestoreError> {
         let workspace = root.join(name);
-        let restored = restore(
-            store,
-            &RestoreRequest {
-                snapshot,
-                target: &workspace,
-                harness_state: None,
-                verify: Verify::All,
-                durability: Durability::ProcessCrash,
-                carry: &|_| false,
-                label: None,
-            },
-        )?;
+        let restored = restore_review_side(store, snapshot, &workspace)?;
         Ok(ReviewSide {
             snapshot,
             workspace,
@@ -209,25 +218,76 @@ pub fn preview_checkpoint_review(
         })
     };
     let sides = (|| {
-        Ok((
-            restore_side("base", pair.base())?,
+        let sides = [
+            restore_side("base", base)?,
             restore_side("target", target)?,
-            restore_side("child", pair.result())?,
-        ))
+            restore_side("child", child)?,
+        ];
+        flush(root).map_err(|source| RestoreError::Io {
+            path: root.to_owned(),
+            source,
+        })?;
+        Ok(sides)
     })();
-    match sides {
-        Ok((base, target, child)) => Ok(CheckpointReview {
-            pair: *pair,
-            root,
-            base,
-            target,
-            child,
-            changes,
-        }),
-        Err(error) => {
-            let _ = open_up(&root);
-            let _ = fs::remove_dir_all(&root);
-            Err(error)
+    if sides.is_err() {
+        let _ = open_up(root);
+        let _ = fs::remove_dir_all(root);
+    }
+    sides
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::{CaptureRequest, UnmeasuredKeys, capture};
+    use crate::objects::ChunkParams;
+    use crate::policy::IgnorePolicy;
+    use fabric_core::id::{JobId, NodeId};
+
+    #[test]
+    fn failed_flush_discards_all_sides_and_allows_retry() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let mut store = Store::create(&temp.path().join("store"), ChunkParams::DEFAULT)?;
+        let source = temp.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("input"), b"original")?;
+        let captured = capture(
+            &store,
+            &CaptureRequest {
+                root: &source,
+                job_id: JobId::from_bytes([7; 16]),
+                created_by: NodeId::from_bytes([1; 32]),
+                created_at: 1_760_000_000_000,
+                parent: None,
+                policy: &IgnorePolicy::default(),
+                carry_keys: &UnmeasuredKeys,
+                harness_state: None,
+                env_spec: None,
+                allow_large_untracked: false,
+            },
+        )?;
+        let snapshot = store.publish(&captured.manifest)?;
+        let root = temp.path().join("review");
+        let error = restore_sides(&store, &root, [snapshot; 3], |dir| {
+            assert_eq!(dir, root);
+            for name in ["base", "target", "child"] {
+                assert_eq!(fs::read(dir.join(name).join("input"))?, b"original");
+            }
+            Err(io::Error::other("injected flush failure"))
+        })
+        .unwrap_err();
+        let CheckpointReviewError::Restore(RestoreError::Io { path, source }) = error else {
+            return Err(error.into());
+        };
+        assert_eq!(path, root);
+        assert_eq!(source.to_string(), "injected flush failure");
+        assert!(!root.try_exists()?);
+        let sides = restore_sides(&store, &root, [snapshot; 3], fsync_dir)?;
+        for side in sides {
+            assert_eq!(side.restored.verified, 1);
+            assert_eq!(fs::read(side.workspace.join("input"))?, b"original");
         }
+        Ok(())
     }
 }
