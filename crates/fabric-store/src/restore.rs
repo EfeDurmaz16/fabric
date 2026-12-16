@@ -22,6 +22,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::thread;
 
 use fabric_core::git::{GitConfigKey, GitConfigValue, GitOid};
@@ -1067,9 +1068,75 @@ impl CheckpointRepository {
                 text: format!("object {commit} is not a commit"),
             });
         }
-        let output = self.git.run(&["ls-tree", "-r", "-z", commit.as_str()])?;
-        parse_tree(&output)
+        self.list_tree(commit)
     }
+
+    fn list_tree(&self, id: &GitOid) -> Result<Vec<TreeItem>, RestoreError> {
+        parse_tree(&self.git.run(&["ls-tree", "-r", "-z", id.as_str()])?)
+    }
+
+    /// Validate all three commits before sharing any listings. A tag can peel
+    /// to the same tree as a commit, but is not a checkpoint commit.
+    pub(crate) fn checkpoint_trees(
+        &self,
+        commits: [&GitOid; 3],
+    ) -> Result<[Rc<[TreeItem]>; 3], RestoreError> {
+        let mut input = String::new();
+        for id in commits {
+            input.extend([id.as_str(), "\n", id.as_str(), "^{tree}\n"]);
+        }
+        let output = self.git.run_stdin_env(
+            &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            &[],
+            input.as_bytes(),
+        )?;
+        let trees = checked_tree_ids(commits, Git::text("checkpoint trees", &output)?)?;
+
+        // At most three immutable trees. Join in request order, so the first
+        // listing error is deterministic even if the last reader fails first.
+        thread::scope(|scope| {
+            let mut readers = Vec::new();
+            for (i, tree) in trees.iter().enumerate() {
+                if !trees[..i].contains(tree) {
+                    readers.push((tree, scope.spawn(|| self.list_tree(tree))));
+                }
+            }
+            let mut listings = HashMap::new();
+            for (tree, reader) in readers {
+                let items = reader
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                listings.insert(tree, Rc::<[TreeItem]>::from(items));
+            }
+            Ok(trees.each_ref().map(|tree| Rc::clone(&listings[tree])))
+        })
+    }
+}
+
+fn checked_tree_ids(commits: [&GitOid; 3], output: &str) -> Result<[GitOid; 3], RestoreError> {
+    let mut lines = output.lines();
+    let mut resolve = |commit: &GitOid| {
+        let bad = || RestoreError::BadTreeOutput {
+            text: format!("expected commit {commit} and its tree"),
+        };
+        if lines.next().and_then(|line| line.strip_suffix(" commit")) != Some(commit.as_str()) {
+            return Err(bad());
+        }
+        lines
+            .next()
+            .and_then(|line| line.strip_suffix(" tree"))
+            .and_then(|oid| GitOid::parse(oid).ok())
+            .filter(|oid| oid.is_sha256() == commit.is_sha256())
+            .ok_or_else(bad)
+    };
+    let [head, index, worktree] = commits;
+    let ids = [resolve(head)?, resolve(index)?, resolve(worktree)?];
+    if lines.next().is_some() {
+        return Err(RestoreError::BadTreeOutput {
+            text: "unexpected extra checkpoint tree response".to_owned(),
+        });
+    }
+    Ok(ids)
 }
 
 /// Load a verified bundle chain without copying any refs or using the bundle cache.
@@ -1420,6 +1487,28 @@ pub(crate) fn file_modes<'i>(
     Ok(modes)
 }
 
+/// Keep the serial error order and join both readers before writing any files.
+fn restore_index_and_list_trees(
+    git: &Git,
+    git_state: &GitState,
+) -> Result<(Vec<TreeItem>, WorkCounter), RestoreError> {
+    thread::scope(|scope| {
+        // read-tree is the only index writer. Both listings resolve immutable commit IDs.
+        let work =
+            scope.spawn(|| git.run(&["ls-tree", "-r", "-z", git_state.worktree_commit.as_str()]));
+        let index = scope.spawn(|| WorkCounter::new(git, &git_state.index_commit));
+        let read = git.run(&["read-tree", git_state.index_commit.as_str()]);
+        let listing = work
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let counter = index
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        read?;
+        Ok((parse_tree(&listing?)?, counter?))
+    })
+}
+
 /// Restores the repository: objects, refs, `HEAD`, the index and the working tree.
 fn restore_git(
     store: &Store,
@@ -1449,11 +1538,7 @@ fn restore_git(
         report,
     )?;
     set_refs(&git, git_state, manifest.job_id)?;
-    git.run(&["read-tree", git_state.index_commit.as_str()])?;
-
-    let listing = git.run(&["ls-tree", "-r", "-z", git_state.worktree_commit.as_str()])?;
-    let items = parse_tree(&listing)?;
-    let mut counted = WorkCounter::new(&git, &git_state.index_commit)?;
+    let (items, mut counted) = restore_index_and_list_trees(&git, git_state)?;
     let mtimes: HashMap<&RelPath, u64> = git_state
         .worktree_mtimes
         .iter()
@@ -2199,6 +2284,56 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn checkpoint_trees_share_only_identical_listings_and_reject_non_commits() {
+        for format in ["--object-format=sha1", "--object-format=sha256"] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = CheckpointRepository {
+                git: Git::new(dir.path()),
+                path: dir.keep(),
+            };
+            let git = repo.git();
+            git.run(&["init", "-q", format]).unwrap();
+            let oid = |args: &[&str]| GitOid::parse(&git.run_text(args).unwrap()).unwrap();
+            let empty = oid(&["write-tree"]);
+            let first = oid(&["commit-tree", empty.as_str(), "-m", "first"]);
+            let second = oid(&["commit-tree", empty.as_str(), "-m", "second"]);
+            fs::write(repo.path.join("file"), b"changed").unwrap();
+            git.run(&["add", "file"]).unwrap();
+            let changed = oid(&["write-tree"]);
+            let index = oid(&["commit-tree", changed.as_str(), "-m", "index"]);
+            let [a, b, c] = repo.checkpoint_trees([&first, &index, &second]).unwrap();
+            assert!(Rc::ptr_eq(&a, &c));
+            assert!(a.is_empty());
+            assert_eq!(b.len(), 1);
+            assert_eq!(b[0].rel.as_str(), "file");
+            git.run(&["tag", "-a", "v1", first.as_str(), "-m", "tag"])
+                .unwrap();
+            let tag = oid(&["rev-parse", "refs/tags/v1"]);
+            let missing = GitOid::parse(&"f".repeat(first.as_str().len())).unwrap();
+            for invalid in [&empty, &tag, &missing] {
+                assert!(repo.checkpoint_trees([&first, &second, invalid]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_tree_answers_must_match_the_request_exactly() {
+        let a = GitOid::parse(&"a".repeat(40)).unwrap();
+        let b = GitOid::parse(&"b".repeat(40)).unwrap();
+        let pair = format!("{a} commit\n{b} tree\n");
+        let valid = pair.repeat(3);
+        for malformed in [
+            pair.repeat(2),
+            pair.repeat(4),
+            valid.replacen(&a.to_string(), b.as_str(), 1),
+            valid.replacen(" tree", " blob", 1),
+            valid.replacen(b.as_str(), &"b".repeat(64), 1),
+        ] {
+            assert!(checked_tree_ids([&a; 3], &malformed).is_err());
+        }
     }
 
     #[test]

@@ -197,12 +197,20 @@ impl Trees {
         captured_modes: Option<&[(RelPath, Mode)]>,
     ) -> Result<Self, RestoreError> {
         let head = head_commit(state);
-        let committed = match &head {
-            Some(oid) => versions(&repo.tree(oid)?, None)?,
-            None => Versions::new(),
+        // An unborn branch has no committed files. Reuse the index slot
+        // for the lookup so the same two or three trees take one batch.
+        let [committed, index, worktree] = repo.checkpoint_trees([
+            head.as_ref().unwrap_or(&state.index_commit),
+            &state.index_commit,
+            &state.worktree_commit,
+        ])?;
+        let committed = if head.is_some() {
+            versions(&committed, None)?
+        } else {
+            Versions::new()
         };
-        let index = versions(&repo.tree(&state.index_commit)?, None)?;
-        let worktree = versions(&repo.tree(&state.worktree_commit)?, captured_modes)?;
+        let index = versions(&index, None)?;
+        let worktree = versions(&worktree, captured_modes)?;
         Ok(Self {
             head,
             committed,
