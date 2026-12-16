@@ -194,6 +194,13 @@ An optional [forecast](fleet-forecast.md) can keep work local when starting
 a worker would save too little time. [Compare verified runs](fleet-usage.md)
 before drawing conclusions about speed or cost.
 
+If the primary disappears after Fabric acknowledges a checkpoint, the
+authority waits for confirmed release. It can then resume the same job on
+an eligible trusted runner with the approved model. The previous attempt
+can no longer publish a result. Recovery cannot start a second Capsule
+worker or use a reserved spare. Without an acknowledged checkpoint there
+is no saved progress to resume.
+
 ## Apply a selection
 
 Set BATCH and JOB to the IDs printed by Fabric. Review [what the comparison
@@ -206,8 +213,12 @@ fabric accept "$BATCH" --job "$JOB"
 ```
 
 Repeat `--job` for each additional result. A selection must have verified
-outputs and disjoint files. Even separate lines of the same file count as
-a conflict. Choose one alternative or resolve changes yourself. Start with
+outputs. For edits to the same UTF-8 text file, Fabric uses Git to combine
+independent changes in batch order against the verified original. Inspect
+the complete patch. A clean merge can still break the program. Conflicts,
+duplicate edits, concurrent additions or deletions, binary overlaps and
+incompatible modes stop the preview. Choose one job for those paths.
+Start with
 a clean checkout including untracked files. Verify the destination and the
 changes. A matching source in another checkout can also be previewed.
 
@@ -247,7 +258,7 @@ fabric accept "$BATCH" --job "$A" --job "$B" --apply "$VERIFIED_DIGEST"
 Replace the repeated `--job` options with `--all` in all three steps to
 review a complete batch. In JSON, use `digest` from the previous step,
 not the independent `patch_digest`. Incomplete jobs, empty changes or
-overlapping paths stop a complete selection.
+incompatible changes stop a complete selection.
 
 A failed check leaves the checkout untouched. A passing check returns a
 separate digest for application. If the script, selection or base changes,

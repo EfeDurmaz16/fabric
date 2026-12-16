@@ -22,10 +22,10 @@ use crate::{Refused, contract};
 pub(crate) struct Args {
     /// Batch ID from fabric run.
     batch: String,
-    /// Verified job to include. Repeat for disjoint edits.
+    /// Verified job to include. Repeat to combine compatible edits.
     #[arg(long = "job", value_name = "JOB")]
     jobs: Vec<String>,
-    /// Include every job. Each must have a verified, nonempty, disjoint edit.
+    /// Include every job. Each must have a verified, nonempty edit.
     #[arg(long)]
     all: bool,
     /// Run the owner's Git-local fabric-verify script on the previewed changes.
@@ -150,15 +150,61 @@ fn check_new(project: &Path, name: &str, policy: &IgnorePolicy) -> Result<()> {
     anyhow::bail!("output collides with a directory: {name:?}")
 }
 
-// Never merge overlapping files implicitly, even for overlapping projections
-// of the same source. A later edit could silently discard an earlier one.
+// Merge only private copies. The clean checkout, each input and the final
+// combined patch are all checked again before a digest can authorize a write.
+fn combine(
+    stage: &Path,
+    name: &str,
+    child: &Path,
+    original: Option<&diff::Version>,
+    revised: Option<&diff::Version>,
+) -> Result<()> {
+    let base = original.context("concurrent additions")?;
+    let edit = revised.context("concurrent deletion")?;
+    let old = stage.join("old").join(name);
+    let new = stage.join("new").join(name);
+    ensure!(
+        base.mode == edit.mode
+            && old.metadata()?.permissions().mode() & 0o100 == base.mode
+            && new.metadata()?.permissions().mode() & 0o100 == base.mode
+            && Some(ChunkId::of(&diff::file_bytes(&old)?).to_string()) == base.blake3,
+        "incompatible modes or bases"
+    );
+    let input = tempfile::tempdir_in(stage)?;
+    let incoming = input.path().join("incoming");
+    copy(&child.join(name), &incoming, edit)?;
+    for path in [&old, &new, &incoming] {
+        let bytes = diff::file_bytes(path)?;
+        ensure!(
+            !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok(),
+            "expected text"
+        );
+    }
+    // Only exit code zero means Git found a clean three way merge. Never
+    // expose conflict markers or accept a best effort partial result.
+    let output = input.path().join("merged");
+    let status = git(stage)?
+        .args(["merge-file", "--stdout", "--"])
+        .arg(&new)
+        .arg(&old)
+        .arg(incoming)
+        .stdout(fs::File::create_new(&output)?)
+        .stderr(Stdio::null())
+        .status()?;
+    ensure!(status.success(), "overlapping changes");
+    let merged = diff::file_bytes(&output)?;
+    ensure!(merged != diff::file_bytes(&new)?, "duplicate change");
+    fs::write(new, merged)?;
+    Ok(())
+}
+
 fn collect(
     review: &Path,
     project: &Path,
     stage: &Path,
     changed: &mut BTreeSet<String>,
     scope: Option<&[String]>,
-) -> Result<source::Staged> {
+) -> Result<(source::Staged, bool)> {
     let base = review.join("target");
     let child = review.join("child");
     let before = files(&base)?;
@@ -189,10 +235,11 @@ fn collect(
         if before.get(name) == after.get(name) {
             continue;
         }
-        ensure!(
-            changed.insert(name.clone()),
-            "conflicting job edits to {name:?}, select one job"
-        );
+        if !changed.insert(name.clone()) {
+            combine(stage, name, &child, before.get(name), after.get(name))
+                .with_context(|| format!("conflicting job edits to {name:?}, select one job"))?;
+            continue;
+        }
         if let Some(original) = before.get(name) {
             copy(&base.join(name), &stage.join("old").join(name), original)?;
         } else {
@@ -202,7 +249,7 @@ fn collect(
             copy(&child.join(name), &stage.join("new").join(name), revised)?;
         }
     }
-    Ok(local)
+    Ok((local, before != after))
 }
 
 fn patch_directory() -> Result<tempfile::TempDir> {
@@ -490,27 +537,26 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
     let mut files = BTreeSet::new();
     let mut requests = Vec::new();
     let mut checkout = scoped_checkout(&project, &args.batch, &sources)?;
-    for index in args.resolve_jobs(&jobs)? {
+    // Rebuild the same patch for a set of jobs in any argument order.
+    let mut indices = args.resolve_jobs(&jobs)?;
+    indices.sort_unstable();
+    for index in indices {
         let job = &jobs[index];
         let (base, scope) = sources.goal(index)?;
         let request = diff::selection(client, job.parse()?, base, &args.batch, index)
             .await?
             .with_context(|| format!("job {job} has no verified output"))?;
-        let prior = files.len();
-        let local = diff::with_preview(client, request, |root| {
+        let (local, edited) = diff::with_preview(client, request, |root| {
             collect(root, &project, stage.path(), &mut files, scope)
         })
         .await?;
-        ensure!(!args.all || files.len() > prior, "job {job} has no edits");
+        ensure!(!args.all || edited, "job {job} has no edits");
         if args.verify.is_some() && checkout.is_none() {
             checkout = Some(local);
         }
         requests.push((index, request));
     }
     let path = patch(stage.path())?;
-    // Jobs are a set. Neither argument order nor completion order changes
-    // the resulting patch because overlapping paths were rejected above.
-    requests.sort_unstable_by_key(|(index, _)| *index);
     let bytes = diff::file_bytes(&path)?;
     let hash = ChunkId::of(&bytes).to_string();
     let selection = ChunkId::of(&serde_json::to_vec(&(
@@ -725,6 +771,45 @@ mod tests {
         attempt("in")?;
         assert_eq!(fs::read(stage.path().join("new/in"))?, b"edit");
         assert_eq!(changed.into_iter().collect::<Vec<_>>(), ["in"]);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_text_path_combines_independent_edits_only_in_preview() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let review = tempfile::tempdir()?;
+        let stage = patch_directory()?;
+        let mut files = BTreeSet::new();
+        let original = "one\nkeep\nthree\n";
+        let target = review.path().join("target");
+        let child = review.path().join("child");
+        fs::create_dir(&target)?;
+        fs::create_dir(&child)?;
+        fs::write(project.path().join("doc"), original)?;
+        fs::write(target.join("doc"), original)?;
+        let mut add = |text: &str| -> Result<bool> {
+            fs::write(child.join("doc"), text)?;
+            Ok(collect(
+                review.path(),
+                project.path(),
+                stage.path(),
+                &mut files,
+                Some(&["doc".to_owned()]),
+            )?
+            .1)
+        };
+        assert!(add("first\nkeep\nthree\n")?);
+        assert!(!add(original)?);
+        assert!(add("one\nkeep\nlast\n")?);
+        for bad in ["other\nkeep\nthree\n", "one\nkeep\nlast\n", "one\nkeep\n\0"] {
+            assert!(add(bad).is_err());
+        }
+        assert_eq!(
+            fs::read_to_string(stage.path().join("new/doc"))?,
+            "first\nkeep\nlast\n"
+        );
+        assert_eq!(fs::read_to_string(project.path().join("doc"))?, original);
+        assert_eq!(files.len(), 1);
         Ok(())
     }
 
