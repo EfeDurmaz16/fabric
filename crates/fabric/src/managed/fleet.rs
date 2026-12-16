@@ -13,7 +13,7 @@ use fabric_core::managed::OperationKey;
 use serde::Deserialize;
 
 pub(crate) use super::batch::{batch_base, batch_jobs};
-use super::{AdmissionFailure, PolicyArgs, Submitted, submit_one};
+use super::{AdmissionFailure, PolicyArgs, Submitted, submit_ready};
 use crate::{Notes, contract, harness_arg};
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -242,10 +242,14 @@ pub(crate) async fn submit(
     let file = read(path)?;
     let key = file.operation_key.as_str().to_owned();
     let mut jobs = Vec::with_capacity(file.goals.len());
+    // Explicit routes may have different owners and availability. Preserve
+    // the per-position acknowledgement boundary across these submissions.
+    let mut grouped = file.runners.is_none() && file.capsule.is_empty();
     let (base, requests) = file.requests()?;
-    for request in requests {
-        match submit_one(client, &request?, run).await {
-            Ok(job) => jobs.push(job.to_string()),
+    let requests = requests.collect::<Result<Vec<_>>>()?;
+    while jobs.len() < requests.len() {
+        match submit_ready(client, &requests[jobs.len()..], run, &mut grouped).await {
+            Ok(accepted) => jobs.extend(accepted.into_iter().map(|job| job.to_string())),
             Err(error) => {
                 return Err(AdmissionFailure {
                     key,
@@ -308,6 +312,38 @@ goals = {goals:?}
             assert!(keys.insert(operation_key.as_str().to_owned()));
         }
         assert_eq!(keys.len(), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn ready_prefix_bounds_both_count_and_encoded_bytes() -> Result<()> {
+        use super::super::ready_prefix;
+        use fabric_client::{api::MAX_SUBMIT_GROUP, frame::MAX_REQUEST};
+
+        let source = format!(
+            "version=1\noperation_key='many'\nbase='{}'\nharness='codex'\ngoals={:?}",
+            "cd".repeat(32),
+            vec!["check"; MAX_SUBMIT_GROUP + 1],
+        );
+        let (_, requests) = Manifest::parse(&source)?.requests()?;
+        let mut requests = requests.collect::<Result<Vec<_>>>()?;
+        assert_eq!(ready_prefix(&requests)?.len(), MAX_SUBMIT_GROUP);
+        for request in &mut requests {
+            let Request::ManagedSubmit { goal, .. } = request else {
+                panic!("expected submit")
+            };
+            *goal = "\"".repeat(8192);
+        }
+        let mut jobs = ready_prefix(&requests)?;
+        assert!((2..MAX_SUBMIT_GROUP).contains(&jobs.len()));
+        let size = |jobs| {
+            serde_json::to_vec(&Request::ManagedSubmitGroup { jobs })
+                .unwrap()
+                .len()
+        };
+        assert!(size(jobs.clone()) <= MAX_REQUEST);
+        jobs.push(ready_prefix(&requests[jobs.len()..])?[0].clone());
+        assert!(size(jobs) > MAX_REQUEST);
         Ok(())
     }
 

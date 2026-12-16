@@ -138,13 +138,67 @@ fn prefix_collisions_keep_distinct_nodes_and_only_the_first_answer() {
     bytes[31] = 4;
     other.node = NodeId::from_bytes(bytes);
     let expected = other.node;
-    let decision = place(&input(&job, None, vec![silent, probe(other), repeated]));
+    let request = input(&job, None, vec![silent, probe(other), repeated]);
+    assert_eq!(
+        fabric_core::managed::place::eligible_nodes(&request, None),
+        vec![expected]
+    );
+    let decision = place(&request);
     assert_eq!(decision.chosen, Some(expected));
     assert_eq!(decision.candidates.len(), 2);
     assert!(matches!(
         reasons(&decision, 3).as_slice(),
         [Exclusion::NoAnswer { .. }]
     ));
+}
+
+/// Compare only the preliminary peer filter. Dispatch still ranks the final candidates.
+#[test]
+#[ignore = "local paired router timings, no latency threshold"]
+fn measure_eligibility_precheck() {
+    use fabric_core::managed::place::eligible_nodes;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let job = job(PlacementPolicy::DEFAULT);
+    for n in [1u8, 8, 32, 64] {
+        let probes = (1..=n)
+            .map(|i| probe(advert(i, u32::from(n - i), 1 << 40, COLD)))
+            .collect();
+        let request = input(&job, None, probes);
+        let ranked = || {
+            place(&input(&job, None, black_box(&request.candidates).clone()))
+                .candidates
+                .into_iter()
+                .filter(|c| matches!(c.verdict, Verdict::Eligible { .. }))
+                .map(|c| c.node)
+                .collect::<Vec<_>>()
+        };
+        let filtered = || eligible_nodes(black_box(&request), None);
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..420 {
+            let mut results = [Vec::new(), Vec::new()];
+            for mode in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                let result = if mode == 0 { ranked() } else { filtered() };
+                let elapsed = start.elapsed().as_nanos();
+                if round >= 20 {
+                    samples[mode].push(elapsed);
+                }
+                results[mode] = result;
+                results[mode].sort_unstable();
+            }
+            assert_eq!(results[0], results[1]);
+            assert_eq!(results[0].len(), usize::from(n));
+        }
+        for (method, mut times) in ["rank", "filter"].into_iter().zip(samples) {
+            times.sort_unstable();
+            println!(
+                "peers={n} method={method} p50_ns={} p95_ns={}",
+                times[199], times[379]
+            );
+        }
+    }
 }
 
 #[test]
@@ -406,7 +460,57 @@ fn arbitrary_probe() -> impl Strategy<Value = Probe> {
         )
 }
 
+#[test]
+fn advisory_and_ranked_placement_both_limit_probes_before_deduplication() {
+    use fabric_core::managed::place::eligible_nodes;
+    use fabric_core::managed::placement::MAX_CANDIDATES;
+    let job = job(PlacementPolicy::DEFAULT);
+    let mut probes = vec![probe(advert(1, 1, 0, COLD)); MAX_CANDIDATES];
+    probes.push(probe(advert(2, 0, 1 << 40, WARM)));
+    let request = input(&job, None, probes);
+    assert!(eligible_nodes(&request, None).is_empty());
+    assert_eq!(place(&request).chosen, None);
+}
+
 proptest! {
+    #[test]
+    fn advisory_eligibility_matches_full_placement(
+        probes in proptest::collection::vec(arbitrary_probe(), 0..70),
+        strict_price in any::<bool>(),
+        failover in any::<bool>(),
+        pin in prop::option::of(1..=16_u8),
+    ) {
+        use fabric_core::managed::place::{Routing, RunnerRoute, eligible_nodes, place_with_routing};
+        use std::collections::BTreeMap;
+        let job = job(PlacementPolicy {
+            pin: pin.map(node),
+            ..PlacementPolicy::DEFAULT
+        });
+        let lost = CurrentPlacement { node: node(1), healthy: false };
+        let mut request = input(&job, failover.then_some(lost), probes);
+        if failover {
+            request.kind = PlacementKind::Failover;
+        }
+        let routing = Routing {
+            strict_price,
+            runners: (1..=12).map(|id| (node(id), RunnerRoute {
+                estimated_cost_microusd: (id % 2 != 0).then_some(0),
+                ..RunnerRoute::default()
+            })).collect(),
+        };
+        for policy in [None, Some(&routing)] {
+            let ranked = place_with_routing(&request, None, &BTreeMap::new(), policy, &BTreeMap::new());
+            let mut expected: Vec<_> = ranked.candidates.iter()
+                .filter(|candidate| matches!(candidate.verdict, Verdict::Eligible { .. }))
+                .map(|candidate| candidate.node)
+                .collect();
+            let mut actual = eligible_nodes(&request, policy);
+            expected.sort_unstable();
+            actual.sort_unstable();
+            prop_assert_eq!(actual, expected);
+        }
+    }
+
     /// The decision is a function of the set of probes, not their order:
     /// the chosen node, the eligible ranking and every verdict are the
     /// same under any permutation, and a chosen node is always the first

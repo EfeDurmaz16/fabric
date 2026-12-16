@@ -1,0 +1,26 @@
+{
+  "kind": "managed_review_batch_diff",
+  "selections": [
+    {
+      "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "input": {
+        "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+        "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+        "generation": "1",
+        "result": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    {
+      "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "input": {
+        "job": "01JABCDEFGHJKMNPQRSTVWXYZ3",
+        "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ4",
+        "generation": "1",
+        "result": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      }
+    }
+  ],
+  "changes": null
+}

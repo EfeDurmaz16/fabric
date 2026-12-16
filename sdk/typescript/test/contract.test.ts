@@ -250,6 +250,9 @@ function launched(message: unknown, pointer: string): boolean {
   const approval = op === "managed_review_approve" && ["", "/preview", "/preview/input"].includes(pointer);
   return (
     consumer || review || approval ||
+    (op === "managed_review_diff" && ["/request", "/request/input"].includes(pointer)) ||
+    (op === "managed_review_batch_diff" && /^\/requests\/\d+(?:\/input)?$/.test(pointer)) ||
+    (op === "managed_submit_group" && /^\/jobs\/\d+$/.test(pointer)) ||
     isHarness(at(message, pointer)) ||
     isPlan(message) ||
     steps.some((_, index) => isPlan(at(message, `/${steps.slice(0, index + 1).join("/")}`)))
@@ -555,6 +558,22 @@ describe("the shared fixtures", () => {
     const unpinned = required.filter((line) => !pinned.includes(line));
     const optional = pinned.filter((line) => !required.includes(line));
     expect({ unpinned, optional }).toStrictEqual({ unpinned: [], optional: [] });
+  });
+
+  for (const op of ["managed_review_diff", "managed_review_batch_diff"]) {
+    test(`${op} accepts zero and refuses budgets outside u32`, () => {
+      const request = Request.parse(readJson(`${FIXTURES}request/${op}.json`));
+      expect(Request.safeParse({ ...request, edit_budget: 0 }).success).toBe(true);
+      for (const edit_budget of [-1, 2 ** 32]) {
+        expect(Request.safeParse({ ...request, edit_budget }).success).toBe(false);
+      }
+    });
+  }
+
+  test("a batch review fallback requires an explicit null", () => {
+    const reply = readJson(`${FIXTURES}reply/managed_review_batch_diff_fallback.json`);
+    expect(Reply.safeParse(reply).success).toBe(true);
+    expect(Reply.safeParse(without(reply, "/changes")).success).toBe(false);
   });
 
   test("every invalid message is refused at the boundary", () => {

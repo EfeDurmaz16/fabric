@@ -96,6 +96,8 @@ pub struct Node {
     sessions: Mutex<HashMap<NodeId, Arc<Session>>>,
     /// Advisory placement hints shared across jobs, discarded on restart.
     pub(crate) capacity_index: crate::placement::CapacityIndex,
+    /// Positive version hints for the local initial placement probe only.
+    pub(crate) placement_versions: crate::placement::Versions,
     /// Every first live session may add capacity to the managed queue.
     pub(crate) arrivals: tokio::sync::Notify,
     /// The caps every session with one peer shares, so a peer that connects again gets no fresh ones.
@@ -123,6 +125,8 @@ pub struct Node {
     pub(crate) locality: Option<crate::authority_config::LocalityConfig>,
     pub(crate) prefetch: crate::prefetch::Receiver,
     pub(crate) seed_route: Option<crate::seed::Route>,
+    /// One short-lived provider process for successive approved GC calls.
+    pub(crate) gc_worker: crate::gc::Resident,
     /// Owner-configured Capsule runner leases, when enabled for this authority.
     pub(crate) capsule_pool: Option<crate::capsule_pool::Pool>,
     /// The attempts this node runs for an authority (the launch path).
@@ -194,10 +198,7 @@ impl Node {
             .transpose()?;
 
         let version = VersionText::new(env!("CARGO_PKG_VERSION"))?;
-        let client_env = crate::local::read(&cfg.state.client_env()).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "the environment a client last sent does not read; the node uses its own until a client sends one");
-            None
-        });
+        let client_env = saved_client_env(&cfg.state);
         // One stat on the start path. The authority's thread starts only
         // for an existing journal, which it opens and recovers on its own,
         // or with the first managed command; it makes no journal.
@@ -237,6 +238,7 @@ impl Node {
             sessions: Mutex::new(HashMap::new()),
             arrivals: tokio::sync::Notify::new(),
             capacity_index: crate::placement::CapacityIndex::default(),
+            placement_versions: crate::placement::Versions::default(),
             serve_limits: ServeLimits::new(),
             opened: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashMap::new()),
@@ -251,6 +253,7 @@ impl Node {
             locality: policy.locality,
             prefetch,
             seed_route,
+            gc_worker: crate::gc::Resident::default(),
             capsule_pool,
             runner,
             verifier: crate::recovery::Verifier::default(),
@@ -621,6 +624,13 @@ impl Node {
         let mut done = self.recovered.subscribe();
         let _ = done.wait_for(|done| *done).await;
     }
+}
+
+fn saved_client_env(state: &StateDir) -> Option<ClientEnv> {
+    crate::local::read(&state.client_env()).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "the environment a client last sent does not read; the node uses its own until a client sends one");
+        None
+    })
 }
 
 /// The caller must already hold the state directory lock.

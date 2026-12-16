@@ -23,7 +23,7 @@ use serde_json::json;
 use super::{
     AdmissionFailure, PolicyArgs, Submitted,
     scope::{self, Scope},
-    source, submit_one,
+    source, submit_ready,
 };
 use crate::{Notes, contract, harness_arg};
 
@@ -261,6 +261,19 @@ pub(super) fn check_scoped_base(batch: &str, staged: &source::Staged) -> Result<
 }
 
 impl Index {
+    fn acknowledge(&mut self, position: usize, id: String) -> Result<bool> {
+        if let Some(Some(previous)) = self.jobs.get(position) {
+            ensure!(previous == &id, "authority changed a job ID");
+            return Ok(false);
+        }
+        if position == self.jobs.len() {
+            self.jobs.push(Some(id));
+        } else {
+            self.jobs[position] = Some(id);
+        }
+        Ok(true)
+    }
+
     fn acknowledged(self) -> Vec<String> {
         self.jobs.into_iter().flatten().collect()
     }
@@ -699,11 +712,20 @@ async fn submit_staged(
         ensure!(index.jobs.len() <= count, "invalid batch size");
         index.jobs.resize(count, None);
     }
+    let mut requests = Vec::with_capacity(count);
+    let mut positions = Vec::with_capacity(count);
     for (i, goal) in ordered {
         let base = index.scoped.as_ref().map_or(snapshot, |s| s.bases[i]);
-        let request = identity.request(i, count, goal, kind.clone(), base)?;
-        let id = match submit_one(client, &request, run).await {
-            Ok(id) => id.to_string(),
+        requests.push(identity.request(i, count, goal, kind.clone(), base)?);
+        positions.push(i);
+    }
+    let mut offset = 0;
+    // A missing owner pool must not roll back already approved restricted
+    // siblings. Keep the partial admission contract of mixed route plans.
+    let mut grouped = identity.capsule.is_none() && identity.automatic.is_none();
+    while offset < requests.len() {
+        let accepted = match submit_ready(client, &requests[offset..], run, &mut grouped).await {
+            Ok(ids) => ids,
             Err(error) => {
                 return Err(AdmissionFailure {
                     key: identity.batch,
@@ -713,14 +735,13 @@ async fn submit_staged(
                 .into());
             }
         };
-        if let Some(Some(previous)) = index.jobs.get(i) {
-            ensure!(previous == &id, "authority changed a job ID");
-        } else {
-            if i == index.jobs.len() {
-                index.jobs.push(Some(id));
-            } else {
-                index.jobs[i] = Some(id);
-            }
+        let mut dirty = false;
+        for id in accepted {
+            let i = positions[offset];
+            offset += 1;
+            dirty |= index.acknowledge(i, id.to_string())?;
+        }
+        if dirty {
             persist(&path, &index)?;
         }
     }

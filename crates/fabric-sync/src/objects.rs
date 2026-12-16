@@ -3,7 +3,7 @@
 
 use fabric_core::id::{ChunkId, SnapshotId};
 use fabric_core::snapshot::SnapshotManifest;
-use fabric_store::objects::{MAX_OBJECT_LEN, ObjectError};
+use fabric_store::objects::{MAX_OBJECT_LEN, ObjectError, ObjectStore};
 use fabric_store::store::{Store, StoreError};
 
 use crate::SyncError;
@@ -76,9 +76,33 @@ pub(crate) fn has_snapshot(store: &Store, id: SnapshotId) -> Result<bool, SyncEr
 /// Check the bytes before counting a cache hit. A stale catalog row or a
 /// present but damaged file must never let a push advance the head.
 pub(crate) fn missing(store: &Store, ids: &[ChunkId]) -> Result<Vec<ChunkId>, SyncError> {
+    let objects = store.objects();
+    // Limit the working set to two concurrent decodes, even on big hosts.
+    // Keep small batches inline and preserve request order across halves.
+    if ids.len() < 128 || !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        return check_objects(objects, ids);
+    }
+    let (left, right) = ids.split_at(ids.len() / 2);
+    std::thread::scope(|scope| {
+        let Ok(task) =
+            std::thread::Builder::new().spawn_scoped(scope, || check_objects(objects, right))
+        else {
+            return check_objects(objects, ids);
+        };
+        let first = check_objects(objects, left);
+        let second = task.join().map_err(|_| SyncError::Refused {
+            reason: "object verification thread failed".to_owned(),
+        })?;
+        let mut out = first?;
+        out.extend(second?);
+        Ok(out)
+    })
+}
+
+fn check_objects(objects: &ObjectStore, ids: &[ChunkId]) -> Result<Vec<ChunkId>, SyncError> {
     let mut out = Vec::new();
     for &id in ids {
-        match store.objects().read(id) {
+        match objects.read(id) {
             Ok(_) => {}
             Err(ObjectError::Missing { .. }) => out.push(id),
             Err(e) => return Err(e.into()),
@@ -183,6 +207,80 @@ impl Counters {
             1.0
         } else {
             1.0 - self.objects_sent as f64 / self.objects_needed as f64
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fabric_store::objects::ChunkParams;
+
+    #[test]
+    fn large_inventory_preserves_missing_order_and_detects_corruption_in_either_half() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::create(tmp.path(), ChunkParams::DEFAULT).unwrap();
+        let first = store.objects().put(b"first").unwrap().id;
+        let last = store.objects().put(b"last").unwrap().id;
+        let mut ids: Vec<_> = (0u32..257).map(|i| ChunkId::of(&i.to_le_bytes())).collect();
+        let expected = ids[1..256].to_vec();
+        ids[0] = first;
+        ids[256] = last;
+        assert_eq!(missing(&store, &ids).unwrap(), expected);
+        for id in [last, first] {
+            let key = id.to_string();
+            let path = tmp.path().join("objects").join(&key[..2]).join(&key);
+            let original = std::fs::read(&path).unwrap();
+            std::fs::write(&path, b"damaged").unwrap();
+            assert!(matches!(
+                missing(&store, &ids),
+                Err(SyncError::Object(ObjectError::Corrupt { id: bad })) if bad == id
+            ));
+            std::fs::write(path, original).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "manual timing of verified local cache hits"]
+    fn time_warm_inventory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::create(tmp.path(), ChunkParams::DEFAULT).unwrap();
+        let ids: Vec<_> = (0u32..1024)
+            .map(|i| {
+                store
+                    .objects()
+                    .put(&i.to_le_bytes().repeat(1024))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        for n in [128, 1024] {
+            let mut times = [Vec::new(), Vec::new()];
+            let batch = &ids[..n];
+            for i in 0..42 {
+                for method in [i % 2, 1 - i % 2] {
+                    let start = std::time::Instant::now();
+                    let absent = if method == 0 {
+                        check_objects(store.objects(), batch)
+                    } else {
+                        missing(&store, batch)
+                    }
+                    .unwrap();
+                    let elapsed = start.elapsed();
+                    assert!(absent.is_empty());
+                    if i >= 2 {
+                        times[method].push(elapsed);
+                    }
+                }
+            }
+            for (name, mut series) in ["serial", "adaptive"].into_iter().zip(times) {
+                series.sort_unstable();
+                println!(
+                    "{name} n={n} p50={:?} p95={:?}",
+                    (series[19] + series[20]) / 2,
+                    series[37]
+                );
+            }
         }
     }
 }

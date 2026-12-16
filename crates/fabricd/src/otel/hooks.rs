@@ -97,6 +97,9 @@ fn authority_failed(span: &mut OpSpan, error: &AuthorityError) {
         AuthorityError::Commit(CommitError::Domain(domain)) => {
             span.refused(crate::managed::refusal_code(domain));
         }
+        AuthorityError::Commit(CommitError::GroupRejected { reason, .. }) => {
+            span.refused(crate::managed::refusal_code(reason));
+        }
         AuthorityError::Commit(commit) => span.failed(SpanResult::Failed, type_name(commit)),
         other => span.failed(SpanResult::Failed, type_name(other)),
     }
