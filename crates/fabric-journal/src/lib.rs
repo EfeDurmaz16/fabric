@@ -149,6 +149,16 @@ pub enum CommitError {
     /// The domain refused it.
     #[error(transparent)]
     Domain(#[from] DomainError),
+    /// One member refused admission. New keys roll back with the group.
+    #[error("{reason}")]
+    GroupRejected {
+        /// Key of the refused member.
+        key: OperationKey,
+        /// The same domain refusal returned for an individual submission.
+        reason: Box<DomainError>,
+        /// Whether this refusal was already durable before the group.
+        replayed: bool,
+    },
     /// `SQLite` failed.
     #[error("journal: {0}")]
     Sqlite(SqliteError),
@@ -1214,7 +1224,11 @@ impl Journal {
                 self.resources.as_deref(),
             )?;
             if let StoredResult::Rejected(reason) = answer.result {
-                return Err(reason.into());
+                return Err(CommitError::GroupRejected {
+                    key: envelope.key.clone(),
+                    reason: Box::new(reason),
+                    replayed: answer.replayed,
+                });
             }
             answers.push(answer);
         }

@@ -716,6 +716,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_group_identifies_a_refused_member_and_rolls_back_new_keys() {
+        let (_dir, node) = crate::ops::tests::node();
+        let first = SnapshotSubmit {
+            operation_key: OperationKey::parse("first").unwrap(),
+            goal: "Edit".into(),
+            harness: HarnessKind::Codex,
+            acceptance: vec![],
+            snapshot: SnapshotId::of(b"source"),
+            policy: None,
+        };
+        let refused = SnapshotSubmit {
+            operation_key: OperationKey::parse("refused").unwrap(),
+            acceptance: vec!["x".repeat(fabric_core::managed::TEXT_MAX_BYTES + 1)],
+            ..first.clone()
+        };
+        for replayed in [false, true] {
+            if replayed {
+                // A single submission durably records the refusal.
+                let single = Request::ManagedSubmit {
+                    operation_key: refused.operation_key.clone(),
+                    goal: refused.goal.clone(),
+                    harness: refused.harness.clone(),
+                    acceptance: refused.acceptance.clone(),
+                    source: ManagedSource::Snapshot {
+                        snapshot: refused.snapshot,
+                    },
+                    policy: None,
+                };
+                assert!(node.managed_m5(single).await.is_err());
+            }
+            let group = Request::ManagedSubmitGroup {
+                jobs: vec![first.clone(), refused.clone()],
+            };
+            let error = node.managed_m5(group).await.unwrap_err();
+            assert!(
+                !node
+                    .recorded_operation(first.operation_key.clone())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                node.recorded_operation(refused.operation_key.clone())
+                    .await
+                    .unwrap(),
+                replayed
+            );
+            let NodeError::Managed { reason, .. } = error else {
+                panic!("missing managed refusal");
+            };
+            assert_eq!(
+                *reason,
+                Reason::ManagedRefused {
+                    refusal: "bad_policy".into(),
+                    job: None,
+                    operation_key: refused.operation_key.clone(),
+                    replayed,
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn removed_pool_permits_only_identical_automatic_replays() {
         let (_dir, node) = crate::ops::tests::node();
         let cfg = node.cfg.clone();
