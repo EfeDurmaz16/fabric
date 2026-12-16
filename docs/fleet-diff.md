@@ -42,6 +42,8 @@ A successful process exit alone cannot identify a result. Fabric requires
 a checkpoint acknowledgement for the same current primary attempt. The
 authority checks the selected grant before and after reading the snapshots.
 The CLI checks each selected result again after comparing the batch.
+It overlaps up to four local inspections at a time in both passes and
+keeps the original job order.
 A result can still change after the report is printed. Always use the exact
 selection when requesting a separate review.
 

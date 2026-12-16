@@ -491,6 +491,29 @@ pub(super) fn confirm(
     Ok(())
 }
 
+// Each inspection opens a separate local connection. Overlap four reads
+// while retaining the batch index and reporting errors in submission order.
+async fn selections(
+    client: &Client,
+    batch: &str,
+    jobs: &[(usize, JobId, SnapshotId)],
+) -> Result<Vec<Option<ManagedReviewPreviewRequest>>> {
+    let mut results = Vec::with_capacity(jobs.len());
+    for group in jobs.chunks(4) {
+        let read = |offset: usize| async move {
+            match group.get(offset) {
+                Some(&(index, job, base)) => selection(client, job, base, batch, index).await,
+                None => Ok(None),
+            }
+        };
+        let (a, b, c, d) = tokio::join!(read(0), read(1), read(2), read(3));
+        for result in [a, b, c, d].into_iter().take(group.len()) {
+            results.push(result?);
+        }
+    }
+    Ok(results)
+}
+
 pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Result<ExitCode> {
     client.node_id(|_| {}).await.map_err(Refused::from_client)?;
     let jobs = super::fleet::batch_jobs(&args.batch)?;
@@ -498,9 +521,15 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
     let base = sources.base;
     let mut rows = Vec::new();
     let mut selected = Vec::new();
-    for (index, job) in jobs.into_iter().enumerate() {
-        let (goal_base, _) = sources.goal(index)?;
-        let request = selection(client, job.parse()?, goal_base, &args.batch, index).await?;
+    let lookups = jobs
+        .iter()
+        .enumerate()
+        .map(|(index, job)| Ok((index, job.parse()?, sources.goal(index)?.0)))
+        .collect::<Result<Vec<_>>>()?;
+    let requests = selections(client, &args.batch, &lookups).await?;
+    for ((index, _, goal_base), (job, request)) in
+        lookups.into_iter().zip(jobs.into_iter().zip(requests))
+    {
         if let Some(expected) = request {
             selected.push((index, expected));
         }
@@ -516,14 +545,16 @@ pub(crate) async fn run(client: &Client, args: Args, run: &contract::Run) -> Res
         compare_group(client, group, &mut rows, &mut budget).await?;
     }
     // An earlier sibling may be superseded while a later one is restored.
+    let recheck: Vec<_> = selected
+        .iter()
+        .map(|&(index, request)| (index, request.input.job, request.target))
+        .collect();
+    let current = selections(client, &args.batch, &recheck).await?;
+    for ((_, request), now) in selected.iter().zip(current) {
+        confirm(request.input, now)?;
+    }
     let mut counts = BTreeMap::new();
-    for (index, row) in rows.iter().enumerate() {
-        if let Some(input) = row.input {
-            confirm(
-                input,
-                selection(client, input.job, row.base, &args.batch, index).await?,
-            )?;
-        }
+    for row in &rows {
         for change in &row.changes {
             *counts.entry(change.path.as_str()).or_insert(0usize) += 1;
         }
