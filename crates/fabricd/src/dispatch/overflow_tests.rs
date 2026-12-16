@@ -1007,7 +1007,7 @@ async fn automatic_placement_rechecks_the_owner_model_and_exact_primary() {
 }
 
 #[tokio::test]
-async fn automatic_placement_never_spends_a_second_start_on_recovery() {
+async fn automatic_recovery_waits_for_release_then_uses_only_steady_capacity() {
     let world = World::new();
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::load(&pool_config(&dir)).unwrap().unwrap();
@@ -1017,21 +1017,60 @@ async fn automatic_placement_never_spends_a_second_start_on_recovery() {
             .await
             .unwrap()
     );
-    super::tests::recover_from_remote(&world, effect.job).await;
+    let (recover, checkpoint) = super::tests::recover_from_remote(&world, effect.job).await;
     let state = world.state(effect.job).await;
+    let first = token_of(&state, state.attempts[0].id).unwrap();
     assert!(pool.batch_spent(&state));
     assert_eq!(
         capsule_replacement(&pool, &state, state.job.primary, REMOTE),
         None
     );
     let link = FakeLink::new();
-    *link.place_on.lock().unwrap() = Some(OTHER);
+    *link.place_on.lock().unwrap() = Some(OWN);
+    pass_with_pool(&world.authority, &link, &mut Seen::default(), Some(&pool)).await;
+    assert!(link.placed_pins.lock().unwrap().is_empty());
+    assert!(link.launches().is_empty());
+    assert_eq!(decisions(&world.authority, effect.job).await.len(), 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.has_leases() {
+            pool.reap(&world.authority).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(pool.released(REMOTE, effect.job));
     pass_with_pool(&world.authority, &link, &mut Seen::default(), Some(&pool)).await;
     let history = decisions(&world.authority, effect.job).await;
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].kind, PlacementKind::Failover);
-    assert_eq!(history[1].chosen, None);
-    assert!(link.launches().is_empty());
+    assert_eq!(history[1].chosen, Some(OWN));
+    let state = world.state(effect.job).await;
+    assert_eq!(state.attempts.len(), 2);
+    let next = &state.attempts[1];
+    assert_eq!(next.granted_by, recover);
+    assert_eq!(next.initial_checkpoint, Some(checkpoint));
+    assert!(next.generation > first.generation);
+    assert!(pool.batch_spent(&state));
+    assert!(!pool.has_leases());
+    let refused = world
+        .authority
+        .report(
+            first,
+            Some(REMOTE),
+            Observation::Exited {
+                attempt: first.attempt,
+                generation: first.generation,
+                outcome: ExitOutcome::Succeeded,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        refused,
+        fabric_core::managed::FenceVerdict::Superseded { .. }
+    ));
 }
 
 fn forecast_pool(dir: &tempfile::TempDir) -> Pool {

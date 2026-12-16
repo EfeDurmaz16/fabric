@@ -12,17 +12,52 @@ use crate::partition::workspace;
 use crate::placement::write_authority_config;
 use crate::world::{Env, Fallible, Node, wait_for};
 
-#[test]
-fn automatic_placement_bursts_only_the_eligible_last_goal() -> Fallible {
-    run(["Write greetings", "Document greetings"], 1)
+#[tokio::test]
+async fn automatic_placement_bursts_only_the_eligible_last_goal() -> Fallible {
+    run(["Write greetings", "Document greetings"], 1, false).await
 }
 
-#[test]
-fn automatic_placement_bursts_only_the_eligible_first_goal() -> Fallible {
-    run(["Document greetings", "Write greetings"], 0)
+#[tokio::test]
+async fn automatic_placement_bursts_only_the_eligible_first_goal() -> Fallible {
+    run(["Document greetings", "Write greetings"], 0, false).await
 }
 
-fn run(goals: [&str; 2], eligible: usize) -> Fallible {
+#[tokio::test]
+async fn automatic_placement_recovers_on_the_steady_runner_after_one_paid_start() -> Fallible {
+    run(["Write greetings", "Document greetings"], 1, true).await
+}
+
+async fn recover(
+    authority: &Node,
+    runner: &Node,
+    id: fabric_core::id::JobId,
+    gate: &mut fs::File,
+) -> Fallible {
+    let cut = super::checkpoint(authority, runner, id, 1).await?;
+    super::kill_primary(runner, id, gate)?;
+    let client = fabric_client::Client::new(authority.state().join("fabric.sock"));
+    let start = Instant::now();
+    loop {
+        let job = client.managed_status(id, |_| {}).await?;
+        if let [old, new] = job.attempts.as_slice()
+            && new.status == "succeeded"
+        {
+            assert_eq!(old.status, "superseded");
+            assert_eq!(old.assigned_runner, Some(runner.id.parse()?));
+            assert_eq!(new.assigned_runner, Some(authority.id.parse()?));
+            assert_eq!(new.generation.get(), old.generation.get() + 1);
+            assert_eq!(new.initial_checkpoint, Some(cut));
+            assert!(authority.state().join("restored").exists());
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_mins(1) {
+            return Err(format!("recovery incomplete: {job:?}\n{}", authority.log()).into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn run(goals: [&str; 2], eligible: usize, lose_primary: bool) -> Fallible {
     let env = Env::new()?;
     install_mixed_harness(&env, goals, "local")?;
     let (mut authority, runner, spare) = mixed_pool(&env)?;
@@ -88,7 +123,11 @@ disk_bytes = 4294967296"#,
     let reservation = fs::read(&receipt)?;
     assert_eq!(cli(&approve)?, submitted);
     private_gate.write_all(b"release\n")?;
-    public_gate.write_all(b"release\n")?;
+    if lose_primary {
+        recover(&authority, &runner, public.parse()?, &mut public_gate).await?;
+    } else {
+        public_gate.write_all(b"release\n")?;
+    }
     let result = cli(&["ps", batch, "--watch", "--json"])?;
     assert_eq!(result["succeeded"], 2, "{result}");
     wait_for(
@@ -108,10 +147,15 @@ disk_bytes = 4294967296"#,
     assert_eq!(&status["jobs"], jobs);
     assert_eq!(status["outcomes"][1 - eligible]["runner"], authority.id);
     let remote = &status["outcomes"][eligible];
-    assert_eq!(remote["runner"], runner.id);
     assert_eq!(remote["cleanup"], "Released", "{status}");
     let reason = remote["route_reason"].as_str().ok_or("route reason")?;
-    assert!(reason.contains("approved Capsule"), "{status}");
+    if lose_primary {
+        assert_eq!(remote["runner"], authority.id);
+        assert_eq!(reason, "Replacement after runner loss");
+    } else {
+        assert_eq!(remote["runner"], runner.id);
+        assert!(reason.contains("approved Capsule"), "{status}");
+    }
     assert!(remote["queue_ms"].is_u64(), "{status}");
     assert!(remote["active_ms"].is_u64(), "{status}");
     assert_eq!(remote.get("cost_usd"), Some(&Value::Null));
