@@ -1751,7 +1751,7 @@ export const Reply = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("managed_review_batch_diff"),
     selections: z.array(z.object(reviewProvenance)),
-    changes: z.array(z.array(ReviewChange)).nullish(),
+    changes: z.array(z.array(ReviewChange)).nullable(),
   }),
   z.object({
     kind: z.literal("managed_review_approve"),

@@ -570,6 +570,12 @@ describe("the shared fixtures", () => {
     });
   }
 
+  test("a batch review fallback requires an explicit null", () => {
+    const reply = readJson(`${FIXTURES}reply/managed_review_batch_diff_fallback.json`);
+    expect(Reply.safeParse(reply).success).toBe(true);
+    expect(Reply.safeParse(without(reply, "/changes")).success).toBe(false);
+  });
+
   test("every invalid message is refused at the boundary", () => {
     for (const [name, fixture] of fixtures("invalid")) {
       const parsed = schemaNamed(field(fixture, "schema")).safeParse(field(fixture, "value"));

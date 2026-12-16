@@ -1080,6 +1080,17 @@ fn a_review_diff_uses_an_unsigned_budget_on_the_owner_socket_only() {
 }
 
 #[test]
+fn a_batch_review_fallback_requires_an_explicit_null() {
+    let mut reply: Value = serde_json::from_str(include_str!(
+        "../../../protocol/fixtures/reply/managed_review_batch_diff_fallback.json"
+    ))
+    .unwrap();
+    assert!(parse_as("reply", &reply).is_ok());
+    reply.as_object_mut().unwrap().remove("changes");
+    assert!(parse_as("reply", &reply).is_err());
+}
+
+#[test]
 fn an_owner_cannot_choose_the_review_directory() {
     let (_, mut review) = read_dir("request")
         .unwrap()

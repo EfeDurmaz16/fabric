@@ -2045,7 +2045,9 @@ pub enum Reply {
     ManagedReviewBatchDiff {
         /// Exact selections in request order.
         selections: Vec<ManagedReviewApprovalPreview>,
-        /// One list per selection, or none to request individual comparisons.
+        /// One list per selection, or explicit null for individual comparisons.
+        /// An omitted field is a malformed response, never a fallback.
+        #[serde(deserialize_with = "Deserialize::deserialize")]
         changes: Option<Vec<Vec<fabric_core::managed::review_diff::Change>>>,
     },
     /// The locally recorded approval or its exact replay.
