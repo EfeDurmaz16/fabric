@@ -165,6 +165,35 @@ fn implicit_parents_require_restore_and_file_bounds_apply_even_when_unchanged() 
 }
 
 #[test]
+fn retry_only_files_are_verified_without_the_cli_read_limit() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path(), ChunkParams::DEFAULT)?;
+    let data = vec![0; 64 * 1024];
+    store.objects().put(&data)?;
+    let intermediate = snapshot(vec![entry(
+        "temporary",
+        EntryKind::File {
+            size: 1025 * 64 * 1024,
+            chunks: vec![ChunkId::of(&data); 1025],
+        },
+        0o600,
+    )]);
+    let empty = snapshot(vec![]);
+    assert!(
+        compare(&store, &intermediate, &empty, &empty, 0)?
+            .unwrap()
+            .is_empty()
+    );
+    for (target, result) in [(&empty, &intermediate), (&intermediate, &empty)] {
+        assert!(matches!(
+            compare(&store, &empty, target, result, 0),
+            Err(CheckpointDiffError::FileTooLarge)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn unchanged_links_stay_on_fast_path_but_changed_links_need_host_permissions() -> Fallible {
     let dir = tempfile::tempdir()?;
     let store = Store::create(dir.path(), ChunkParams::DEFAULT)?;

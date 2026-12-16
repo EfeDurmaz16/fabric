@@ -57,5 +57,10 @@ needed for hashes and excerpts. A missing or corrupt object fails the diff.
 Older daemons, unusual filesystem layouts and comparisons too large for a
 control message use a private preview instead. This needs local space for
 all three trees. Fabric removes them after comparison. An interruption can
-leave scratch files in private node state. Fabric refuses a diff if a file
-exceeds 64 MiB or the evidence cannot verify the handoff history.
+leave scratch files in private node state. The 64 MiB file limit applies to
+the target and result. A large file present only in an intermediate retry
+snapshot is still verified. Fabric refuses an unverified handoff history.
+
+A diff shows captured names. Applying them still requires a compatible
+checkout. For example, a case-insensitive filesystem may reject two names
+that differ only by case.

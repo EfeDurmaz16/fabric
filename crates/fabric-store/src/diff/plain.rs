@@ -44,11 +44,14 @@ fn compare(
     mut budget: usize,
 ) -> Result<Option<Vec<Change>>, CheckpointDiffError> {
     let mut lengths = HashMap::new();
-    for manifest in [base, result]
+    // A recovery can start from a third snapshot. Restore streamed that
+    // base, but the CLI only ever read whole files from target and result.
+    let retry = (!std::ptr::eq(base, target) && !std::ptr::eq(base, result)).then_some(base);
+    for (manifest, compared) in [(target, true), (result, true)]
         .into_iter()
-        .chain((!std::ptr::eq(target, base) && !std::ptr::eq(target, result)).then_some(target))
+        .chain(retry.map(|base| (base, false)))
     {
-        if manifest.git.is_some() || !verify(store, manifest, &mut lengths)? {
+        if manifest.git.is_some() || !verify(store, manifest, &mut lengths, compared)? {
             return Ok(None);
         }
     }
@@ -93,6 +96,7 @@ fn verify(
     store: &Store,
     manifest: &SnapshotManifest,
     lengths: &mut HashMap<ChunkId, u64>,
+    compared: bool,
 ) -> Result<bool, CheckpointDiffError> {
     for id in Store::data_chunks(manifest) {
         if let hash_map::Entry::Vacant(slot) = lengths.entry(id) {
@@ -133,7 +137,7 @@ fn verify(
                 if entry.mode.bits() & 0o400 == 0 {
                     return Ok(false);
                 }
-                if *size > LARGE_UNTRACKED_LIMIT {
+                if compared && *size > LARGE_UNTRACKED_LIMIT {
                     return Err(CheckpointDiffError::FileTooLarge);
                 }
                 let held = chunks.iter().map(|id| lengths[id]).sum::<u64>();
