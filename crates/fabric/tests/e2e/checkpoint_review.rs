@@ -110,6 +110,56 @@ fn review_count(node: &Node) -> std::io::Result<usize> {
         .count())
 }
 
+async fn check_manifest_diff(
+    node: &Node,
+    client: &Client,
+    pair: AcceptedCheckpointPair,
+    target: SnapshotId,
+) -> Fallible {
+    let base = pair.base();
+    let selection = ManagedReviewPreviewRequest {
+        base,
+        target,
+        input: ManagedConsumerSelection {
+            job: pair.token().job,
+            attempt: pair.token().attempt,
+            generation: pair.token().generation,
+            result: pair.result(),
+        },
+    };
+    let compare = |request, edit_budget| Request::ManagedReviewDiff {
+        request: Box::new(request),
+        edit_budget,
+    };
+    let mut wrong = selection;
+    wrong.input.result = base;
+    for bad in [compare(wrong, 0), compare(selection, 1_048_577)] {
+        assert!(client.call(&bad, |_| {}).await.is_err());
+    }
+    for budget in [0, 1024] {
+        let Reply::ManagedReviewDiff {
+            selection: echoed,
+            changes: Some(rows),
+        } = client.call(&compare(selection, budget), |_| {}).await?
+        else {
+            return Err("expected a manifest diff".into());
+        };
+        assert_eq!(echoed, selection.into());
+        let conflict = rows
+            .iter()
+            .find(|r| r.path == "conflict-1")
+            .ok_or("missing conflict")?;
+        if budget == 0 {
+            assert!(rows.iter().all(|r| r.edit.is_none()));
+        } else {
+            let edit = conflict.edit.as_ref().ok_or("missing edit")?;
+            assert_eq!((&*edit.removed, &*edit.added), ("target", "child"));
+        }
+        assert_eq!(review_count(node)?, 0);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_owner_preview_bounds_conflicts_and_refuses_invalid_evidence() -> Fallible {
     let env = Env::new()?;
@@ -154,47 +204,8 @@ async fn e2e_owner_preview_bounds_conflicts_and_refuses_invalid_evidence() -> Fa
     fs::write(original.join("conflict-1"), b"changed after checkpoint")?;
     let journal = Journal::open(&node.state().join("managed").join(FILE_NAME))?;
     let head = journal.head(pair.token().job)?;
-    let selection = ManagedReviewPreviewRequest {
-        base,
-        target,
-        input: ManagedConsumerSelection {
-            job: pair.token().job,
-            attempt: pair.token().attempt,
-            generation: pair.token().generation,
-            result: pair.result(),
-        },
-    };
-    let compare = |request, edit_budget| Request::ManagedReviewDiff {
-        request: Box::new(request),
-        edit_budget,
-    };
-    let mut wrong = selection;
-    wrong.input.result = base;
-    for bad in [compare(wrong, 0), compare(selection, 1_048_577)] {
-        assert!(client.call(&bad, |_| {}).await.is_err());
-    }
-    for budget in [0, 1024] {
-        let Reply::ManagedReviewDiff {
-            selection: echoed,
-            changes: Some(rows),
-        } = client.call(&compare(selection, budget), |_| {}).await?
-        else {
-            return Err("expected a manifest diff".into());
-        };
-        assert_eq!(echoed, selection.into());
-        let conflict = rows
-            .iter()
-            .find(|r| r.path == "conflict-1")
-            .ok_or("missing conflict")?;
-        if budget == 0 {
-            assert!(rows.iter().all(|r| r.edit.is_none()));
-        } else {
-            let edit = conflict.edit.as_ref().ok_or("missing edit")?;
-            assert_eq!((&*edit.removed, &*edit.added), ("target", "child"));
-        }
-        assert_eq!(review_count(&node)?, 0);
-        assert_eq!(journal.head(pair.token().job)?, head);
-    }
+    check_manifest_diff(&node, &client, pair, target).await?;
+    assert_eq!(journal.head(pair.token().job)?, head);
     let preview = review(&node, pair, target)?;
     assert_eq!(preview.format, ManagedReviewFormat::Plain);
     assert_eq!(preview.status, ManagedReviewStatus::Conflicted);
