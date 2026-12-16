@@ -9,6 +9,7 @@ use fabric_client::api::{
     ManagedReviewStatus, Reason, SystemPath,
 };
 use fabric_core::id::SnapshotId;
+use fabric_core::managed::review_diff::{Change, EDIT_BUDGET};
 use fabric_core::managed::{
     AcceptedCheckpointPair, GitReviewCandidate, OperationId, ReviewSelection,
 };
@@ -271,6 +272,35 @@ impl Node {
             ))),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(crate) async fn review_diff(
+        &self,
+        request: ManagedReviewPreviewRequest,
+        edit_budget: u32,
+    ) -> Result<Option<Vec<Change>>, NodeError> {
+        if edit_budget as usize > EDIT_BUDGET {
+            return Err(refused("review excerpt budget exceeds 1 MiB"));
+        }
+        let pair = self.read_review_pair(request).await?;
+        let changes = with_store(&self.store, move |store| {
+            let changes =
+                fabric_store::diff::verified_changes(store, &pair, request.target, edit_budget)
+                    .map_err(refused)?;
+            // Leave room for the control envelope and the fixed-size selection.
+            // An unusually large diff can still use the on-disk preview.
+            if let Some(rows) = &changes
+                && serde_json::to_vec(rows).map_err(refused)?.len()
+                    > fabric_client::frame::MAX_FRAME - 4096
+            {
+                return Ok(None);
+            }
+            Ok(changes)
+        })
+        .await?;
+        // The grant may have been superseded while verifying the objects.
+        self.read_review_pair(request).await?;
+        Ok(changes)
     }
 
     pub(crate) async fn review_checkpoint(

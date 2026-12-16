@@ -216,6 +216,10 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             lines.extend(review.conflict_paths.iter().map(|path| format!("conflict: {:?}", path.as_str())));
             lines
         }
+        Reply::ManagedReviewDiff { changes, .. } => vec![match changes {
+            Some(paths) => format!("{} changed paths", paths.len()),
+            None => "comparison requires a materialized preview".to_owned(),
+        }],
         Reply::ManagedReviewApprove(approval) => vec![format!(
             "approval {} for candidate {}{}", approval.approval, approval.candidate.id,
             if approval.replayed { " (replayed)" } else { "" },
@@ -1071,6 +1075,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         // A read prints its data. No arm catches the rest, so a reply
         // added later fails to compile until it says which kind it is.
         Reply::ManagedSubmitGroup { .. }
+        | Reply::ManagedReviewDiff { .. }
         | Reply::NodeList(_)
         | Reply::NodePing(_)
         | Reply::JobList(_)
@@ -1166,6 +1171,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::ManagedSubmitGroup { jobs } => json!({ "jobs": jobs }),
         Reply::ManagedConsumerPlan => json!({ "outcome": "reserved" }),
         Reply::ManagedReviewPreview(_) => json!({ "preview": fields }),
+        Reply::ManagedReviewDiff { .. } => json!({ "diff": fields }),
         Reply::ManagedReviewApprove(approval) => json!({
             "approval": fields,
             "outcome": if approval.replayed { "unchanged" } else { "approved" },

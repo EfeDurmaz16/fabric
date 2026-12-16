@@ -1112,6 +1112,18 @@ impl Capturer<'_> {
         Ok(stored.chunks)
     }
 
+    // Git follows a shared info/exclude symlink. This file is Git metadata.
+    fn store_exclude(&mut self, path: &Path) -> Result<Option<Vec<ChunkId>>, CaptureError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(path).map_err(|e| io_err(path, e))?;
+        let stored = self.store.objects().put_bytes(&bytes)?;
+        self.report.new_objects += stored.new_objects;
+        self.report.new_bytes += stored.new_bytes;
+        Ok(Some(stored.chunks))
+    }
+
     /// Stores a bundle, records its kind, and returns its chunks with the base it excludes.
     fn store_bundle(
         &mut self,
@@ -1617,6 +1629,7 @@ fn split_untracked<'r>(
 }
 
 /// An entry of an index, as `ls-files -s` lists it.
+#[derive(PartialEq, Eq)]
 struct IndexBlob {
     /// `100644` or `100755` for a regular file.
     mode: String,
@@ -2014,6 +2027,129 @@ impl GitCapture<'_> {
         }
         let text = self.git.run_text(&args)?;
         Ok(GitOid::parse(&text).map_err(GitError::from)?)
+    }
+
+    /// Reuse a parent's worktree tree for sparse edits to regular files.
+    ///
+    /// The parent is a hint. Resolve it locally, require exactly today's
+    /// approved paths, check that its blobs still exist and hash every file
+    /// without filters. Timestamps cannot prove equality. Never seed I from W.
+    /// Any unsupported layout or stale hint falls back to a fresh index.
+    fn incremental_tree(
+        &self,
+        parent: &SnapshotManifest,
+        tracked: &BTreeSet<RelPath>,
+        carried: &BTreeSet<&RelPath>,
+        before: &HashMap<RelPath, Stamp>,
+    ) -> Result<Option<String>, CaptureError> {
+        let Some(previous) = &parent.git else {
+            return Ok(None);
+        };
+        let count = tracked.len() + carried.len();
+        // The extra object check and hash processes only pay off at scale.
+        if count < 512
+            || self.root != Path::new(parent.root.as_str())
+            || previous.worktree_mtimes.len() != count
+            || self.config.autocrlf()
+            || !self.config.clean_filters().is_empty()
+            || self.config.last("core.filemode").is_some_and(|entry| {
+                !matches!(entry.value.as_deref(), Some("true" | "1" | "on" | "yes"))
+            })
+        {
+            return Ok(None);
+        }
+        let index = TempFile::in_dir(&self.scratch);
+        let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", index.path().as_os_str())];
+        self.git
+            .run_env(&["read-tree", previous.worktree_commit.as_str()], &env)?;
+        let mut entries = self.staged(&env)?;
+        if entries.len() != count {
+            return Ok(None);
+        }
+        let mut ids = Vec::new();
+        let mut executable = Vec::with_capacity(count);
+        for entry in &entries {
+            let path = rel_path(&entry.path)?;
+            let Some(&(_, _, _, _, _, mode)) = before.get(&path) else {
+                return Ok(None);
+            };
+            if (!tracked.contains(&path) && !carried.contains(&path))
+                || mode & 0o170_000 != 0o100_000 // S_IFREG on Unix
+                || !matches!(entry.mode.as_str(), "100644" | "100755")
+            {
+                return Ok(None);
+            }
+            executable.push(mode & 0o100 != 0);
+            ids.extend_from_slice(entry.oid.as_bytes());
+            ids.push(b'\n');
+        }
+        let raw = self.checked_hashes(&entries, &env, &ids)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut edits = Vec::new();
+        let mut changed = 0;
+        for ((file, exec), oid) in entries.iter_mut().zip(executable).zip(raw) {
+            let mode = if exec { "100755" } else { "100644" };
+            if file.oid != oid || file.mode != mode {
+                edits.extend_from_slice(file.path.as_bytes());
+                edits.push(0);
+                changed += 1;
+                file.oid = oid;
+                mode.clone_into(&mut file.mode);
+            }
+        }
+        if changed > count / 4 {
+            return Ok(None);
+        }
+        if !edits.is_empty() {
+            self.git
+                .run_stdin_env(&["update-index", "-z", "--stdin"], &env, &edits)?;
+            // An attribute can change in .git/info while the workspace
+            // remains still. Check the resulting bytes, paths and modes.
+            if self.staged(&env)? != entries {
+                return Ok(None);
+            }
+        }
+        if !self.convertible_files(&env, entries)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.git.run_text_env(&["write-tree"], &env)?))
+    }
+
+    /// Check that every prior blob exists while two bounded readers hash
+    /// the current files. Join in index order even when the right side wins.
+    fn checked_hashes(
+        &self,
+        entries: &[IndexBlob],
+        env: &[(&str, &OsStr)],
+        ids: &[u8],
+    ) -> Result<Option<Vec<String>>, CaptureError> {
+        let (objects, hashes) = thread::scope(|scope| {
+            let objects = scope.spawn(|| {
+                self.git
+                    .run_stdin_env(&["cat-file", "--batch-check=%(objecttype)"], env, ids)
+            });
+            let half = entries.len() / 2;
+            let hash = |files: &[IndexBlob]| -> Result<Vec<String>, CaptureError> {
+                let mut hashes = Vec::with_capacity(files.len());
+                for batch in arg_batches(files, |file| file.path.len()) {
+                    let paths = batch.iter().map(|file| file.path.as_str());
+                    hashes.extend(self.hash_files(&["hash-object", "--no-filters"], paths, env)?);
+                }
+                Ok(hashes)
+            };
+            let (left, right) = entries.split_at(half);
+            let first = scope.spawn(move || hash(left));
+            let second = hash(right);
+            (joined(objects), (joined(first), second))
+        });
+        if objects? != b"blob\n".repeat(entries.len()) {
+            return Ok(None);
+        }
+        let mut raw = hashes.0?;
+        raw.extend(hashes.1?);
+        Ok(Some(raw))
     }
 
     /// Builds commit `W` from a private index seeded with `I`'s tree.
@@ -3232,14 +3368,29 @@ fn capture_git(
         .iter()
         .filter(|rel| !left_out.contains(*rel))
         .collect();
-    let (worktree_commit, removed, filtered) = repo.worktree_commit(
-        &index_tree,
-        head_commit.as_ref(),
-        &index_commit,
-        &excludes,
-        (&tracked, &in_w),
-        &|rel| !in_w.contains(rel) || under_nested(rel),
-    )?;
+    let delta = parent.filter(|_| nested.is_empty()).and_then(|(_, prior)| {
+        repo.incremental_tree(prior, &tracked, &in_w, &before)
+            .ok()
+            .flatten()
+    });
+    let (worktree_commit, removed, filtered) = if let Some(tree) = delta {
+        let commit = repo.commit_tree(
+            &tree,
+            head_commit.as_ref(),
+            Some(&index_commit),
+            "fabric worktree",
+        )?;
+        (commit, Vec::new(), Vec::new())
+    } else {
+        repo.worktree_commit(
+            &index_tree,
+            head_commit.as_ref(),
+            &index_commit,
+            &excludes,
+            (&tracked, &in_w),
+            &|rel| !in_w.contains(rel) || under_nested(rel),
+        )?
+    };
     capturer.report.filtered = filtered;
     let denied = &mut capturer.report.denied_untracked;
     for rel in removed {
@@ -3261,18 +3412,7 @@ fn capture_git(
     let (worktree_mtimes, worktree_modes, dirs) =
         repo.worktree_meta(&worktree_commit, &before, &mut capturer.report)?;
     let config = repo.config(&mut capturer.report);
-    let exclude_path = &repo.layout.info_exclude;
-    // `info/exclude` is git's own file, not workspace content, so a link to
-    // a shared exclude file is followed as git follows it.
-    let exclude = if exclude_path.is_file() {
-        let bytes = fs::read(exclude_path).map_err(|e| io_err(exclude_path, e))?;
-        let stored = capturer.store.objects().put_bytes(&bytes)?;
-        capturer.report.new_objects += stored.new_objects;
-        capturer.report.new_bytes += stored.new_bytes;
-        Some(stored.chunks)
-    } else {
-        None
-    };
+    let exclude = capturer.store_exclude(&repo.layout.info_exclude)?;
     let state = GitState {
         bundle,
         bundle_base,

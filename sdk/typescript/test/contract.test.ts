@@ -250,6 +250,7 @@ function launched(message: unknown, pointer: string): boolean {
   const approval = op === "managed_review_approve" && ["", "/preview", "/preview/input"].includes(pointer);
   return (
     consumer || review || approval ||
+    (op === "managed_review_diff" && ["/request", "/request/input"].includes(pointer)) ||
     (op === "managed_submit_group" && /^\/jobs\/\d+$/.test(pointer)) ||
     isHarness(at(message, pointer)) ||
     isPlan(message) ||
@@ -556,6 +557,14 @@ describe("the shared fixtures", () => {
     const unpinned = required.filter((line) => !pinned.includes(line));
     const optional = pinned.filter((line) => !required.includes(line));
     expect({ unpinned, optional }).toStrictEqual({ unpinned: [], optional: [] });
+  });
+
+  test("a review diff accepts zero and refuses budgets outside u32", () => {
+    const request = Request.parse(readJson(`${FIXTURES}request/managed_review_diff.json`));
+    expect(Request.safeParse({ ...request, edit_budget: 0 }).success).toBe(true);
+    for (const edit_budget of [-1, 2 ** 32]) {
+      expect(Request.safeParse({ ...request, edit_budget }).success).toBe(false);
+    }
   });
 
   test("every invalid message is refused at the boundary", () => {

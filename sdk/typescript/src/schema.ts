@@ -58,6 +58,7 @@ export const OPS = [
   "managed_consumer_plan",
   "managed_consumer_admit",
   "managed_review_preview",
+  "managed_review_diff",
   "managed_review_approve",
   "managed_import",
   "facade_mint",
@@ -1278,6 +1279,19 @@ const reviewProvenance = {
   input: z.object(ManagedConsumerSelection.shape),
 };
 
+// Review diffs keep explicit nulls for missing sides, binary edits and fallback.
+const ReviewVersion = z.object({
+  kind: UnicodeText,
+  mode: count.max(U32_MAX),
+  blake3: UnicodeText.nullish(),
+});
+const ReviewChange = z.object({
+  path: Path,
+  before: ReviewVersion.nullish(),
+  after: ReviewVersion.nullish(),
+  edit: z.object({ line: count, removed: UnicodeText, added: UnicodeText }).nullish(),
+});
+
 export const Request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("node_id") }),
   z.object({ op: z.literal("node_add"), node: NodeId, addr: optional(UnicodeText) }),
@@ -1416,6 +1430,11 @@ export const Request = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("managed_review_preview"),
     ...reviewSelection,
+  }),
+  z.object({
+    op: z.literal("managed_review_diff"),
+    request: z.strictObject(reviewSelection),
+    edit_budget: count.max(U32_MAX),
   }),
   z.strictObject({
     op: z.literal("managed_review_approve"),
@@ -1717,6 +1736,11 @@ export const Reply = z.discriminatedUnion("kind", [
     conflict_paths: z.array(Path),
     directory: SystemPath,
     candidate: optional(ManagedReviewCandidate),
+  }),
+  z.object({
+    kind: z.literal("managed_review_diff"),
+    selection: z.object(reviewProvenance),
+    changes: z.array(ReviewChange).nullish(),
   }),
   z.object({
     kind: z.literal("managed_review_approve"),

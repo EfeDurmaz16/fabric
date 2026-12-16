@@ -8,6 +8,9 @@ use fabric_core::path::RelPath;
 use fabric_core::snapshot::{Entry, EntryKind, Mode, SnapshotManifest};
 
 pub mod git;
+mod plain;
+
+pub use plain::verified_changes;
 
 use crate::store::{Store, StoreError};
 

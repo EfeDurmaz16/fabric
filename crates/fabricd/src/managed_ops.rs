@@ -149,6 +149,13 @@ impl Node {
                 let review = self.review_checkpoint(*request).await?;
                 Ok(Reply::ManagedReviewPreview(Box::new(review)))
             }
+            Request::ManagedReviewDiff {
+                request,
+                edit_budget,
+            } => Ok(Reply::ManagedReviewDiff {
+                selection: (*request).into(),
+                changes: self.review_diff(*request, edit_budget).await?,
+            }),
             Request::ManagedCancel {
                 operation_key,
                 job,

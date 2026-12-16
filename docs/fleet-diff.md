@@ -40,15 +40,27 @@ without reviewing it.
 
 A successful process exit alone cannot identify a result. Fabric requires
 a checkpoint acknowledgement for the same current primary attempt. The
-authority checks the selected grant before and after materializing a private
-preview. The CLI checks each selected result again after comparing the batch.
+authority checks the selected grant before and after reading the snapshots.
+The CLI checks each selected result again after comparing the batch.
 A result can still change after the report is printed. Always use the exact
 selection when requesting a separate review.
 
 The command compares direct batches staged as plain snapshots, including
 files selected from a Git repository. Native Git checkpoints have their own
-`fabric managed review-preview` workflow. Each comparison needs local space
-for the starting, target and child snapshots. Scratch copies are removed
-after comparison. An interrupted process may leave temporary review data
-inside the private node state. The command refuses files above 64 MiB or
-when it cannot verify the handoff history from available evidence.
+`fabric managed review-preview` workflow.
+
+The local daemon compares the target and child manifests directly. It
+checks the objects referenced by the starting, target and child snapshots,
+including files that did not change. It only reconstructs changed content
+needed for hashes and excerpts. A missing or corrupt object fails the diff.
+
+Older daemons, unusual filesystem layouts and comparisons too large for a
+control message use a private preview instead. This needs local space for
+all three trees. Fabric removes them after comparison. An interruption can
+leave scratch files in private node state. The 64 MiB file limit applies to
+the target and result. A large file present only in an intermediate retry
+snapshot is still verified. Fabric refuses an unverified handoff history.
+
+A diff shows captured names. Applying them still requires a compatible
+checkout. For example, a case-insensitive filesystem may reject two names
+that differ only by case.

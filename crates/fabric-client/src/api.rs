@@ -166,6 +166,8 @@ pub enum Op {
     ManagedConsumerAdmit,
     /// Preview an accepted result on the local owner node.
     ManagedReviewPreview,
+    /// Compare an acknowledged child with its target on the local owner node.
+    ManagedReviewDiff,
     /// Approve one exact clean Git review.
     ManagedReviewApprove,
     /// [`Request::ManagedImport`].
@@ -194,7 +196,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 48] = [
+    pub const ALL: [Op; 49] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -231,6 +233,7 @@ impl Op {
         Op::ManagedConsumerPlan,
         Op::ManagedConsumerAdmit,
         Op::ManagedReviewPreview,
+        Op::ManagedReviewDiff,
         Op::ManagedReviewApprove,
         Op::ManagedImport,
         Op::FacadeMint,
@@ -285,6 +288,7 @@ impl Op {
             Op::ManagedConsumerPlan => "managed_consumer_plan",
             Op::ManagedConsumerAdmit => "managed_consumer_admit",
             Op::ManagedReviewPreview => "managed_review_preview",
+            Op::ManagedReviewDiff => "managed_review_diff",
             Op::ManagedReviewApprove => "managed_review_approve",
             Op::ManagedImport => "managed_import",
             Op::FacadeMint => "facade_mint",
@@ -658,7 +662,7 @@ pub struct ManagedReviewApproveRequest {
     pub candidate: ReviewCandidateId,
 }
 
-/// Exact provenance echoed in an approval reply.
+/// Exact provenance echoed in a diff or approval reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedReviewApprovalPreview {
     /// The child's starting snapshot.
@@ -667,7 +671,7 @@ pub struct ManagedReviewApprovalPreview {
     /// The immutable target snapshot reviewed.
     #[serde(with = "text")]
     pub target: SnapshotId,
-    /// The approved source result and grant.
+    /// The selected source result and grant.
     pub input: ManagedReviewSelection,
 }
 
@@ -1260,6 +1264,13 @@ pub enum Request {
     ManagedConsumerAdmit(Box<ManagedConsumerAdmitRequest>),
     /// Materialize a local preview of one acknowledged child result.
     ManagedReviewPreview(Box<ManagedReviewPreviewRequest>),
+    /// Compare plain snapshots without materializing a review directory.
+    ManagedReviewDiff {
+        /// Exact selection checked by the local authority.
+        request: Box<ManagedReviewPreviewRequest>,
+        /// Remaining bytes for text excerpts across changed paths, capped at 1 MiB.
+        edit_budget: u32,
+    },
     /// Approve an exact clean Git review through the local owner socket.
     ManagedReviewApprove(Box<ManagedReviewApproveRequest>),
     /// Captures a directory on this node into a snapshot a managed job can
@@ -1529,6 +1540,7 @@ impl Request {
             | Request::ManagedConsumerPlan(_)
             | Request::ManagedConsumerAdmit(_)
             | Request::ManagedReviewPreview(_)
+            | Request::ManagedReviewDiff { .. }
             | Request::ManagedReviewApprove(_)
             | Request::ManagedNote { .. }
             | Request::ManagedRegister { .. }
@@ -1597,6 +1609,7 @@ impl Request {
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
             Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Request::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
+            Request::ManagedReviewDiff { .. } => Op::ManagedReviewDiff,
             Request::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
             Request::ManagedImport { .. } => Op::ManagedImport,
             Request::FacadeMint { .. } => Op::FacadeMint,
@@ -2005,6 +2018,13 @@ pub enum Reply {
     ManagedConsumerAdmit(Box<ManagedOperation>),
     /// The local review's provenance, status and path.
     ManagedReviewPreview(Box<ManagedReviewPreviewResult>),
+    /// Owner-only comparison of the target and acknowledged child.
+    ManagedReviewDiff {
+        /// The exact selection the authority compared.
+        selection: ManagedReviewApprovalPreview,
+        /// All changed paths, or none when the caller needs a materialized preview.
+        changes: Option<Vec<fabric_core::managed::review_diff::Change>>,
+    },
     /// The locally recorded approval or its exact replay.
     ManagedReviewApprove(Box<ManagedReviewApproval>),
     /// For [`Request::ManagedImport`].
@@ -2070,6 +2090,7 @@ impl Reply {
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
             Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Reply::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
+            Reply::ManagedReviewDiff { .. } => Op::ManagedReviewDiff,
             Reply::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
             Reply::ManagedImport(_) => Op::ManagedImport,
             Reply::FacadeMint(_) => Op::FacadeMint,
