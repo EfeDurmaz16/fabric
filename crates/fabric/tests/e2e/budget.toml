@@ -64,18 +64,18 @@ counted = ["git", "kill", "lsof", "pgrep", "ps", "id", "sw_vers", "xcrun", "node
 # run to the second grows with the job's history. A count only goes down,
 # as a baseline does.
 [processes]
-"acp suspend" = { git = [27, 29], node = [2, 2], python3 = [2, 2], fabric-fake-agent = [1, 1] }
+"acp suspend" = { git = [27, 28], node = [2, 2], python3 = [2, 2], fabric-fake-agent = [1, 1] }
 "acp move" = { git = [2, 2], id = [2, 2], node = [4, 4] }
 "acp resume" = { git = [9, 10], ps = [1, 1], node = [2, 2], fabric-fake-agent = [1, 1] }
-"acp pull" = { git = [41, 41], ps = [1, 1], id = [2, 2], node = [8, 8], python3 = [2, 2], fabric-fake-agent = [2, 2] }
-"claude suspend" = { git = [27, 29], node = [2, 2], python3 = [2, 2], claude = [1, 1] }
+"acp pull" = { git = [40, 40], ps = [1, 1], id = [2, 2], node = [8, 8], python3 = [2, 2], fabric-fake-agent = [2, 2] }
+"claude suspend" = { git = [27, 28], node = [2, 2], python3 = [2, 2], claude = [1, 1] }
 "claude move" = { git = [2, 2], id = [2, 2], node = [4, 4], claude = [3, 3] }
 "claude resume" = { git = [9, 10], ps = [1, 1], node = [2, 2], claude = [3, 3] }
-"claude pull" = { git = [41, 41], ps = [1, 1], id = [2, 2], node = [8, 8], python3 = [2, 2], claude = [7, 7] }
-"codex suspend" = { git = [27, 29], lsof = [1, 1], node = [2, 2], python3 = [2, 2], codex = [2, 2] }
+"claude pull" = { git = [40, 40], ps = [1, 1], id = [2, 2], node = [8, 8], python3 = [2, 2], claude = [7, 7] }
+"codex suspend" = { git = [27, 28], lsof = [1, 1], node = [2, 2], python3 = [2, 2], codex = [2, 2] }
 "codex move" = { git = [2, 2], id = [2, 2], node = [4, 4], codex = [3, 3] }
 "codex resume" = { git = [9, 10], lsof = [1, 1], ps = [1, 1], node = [2, 2], codex = [3, 3] }
-"codex pull" = { git = [41, 41], lsof = [2, 2], ps = [1, 1], id = [2, 2], node = [8, 8], python3 = [2, 2], codex = [8, 8] }
+"codex pull" = { git = [40, 40], lsof = [2, 2], ps = [1, 1], id = [2, 2], node = [8, 8], python3 = [2, 2], codex = [8, 8] }
 "cold start" = {}
 "restart" = {}
 # Every change to this file adds an entry here, below the others, that
@@ -132,3 +132,7 @@ why = "Item 19 of docs/evidence/perf-ab/README.md, finished: a move's or a pull'
 [[change]]
 date = "2026-10-29"
 why = "Review of PR #31: scripts/check-budget.sh compared no process count, so a change could raise one with any entry. Counts now only go down, as baselines do, and the budget names the programs it counts (counted), so the check tells a program counted for the first time from one an op starts anew; budget.rs fails when the list is not the one it counts. No count or baseline changed"
+
+[[change]]
+date = "2026-12-16"
+why = "PR #187 skips git bundle create when the pinned tips are covered by the parent. The second suspend and both pulls start one fewer Git process for ACP, Claude and Codex. The first suspend still creates a full bundle. Measured on Linux in job 153310414249. Time baselines unchanged."
