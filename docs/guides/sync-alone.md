@@ -105,3 +105,16 @@ This machine's side keeps a store and a small file per tree under `FABRIC_SYNC_H
 - **Large untracked files stop a push.** An untracked, not ignored file over 64 MiB is refused, as a suspend refuses it; ignore it or commit it.
 - **No harness session.** The agent's session files (`~/.claude`, `~/.codex`) do not travel; a Fabric job move carries those.
 - **Same path rules as a move.** Paths are not rewritten. A tree restored at another path works for the tree itself; tools that recorded absolute paths in a cache (a `.venv`'s scripts) keep the first machine's path.
+
+## Experimental local watcher
+
+From the repository root, give the example three existing, separate local directories. Use a dedicated destination and state directory outside the source. For example, with your project in `~/code/app`:
+
+```sh
+mkdir -p ~/backup/app ~/sync-state/app
+cargo run --locked -p fabric-sync --example watch -- ~/code/app ~/backup/app ~/sync-state/app
+```
+
+It pushes immediately, then checks names, sizes and modification times for up to 2,048 entries every second. The poll skips `.git` and never descends into symlinks. After a change it waits for one stable poll. Each push uses the normal full capture, secret policy and head checks, sending only missing objects plus manifests. The sample taken before each push lets the next poll notice edits made during it.
+
+Even an idle tree gets a full push after 60 seconds to cover missed edits, Git-only changes and larger trees. Both stores grow. Changes undone between checks may never be saved. Use trusted, stable directories. Stop with Ctrl-C. A failed push stops the example, so resolve the error and restart it. For a pull, set `FABRIC_SYNC_HOME` to the third directory and use the second as the target.
