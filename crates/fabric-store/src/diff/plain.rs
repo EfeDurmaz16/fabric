@@ -47,13 +47,18 @@ fn compare(
     // A recovery can start from a third snapshot. Restore streamed that
     // base, but the CLI only ever read whole files from target and result.
     let retry = (!std::ptr::eq(base, target) && !std::ptr::eq(base, result)).then_some(base);
+    let mut needs_preview = false;
     for (manifest, compared) in [(target, true), (result, true)]
         .into_iter()
         .chain(retry.map(|base| (base, false)))
     {
-        if manifest.git.is_some() || !verify(store, manifest, &mut lengths, compared)? {
+        if manifest.git.is_some() {
             return Ok(None);
         }
+        needs_preview |= !verify(store, manifest, &mut lengths, compared)?;
+    }
+    if needs_preview {
+        return Ok(None);
     }
 
     let mut changes = Vec::new();
@@ -137,9 +142,6 @@ fn verify(
                 if entry.mode.bits() & 0o400 == 0 {
                     return Ok(false);
                 }
-                if compared && *size > LARGE_UNTRACKED_LIMIT {
-                    return Err(CheckpointDiffError::FileTooLarge);
-                }
                 let held = chunks.iter().map(|id| lengths[id]).sum::<u64>();
                 if held != *size {
                     return Err(StoreError::SizeMismatch {
@@ -148,6 +150,11 @@ fn verify(
                         held,
                     }
                     .into());
+                }
+                // Let the CLI enforce its review limit on the preview. Its
+                // JSON error code must be independent of daemon version.
+                if compared && *size > LARGE_UNTRACKED_LIMIT {
+                    return Ok(false);
                 }
             }
         }

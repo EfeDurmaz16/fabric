@@ -185,10 +185,7 @@ fn retry_only_files_are_verified_without_the_cli_read_limit() -> Fallible {
             .is_empty()
     );
     for (target, result) in [(&empty, &intermediate), (&intermediate, &empty)] {
-        assert!(matches!(
-            compare(&store, &empty, target, result, 0),
-            Err(CheckpointDiffError::FileTooLarge)
-        ));
+        assert!(compare(&store, &empty, target, result, 0)?.is_none());
     }
     Ok(())
 }
@@ -256,5 +253,30 @@ fn nested_direct_batch_inputs_include_the_parents_needed_for_manifest_diff() -> 
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].path, file);
     assert_eq!(changes[0].edit.as_ref().unwrap().added, "after");
+    Ok(())
+}
+
+#[test]
+fn preview_fallback_still_checks_result_and_retry_objects() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let store = Store::create(dir.path(), ChunkParams::DEFAULT)?;
+    let target = snapshot(vec![file(&store, "a/b", b"text")]);
+    let base = snapshot(vec![file(&store, "retry", b"intermediate")]);
+    let mut result = snapshot(vec![]);
+    result
+        .harness_state
+        .entries
+        .push(file(&store, "hidden", b"private"));
+    assert!(compare(&store, &base, &target, &result, 0)?.is_none());
+    for id in [ChunkId::of(b"private"), ChunkId::of(b"intermediate")] {
+        let path = store.objects().object_path(id);
+        let original = fs::read(&path)?;
+        fs::write(&path, b"broken")?;
+        assert!(matches!(
+            compare(&store, &base, &target, &result, 0),
+            Err(CheckpointDiffError::Store(StoreError::Object(ObjectError::Corrupt { id: bad }))) if bad == id
+        ));
+        fs::write(path, original)?;
+    }
     Ok(())
 }
