@@ -184,6 +184,29 @@ async fn e2e_batch_review_keeps_order_budget_and_refuses_one_invalid_result() ->
     );
     assert!(groups[1].iter().any(|c| c.path == "answer.bin"));
     assert!(groups[1].iter().all(|c| c.edit.is_none()));
+    // Cross a full eight-result read window and a final singleton.
+    let inputs = [
+        first, second, first, first, second, second, first, second, first,
+    ];
+    let Reply::ManagedReviewBatchDiff {
+        selections,
+        changes: Some(many),
+    } = client.call(&batch(inputs.to_vec()), |_| {}).await?
+    else {
+        return Err("expected multi-window batch diff".into());
+    };
+    assert_eq!(selections, inputs.map(ManagedReviewApprovalPreview::from));
+    assert_eq!(many.len(), inputs.len());
+    assert_eq!(many[0], groups[0]);
+    assert_eq!(many[7], groups[1]);
+    assert!(many[8].iter().all(|c| c.edit.is_none()));
+    assert_eq!(
+        many[8]
+            .iter()
+            .find(|c| c.path == "answer.bin")
+            .and_then(|c| c.after.as_ref()),
+        answer.after.as_ref()
+    );
     assert_eq!(review_count(&node)?, 0);
     Ok(())
 }

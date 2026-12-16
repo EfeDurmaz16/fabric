@@ -18,7 +18,7 @@ fn compare(
     result: &SnapshotManifest,
     budget: usize,
 ) -> Result<Option<Vec<Change>>, CheckpointDiffError> {
-    Batch::new(budget).compare(store, base, target, result)
+    Batch::new(budget).compare(store, base, target, result, true)
 }
 
 fn entry(path: &str, kind: EntryKind, mode: u32) -> Entry {
@@ -305,7 +305,9 @@ fn ten_siblings_share_verification_and_excerpt_budget_but_not_layout_checks() ->
             .harness_state
             .entries
             .push(file(&store, "state", b"same"));
-        let rows = batch.compare(&store, &target, &target, &result)?.unwrap();
+        let rows = batch
+            .compare(&store, &target, &target, &result, i == 0)?
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path, "output");
         assert_eq!(rows[0].edit.is_some(), i < 2);
@@ -316,7 +318,7 @@ fn ten_siblings_share_verification_and_excerpt_budget_but_not_layout_checks() ->
         *size += 1;
     }
     assert!(matches!(
-        batch.compare(&store, &target, &target, &snapshot(vec![malformed])),
+        batch.compare(&store, &target, &target, &snapshot(vec![malformed]), false),
         Err(CheckpointDiffError::Store(StoreError::SizeMismatch { .. }))
     ));
     assert_eq!(batch.reads, 11);
@@ -332,14 +334,14 @@ fn fresh_batch_rechecks_shared_objects_and_late_retry_corruption_fails() -> Fall
     let mut batch = Batch::new(0);
     assert!(
         batch
-            .compare(&store, &target, &target, &target)?
+            .compare(&store, &target, &target, &target, true)?
             .unwrap()
             .is_empty()
     );
     let retry_id = ChunkId::of(b"retry-only");
     fs::write(store.objects().object_path(retry_id), b"broken")?;
     assert!(matches!(
-        batch.compare(&store, &retry, &target, &target),
+        batch.compare(&store, &retry, &target, &target, false),
         Err(CheckpointDiffError::Store(StoreError::Object(ObjectError::Corrupt {id}))) if id == retry_id
     ));
     let shared = ChunkId::of(b"unchanged");
@@ -394,7 +396,9 @@ fn common_edited_bytes_are_read_once_for_all_excerpts() -> Fallible {
     let mut batch = Batch::new(1024);
     for i in 0..10 {
         let result = snapshot(vec![file(&store, "shared", format!("end {i}").as_bytes())]);
-        let rows = batch.compare(&store, &target, &target, &result)?.unwrap();
+        let rows = batch
+            .compare(&store, &target, &target, &result, i == 0)?
+            .unwrap();
         let edit = rows[0].edit.as_ref().unwrap();
         assert_eq!(edit.removed, "start");
         assert_eq!(edit.added, format!("end {i}"));

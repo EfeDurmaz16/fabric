@@ -56,7 +56,11 @@ needed for hashes and excerpts. A missing or corrupt object fails the diff.
 
 For a batch, the CLI groups up to 128 acknowledged results per owner
 request. Shared data objects are verified once per group. The daemon can
-use up to four readers across concurrent reviews. It still checks each
+use up to four readers across concurrent reviews. Readers take blocks of
+32 objects as capacity frees up. For a shared target, the daemon verifies
+its layout once and loads up to eight small result manifests (at most
+256 KiB encoded each) per window. Larger results stay sequential. It
+applies the excerpt budget in submission order and still checks each
 file's size and permissions in each manifest. For edited files, the request
 can reuse up to 4 MiB of small excerpt inputs (at most 4,096 chunks). The
 daemon drops them before replying. Large edits, content first needed by a
