@@ -27,7 +27,6 @@ export async function boundedTurn(agent, session, prompt, signal, limitMs = 60_0
 // Each file has one VM and each turn gets a fresh directory and session.
 export async function remoteRuntime({ createHarnessSandboxPool, directory, model, signal }) {
   const world = benchmarkWorld(directory);
-  await world.start();
   const ids = tasks.map(() => 'fabric-' + randomUUID());
   const started = new Set();
   const busy = new Set();
@@ -46,6 +45,7 @@ export async function remoteRuntime({ createHarnessSandboxPool, directory, model
       return box;
     },
   });
+  await world.start();
   async function execute(prompt, abort) {
     const slot = tasks.findIndex(t => t.prompt === prompt);
     if (slot < 0 || busy.has(slot)) throw new Error('Invalid request');
@@ -113,6 +113,24 @@ export async function remoteRuntime({ createHarnessSandboxPool, directory, model
   return { execute, close };
 }
 
+// Opt in to the fleet resolver without changing either runtime's session
+// lifecycle. Capacity spans the full suite, including all reused VM turns.
+export async function fleetPoolFactory(mode, path = process.env.CAPSULE_PROVIDERS) {
+  if (mode !== '--local' && mode !== '--vercel') throw new Error('Invalid fleet mode');
+  const { fabric } = await import('../../sdk/typescript/dist/harness.js');
+  const { local, vercel } = await import(pathToFileURL(path).href);
+  const remote = mode === '--vercel';
+  const cost = remote ? Number(process.env.VERCEL_SESSION_COST_MICROS) : 0;
+  const usd = remote ? Number(process.env.FABRIC_BUDGET_USD) : 0;
+  if (remote && (!Number.isSafeInteger(cost) || cost <= 0 || !Number.isFinite(usd) || usd <= 0))
+    throw new Error('Set VERCEL_SESSION_COST_MICROS and FABRIC_BUDGET_USD for fleet mode');
+  return ({ maxSessions, create }) => {
+    const provider = (remote ? vercel : local)({ capacity: maxSessions, create, costMicros: cost });
+    const resolver = fabric({ providers: [provider], maxConcurrency: maxSessions, budget: { usd } });
+    return { getSandboxSession: resolver, close: resolver.close, release: resolver.release };
+  };
+}
+
 async function main() {
   const mode = process.argv[2];
   const smoke = process.argv[3] === '--smoke';
@@ -120,9 +138,12 @@ async function main() {
     throw new Error('Choose --smoke or --compare');
   if (mode !== '--vercel' && mode !== '--local') throw new Error('Pass --local or --vercel');
   const model = process.env.CODEX_MODEL;
-  if (!model || !process.env.CAPSULE_AI || !process.env.FABRIC_BIN) throw new Error('Missing model, Capsule or Fabric');
+  if (!model || !(process.env.CAPSULE_AI || process.env.CAPSULE_PROVIDERS) || !process.env.FABRIC_BIN)
+    throw new Error('Missing model, Capsule or Fabric');
   if (mode === '--vercel' && !process.env.VERCEL_OIDC_TOKEN) throw new Error('Missing OIDC');
-  const { createHarnessSandboxPool } = await import(pathToFileURL(process.env.CAPSULE_AI).href);
+  const createHarnessSandboxPool = process.env.CAPSULE_PROVIDERS
+    ? await fleetPoolFactory(mode)
+    : (await import(pathToFileURL(process.env.CAPSULE_AI).href)).createHarnessSandboxPool;
   const start = performance.now();
   const cancel = new AbortController();
   for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => cancel.abort());

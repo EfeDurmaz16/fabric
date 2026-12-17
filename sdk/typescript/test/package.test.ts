@@ -82,6 +82,8 @@ describe("the package", () => {
     const script = `
       import { API_VERSION, FabricJobs, Hello, JobId, NodeId, NoDaemonError, SDK_VERSION } from "@fabric-jobs/client";
       import { fleet, FleetError } from "@fabric-jobs/client/fleet";
+      import { fabric, runRecoverable } from "@fabric-jobs/client/harness";
+      if (typeof fabric !== "function" || typeof runRecoverable !== "function") throw Error("Missing harness exports");
       const owner = fleet({ cwd: process.cwd(), binary: "/fabric-missing-binary" });
       const missing = await owner.inspect("a".repeat(64)).catch(e => e);
       if (!(missing instanceof FleetError) || missing.code !== "ENOENT") throw missing;

@@ -1,5 +1,7 @@
 # Fabric job client
 
+[Place HarnessAgent v2 sessions](../../examples/harness-agent/PLACEMENT.md) with the optional `@fabric-jobs/client/harness` export. This in-process resolver does not require a daemon.
+
 [Run your first job over HTTPS](https://github.com/EfeDurmaz16/fabric/blob/3c7c776d/examples/first-https-job/README.md) builds this package, installs it in a fresh Node project and reads a completed turn from the gateway.
 
 Once the first release is on npm, run `npm install @fabric-jobs/client` in
