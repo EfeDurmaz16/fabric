@@ -105,3 +105,38 @@ A separate ten-pair replay measured 729 ms median paired overhead without
 Codex. It includes daemon setup, new processes, polling, isolated workspaces
 and combined acceptance. It is not a scheduler microbenchmark. This pilot
 does not measure developer time, whole-project correctness or production demand.
+
+## Vercel pilot, 17 December 2026
+
+The official Codex adapter 2.0.2 ran Codex 0.172.0 on two Vercel sandboxes
+in iad1 with a temporary local World, Capsule's pool and AI Gateway.
+Both arms requested openai/gpt-5.4-nano with low effort. The cold Fabric
+batch took 27.075 s. It verified and applied both repairs together.
+
+| Cold batch interval | Wall time |
+| --- | ---: |
+| Before first generate call, including VM creation | 1.719 s |
+| First generate start to last generate end | 24.659 s |
+| After last generate, including reads and acceptance | 0.696 s |
+
+The two VM create calls took 425 ms and 438 ms in parallel. The middle
+interval includes bootstrap, tools, inference and network time. The last
+interval includes 319 ms for preview and acceptance. Do not add overlapping
+timings. The local pilot measures a different boundary and model.
+
+We stopped during the first direct batch. The Daytona edit passed after
+120.042 s in generate. The Azure turn was cancelled. Both VMs had HTTP 429
+entries in their Codex logs while the host had no 429 exception. The run
+stopped on operator interrupt and both sandbox lookups returned 404.
+There is no complete matched pair and no remote speed or cost estimate.
+
+[Sanitized partial trace](./vercel-partial.jsonl) replaces sandbox names with
+slot numbers and omits job IDs. The trace contains successful file checks
+and cleanup, not internal retries. The reporter rejects this incomplete trace.
+For a complete comparison use `node report.mjs vercel.jsonl` on stdout
+from a single successful `--vercel --compare` run.
+
+After this pilot we added a 60 second generate limit for these two short
+fixtures and cancel the sibling on failure. A timeout requests cancellation
+of the durable turn. Cleanup still destroys the sandbox. This guard was
+tested offline. Retries inside Codex can still happen before the limit.

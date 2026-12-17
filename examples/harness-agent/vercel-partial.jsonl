@@ -1,0 +1,12 @@
+{"mode":"--vercel","model":"openai/gpt-5.4-nano","effort":"low"}
+{"creating":2}
+{"creating":1}
+{"created":1,"createMs":424.56820800000014}
+{"created":2,"createMs":438.13316699999996}
+{"file":"daytona.ts","writeAndSessionMs":587.3390419999998,"startedMs":2340.987417,"turnMs":22674.714791,"readMs":217.7927090000012,"inputTokens":27674,"outputTokens":308}
+{"file":"azure.ts","writeAndSessionMs":581.8532910000001,"startedMs":2339.195458,"turnMs":24659.442000000003,"readMs":182.29637499999808,"inputTokens":26004,"outputTokens":294}
+{"arm":"fabric","startMs":620.038667,"verified":2,"elapsedMs":27074.784791,"fabric":{"files":["azure.ts","daytona.ts"],"elapsedMs":27046.385542,"setupMs":67.44116699999995,"runMs":26660.084625,"acceptMs":318.85975000000326}}
+{"file":"daytona.ts","writeAndSessionMs":422.56845800000156,"startedMs":28279.95175,"turnMs":120041.565875,"readMs":200.22079199997825,"inputTokens":44435,"outputTokens":471}
+{"absent":2}
+{"absent":1}
+{"totalMs":211665.681334}
