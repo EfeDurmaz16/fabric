@@ -9,6 +9,20 @@ import { pathToFileURL } from 'node:url';
 import { compare } from './compare.mjs';
 import { tasks } from './job.mjs';
 
+// The SDK may absorb a 429 and retry it inside Codex. Bound these tiny
+// benchmark jobs even when the public response never reports a status.
+export async function boundedTurn(agent, session, prompt, signal, limitMs = 60_000) {
+  const abortSignal = AbortSignal.any([signal, AbortSignal.timeout(limitMs)]);
+  abortSignal.throwIfAborted();
+  try {
+    return await agent.generate({ session, prompt, abortSignal });
+  } catch (error) {
+    // Aborting the response alone leaves the durable turn running.
+    if (abortSignal.aborted) await agent.cancel({ session }).catch(() => {});
+    throw error;
+  }
+}
+
 // Use only with these public fixtures. Reusing two VMs is intentional.
 // Each file has one VM and each turn gets a fresh directory and session.
 export async function remoteRuntime({ createHarnessSandboxPool, directory, model, signal }) {
@@ -17,6 +31,7 @@ export async function remoteRuntime({ createHarnessSandboxPool, directory, model
   const ids = tasks.map(() => 'fabric-' + randomUUID());
   const started = new Set();
   const busy = new Set();
+  const halt = new AbortController();
   const pool = createHarnessSandboxPool({
     maxSessions: ids.length,
     create: async ({ sandboxId, abortSignal }) => {
@@ -35,8 +50,9 @@ export async function remoteRuntime({ createHarnessSandboxPool, directory, model
     const slot = tasks.findIndex(t => t.prompt === prompt);
     if (slot < 0 || busy.has(slot)) throw new Error('Invalid request');
     busy.add(slot);
+    let stage = 'acquire';
     try {
-      const abortSignal = AbortSignal.any([signal, abort]);
+      const abortSignal = AbortSignal.any([signal, abort, halt.signal]);
       abortSignal.throwIfAborted();
       const sandboxId = ids[slot];
       const box = await pool.getSandboxSession({ sandboxId, abortSignal });
@@ -44,22 +60,35 @@ export async function remoteRuntime({ createHarnessSandboxPool, directory, model
       const workDir = 'task-' + randomUUID();
       const path = workDir + '/' + task.file;
       const start = performance.now();
+      stage = 'write';
       await box.writeTextFile({ path, content: task.input, abortSignal });
+      stage = 'session';
       const agent = new HarnessAgent({
         id: workDir, harness: codex, world, model, reasoning: 'low',
         auth: 'ai-gateway', getSandboxSession: pool.getSandboxSession,
         sandboxConfig: { workDir },
       });
       const session = await agent.createSession({ sandboxId });
+      stage = 'generate';
       const ready = performance.now();
-      const result = await agent.generate({ session, prompt, abortSignal });
+      const result = await boundedTurn(agent, session, prompt, abortSignal);
       const done = performance.now();
+      stage = 'read';
       const output = await box.readTextFile({ path, abortSignal });
+      stage = 'verify';
       if (output !== task.expected) throw new Error('Codex patch mismatch');
       console.log(JSON.stringify({ file: task.file, writeAndSessionMs: ready - start,
-        turnMs: done - ready, readMs: performance.now() - done,
+        startedMs: ready, turnMs: done - ready, readMs: performance.now() - done,
         inputTokens: result.totalUsage?.inputTokens, outputTokens: result.totalUsage?.outputTokens }));
       return output;
+    } catch (error) {
+      // ACP intentionally hides host errors. Expose only safe diagnostics.
+      const status = error?.status ?? error?.statusCode ?? error?.response?.status;
+      const rateLimited = status === 429 || /\b429\b|rate.limit|too many requests/i.test(String(error?.message));
+      halt.abort();
+      console.error(JSON.stringify({ slot, stage, rateLimited, timedOut: error?.name === 'TimeoutError',
+        status: Number.isInteger(status) ? status : undefined }));
+      throw error;
     } finally { busy.delete(slot); }
   }
 

@@ -24,3 +24,22 @@ test('official adapter uses the Capsule resolver and fails closed before creatio
     assert.equal(creates, 0);
   } finally { await pool.close(); }
 });
+
+test('a hidden provider retry cannot wait out the full sandbox budget', async () => {
+  const { boundedTurn } = await import('./live.mjs');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const session = {};
+  let cancels = 0;
+  const agent = {
+    async generate({ abortSignal }) {
+      await delay(2000, undefined, { signal: abortSignal });
+    },
+    async cancel(options) {
+      assert.equal(options.session, session);
+      cancels++;
+    },
+  };
+  await assert.rejects(boundedTurn(agent, session, 'fixed', new AbortController().signal, 20),
+    { name: 'AbortError' });
+  assert.equal(cancels, 1);
+});
