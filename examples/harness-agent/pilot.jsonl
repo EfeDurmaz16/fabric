@@ -1,0 +1,17 @@
+{"mode":"--local","model":"gpt-6.2-sol","effort":"low"}
+{"file":"azure.ts","startedMs":613.731958,"codexMs":17729.76525,"inputTokens":89550,"cachedTokens":73431,"outputTokens":244}
+{"file":"daytona.ts","startedMs":611.608125,"codexMs":17785.093083,"inputTokens":89560,"cachedTokens":73463,"outputTokens":205}
+{"arm":"fabric","startMs":317.520625,"verified":2,"elapsedMs":18461.802958,"fabric":{"files":["azure.ts","daytona.ts"],"elapsedMs":18436.523542,"setupMs":48.557000000000016,"runMs":18144.162333,"acceptMs":243.80420899999808}}
+{"file":"daytona.ts","startedMs":18912.485958,"codexMs":15471.537458000003,"inputTokens":119457,"cachedTokens":103323,"outputTokens":183}
+{"file":"azure.ts","startedMs":18914.824916,"codexMs":17953.259374999998,"inputTokens":89582,"cachedTokens":73460,"outputTokens":231}
+{"arm":"direct","startMs":18908.288875,"verified":2,"elapsedMs":17963.536}
+{"file":"azure.ts","startedMs":37480.039958,"codexMs":13694.979166999998,"inputTokens":89548,"cachedTokens":73434,"outputTokens":235}
+{"file":"daytona.ts","startedMs":37469.367541,"codexMs":27105.117667,"inputTokens":88808,"cachedTokens":80321,"outputTokens":204}
+{"arm":"fabric","startMs":37047.193666,"verified":2,"elapsedMs":28411.561416999997,"fabric":{"files":["azure.ts","daytona.ts"],"elapsedMs":28380.156042000002,"setupMs":70.58204200000182,"runMs":27693.383332999998,"acceptMs":616.1906670000026}}
+{"file":"azure.ts","startedMs":66209.364875,"codexMs":13714.217000000004,"inputTokens":89542,"cachedTokens":73425,"outputTokens":242}
+{"file":"daytona.ts","startedMs":66191.978166,"codexMs":16872.568,"inputTokens":119540,"cachedTokens":103337,"outputTokens":252}
+{"arm":"fabric","startMs":65708.397958,"verified":2,"elapsedMs":17755.984375,"fabric":{"files":["azure.ts","daytona.ts"],"elapsedMs":17730.462666000007,"setupMs":63.6052500000078,"runMs":17412.242874999996,"acceptMs":254.61454100000265}}
+{"file":"daytona.ts","startedMs":83601.908375,"codexMs":16297.552666000003,"inputTokens":89435,"cachedTokens":73416,"outputTokens":144}
+{"file":"azure.ts","startedMs":83604.447166,"codexMs":17391.576958999998,"inputTokens":89518,"cachedTokens":73412,"outputTokens":238}
+{"arm":"direct","startMs":83595.968208,"verified":2,"elapsedMs":17403.337249999997}
+{"totalMs":100798.757959}
