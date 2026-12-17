@@ -43,3 +43,40 @@ test('a hidden provider retry cannot wait out the full sandbox budget', async ()
     { name: 'AbortError' });
   assert.equal(cancels, 1);
 });
+
+test('official Codex adapter resolves one local Fabric session for two SDK handles without inference', {
+  skip: !process.env.CAPSULE_PROVIDERS && 'Set CAPSULE_PROVIDERS after building both SDKs',
+}, async () => {
+  const { fleetPoolFactory } = await import('./live.mjs');
+  const { localRun } = await import('./hosts.mjs');
+  const { jobs } = await import('./workload.mjs');
+  const createPool = await fleetPoolFactory('--local');
+  let opened = 0;
+  let destroyed = 0;
+  const pool = createPool({
+    maxSessions: 1,
+    async create({ sandboxId, abortSignal }) {
+      opened++;
+      return {
+        id: sandboxId,
+        verify: () => localRun(jobs[0].source, abortSignal),
+        async destroy() { destroyed++; },
+      };
+    },
+  });
+  try {
+    const agent = new HarnessAgent({
+      harness: codex, model: 'test', getSandboxSession: pool.getSandboxSession,
+      auth: { mode: 'direct', env: { OPENAI_API_KEY: 'unused-test-placeholder' } },
+    });
+    const sandboxId = 'local-check';
+    const handles = await Promise.all([agent.createSession({ sandboxId }), agent.createSession({ sandboxId })]);
+    const [box, duplicate] = await Promise.all(handles.map(handle => handle.getSandboxSession()));
+    assert.equal(box, duplicate);
+    assert.equal(box.id, sandboxId);
+    assert.equal(opened, 1);
+    assert.equal((await box.verify()).trim(), jobs[0].expected);
+    await pool.release(sandboxId);
+  } finally { await pool.close(); }
+  assert.equal(destroyed, 1);
+});
