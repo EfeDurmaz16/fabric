@@ -66,3 +66,19 @@ for (const arm of ['fifo','rust']) {
     firstMs: mean('firstMs'), settledMs: mean('settledMs'), slotOccupancyPct: mean('slotOccupancyPct') });
 }
 console.log(loss);
+
+// On a single-slot critical path these intervals partition wall time.
+// Skip this explanation for runs whose last result came from another host.
+if (rest.every(arm => arm.rows.some(row => row.name === 'vercel' && row.finishMs === arm.elapsedMs))) {
+  const paths = rest.map(arm => {
+    const rows = arm.rows.filter(row => row.name === 'vercel');
+    const commands = rows.reduce((sum, row) => sum + row.finishMs - row.startMs, 0);
+    const first = rows[0].startMs;
+    return { arm: arm.arm, first, commands, gaps: arm.elapsedMs - commands - first };
+  });
+  const mean = (arm, metric) => paths.filter(p => p.arm === arm).reduce((sum, p) => sum + p[metric], 0) / 2;
+  console.table(['first','commands','gaps'].map(metric => {
+    const fifo = mean('fifo', metric), rust = mean('rust', metric);
+    return { metric, fifo: fifo.toFixed(2), rust: rust.toFixed(2), addedMs: (rust - fifo).toFixed(2) };
+  }));
+}

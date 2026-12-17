@@ -50,3 +50,28 @@ The order is FIFO, Rust, Rust, FIFO. Both policies execute the same 30 programs 
 - `submitAckP50Ms` measures the median time from the SDK submit call to its acknowledgment. `submitToCallbackP50Ms` includes queueing, dispatch and ACP startup. These intervals overlap.
 - Slot occupancy divides the sum of host execution intervals by four times the batch duration. It includes transport and process waits. It does not measure CPU usage.
 - Per-arm p50 and p95 are completion times from batch start across the 30 jobs. The report averages two batches per policy, without claiming repeatable tail estimates or cost savings.
+
+## Measured on 17 December 2026
+
+[Raw JSONL](daemon-live.jsonl) from `80f3247f`. Run `node daemon-report.mjs daemon-live.jsonl` to check the inputs, slot limits, grants, cleanup and timings.
+
+| Arm | Local / Vercel / Daytona | p50 | p95 | Last private | Last output | With final checks |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| FIFO 1 | 24 / 2 / 4 | 367 ms | 642 ms | 573 ms | 967 ms | 968 ms |
+| Rust 1 | 21 / 3 / 6 | 1002 ms | 1863 ms | 1579 ms | 2054 ms | 2113 ms |
+| Rust 2 | 21 / 4 / 5 | 1112 ms | 1834 ms | 1673 ms | 2236 ms | 2294 ms |
+| FIFO 2 | 24 / 2 / 4 | 410 ms | 722 ms | 646 ms | 848 ms | 849 ms |
+
+All 120 outputs passed, including 60 unique daemon grants across the two batches. Slot occupancy averaged 79.8% in FIFO and 45.6% through the daemon. The Rust arm took 2.36 times as long. Mean time until the first validation began was 209 ms for Rust and under 1 ms for FIFO. Median submission acknowledgment was 149 and 107 ms for the two Rust batches. Median time to the ACP callback was 821 and 876 ms, including queueing.
+
+The final result came from the one Vercel slot in every batch. Its timeline accounts for the entire gap without summing overlapping measurements.
+
+| Mean interval on the Vercel slot | FIFO | Rust | Additional time |
+| --- | ---: | ---: | ---: |
+| Before first command | 1.94 ms | 256.29 ms | 254.35 ms |
+| Commands including transport | 905.79 ms | 1585.72 ms | 679.93 ms |
+| Gaps between commands | 0.02 ms | 303.06 ms | 303.04 ms |
+
+The daemon sent three or four checks to Vercel versus two in FIFO. The command mix changed too. The gap does not measure pure network or scheduler CPU. Test persistent runners with one lease for multiple checks, then account for observed provider duration before spilling short work onto remote slots.
+
+The local cluster took 182 ms to initialize. Creation took 596 ms on Vercel and 2308 ms on Daytona in parallel. During a separate loss check, the first attempt’s in-flight command exited with status 143. Vercel deletion took 1826 ms. The Daytona callback started 76 ms after confirmation. End-to-end verification took 4022 ms. Two saved checks were retained and one repeated. The old save failed, the old result lost, and the journal recorded a failed lease and a successful replacement. Both sandbox lookups returned 404. No model calls were made.
