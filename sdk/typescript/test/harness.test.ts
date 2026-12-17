@@ -225,3 +225,116 @@ test("a pinned fast session cannot block a child indefinitely", async () => {
   expect(child.host).toBe("slow");
   await resolve.close();
 });
+
+test("release and close wait for a late allocation before destroying it", async () => {
+  for (const closing of [false, true]) {
+    const opened = Promise.withResolvers<AbortSignal>();
+    const late = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const resolve = fabric({
+      providers: [
+        provider("remote", {
+          async getSandboxSession({ sandboxId, abortSignal }) {
+            opened.resolve(abortSignal!);
+            await late.promise;
+            events.push("allocated");
+            return { id: sandboxId, host: "remote" };
+          },
+          async release() {
+            events.push("released");
+          },
+          async close() {
+            events.push("closed");
+          },
+        }),
+      ],
+      maxConcurrency: 1,
+    });
+    const lookup = resolve({ sandboxId: "pending" }).catch((error: unknown) => error);
+    const signal = await opened.promise;
+    const teardown = closing ? resolve.close() : resolve.release("pending");
+    expect(signal.aborted).toBe(true);
+    await Bun.sleep(0);
+    expect(events).toEqual([]);
+    expect(resolve.stats().active).toBe(1);
+    late.resolve();
+    await teardown;
+    expect(await lookup).toBeInstanceOf(Error);
+    expect(events).toEqual(closing ? ["allocated", "released", "closed"] : ["allocated", "released"]);
+    expect(resolve.stats().active).toBe(0);
+    if (!closing) await resolve.close();
+  }
+});
+
+test("only the last departing waiter aborts a shared acquisition and cleans up a late success", async () => {
+  const opened = Promise.withResolvers<AbortSignal>();
+  const late = Promise.withResolvers<void>();
+  let released = 0;
+  const resolve = fabric({
+    providers: [
+      provider("remote", {
+        async getSandboxSession({ sandboxId, abortSignal }) {
+          opened.resolve(abortSignal!);
+          await late.promise;
+          return { id: sandboxId, host: "remote" };
+        },
+        async release() {
+          released++;
+        },
+      }),
+    ],
+    maxConcurrency: 1,
+  });
+  const a = new AbortController();
+  const b = new AbortController();
+  const first = resolve({ sandboxId: "same", abortSignal: a.signal });
+  const second = resolve({ sandboxId: "same", abortSignal: b.signal });
+  const signal = await opened.promise;
+  a.abort(new Error("first left"));
+  await expect(first).rejects.toThrow("first left");
+  expect(signal.aborted).toBe(false);
+  b.abort(new Error("second left"));
+  await Bun.sleep(0);
+  expect(signal.aborted).toBe(true);
+  expect(released).toBe(0);
+  late.resolve();
+  await expect(second).rejects.toThrow("second left");
+  expect(released).toBe(1);
+  expect(resolve.stats().active).toBe(0);
+  await resolve.close();
+});
+
+test("ambiguous failure pins the ID and capacity until explicit reconciliation succeeds", async () => {
+  let reconciled = false;
+  const attempts: string[] = [];
+  const resolve = fabric({
+    providers: [
+      provider("cloud", {
+        costMicros: 100,
+        async getSandboxSession({ sandboxId }) {
+          attempts.push(sandboxId);
+          if (!reconciled) throw new Error("lost reply");
+          return { id: sandboxId, host: "cloud" };
+        },
+        async release() {
+          if (!reconciled) throw new Error("unresolved");
+        },
+      }),
+      provider("other", { costMicros: 200 }),
+    ],
+    maxConcurrency: 2,
+    budget: { usd: 1 },
+  });
+  await expect(resolve({ sandboxId: "job" })).rejects.toThrow("lost reply");
+  await expect(resolve({ sandboxId: "job" })).rejects.toThrow("unavailable");
+  await expect(resolve.release("job")).rejects.toThrow("unresolved");
+  await expect(resolve({ sandboxId: "job" })).rejects.toThrow("unavailable");
+  expect(resolve.stats()).toEqual({ active: 1, queued: 0, reservedMicros: 100 });
+  expect(attempts).toEqual(["job"]);
+  reconciled = true;
+  await resolve.release("job");
+  expect((await resolve({ sandboxId: "job" })).host).toBe("cloud");
+  expect(attempts).toEqual(["job", "job"]);
+  expect(resolve.stats().reservedMicros).toBe(200);
+  await resolve.close();
+});

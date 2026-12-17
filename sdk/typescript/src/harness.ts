@@ -24,6 +24,7 @@ export interface HarnessOptions<T extends Session> {
 }
 export interface HarnessResolver<T extends Session> {
   (request: Request): Promise<T>;
+  /** Also required after failed provider calls. Reconcile the prior attempt before reusing this ID. */
   release(id: string): Promise<void>;
   close(): Promise<void>;
   stats(): { reservedMicros: number; queued: number; active: number };
@@ -51,6 +52,7 @@ type Entry<T extends Session> = {
   timer?: ReturnType<typeof setTimeout>;
   waited?: boolean;
   host?: Host<T>;
+  owner?: AbortController;
   started?: number;
   releasing?: Promise<void>;
   delivered: boolean;
@@ -169,16 +171,23 @@ export function fabric<T extends Session>(options: HarnessOptions<T>): HarnessRe
             if (closed || e.retiring || !e.waiters) throw new Error("Placement cancelled");
           } catch (error) {
             reserved -= host.cost;
+            forget(e);
             throw error;
           }
-          const session = await host.provider.getSandboxSession({ sandboxId: e.id });
+          e.owner = new AbortController();
+          const session = await host.provider.getSandboxSession({
+            sandboxId: e.id,
+            abortSignal: e.owner.signal,
+          });
           if (session.id !== e.id) throw new Error("Provider returned a different sandbox");
           e.started = start;
           e.resolve(session);
         })
         .catch((error) => {
+          // The provider may already own a resource. Keep this slot pinned
+          // until release or close confirms reconciliation for the same ID.
+          e.retiring = true;
           e.reject(error);
-          if (!e.retiring) forget(e);
         });
     }
   }
@@ -194,7 +203,10 @@ export function fabric<T extends Session>(options: HarnessOptions<T>): HarnessRe
     e.retiring = true;
     e.releasing ??= Promise.resolve()
       .then(async () => {
-        await host.provider.release(id);
+        // A provider may ignore cancellation and finish allocating. Wait for
+        // that outcome before cleanup so a late result cannot escape release.
+        await e.ready.catch(() => {});
+        if (e.owner) await host.provider.release(id);
         if (e.started !== undefined) {
           const elapsed = performance.now() - e.started;
           host.meanMs = host.meanMs === undefined ? elapsed : (host.meanMs + elapsed) / 2;
@@ -205,6 +217,7 @@ export function fabric<T extends Session>(options: HarnessOptions<T>): HarnessRe
         delete e.releasing;
         throw error;
       });
+    e.owner?.abort();
     return e.releasing;
   }
   async function resolve({ sandboxId, abortSignal }: Request): Promise<T> {
@@ -264,7 +277,16 @@ export function fabric<T extends Session>(options: HarnessOptions<T>): HarnessRe
     } finally {
       if (abort) abortSignal?.removeEventListener("abort", abort);
       detach();
-      if (e.waiters === 0 && !e.delivered && entries.get(id) === e) await release(id);
+      if (e.waiters === 0 && !e.delivered && !e.retiring && entries.get(id) === e) {
+        e.retiring = true;
+        e.owner?.abort();
+        // A cancelled waiter no longer owns a successful late result. An
+        // ambiguous failure still needs explicit reconciliation by the host.
+        await e.ready.then(
+          () => (entries.get(id) === e ? release(id) : undefined),
+          () => {},
+        );
+      }
     }
   }
   async function close() {
