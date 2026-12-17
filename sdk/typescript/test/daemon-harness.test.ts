@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { daemonFabric, type DaemonHarnessOptions } from "../src/daemon-harness.ts";
+import { daemonFabric, SpillHistory, type DaemonHarnessOptions } from "../src/daemon-harness.ts";
 import type { SandboxProvider } from "../src/harness.ts";
 import { JobId, NodeId, type ManagedInspection, type ManagedOperation } from "../src/schema.ts";
 
@@ -229,4 +229,159 @@ test("a failed check releases its provider and rejects the pending runner claim"
   expect(resolve.assignment(sandboxId)).toBeUndefined();
   await resolve.close();
   expect(f.released).toEqual([sandboxId]);
+});
+
+test("one verified local grant drains several checks in order and releases the session once", async () => {
+  const f = fixture();
+  f.state.privateOnly = true;
+  const resolve = daemonFabric(f.options);
+  const ids = ["syntax", "types", "unit"];
+  const started: string[] = [];
+  const sessions = new Set<Session>();
+  const pending = resolve.runBatch({
+    ids, local,
+    async execute(id, session) {
+      expect(resolve.assignment(session.id)).toEqual({ job, node: local });
+      expect(f.released).toHaveLength(0);
+      sessions.add(session);
+      started.push(id);
+    },
+  });
+  const key = await f.submitted;
+  await expect(resolve.claim(remote, key, new AbortController().signal)).rejects.toThrow();
+  expect(started).toEqual([]);
+  const claim = resolve.claim(local, key, new AbortController().signal);
+  expect(await pending).toEqual([{ job, node: local, checks: ids, declined: false }]);
+  await claim;
+  await resolve.close();
+  expect(started).toEqual(ids);
+  expect(sessions.size).toBe(1);
+  expect(f.pins).toEqual([local]);
+  expect(f.opened).toEqual([local]);
+  expect(f.released).toEqual([[...sessions][0]!.id]);
+  expect(f.cancelled).toEqual([]);
+});
+
+test("a short public batch keeps a local lane when every remote lane would decline", async () => {
+  const f = fixture();
+  const resolve = daemonFabric(f.options);
+  const history = new SpillHistory();
+  history.observe(local, 10);
+  history.observe(remote, 500);
+  const pending = resolve.runBatch({
+    ids: ["public"], local, history,
+    async execute(_, session) { expect(session.runner).toBe(local); },
+  });
+  const key = await f.submitted;
+  expect(f.pins).toEqual([local]);
+  await Promise.all([resolve.claim(local, key, new AbortController().signal), pending]);
+  await resolve.close();
+  expect(f.released).toHaveLength(1);
+});
+
+test("reject invalid batches and remote-only checks before acquiring any slots", async () => {
+  const f = fixture();
+  f.state.privateOnly = true;
+  const resolve = daemonFabric(f.options);
+  const execute = async () => { throw new Error("Unexpected check"); };
+  for (const ids of [[], ["a", "a"], ["../bad"], Array.from({ length: 1025 }, (_, i) => String(i))]) {
+    await expect(resolve.runBatch({ ids, local, execute })).rejects.toThrow();
+  }
+  await expect(resolve.runBatch({ ids: ["private"], local: remote, execute })).rejects.toThrow("eligible locally");
+  await resolve.close();
+  expect(f.attempts).toEqual([]);
+});
+
+async function expectFailedBatch(claim: Promise<void>, pending: Promise<unknown>, reason: string) {
+  const [grant, batch] = await Promise.allSettled([claim, pending]);
+  expect(grant.status).toBe("rejected");
+  if (grant.status === "rejected") expect(grant.reason.message).toContain(reason);
+  expect(batch.status).toBe("rejected");
+  if (batch.status === "rejected") expect(batch.reason).toBeInstanceOf(AggregateError);
+}
+
+test("batch work requires a current grant for the primary task", async () => {
+  const f = fixture();
+  f.state.generation = "0";
+  const resolve = daemonFabric(f.options);
+  const pending = resolve.runBatch({ ids: ["a"], local, async execute() {} });
+  const claim = resolve.claim(local, await f.submitted, new AbortController().signal);
+  await expectFailedBatch(claim, pending, "Unverified");
+  await resolve.close();
+  expect(f.opened).toEqual([]);
+  expect(f.cancelled).toEqual([job]);
+});
+
+test("discard failed or stale checks, skip remaining work and settle the lane", async () => {
+  for (const cause of ["failed", "policy", "disconnect", "cancel"]) {
+    const f = fixture();
+    f.state.privateOnly = true;
+    const resolve = daemonFabric(f.options);
+    const runner = new AbortController();
+    const caller = new AbortController();
+    const started: string[] = [];
+    const history = new SpillHistory();
+    const pending = resolve.runBatch({
+      ids: ["first", "second"], local, history, signal: caller.signal,
+      async execute(id, _, signal) {
+        started.push(id);
+        if (cause === "failed") throw new Error("Bad output");
+        if (cause === "policy") f.state.privateOnly = false;
+        if (cause === "disconnect") runner.abort();
+        if (cause === "cancel") caller.abort();
+        if (cause !== "policy") expect(signal.aborted).toBe(true);
+      },
+    });
+    const claim = resolve.claim(local, await f.submitted, runner.signal);
+    await expectFailedBatch(claim, pending, "Lease failed");
+    expect(started).toEqual(["first"]);
+    expect(history.estimate(local)).toBeUndefined();
+    expect(resolve.stats().active).toBe(0);
+    await resolve.close();
+    expect(f.released).toHaveLength(1);
+    expect(f.cancelled).toEqual(cause === "disconnect" ? [job] : []);
+  }
+});
+
+test("disconnect during provider release invalidates even a finished batch", async () => {
+  const f = fixture();
+  const runner = new AbortController();
+  const provider = f.options.runners[0]!.provider;
+  const release = provider.release;
+  provider.release = async id => {
+    runner.abort();
+    await release(id);
+  };
+  const resolve = daemonFabric(f.options);
+  const pending = resolve.runBatch({ ids: ["a"], local, async execute() {} });
+  const claim = resolve.claim(local, await f.submitted, runner.signal);
+  await expectFailedBatch(claim, pending, "Lease failed");
+  await resolve.close();
+  expect(f.released).toHaveLength(1);
+  expect(f.cancelled).toEqual([job]);
+});
+
+test("ordinary requests cannot steal a lane and closing waits for in-flight work", async () => {
+  const f = fixture();
+  const resolve = daemonFabric(f.options);
+  const started = Promise.withResolvers<Session>();
+  const finish = Promise.withResolvers<void>();
+  const batch = resolve.runBatch({
+    ids: ["test"], local,
+    async execute(_, session) {
+      started.resolve(session);
+      await finish.promise;
+    },
+  });
+  const claim = resolve.claim(local, await f.submitted, new AbortController().signal);
+  const { id } = await started.promise;
+  await expect(resolve({ sandboxId: id })).rejects.toThrow("Batch owns");
+  await expect(resolve.release(id)).rejects.toThrow("Batch owns");
+  await expect(resolve.fail(id)).rejects.toThrow("Batch owns");
+  const close = resolve.close();
+  expect(f.released).toHaveLength(0);
+  finish.resolve();
+  await expectFailedBatch(claim, batch, "Lease failed");
+  await close;
+  expect(f.released).toEqual([id]);
 });

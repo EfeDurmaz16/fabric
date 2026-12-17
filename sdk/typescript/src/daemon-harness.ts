@@ -1,5 +1,8 @@
 // One trusted host owns the broker and the provider clients. No executable
 // text, credentials, or user sandbox IDs go into the managed job.
+import { runBatch, type BatchOptions, type BatchReceipt } from "./daemon-batch.ts";
+export type { BatchOptions, BatchReceipt } from "./daemon-batch.ts";
+export { SpillHistory } from "./spill.ts";
 import { randomUUID } from "node:crypto";
 import type { FabricClient } from "./client.ts";
 import { JobId, NodeId, OperationKey, ProgramName } from "./schema.ts";
@@ -15,7 +18,7 @@ type Lease = {
   grant: ReturnType<typeof deferred<NodeId>>;
   held: ReturnType<typeof deferred<void>>;
   claimed: boolean;
-  disconnected: boolean;
+  lost: AbortController;
   acquired: boolean;
   selected?: NodeId;
   failed: boolean;
@@ -42,6 +45,8 @@ export interface DaemonResolver<T extends Session> extends HarnessResolver<T> {
   claim(node: NodeId, key: string, signal: AbortSignal): Promise<void>;
   assignment(id: string): { job: JobId; node: NodeId } | undefined;
   fail(id: string): Promise<void>;
+  /** Share each verified slot across a bounded set of trusted, local-compatible checks. */
+  runBatch(batch: BatchOptions<T>): Promise<BatchReceipt[]>;
 }
 
 /** Rust owns dispatch and slot accounting. Only preallocated capacity is supported. */
@@ -62,7 +67,11 @@ export function daemonFabric<T extends Session>(options: DaemonHarnessOptions<T>
   const leases = new Map<string, Lease>();
   const assigned = new Map<string, { job: JobId; node: NodeId }>();
   const program = ProgramName.parse("fabric-lease");
+  const pins = new Map<string, NodeId | null>();
   function policy(id: string) {
+    return pins.has(id) ? pins.get(id)! : checkPolicy(id);
+  }
+  function checkPolicy(id: string) {
     const tags = requirements ? requirements(id) : [];
     if (!Array.isArray(tags) || Array.from(tags).some((t) => typeof t !== "string"))
       throw new Error("Invalid requirements");
@@ -88,7 +97,7 @@ export function daemonFabric<T extends Session>(options: DaemonHarnessOptions<T>
       throw new Error("Unexpected runner");
     lease.claimed = true;
     const lost = () => {
-      lease.disconnected = true;
+      lease.lost.abort(new Error("Runner disconnected"));
       lease.grant.reject(new Error("Runner disconnected"));
     };
     signal.addEventListener("abort", lost, { once: true });
@@ -114,7 +123,7 @@ export function daemonFabric<T extends Session>(options: DaemonHarnessOptions<T>
         throw new Error("Unverified daemon placement");
       lease.grant.resolve(node);
       await lease.held.promise;
-      if (lease.failed || lease.disconnected) throw new Error("Lease failed");
+      if (lease.failed || lease.lost.signal.aborted) throw new Error("Lease failed");
     } catch (error) {
       lease.grant.reject(error);
       throw error;
@@ -140,7 +149,7 @@ export function daemonFabric<T extends Session>(options: DaemonHarnessOptions<T>
         grant: deferred(),
         held: deferred(),
         claimed: false,
-        disconnected: false,
+        lost: new AbortController(),
         acquired: false,
         failed: false,
       };
@@ -154,11 +163,11 @@ export function daemonFabric<T extends Session>(options: DaemonHarnessOptions<T>
       try {
         const [job, node] = await Promise.all([lease.submitted, lease.grant.promise]);
         signal.throwIfAborted();
-        if (lease.disconnected || policy(id) !== pin) throw new Error("Invalid placement");
+        if (lease.lost.signal.aborted || policy(id) !== pin) throw new Error("Invalid placement");
         lease.selected = node;
         const session = await runners.get(node)!.getSandboxSession({ sandboxId: id, abortSignal: signal });
         signal.throwIfAborted();
-        if (lease.disconnected || policy(id) !== pin || session.id !== id) throw new Error("Stale session");
+        if (lease.lost.signal.aborted || policy(id) !== pin || session.id !== id) throw new Error("Stale session");
         lease.acquired = true;
         assigned.set(id, { job, node });
         return session;
@@ -176,7 +185,7 @@ export function daemonFabric<T extends Session>(options: DaemonHarnessOptions<T>
       byKey.delete(lease.key);
       assigned.delete(id);
       lease.held.resolve();
-      if (!lease.acquired || lease.disconnected) {
+      if (!lease.acquired || lease.lost.signal.aborted) {
         // Replay a lost submit response with the original operation key.
         const job = await lease.submitted.catch(() => submit(lease.key, lease.pin));
         await client.managedCancel(job, "Session abandoned");
@@ -192,19 +201,21 @@ export function daemonFabric<T extends Session>(options: DaemonHarnessOptions<T>
     maxConcurrency: Number.MAX_SAFE_INTEGER,
     requirements(id) {
       const lease = leases.get(id);
-      if (lease && (lease.disconnected || lease.failed || policy(id) !== lease.pin))
+      if (lease && (lease.lost.signal.aborted || lease.failed || policy(id) !== lease.pin))
         throw new Error("Unavailable daemon lease");
       return [];
     },
   });
   const stats = resolve.stats;
-  return Object.assign(resolve, {
+  const daemon: DaemonResolver<T> = Object.assign(resolve, {
     // A bridge call can still be waiting in the daemon queue.
     stats() {
       const { active, queued, reservedMicros } = stats();
       return { active: assigned.size, queued: queued + active - assigned.size, reservedMicros };
     },
     claim,
+    runBatch: (batch: BatchOptions<T>) =>
+      runBatch(batch, runners, daemon, checkPolicy, pins, id => leases.get(id)!.lost.signal),
     assignment: (id: string) => assigned.get(id),
     async fail(id: string) {
       const lease = leases.get(id);
@@ -212,4 +223,35 @@ export function daemonFabric<T extends Session>(options: DaemonHarnessOptions<T>
       await resolve.release(id);
     },
   });
+  // Batch handles are internal. An ordinary caller must not be able to
+  // coalesce with a lane or retire its slot while a check is still running.
+  const stopping = new AbortController();
+  const pending = new Set<Promise<BatchReceipt[]>>();
+  const assertExternal = (id: string) => {
+    if (pins.has(id)) throw new Error("Batch owns this slot");
+  };
+  return Object.assign(
+    async (request: Parameters<HarnessResolver<T>>[0]) => {
+      stopping.signal.throwIfAborted();
+      assertExternal(request.sandboxId);
+      return daemon(request);
+    },
+    daemon,
+    {
+      async release(id: string) { assertExternal(id); await daemon.release(id); },
+      async fail(id: string) { assertExternal(id); await daemon.fail(id); },
+      async runBatch(batch: BatchOptions<T>) {
+        const signal = batch.signal ? AbortSignal.any([batch.signal, stopping.signal]) : stopping.signal;
+        signal.throwIfAborted();
+        const task = daemon.runBatch({ ...batch, signal });
+        pending.add(task);
+        try { return await task; } finally { pending.delete(task); }
+      },
+      async close() {
+        stopping.abort();
+        await Promise.allSettled(pending);
+        await daemon.close();
+      },
+    },
+  );
 }
