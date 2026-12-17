@@ -33,7 +33,7 @@ The [two agent walkthrough](docs/evidence/two-codex/README.md) shows what the re
 
 The [fleet bundle](docs/fleet-install.md) packages the CLI, dashboard and Capsule together. [Choose the files each agent receives](docs/fleet-console.md#limit-each-job-to-named-files), allow one extra worker if needed and test both changes before applying them.
 
-[First fleet](docs/start/first-fleet.md) · [Demo without a model](examples/first-placement/README.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Daytona recovery](examples/daytona-fleet/README.md) · [Pi recovery](examples/pi-durable/README.md)
+[HarnessAgent v2 pilot](examples/harness-agent/README.md) · [First fleet](docs/start/first-fleet.md) · [Demo without a model](examples/first-placement/README.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Daytona recovery](examples/daytona-fleet/README.md) · [Pi recovery](examples/pi-durable/README.md)
 
 [Portable workspaces](docs/workspaces.md) · [Incremental SSH pushes](docs/delta-transfer.md#ssh-push-metadata) · [Fluid sprint and local tests](docs/fluid-sprint.md)
 

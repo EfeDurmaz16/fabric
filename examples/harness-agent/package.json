@@ -1,0 +1,15 @@
+{
+  "name": "fabric-harness-agent-example",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": { "test": "node --test *.test.mjs" },
+  "dependencies": {
+    "@ai-sdk/harness": "2.0.2",
+    "@ai-sdk/harness-codex": "2.0.2",
+    "@ai-sdk/sandbox-vercel": "1.0.214",
+    "@vercel/sandbox": "3.9.1",
+    "@workflow/world-local": "5.7.1",
+    "ws": "8.23.3"
+  }
+}
