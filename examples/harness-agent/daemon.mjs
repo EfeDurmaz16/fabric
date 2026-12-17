@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { daemonFabric } from '../../sdk/typescript/dist/daemon-harness.js';
+import { daemonFabric, SpillHistory } from '../../sdk/typescript/dist/daemon-harness.js';
 import { startBroker } from './lease-broker.mjs';
 import { cluster } from './cluster.mjs';
 
-export async function startDaemon() {
+export async function startDaemon({ resident = false } = {}) {
   const broker = await startBroker();
-  const clusterState = await cluster({ sockets: broker.sockets }).catch(async error => {
+  const clusterState = await cluster({ sockets: broker.sockets, resident }).catch(async error => {
     await broker.close();
     throw error;
   });
@@ -88,8 +88,32 @@ export async function startDaemon() {
         submitToCallbackP50Ms: median(trace.map(t => t.callback - t.start)) };
     } finally { await resolve.close(); }
   }
+  function batched(learn = false) {
+    // A cold history per batch. No telemetry from other arms or later checks.
+    return async function run(jobs, providers, execute) {
+      const inputs = new Map(jobs.map(job => [job.id, job]));
+      const resolve = resolver(providers, id => inputs.get(id).requires);
+      const history = learn ? new SpillHistory() : undefined;
+      try {
+        const grants = await resolve.runBatch({
+          ids: jobs.map(job => job.id), local: nodes.local, history,
+          async execute(id, session, signal) {
+            assert.equal(resolve.assignment(session.id)?.node, nodes[session.name]);
+            await execute(inputs.get(id), session, signal);
+          },
+        });
+        assert.equal(grants.length, 4);
+        assert.deepEqual(grants.flatMap(g => g.checks).sort(), [...inputs.keys()].sort());
+        await Promise.all(grants.map(grant => verify(grant)));
+        return { verifiedGrants: grants.length, lanes: grants.map(g => ({
+          provider: providers.find(p => nodes[p.name] === g.node).name,
+          checks: g.checks, declined: g.declined,
+        })) };
+      } finally { await resolve.close(); }
+    };
+  }
   return {
-    rust, resolver, verify,
+    rust, resolver, verify, batched,
     async close() {
       try { await clusterState.close(); }
       finally { await broker.close(); }
