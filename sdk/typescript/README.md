@@ -1,5 +1,7 @@
 # Fabric job client
 
+[Run trusted checks in batches](../../examples/harness-agent/ABLATION.md) with a resident ACP handler, shared leases and optional duration estimates.
+
 [Place HarnessAgent v2 sessions](../../examples/harness-agent/PLACEMENT.md) with the optional `@fabric-jobs/client/harness` export. This in-process resolver does not require a daemon. The [daemon resolver](../../examples/harness-agent/DAEMON.md) delegates placement to a running Fabric authority.
 
 [Run your first job over HTTPS](https://github.com/EfeDurmaz16/fabric/blob/3c7c776d/examples/first-https-job/README.md) builds this package, installs it in a fresh Node project and reads a completed turn from the gateway.

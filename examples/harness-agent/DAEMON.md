@@ -1,5 +1,7 @@
 # HarnessAgent placement through the Rust daemon
 
+[Run trusted checks in batches](ABLATION.md) with a resident ACP handler, shared leases and optional duration estimates.
+
 The `@fabric-jobs/client/daemon-harness` resolver asks the running Fabric authority to place each session. It returns a session only after checking the assigned runner, primary task, generation and active grant against the journal. The library is experimental and supports preallocated capacity only.
 
 ```ts
