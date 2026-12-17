@@ -83,6 +83,8 @@ describe("the package", () => {
       import { API_VERSION, FabricJobs, Hello, JobId, NodeId, NoDaemonError, SDK_VERSION } from "@fabric-jobs/client";
       import { fleet, FleetError } from "@fabric-jobs/client/fleet";
       import { fabric, runRecoverable } from "@fabric-jobs/client/harness";
+      import { daemonFabric } from "@fabric-jobs/client/daemon-harness";
+      if (typeof daemonFabric !== "function") throw Error("Missing daemon resolver");
       if (typeof fabric !== "function" || typeof runRecoverable !== "function") throw Error("Missing harness exports");
       const owner = fleet({ cwd: process.cwd(), binary: "/fabric-missing-binary" });
       const missing = await owner.inspect("a".repeat(64)).catch(e => e);
