@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promis
 import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { prepareResident, startResident } from './resident.mjs';
 import { FabricClient } from '../../sdk/typescript/dist/index.js';
 
 const binary = process.env.FABRIC_BIN || 'fabric';
@@ -19,18 +20,28 @@ async function stop(process) {
   try { await closed; } finally { clearTimeout(timeout); }
 }
 
-export async function cluster({ sockets, signal }) {
+export async function cluster({ sockets, signal, resident = false }) {
   const paths = names.map(name => sockets[name]);
   if (!paths.every(path => typeof path === 'string' && isAbsolute(path)) || new Set(paths).size !== 3)
     throw new Error('Expected one private broker socket per runner');
 
+  if (resident !== true && resident !== false &&
+      (typeof resident?.binary !== 'string' || !isAbsolute(resident.binary)))
+    throw new Error('Expected a prepared resident relay');
+
   const root = await realpath(await mkdtemp('/tmp/fab-slots-'));
   const children = [];
-  let closing;
+  const handlers = [];
+  let closing, relay;
   function close() {
     return closing ??= (async () => {
-      await Promise.all(children.map(stop));
-      await rm(root, { recursive: true, force: true });
+      try { await Promise.all(children.map(stop)); }
+      finally {
+        try { await Promise.all(handlers.map(close => close())); }
+        finally {
+          await Promise.all([resident === true && relay?.close(), rm(root, { recursive: true, force: true })]);
+        }
+      }
     })();
   }
 
@@ -62,11 +73,13 @@ export async function cluster({ sockets, signal }) {
   }
 
   try {
+    relay = resident === true ? await prepareResident() : resident;
     for (const name of names) {
       const home = join(root, name);
       const state = join(home, '.fabric');
       await mkdir(state, { recursive: true, mode: 0o700 });
-      await symlink(fileURLToPath(new URL('./lease-acp.mjs', import.meta.url)), join(home, 'fabric-lease'));
+      if (relay) handlers.push(await startResident(home, sockets[name]));
+      await symlink(relay?.binary ?? fileURLToPath(new URL('./lease-acp.mjs', import.meta.url)), join(home, 'fabric-lease'));
       await writeFile(join(state, 'harness.toml'),
         '[acp.fabric-lease]\nstate_dir = ".fabric-lease"\n', { mode: 0o600 });
     }
