@@ -63,6 +63,24 @@ Nanocode uses its Claude wire adapter for both turns. The loopback bridge routes
 
 Each turn requests one specific Code Mode action and a short final answer. Before Daytona can start, the second model call to the tool must include the exact marker from the first turn as a comment. The host checks that the saved tool ID, result and final answer were replayed unchanged. The marker is never added to the new task or its tool schema. The model must recover it from history. This tests context continuity under constrained tool use, not autonomous code generation. A failed request, missing marker, unexpected operation or incomplete response stops the test.
 
+## Live run with GPT 5.4 nano
+
+On 2026-12-18 the second Nanocode process reopened the same local session. Before the Daytona sandbox existed, the model returned the exact 128 bit marker generated on E2B. The host then restored the module, verified its contents, ran the fixed edit and tests on Daytona, and checked that both turns were durable. Both providers returned 404 after deletion.
+
+[Console output](gateway-run.txt) from one completed run at [2be3769d](https://github.com/EfeDurmaz16/fabric/tree/2be3769df8ae42bb59bf082a54dbebf97fddd03a/examples/nanocode-hands/session). The four Gateway requests used 1,124 input and 176 output tokens. An earlier attempt stopped after the first tool because the old test required a literal final answer. The current test checks a complete response, successful native operation and exact replay of the prior response.
+
+| From the first release request to the durable second turn | Duration (ms) |
+| --- | ---: |
+| Delete E2B and confirm absence | 464 |
+| Gateway request for the second tool call | 1035 |
+| Create Daytona sandbox | 2197 |
+| Check Daytona identity and isolation | 449 |
+| Gateway request for the final answer | 933 |
+| Remaining work including restart, transfer, verification, execution and persistence (by subtraction) | 886 |
+| Total | 5964 |
+
+The restored file passed readback at 4844 ms. Gateway timings include the network round trip. The 3996 ms outside those two requests includes provider operations. The initial E2B setup and final Daytona cleanup are outside this interval. The provider work lines in the log overlap model requests. This is one planned handoff between turns with fixed placement.
+
 ## Observed run with scripted responses
 
 One live run on 2026-12-18, in milliseconds. The timer starts at the first release request after the first turn is durable. It ends when the host receives the second release request after durable turn count verification. The file milestone includes transfer, hashing and destination readback.

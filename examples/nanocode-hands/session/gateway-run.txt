@@ -1,0 +1,22 @@
+a openai/gpt-5.4-nano tool_use tokens 158 30 ms 1210
+E2B create 785 ms
+E2B identity and isolation 578 ms
+a native step passed
+a openai/gpt-5.4-nano end_turn tokens 233 50 ms 1081
+E2B work 2525 ms
+E2B delete through 404 464 ms
+E2B deleted, GET 404
+a session persisted and Hand released
+b openai/gpt-5.4-nano tool_use tokens 317 52 ms 1035
+Model recalled the source marker before target allocation
+Daytona create 2197 ms
+Daytona identity and isolation 449 ms
+Restored bytes verified after 4844 ms
+b native step passed
+b openai/gpt-5.4-nano end_turn tokens 416 44 ms 933
+Daytona work 1761 ms
+Daytona delete through 404 1851 ms
+Daytona deleted, GET 404
+b session persisted and Hand released
+E2B to Daytona PASS, same session, two processes, two turns, real model
+From release request through durable second turn: 5964 ms
