@@ -4,6 +4,8 @@ Run the same WebAssembly module before and after packaging. The first call stays
 
 The example uses the [Fabric resolver](../../sdk/typescript/src/harness.ts) and [Capsule Hand leases](https://github.com/EfeDurmaz16/capsule/tree/6a779d5bef048654715522adf7a7fe519a8b6f2a/examples/nanocode-hands). Capsule separately exercises the pinned Rust Nanocode HandProvider. This example calls its TypeScript adapter directly. It does not register a Nanocode HandHost, run a model or move a conversation.
 
+For a real Nanocode runtime and an optional E2B to Daytona handoff, see the [two process session example](session/). It uses scripted model responses.
+
 ## Run from the Fabric root
 
 Use Node 22 or newer, Bun, pnpm 10.32.1 and Docker with Linux containers. Both providers are local. There are no cloud calls. Use a separate Capsule checkout.
