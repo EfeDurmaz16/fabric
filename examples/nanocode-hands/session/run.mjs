@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { fabric } from "../../../sdk/typescript/dist/harness.js";
 import { handPool } from "../route.mjs";
 import { capture, restore } from "../checkpoint.mjs";
+import { gateway } from "./gateway.mjs";
 import { listen } from "./fixture.mjs";
 import { build, verify, file, initial, extra, result } from "./task.mjs";
 
@@ -17,7 +18,12 @@ const { local, daytona, createHandProvider } = await import(
   pathToFileURL(process.env.CAPSULE_PROVIDERS)
 );
 const live = process.argv[2] === "--live";
-assert.deepEqual(process.argv.slice(2), live ? ["--live"] : []);
+const paid = process.argv.at(-1) === "--gateway";
+assert.deepEqual(process.argv.slice(2), [
+  ...(live ? ["--live"] : []),
+  ...(paid ? ["--gateway"] : []),
+]);
+const infer = paid ? gateway(process.env.VERCEL_OIDC_TOKEN) : undefined;
 const hash = (text) => createHash("sha256").update(text).digest("hex");
 const root = await mkdtemp(join(tmpdir(), "nanocode-"));
 const proof = {};
@@ -78,7 +84,7 @@ async function turn(phase) {
   const expected = first
     ? ["status", "run", "get", "capture", "release"]
     : ["status", "restore", "put", "run", "get", "capture", "release"];
-  const fixture = await listen(phase, proof);
+  const fixture = await listen(phase, proof, infer);
   const child = spawn(
     process.env.HAND_BIN,
     [join(root, "store"), first ? "-" : proof.session, fixture.port],
@@ -198,7 +204,8 @@ try {
   await turn("b");
   console.log(
     live ? "E2B to Daytona" : "Local only",
-    "PASS, same session, two processes, two turns, scripted model",
+    "PASS, same session, two processes, two turns,",
+    paid ? "real model" : "scripted model",
   );
   console.log(
     "From release request through durable second turn:",

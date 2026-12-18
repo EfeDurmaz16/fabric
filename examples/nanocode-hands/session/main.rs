@@ -124,7 +124,7 @@ async fn run() -> DemoResult<()> {
                 result = &mut result => break result?,
             }
         };
-        if response.final_message() != "done" || !native.completed.load(Ordering::Acquire) {
+        if response.final_message().trim().is_empty() || !native.completed.load(Ordering::Acquire) {
             return Err("turn failed to complete the hosted step".into());
         }
         agent.flush().await?;

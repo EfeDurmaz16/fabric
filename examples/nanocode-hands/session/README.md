@@ -12,7 +12,7 @@ The [Nanocode Hands trait](https://github.com/nanocodexyz/nanocode/blob/3696f9d0
 | put | Accept only a verified source receipt. Verify the target by reading it back. |
 | release | Delete the workspace, check absence and reject subsequent lease lookup. |
 
-The orchestrator, receipt and Nanocode SQLite store stay on the host. A loopback server scripts model responses. It checks the original tool result in the reconstructed messages before asking for the second tool. No inference service is called. The provider order is fixed. This is a planned handoff of one small file between turns. It does not demonstrate arbitrary commands, process migration, a coordinator crash, recovery halfway through a tool or fencing external writes.
+The orchestrator, receipt and Nanocode SQLite store stay on the host. By default a loopback server scripts model responses. It checks the original tool result in the reconstructed messages before asking for the second tool. Only the explicit `--gateway` flag enables inference. The provider order is fixed. This is a planned handoff of one small file between turns. It does not demonstrate arbitrary commands, process migration, a coordinator crash, recovery halfway through a tool or fencing external writes.
 
 ## Local run
 
@@ -29,7 +29,7 @@ export CAPSULE_PROVIDERS="$scratch/capsule/packages/ai/dist/fleet.js"
 export HAND_BIN="$scratch/build/target/debug/examples/hand_session"
 cd examples/nanocode-hands/session
 ./build.sh "$scratch/nanocode" "$scratch/build"
-node --test ../*.test.mjs
+node --test ../*.test.mjs gateway.test.mjs
 node run.mjs
 ```
 
@@ -48,7 +48,22 @@ PI_FREE_CONFIRMED=yes node run.mjs --live
 
 One E2B base sandbox and one Daytona EU sandbox have five minute lifetime limits and blocked internet access. The Capsule local callback hosts the E2B SDK adapter. No fallback or second provisioning attempt is allowed. Check both independent GET 404 lines. On ambiguous creation or cleanup, inspect the owner metadata in the corresponding account before retrying. Provider credentials stay in the Node parent. The fixture, Rust child and guests receive no cloud keys.
 
-## Observed run
+## Optional model inference
+
+Use a test project with a current VERCEL_OIDC_TOKEN in the parent environment. Both commands below can incur model charges. Run only the mode you need. Each invocation permits at most four [Gateway Messages API](https://vercel.com/docs/ai-gateway/sdks-and-apis/anthropic-messages-api) requests, with at most 512 output tokens per request and no automatic fallback.
+
+```sh
+# Local workspaces with inference
+node run.mjs --gateway
+# One fresh cloud pair with inference
+PI_FREE_CONFIRMED=yes node run.mjs --live --gateway
+```
+
+Nanocode uses its Claude wire adapter for both turns. The loopback bridge routes the synthetic message history to openai/gpt-5.4-nano and converts each validated provider reply to an event stream. The adapter model label is not the inference model. Only the Messages transcript is forwarded. The local system prompt, credentials, user files and absolute paths are excluded.
+
+Each turn requests one specific Code Mode action and a short final answer. Before Daytona can start, the second model call to the tool must include the exact marker from the first turn as a comment. The host checks that the saved tool ID, result and final answer were replayed unchanged. The marker is never added to the new task or its tool schema. The model must recover it from history. This tests context continuity under constrained tool use, not autonomous code generation. A failed request, missing marker, unexpected operation or incomplete response stops the test.
+
+## Observed run with scripted responses
 
 One live run on 2026-12-18, in milliseconds. The timer starts at the first release request after the first turn is durable. It ends when the host receives the second release request after durable turn count verification. The file milestone includes transfer, hashing and destination readback.
 
