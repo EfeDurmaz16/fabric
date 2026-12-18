@@ -260,6 +260,10 @@ jobs:
       - name: Build
         run: bun run build
 
+      - name: Check Hand placement and native artifact recovery
+        working-directory: .
+        run: node --test examples/nanocode-hands/*.test.mjs
+
       - name: Install the toolchain from rust-toolchain.toml
         working-directory: .
         run: rustup toolchain install --no-self-update
