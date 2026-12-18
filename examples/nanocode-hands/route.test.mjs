@@ -44,3 +44,31 @@ test('uncertain execution is never retried elsewhere', async t => {
   await assert.rejects(run('build'), /unknown outcome/);
   assert.deepEqual(calls, ['start linux', 'stop linux']);
 });
+
+test('reconcile the exact lost lease before reusing a slot', async t => {
+  const stopped = [];
+  let first = true;
+  const hands = {
+    async start() {
+      if (first) {
+        first = false;
+        throw Object.assign(new Error('lost reply'), { code: 'uncertain', handId: 'missing' });
+      }
+      return { id: 'next' };
+    },
+    session(id) { return id; },
+    async stop(id) { stopped.push(id); },
+    async close() {},
+  };
+  const provider = { capabilities: ['linux'], capacity: 1, costMicros: 0 };
+  const route = router({
+    tools: new Map([['build', { requires: ['linux'], native: lease => lease.workspace }]]),
+    providers: [handPool({ name: 'linux', provider, hands, size: 'default' })],
+    authorize: () => true, maxConcurrency: 1,
+  });
+  t.after(() => route.close());
+  await assert.rejects(route.run('build'), /lost reply/);
+  assert.deepEqual(stopped, ['missing']);
+  assert.equal(await route.run('build'), 'next');
+  assert.deepEqual(stopped, ['missing', 'next']);
+});

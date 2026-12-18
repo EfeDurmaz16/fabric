@@ -12,7 +12,12 @@ export function handPool({ name, provider, hands, size }) {
     costMicros: provider.costMicros,
     async getSandboxSession({ sandboxId, abortSignal }) {
       abortSignal.throwIfAborted();
-      const hand = await hands.start(size);
+      const hand = await hands.start(size).catch(error => {
+        // Preserve only the ID issued by this trusted adapter for this call.
+        // Never infer ownership from the order of concurrent allocations.
+        if (error?.code === 'uncertain' && error.handId) leases.set(sandboxId, error.handId);
+        throw error;
+      });
       leases.set(sandboxId, hand.id);
       abortSignal.throwIfAborted();
       return { id: sandboxId, name, handId: hand.id, workspace: hands.session(hand.id) };

@@ -2,7 +2,7 @@
 
 Run the same WebAssembly module before and after packaging. The first call stays in the host and needs no worker. A native Node process builds a Brotli artifact in a temporary directory. Fabric releases that directory before an isolated Linux container starts, restores the artifact and checks the result.
 
-The example uses the [Fabric resolver](../../sdk/typescript/src/harness.ts) and [Capsule Hand leases](https://github.com/EfeDurmaz16/capsule/tree/96d8b903c24554e2ccf8b19c0f5053570fe9d28c/examples/nanocode-hands). Capsule separately exercises the pinned Rust Nanocode HandProvider. This example calls its TypeScript adapter directly. It does not register a Nanocode HandHost, run a model or move a conversation.
+The example uses the [Fabric resolver](../../sdk/typescript/src/harness.ts) and [Capsule Hand leases](https://github.com/EfeDurmaz16/capsule/tree/6a779d5bef048654715522adf7a7fe519a8b6f2a/examples/nanocode-hands). Capsule separately exercises the pinned Rust Nanocode HandProvider. This example calls its TypeScript adapter directly. It does not register a Nanocode HandHost, run a model or move a conversation.
 
 ## Run from the Fabric root
 
@@ -11,7 +11,7 @@ Use Node 22 or newer, Bun, pnpm 10.32.1 and Docker with Linux containers. Both p
 ```sh
 (cd sdk/typescript && bun install --frozen-lockfile && bun run build)
 git clone https://github.com/EfeDurmaz16/capsule.git ../capsule-hands
-git -C ../capsule-hands checkout 96d8b903c24554e2ccf8b19c0f5053570fe9d28c
+git -C ../capsule-hands checkout 6a779d5bef048654715522adf7a7fe519a8b6f2a
 (cd ../capsule-hands && pnpm install --frozen-lockfile && pnpm --filter '@capsule-sdk/ai...' run build)
 docker pull node:22-alpine
 CAPSULE_PROVIDERS="$PWD/../capsule-hands/packages/ai/dist/fleet.js" node examples/nanocode-hands/demo.mjs
