@@ -1,0 +1,17 @@
+Source Darwin arm64
+Peer Linux x86_64
+ M price.py
+M  test_price.py
+?? receipt.txt
+Push 0.364s. Restored snapshot e12dbf2d13428889a0f7ca01dd70c11221482b266643b28471217e9dc46dff4b
+HEAD, staged diff, unstaged diff and untracked receipt match. .env excluded.
+Patch SHA256 6964ec7b78533bde200041e1482009f3f6e190bc8ce70fd0f2b2926cc385b6e9
+HEAD implementation with identical tests: 2 expected failures
+test_duplicates (test_price.Basket.test_duplicates) ... ok
+test_receipt (test_price.Basket.test_receipt) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.007s
+
+OK
+Removed peer scratch directory.
