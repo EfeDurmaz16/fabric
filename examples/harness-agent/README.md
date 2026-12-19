@@ -1,6 +1,6 @@
 # Two Codex edits through HarnessAgent v2
 
-For the separate 30-check experiment with **no model calls**, see [session placement and worker loss](PLACEMENT.md).
+For the separate 30-check experiment with **no model calls**, see [session placement and worker loss](PLACEMENT.md) or [repeat it with the Rust scheduler](DAEMON.md).
 
 Run the same two repairs directly or through a local Fabric daemon. Both paths use
 [HarnessAgent v2](https://ai-sdk.dev/docs/ai-sdk-harnesses/harness-agent), a local
