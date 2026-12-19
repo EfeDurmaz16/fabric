@@ -1,5 +1,5 @@
 //! Where a tree is synced to: a directory on this machine or a path behind
-//! SSH, each a store with one head per tree name.
+//! SSH or Herdr, each a store with one head per tree name.
 //!
 //! A target directory holds `store/`, a `fabric-store` store, and
 //! `heads/<name>`, one line `<job> <snapshot>` per tree. A head is replaced
@@ -24,6 +24,13 @@ use crate::{SyncError, WireStats, io_err};
 pub enum Target {
     /// A directory on this machine.
     Dir(PathBuf),
+    /// A store on a named Herdr Network peer, reached via hc stream.
+    Herdr {
+        /// A single machine name.
+        machine: String,
+        /// An absolute path on the peer.
+        path: String,
+    },
     /// A path on another machine, reached with `ssh`.
     Ssh {
         /// `host` or `user@host`.
@@ -36,7 +43,7 @@ pub enum Target {
 }
 
 impl Target {
-    /// Reads `ssh://[user@]host[:port]/path`, `[user@]host:path`, or a path.
+    /// Reads `herdr://machine/path`, `ssh://[user@]host[:port]/path`, `[user@]host:path`, or a path.
     ///
     /// A word whose first `:` comes before any `/` is an SSH target, as for
     /// `scp`; `./host:dir` names a local directory with a colon in it.
@@ -46,6 +53,25 @@ impl Target {
         };
         if text.is_empty() {
             return Err(bad());
+        }
+        if let Some(rest) = text.strip_prefix("herdr://") {
+            let slash = rest.find('/').ok_or_else(bad)?;
+            let (machine, path) = rest.split_at(slash);
+            if !machine.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                || !machine
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || path.chars().any(char::is_control)
+                || path[1..]
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(bad());
+            }
+            return Ok(Target::Herdr {
+                machine: machine.to_owned(),
+                path: path.to_owned(),
+            });
         }
         if let Some(rest) = text.strip_prefix("ssh://") {
             let (authority, path) = rest.split_once('/').ok_or_else(bad)?;
@@ -90,6 +116,7 @@ impl Target {
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Target::Herdr { machine, path } => write!(f, "herdr://{machine}{path}"),
             Target::Dir(path) => write!(f, "{}", path.display()),
             Target::Ssh {
                 host,

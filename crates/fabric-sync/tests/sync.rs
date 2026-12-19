@@ -41,6 +41,14 @@ impl World {
         )
         .unwrap();
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        let hc = dir.path().join("bin/hc");
+        fs::write(&hc, r#"#!/bin/sh
+set -eu
+[ "$#" = 7 ] && [ "$1" = stream ] && [ "$2" = --on ] && [ "$3" = box ] && [ "$4" = -- ] && [ "$6" = serve ] || exit 51
+shift 4
+exec "$@"
+"#).unwrap();
+        fs::set_permissions(&hc, fs::Permissions::from_mode(0o755)).unwrap();
         World { dir }
     }
 
@@ -61,6 +69,7 @@ impl World {
             .env("FABRIC_SYNC_CHUNK_PROFILE", profile)
             .env("HOME", self.path("home"))
             .env("FABRIC_SYNC_SSH", self.path("bin/ssh"))
+            .env("FABRIC_SYNC_HC", self.path("bin/hc"))
             .env("FABRIC_SYNC_REMOTE", BIN)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -711,4 +720,45 @@ fn a_corrupt_cache_hit_does_not_advance_the_target() {
     fs::write(&path, original).unwrap();
     let retried = world.ok("home-a", &push);
     assert_eq!(retried["sync"]["objects_sent"], 1);
+}
+
+#[test]
+fn herdr_uses_literal_argv_for_dirty_push_and_pull() {
+    round_trip("herdr://box{} with 'quotes' and $(false)");
+}
+
+#[test]
+fn herdr_refusal_never_falls_back_to_another_transport() {
+    let world = World::new();
+    let a = world.path("a/app");
+    dirty_tree(&a);
+    let target = world.path("target");
+    let url = format!("herdr://denied{}", target.display());
+    let output = world.run(
+        "home-a",
+        &["push", &url, "--tree", a.to_str().unwrap()],
+        None,
+    );
+    assert!(!output.status.success());
+    assert!(!target.exists());
+}
+
+#[test]
+fn herdr_requires_an_explicit_machine_and_absolute_store_path() {
+    for bad in [
+        "herdr://",
+        "herdr://box",
+        "herdr:///target",
+        "herdr://box/",
+        "herdr://--help/tmp",
+        "herdr://box/../tmp",
+        "herdr://box//tmp",
+        "herdr://a,b/tmp",
+        "herdr://box:22/path",
+        "herdr://box/a\nb",
+    ] {
+        assert!(fabric_sync::Target::parse(bad).is_err(), "{bad}");
+    }
+    let good = "herdr://box-2/tmp/dir name";
+    assert_eq!(fabric_sync::Target::parse(good).unwrap().to_string(), good);
 }
