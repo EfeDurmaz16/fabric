@@ -66,12 +66,25 @@ or guarantee detection. Only use machines you trust. See
 
 ## Evidence
 
-[Recorded output](run.txt) from an Apple silicon Mac to an isolated OrbStack
-Debian 12 guest running x86_64 binaries on the same physical Mac. No shared
-folders. Two separate Herdr Core processes used the upstream
-[test relay](https://github.com/herdrdev/herdr-core/blob/87897769d249586853732804463d7932d8b5fcde/crates/herdr-core/tests/network/self_hosted.rs)
-with a private loopback tunnel and a temporary receiver without outbound peer
-permissions. The tunnel carried relay traffic. Fabric only used the real
-`hc stream` command to move the snapshot. This verifies the protocol and Git
-state across systems. It does not measure WAN performance or test Herdr Cloud.
-The push time excludes restoration, verification and tests.
+[Mac to Daytona Linux](daytona.txt) ran the example above on two machines.
+The same two tests failed on the committed implementation and passed with
+the uncommitted fix. The push took 1.336 s in this single run, excluding
+provisioning, restore and tests. The Linux peer used Git 2.39.5 and Python
+3.12.16. The script removed the scratch directory. The sandbox API returned
+200 before the test and 404 after deletion.
+
+[Mac to local Debian](run.txt) used an isolated OrbStack guest on the same
+physical Mac. Both runs produced the same patch digest.
+
+Both setups used two Herdr Core processes and the upstream
+[test relay](https://github.com/herdrdev/herdr-core/blob/87897769d249586853732804463d7932d8b5fcde/crates/herdr-core/tests/network/self_hosted.rs).
+The receiver could not initiate commands on the Mac. For Daytona, an
+authenticated PTY carried the private relay traffic with public access and
+outbound networking disabled. Fabric used `hc stream` for the snapshot.
+The example assumes an already paired network and does not provision
+machines or test hosted Herdr Cloud.
+
+The cloud test driver initially timed out waiting for the local relay.
+It retried on the same sandbox. After verification, the temporary tunnel
+logged a refused reconnect as the relay shut down. The example exited
+with status 0 before the sandbox was deleted.
