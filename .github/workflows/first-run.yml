@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - README.md
+      - install.sh
+      - scripts/test-first-install.sh
       - docs/start/install.md
       - examples/first-placement/**
       - .github/workflows/first-run.yml
@@ -20,6 +22,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - run: sh scripts/test-first-install.sh
       - name: Time the README commands outside the checkout
         shell: bash
         run: |
@@ -66,3 +69,46 @@ jobs:
             install -m 755 fabric-aarch64-apple-darwin/fabric "$HOME/.local/bin/fabric"
             "$HOME/.local/bin/fabric" --version
           }
+
+  preview:
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+        sample: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Download installer, verify preview, install and run demo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import os, platform, shutil, subprocess, time
+          from pathlib import Path
+          if shutil.which("fabric") or (Path.home()/".fabric").exists() or (Path.home()/".local/bin/fabric").exists():
+              raise SystemExit("Fabric already installed")
+          print(os.environ["ImageOS"], os.environ["ImageVersion"], platform.machine())
+          if platform.system() == "Darwin":
+              artifact = "17390488624 ed440ff6ad880c0e21280accafb6d8adac26601d00dd7d92d75e76c6e4bbb4b4"
+          else:
+              artifact = "17390568995 1e230f885ec91f8d522e4d969887de204058cd3d9fb2bfe78ee14a553837293d"
+          command = ('curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh -s -- --artifact ' + artifact +
+                     ' && unset GH_TOKEN && "$HOME/.local/bin/fabric" demo')
+          start = time.monotonic()
+          child = subprocess.Popen(["bash", "-o", "pipefail", "-c", command], stdout=subprocess.PIPE, text=True)
+          seen = []
+          for line in child.stdout:
+              elapsed = time.monotonic() - start
+              print(f"{elapsed:.4f}", line.strip(), flush=True)
+              seen.append(line)
+          if child.wait() or not any("Job succeeded on build. Worker tests could not resolve BUILD_CACHE." in line for line in seen):
+              raise SystemExit("Missing placement")
+          print("exit", round(time.monotonic() - start, 4))
+          PY
