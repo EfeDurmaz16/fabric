@@ -1,52 +1,16 @@
 """Run the disposable Fabric demo on one of the Herdr peers you trust."""
 import argparse
-import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
 import subprocess as sp
 import sys
-import tarfile
 import tempfile
 
+from binaries import HOST, TARGETS, stage
 from route import choose
 
 ROOT = Path(__file__).resolve().parents[2]
-RELEASE = "https://github.com/EfeDurmaz16/fabric/releases/download/v0.3.0"
-ASSETS = {
-    "Darwin arm64": ("aarch64-apple-darwin", "f72e18b11e461ba591a965dabc141e5366534416ddbc7e4758e3aaebf2115655"),
-    "Darwin x86_64": ("x86_64-apple-darwin", "2d6e8fd71b6df5252b79539d89004cd1a11e8f5baf6be7bf4c6ac72403c80583"),
-    "Linux x86_64": ("x86_64-unknown-linux-gnu", "e02f5662bab5ad13a79c5c6901ed8e81e4852d0da6dc76f88b0aba248e90ce91"),
-}
-
-
-def receiver(system, tmp):
-    if system not in ASSETS:
-        raise ValueError(f"No receiver for {system}. Set FABRIC_SYNC_REMOTE to a compatible peer binary.")
-    target, expected = ASSETS[system]
-    name = 'fabric-sync-' + target
-    archive = tmp / 'receiver.tar.gz'
-    sp.run(['curl', '-q', '-fsSL', '--proto', '=https', '--max-time', '60',
-            '-o', archive, f'{RELEASE}/{name}.tar.gz'], check=True)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
-        raise ValueError('Receiver checksum mismatch. Nothing uploaded.')
-    with tarfile.open(archive, 'r:gz') as package:
-        member = package.getmember(name + '/fabric-sync')
-        if not member.isfile():
-            raise ValueError('Invalid receiver archive')
-        return package.extractfile(member).read()
-
-
-def build(env, *names):
-    flags = [flag for name in names for flag in ('-p', name)]
-    output = sp.check_output(['cargo', 'build', '--locked', *flags,
-                              '--message-format=json-render-diagnostics'], cwd=ROOT, env=env)
-    paths = [Path(p) for line in output.splitlines() if (p := json.loads(line).get('executable'))]
-    binaries = {p.name: p for p in paths}
-    if not set(names) <= binaries.keys():
-        raise RuntimeError('Missing native CLI from Cargo output')
-    return binaries
 
 
 def main(args):
@@ -70,26 +34,20 @@ def main(args):
     print(f'Selected {peer} ({system}) for the sample tests.', flush=True)
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        binary = None
+        if HOST not in TARGETS or not shutil.which('curl'):
+            raise ValueError(f'Need curl and a supported sender for {HOST}.')
         if env.get('FABRIC_SYNC_REMOTE'):
             stream(env['FABRIC_SYNC_REMOTE'], '--version')
-        elif system not in ASSETS or not shutil.which('curl'):
-            raise ValueError(f'Need curl and a supported receiver for {system}, or set FABRIC_SYNC_REMOTE.')
-        if not shutil.which('cargo'):
-            raise ValueError('Install Rust with Cargo on the sending machine.')
+        elif system not in TARGETS:
+            raise ValueError(f'Need a supported receiver for {system}, or set FABRIC_SYNC_REMOTE.')
         if args.check:
             print('Prerequisites found. No build, download or upload attempted.')
             return
-        if not env.get('FABRIC_SYNC_REMOTE'):
-            binary = receiver(system, tmp)
-        print('Building the local sender from this checkout...', flush=True)
-        sender = build(env, 'fabric-sync')['fabric-sync']
+        sender = stage(tmp, 'fabric-sync')
         env['PATH'] = str(sender.parent) + os.pathsep + env['PATH']
         cmd = [sys.executable, "-B", ROOT/"examples/herdr/verify.py", peer]
-        if binary:
-            local = tmp / 'receiver'
-            local.write_bytes(binary)
-            cmd.extend(['--receiver', local])
+        if not env.get('FABRIC_SYNC_REMOTE'):
+            cmd.extend(['--receiver', stage(tmp, 'fabric-sync', system)])
         sp.run(cmd, env=env, check=True)
 
 

@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from route import choose
-from quickstart import build
+from binaries import stage
 
 HERE = Path(__file__).resolve().parent
 GOALS = ['Identify the regression in total in one short sentence.',
@@ -18,7 +18,7 @@ GOALS = ['Identify the regression in total in one short sentence.',
 
 def missing(env):
     problems = []
-    for name in ('git', 'node', 'cargo', env.get('FABRIC_SYNC_HC', 'hc'), env.get('HERDR_CODEX', 'codex')):
+    for name in ('git', 'node', 'curl', env.get('FABRIC_SYNC_HC', 'hc'), env.get('HERDR_CODEX', 'codex')):
         if not shutil.which(name, path=env['PATH']):
             problems.append(f'Add {name} to PATH or configure its absolute path.')
     for key in ('VERCEL_OIDC_TOKEN', 'DAYTONA_API_KEY'):
@@ -31,10 +31,14 @@ def missing(env):
     if not capsule.is_absolute() or not all((capsule / f'packages/{p}/dist/index.js').is_file()
                                             for p in ['core', 'daytona']):
         problems.append('Set HERDR_CAPSULE_ROOT to a built Capsule checkout (core and daytona).')
-    for key in ('HERDR_HC_LINUX', 'HERDR_SYNC_LINUX', 'HERDR_CODEX_LINUX'):
+    for key in ('HERDR_HC_LINUX', 'HERDR_CODEX_LINUX'):
         path = Path(env.get(key, ''))
         if not path.is_absolute() or not path.is_file():
             problems.append('Set ' + key + ' to an absolute Linux x86_64 binary path.')
+    if env.get('HERDR_SYNC_LINUX'):
+        path = Path(env['HERDR_SYNC_LINUX'])
+        if not path.is_absolute() or not path.is_file():
+            problems.append('Unset HERDR_SYNC_LINUX to use the published receiver.')
     return problems
 
 
@@ -50,11 +54,31 @@ def main(peer, run):
         probe.pop(key)
     if not choose('Darwin', [peer], probe):
         sys.exit('Use a trusted Mac peer sharing this host and loopback interface.')
+    check_host(peer, probe)
     if not run:
         print('Peer and local prerequisites found. Credentials, relay and Linux binaries are untested.')
         return
-    # Build before authorizing the driver. Never put real project data in this fixture.
-    binaries = build(probe, 'fabric', 'fabric-sync')
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = {tool: stage(tmp, tool) for tool in ('fabric', 'fabric-sync')}
+        if not env.get('HERDR_SYNC_LINUX'):
+            env['HERDR_SYNC_LINUX'] = str(stage(tmp, 'fabric-sync', 'Linux x86_64'))
+        launch(peer, env, probe, binaries)
+
+
+def check_host(peer, probe):
+    # The Mac peer uses the same loopback gateway and temporary binaries.
+    # Check shared filesystem access before authorizing paid provisioning.
+    with tempfile.NamedTemporaryFile() as marker:
+        marker.write(os.urandom(32))
+        marker.flush()
+        marker.seek(0)
+        seen = sp.check_output([probe.get('FABRIC_SYNC_HC', 'hc'), 'stream', '--on', peer,
+                                '--', 'cat', marker.name], env=probe, stdin=sp.DEVNULL, timeout=15)
+        if seen != marker.read():
+            sys.exit('The Mac peer must run on this host.')
+
+
+def launch(peer, env, probe, binaries):
     def git(cwd, *args):
         return sp.check_output(['git', *args], cwd=cwd,
                                env=dict(probe, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1'))
