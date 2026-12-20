@@ -23,6 +23,19 @@ def invoke(*argv, data=b'', timeout=30, env=None):
     return p.stdout
 
 
+def wait_for_stream(env):
+    """Membership can precede readiness. Never retry create or job execution."""
+    for _ in range(40):
+        probe = sp.run([HC, 'stream', '--on', 'box-b', '--', 'true'],
+                       env=env, capture_output=True, timeout=10)
+        if probe.returncode == 0:
+            return
+        if b'still connecting to box-b' not in probe.stderr:
+            raise RuntimeError('New peer refused the readiness probe')
+        time.sleep(.25)
+    raise RuntimeError('Herdr stream did not become ready')
+
+
 @contextlib.contextmanager
 def overflow(env, model_port, daytona_key):
     if os.environ.get('FABRIC_ALLOW_DAYTONA') != 'one':
@@ -49,14 +62,8 @@ def overflow(env, model_port, daytona_key):
         path = proc.stdout.readline().strip()
         if not re.fullmatch('/tmp/h[a-f0-9]+/fabric-sync', path):
             raise RuntimeError('Missing worker path')
-        for _ in range(40):
-            try:
-                if choose('Linux', ['box-b'], env) == 'box-b':
-                    break
-            except RuntimeError:
-                pass
-            time.sleep(.25)
-        else:
+        wait_for_stream(env)
+        if choose('Linux', ['box-b'], env) != 'box-b':
             raise RuntimeError('Linux worker failed admission')
         yield 'box-b', path, str(Path(path).with_name('codex'))
     finally:
