@@ -24,7 +24,7 @@ digest.
 ```sh
 install_fabric() (
   repo=EfeDurmaz16/fabric
-  tag=v0.4.0
+  tag=v0.5.0
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64)   host=aarch64-apple-darwin ;;
     Darwin-x86_64)  host=x86_64-apple-darwin ;;
