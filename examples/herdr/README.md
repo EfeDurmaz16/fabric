@@ -18,7 +18,7 @@ required. This example uses a disposable project and leaves both checkouts alone
    and standard Unix utilities. The receiving machine needs no checkout of the demo.
 
 ```sh
-git clone --branch codex/herdr-stream --single-branch https://github.com/EfeDurmaz16/fabric.git
+git clone https://github.com/EfeDurmaz16/fabric.git
 cd fabric
 cargo build --locked -p fabric-sync
 export PATH="$PWD/target/debug:$PATH"
@@ -199,3 +199,43 @@ The Daytona peer returned `assert total([1, 1, 2]) == 4`. The original
 returns 4 and the change returns 3. Gateway requests overlapped for
 3.299 s. The command took 30.063 s including provisioning and cleanup.
 A separate GET returned 404 after deletion. The source diff was unchanged.
+
+### Reuse a Daytona image
+
+Build once with the same trusted Linux binaries configured above. This
+uploads only those three files from a temporary directory. Use a trusted
+Daytona account with snapshot permissions. The snapshot persists across
+sandbox deletions and may incur storage charges.
+
+```sh
+image="$FABRIC_ROOT/examples/herdr/daytona/image.cjs"
+snapshot=$(node "$image" build) || exit 1
+export HERDR_DAYTONA_SNAPSHOT="$snapshot"
+# Repeat the paired command above. Keep the local binaries for verification.
+# When finished with this snapshot:
+node "$image" delete "$snapshot"
+unset HERDR_DAYTONA_SNAPSHOT
+```
+
+If the build times out, check the name printed on stderr before retrying
+and remove any leftover snapshot. Rebuild when binaries change. The worker
+checks all three executable hashes before joining. A mismatch fails the
+run. Unset the snapshot variable to use the original upload path.
+
+We repeated the paired review on the same change from `sum(prices)` to
+`sum(set(prices))` in a disposable Python repo. One run per path, same
+Codex version, model, prompts, EU region, 1 CPU, 1 GB RAM and 3 GB disk.
+
+| Elapsed seconds | Upload | Prepared |
+| --- | ---: | ---: |
+| Provider start to verified sandbox | 2.270 | 2.095 |
+| Verified sandbox to last binary check | 12.222 | 2.297 |
+| Provider start to Herdr join | 16.718 | 6.637 |
+| Full CLI including cleanup | 30.063 | 21.045 |
+| Gateway request overlap | 3.299 | 0.000 |
+
+Both reviews returned the same finding and assertion. Dispatch was
+concurrent in both runs. In the prepared run the Linux request finished
+0.728 s before the Mac request reached the gateway. These observations
+include network and model variability. Building the snapshot took 126.108 s
+outside the CLI timer. Both the sandbox and snapshot were removed.

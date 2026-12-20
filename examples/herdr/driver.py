@@ -53,6 +53,8 @@ def overflow(env, model_port, daytona_key):
                 'HERDR_CAPSULE_ROOT', 'HERDR_CODEX_LINUX', 'HERDR_SYNC_LINUX', 'HERDR_HC_LINUX')}
     if not daytona_key:
         raise RuntimeError("Missing local Daytona credential")
+    if 'HERDR_DAYTONA_SNAPSHOT' in env:
+        provider['HERDR_DAYTONA_SNAPSHOT'] = env['HERDR_DAYTONA_SNAPSHOT']
     provider['DAYTONA_API_KEY'] = daytona_key
     provider['HERDR_MODEL_PORT'] = str(model_port)
     invite = json.loads(invoke(HC, '--json', 'invite', '--outbound', 'off',

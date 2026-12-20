@@ -9,11 +9,8 @@ delete process.env.DAYTONA_API_KEY;
 const base = process.env.HERDR_CAPSULE_ROOT;
 const model = Number(process.env.HERDR_MODEL_PORT || 0);
 const valid = (p) => Number.isInteger(p) && p > 1024 && p < 65536;
-const files = {
-  hc: process.env.HERDR_HC_LINUX,
-  "fabric-sync": process.env.HERDR_SYNC_LINUX,
-  codex: process.env.HERDR_CODEX_LINUX,
-};
+const { files, base: pythonBase, format } = require("./image.cjs");
+const snapshot = process.env.HERDR_DAYTONA_SNAPSHOT;
 async function main() {
   assert(key && path.isAbsolute(base) && (model === 0 || valid(model)));
   for (const file of Object.values(files))
@@ -48,9 +45,8 @@ async function main() {
     useDeprecatedPolling: true,
     otelEnabled: false,
   });
-  const image = Image.base(
-    "python@sha256:bbd44eaa651f18cc0807e7bc5f758bbfc87470bf3e27dd6e471022a9b325dd9d",
-  ).dockerfileCommands([
+  if (snapshot !== undefined) assert.match(snapshot, format);
+  const image = Image.base(pythonBase).dockerfileCommands([
     "RUN useradd -m -s /bin/bash lab",
     "USER lab",
     "WORKDIR /tmp",
@@ -93,13 +89,20 @@ async function main() {
       );
       if (abort.signal.aborted || process.stdin.readableEnded)
         throw Error("cancelled");
-      const { language, ...spec } = params;
+      const {
+        language,
+        image: unusedImage,
+        snapshot: unusedSnapshot,
+        resources: unusedResources,
+        ...spec
+      } = params;
       box = await api.create(
         {
           ...spec,
-          image,
+          ...(snapshot
+            ? { snapshot }
+            : { image, resources: { cpu: 1, memory: 1, disk: 3 } }),
           user: "lab",
-          resources: { cpu: 1, memory: 1, disk: 3 },
           public: false,
           ttlMinutes: 10,
         },
@@ -136,7 +139,16 @@ async function main() {
     log("Daytona GET 200, identity and isolation verified");
     const end = start + 480000;
     await Promise.race([
-      require("./connect.cjs")({ box, log, files, port, model, invite, close }),
+      require("./connect.cjs")({
+        box,
+        log,
+        files,
+        snapshot,
+        port,
+        model,
+        invite,
+        close,
+      }),
       wait(end - Date.now(), null, { ref: false }).then(() => {
         throw Error("deadline");
       }),
