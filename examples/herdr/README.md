@@ -4,6 +4,44 @@ Send an uncommitted fix to a trusted machine and run its tests there.
 The quickstart uses a disposable shopping cart repo. It never sends your
 checkout. No Codex account, cloud key or paid worker is needed.
 
+## Two Codex agents with one command
+
+On an Apple Silicon Mac with Xcode Command Line Tools, Python 3.9+ and
+Node 22+ with npm, use the Fabric build from this branch. The published
+v0.4.0 CLI predates this command.
+
+```sh
+fabric demo herdr
+```
+
+For the PR preview, download the **fabric-herdr-mac-arm64** artifact from
+the CI run for the reviewed commit. Unzip it in an empty directory. This
+is an unsigned development build, available for seven days.
+
+```sh
+shasum -a 256 -c fabric-mac-arm64.tar.gz.sha256
+tar -xzf fabric-mac-arm64.tar.gz
+./fabric demo herdr
+```
+
+1. Confirm the cost prompt. Press Enter to cancel without downloads.
+   Setup downloads pinned tools and builds Herdr Core for both platforms
+   in temporary storage. Allow several minutes and at least 8 GB free.
+   The build repeats on each run. No existing Herdr network, Rust install,
+   Capsule checkout, Codex login or prepared Daytona snapshot is required.
+2. Use a Vercel project with AI Gateway credits. If the Vercel CLI is
+   already signed in, enter its project name. Otherwise paste a fresh
+   project OIDC token at the hidden prompt. Enter a Daytona API key with
+   permission to create, inspect and delete EU sandboxes. You can instead
+   set `VERCEL_OIDC_TOKEN` and `DAYTONA_API_KEY` before starting.
+3. Fabric creates a disposable Git change and two Herdr identities on this
+   Mac using Core's test relay. Capsule starts one private Linux sandbox.
+   Both Codex processes check the same diff and run read only. Each has
+   up to four gateway requests. This uses AI Gateway billing.
+4. Look for the Mac diagnosis, Linux assertion, overlapping gateway requests,
+   an unchanged original diff and an independent Daytona GET 404. If cleanup
+   is interrupted, check the Daytona dashboard for a remaining herdr sandbox.
+
 ## Try it with a paired machine
 
 Use Python 3.9+ and Git on both machines. The sender needs curl and a Herdr Core CLI with `hc stream`. Your trusted peer

@@ -62,7 +62,7 @@ const GLOBALS: &[(&str, &str, Option<char>, &str)] = &[
 const GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up a node",
-        &["init", "connect", "serve", "node", "doctor", "gc"],
+        &["init", "connect", "serve", "node", "doctor", "gc", "demo"],
     ),
     (
         "Work on jobs",
@@ -210,6 +210,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             "Serve the delegated facade on loopback",
             "fabric gateway --authority <NODE> --cert <PATH> --key <PATH>",
         )],
+    ),
+    (
+        "demo herdr",
+        &[("Try Mac and Linux workers", "fabric demo herdr")],
     ),
     ("init", &[("Check the local worker", "fabric init --check")]),
     (

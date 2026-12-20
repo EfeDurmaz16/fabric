@@ -36,6 +36,9 @@ jobs:
       - name: Test stacked PR promotion
         run: python3 .github/scripts/test-promote-stacked-prs.py
 
+      - name: Herdr demo tests (no cloud)
+        run: python3 -B -m unittest discover -s examples/herdr
+
       - name: Prove the hygiene script fires
         run: scripts/test-check-hygiene.sh
 
@@ -151,6 +154,25 @@ jobs:
 
       - name: First placement walkthrough
         run: bash examples/first-placement/run.sh
+
+      # A preview for Herdr pull requests, not a signed release.
+      - name: Package Apple Silicon demo preview
+        if: runner.os == 'macOS' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.head_ref, 'herdr')
+        run: |
+          cargo build --locked -p fabric --bin fabric
+          target/debug/fabric demo herdr --help
+          tar -czf fabric-mac-arm64.tar.gz -C target/debug fabric
+          shasum -a 256 fabric-mac-arm64.tar.gz > fabric-mac-arm64.tar.gz.sha256
+
+      - name: Upload Herdr preview
+        if: runner.os == 'macOS' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.head_ref, 'herdr')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fabric-herdr-mac-arm64
+          retention-days: 7
+          path: |
+            fabric-mac-arm64.tar.gz
+            fabric-mac-arm64.tar.gz.sha256
 
       # The hot paths against crates/fabric/tests/e2e/budget.toml, with a
       # table in the step summary. A process count that differs from the
