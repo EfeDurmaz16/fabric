@@ -40,7 +40,7 @@ pub(crate) struct Direct {
         value_name = "TEXT",
         conflicts_with = "manifest"
     )]
-    goals: Vec<String>,
+    pub(crate) goals: Vec<String>,
     /// Project root. Defaults to the current directory.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     repo: Option<PathBuf>,

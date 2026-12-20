@@ -1,5 +1,5 @@
 //! Sync a working tree between machines without a node: push it to a
-//! directory or over SSH, pull it onto another tree.
+//! directory, SSH or Herdr and pull it onto another tree.
 //!
 //! A push captures the tree with `fabric-store`'s capture, the same one a
 //! suspend runs: tracked changes, staged and unstaged, untracked files, the
@@ -24,8 +24,8 @@
 //!   beside it and renames, and a pull cut between the renames is finished
 //!   by the next one. The tree it replaced is kept beside it.
 //!
-//! There is no daemon: the SSH side is this binary's `serve`, started by
-//! `ssh` for one sync and gone after it.
+//! No Fabric daemon is required. The remote side is this binary's `serve`, started by
+//! `ssh` or `hc stream` for one sync and gone after it.
 
 pub mod cli;
 mod copy;
@@ -61,8 +61,10 @@ pub fn env_var(suffix: &str) -> String {
 /// Why a sync stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
-    /// A target that is neither a path nor an SSH address.
-    #[error("{text} is not a directory path or an SSH target such as host:path")]
+    /// A target that is neither a path nor a remote address.
+    #[error(
+        "{text} is not a directory path or a remote target such as host:path or herdr://machine/path"
+    )]
     BadTarget {
         /// What was given.
         text: String,
@@ -117,7 +119,7 @@ pub enum SyncError {
         /// The tree.
         path: PathBuf,
     },
-    /// The SSH side could not be started or stopped answering.
+    /// The remote side could not be started or stopped answering.
     #[error("the target did not answer: {reason}")]
     Unreachable {
         /// What happened.

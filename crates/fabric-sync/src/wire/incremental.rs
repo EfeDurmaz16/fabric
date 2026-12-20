@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use fabric_store::store::Store;
 
-use super::{ChunkId, Head, Objects, SshRemote, SyncError, Value, bad, codec, json};
+use super::{ChunkId, Head, Objects, PipeRemote, SyncError, Value, bad, codec, json};
 use crate::copy::{MISSING_BATCH, fetch_manifest};
 
 const HASH_BYTES: usize = 32;
@@ -58,7 +58,7 @@ pub(super) fn unpack(bytes: &[u8]) -> Result<Vec<ChunkId>, SyncError> {
     Ok(ids.iter().copied().map(ChunkId::from_bytes).collect())
 }
 
-impl SshRemote {
+impl PipeRemote {
     /// Fall back to the ordinary operation when the encoding grows. Retry
     /// once only on an explicit dictionary miss, before any store operation.
     fn compressed(

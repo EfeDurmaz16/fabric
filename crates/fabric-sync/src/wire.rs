@@ -1,4 +1,4 @@
-//! The SSH link: `ssh host <NAME> serve <path>` and a request and answer
+//! SSH and Herdr both launch a remote server and share a request and answer
 //! protocol over its standard input and output.
 //!
 //! Each message is a frame: a 4-byte big-endian length and a JSON header,
@@ -188,7 +188,7 @@ fn expand(path: &str, home: Option<&Path>) -> Result<PathBuf, SyncError> {
 
 /// Answers one client on `input` and `output` for the target directory at `path`.
 ///
-/// This is the other end of an SSH target: `ssh` starts it and it exits
+/// This is the other end of a remote target: the transport starts it and it exits
 /// when the client says `bye` or closes its input. The target is opened at
 /// `hello`, created then when the client pushes.
 pub fn serve(path: &str, input: impl Read, output: impl Write) -> Result<(), SyncError> {
@@ -373,14 +373,15 @@ fn remote_path(path: &str) -> String {
     }
 }
 
-/// The last bytes the SSH process wrote on its standard error.
+/// The last bytes the transport process wrote on its standard error.
 type Tail = Arc<Mutex<Vec<u8>>>;
 
-/// How much of the SSH process's standard error is kept for an error.
+/// How much of the transport process's standard error is kept for an error.
 const TAIL: usize = 4096;
 
-/// A target behind `ssh`.
-pub(crate) struct SshRemote {
+/// A binary stream to a remote store.
+pub(crate) struct PipeRemote {
+    transport: &'static str,
     stats: WireStats,
     base: Base,
     batch: usize,
@@ -393,7 +394,7 @@ pub(crate) struct SshRemote {
     path: String,
 }
 
-impl SshRemote {
+impl PipeRemote {
     /// Starts `ssh` and says hello; with `create`, the target is made when absent.
     ///
     /// The program is `<NAME>_SSH` when set, else `ssh`, and the command it
@@ -408,7 +409,7 @@ impl SshRemote {
         path: &str,
         create: bool,
         interactive: bool,
-    ) -> Result<SshRemote, SyncError> {
+    ) -> Result<PipeRemote, SyncError> {
         let program = std::env::var_os(crate::env_var("SSH")).unwrap_or_else(|| "ssh".into());
         let remote = std::env::var(crate::env_var("REMOTE")).unwrap_or_else(|_| NAME.to_owned());
         let mut command = Command::new(&program);
@@ -419,25 +420,47 @@ impl SshRemote {
         if let Some(port) = port {
             command.arg("-p").arg(port.to_string());
         }
+        command.arg("--").arg(host).arg(format!(
+            "{} serve {}",
+            shell_word(&remote),
+            remote_path(path)
+        ));
+        Self::open(command, "ssh", path, create)
+    }
+
+    /// Unlike SSH, hc accepts an argv. Never interpolate the path into a shell line.
+    pub(crate) fn herdr(machine: &str, path: &str, create: bool) -> Result<Self, SyncError> {
+        let program = std::env::var_os(crate::env_var("HC")).unwrap_or_else(|| "hc".into());
+        let remote = std::env::var_os(crate::env_var("REMOTE")).unwrap_or_else(|| NAME.into());
+        let mut command = Command::new(program);
         command
-            .arg("--")
-            .arg(host)
-            .arg(format!(
-                "{} serve {}",
-                shell_word(&remote),
-                remote_path(path)
-            ))
+            .args(["stream", "--on", machine, "--"])
+            .arg(remote)
+            .args(["serve", path]);
+        Self::open(command, "hc stream", path, create)
+    }
+
+    fn open(
+        mut command: Command,
+        transport: &'static str,
+        path: &str,
+        create: bool,
+    ) -> Result<Self, SyncError> {
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| SyncError::Unreachable {
-            reason: format!("{} did not start: {e}", Path::new(&program).display()),
+            reason: format!(
+                "{} did not start: {e}",
+                Path::new(command.get_program()).display()
+            ),
         })?;
         let (Some(input), Some(output), Some(mut stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             return Err(SyncError::Unreachable {
-                reason: "no pipes to ssh".to_owned(),
+                reason: format!("no pipes to {transport}"),
             });
         };
         let tail: Tail = Arc::default();
@@ -454,7 +477,8 @@ impl SshRemote {
                 kept.drain(..over);
             }
         });
-        let mut remote = SshRemote {
+        let mut remote = PipeRemote {
+            transport,
             child,
             input: BufWriter::new(input),
             output: BufReader::new(output),
@@ -475,7 +499,7 @@ impl SshRemote {
         Ok(remote)
     }
 
-    /// What ssh said on its standard error, when it said anything.
+    /// What the transport said on its standard error, when it said anything.
     fn said(&mut self) -> String {
         if let Some(reader) = self.reader.take() {
             let _ = self.child.wait();
@@ -543,7 +567,7 @@ impl SshRemote {
     }
 }
 
-impl Objects for SshRemote {
+impl Objects for PipeRemote {
     fn has_snapshot(&mut self, id: SnapshotId) -> Result<bool, SyncError> {
         let (answer, _) = self.call(&json!({ "op": "has_snapshot", "id": id.to_string() }), &[])?;
         answer
@@ -608,7 +632,7 @@ impl Objects for SshRemote {
     }
 }
 
-impl Heads for SshRemote {
+impl Heads for PipeRemote {
     fn head(&mut self, name: &TreeName) -> Result<Option<Head>, SyncError> {
         let (answer, _) = self.call(&json!({ "op": "head", "name": name.as_str() }), &[])?;
         read_head(answer.get("head"))
@@ -629,7 +653,7 @@ impl Heads for SshRemote {
     }
 }
 
-impl Remote for SshRemote {
+impl Remote for PipeRemote {
     fn prepare_push(&mut self, store: &mut fabric_store::store::Store, head: Head) {
         if self.stats.incremental {
             self.base = Base::load(&mut crate::objects::StoreObjects(store), head);
@@ -647,13 +671,13 @@ impl Remote for SshRemote {
         } else {
             let said = self.said();
             Err(SyncError::Unreachable {
-                reason: format!("ssh exited with {status}{said}"),
+                reason: format!("{} exited with {status}{said}", self.transport),
             })
         }
     }
 }
 
-impl Drop for SshRemote {
+impl Drop for PipeRemote {
     fn drop(&mut self) {
         // A remote left without `bye` sees its input close and exits.
         let _ = self.child.kill();

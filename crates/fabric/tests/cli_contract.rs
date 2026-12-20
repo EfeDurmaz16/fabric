@@ -936,3 +936,45 @@ fn the_command_reference_is_up_to_date() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn herdr_requires_a_trusted_driver_and_one_literal_goal() {
+    let sandbox = Sandbox::new();
+    let driver = sandbox.path("trusted driver.py");
+    std::fs::write(
+        &driver,
+        "import sys\nprint(sys.argv[1])\nprint(sys.argv[2])\nsys.exit(17)\n",
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = sandbox.command(&[]);
+        cmd.env("FABRIC_HERDR_DRIVER", &driver).args([
+            "run",
+            "--herdr",
+            "config file.json",
+            "--goal",
+            "fix $(echo unsafe)",
+        ]);
+        cmd
+    };
+    let output = command().output().unwrap();
+    assert_eq!(output.status.code(), Some(17), "{output:?}");
+    assert_eq!(output.stdout, b"config file.json\nfix $(echo unsafe)\n");
+    for extra in [
+        &["--goal", "again"][..],
+        &["--plan"],
+        &["--follow"],
+        &["--json"],
+        &["--model", "other"],
+        &["--repo", "."],
+    ] {
+        let rejected = command().args(extra).output().unwrap();
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert!(rejected.stdout.is_empty());
+    }
+    let rejected = command()
+        .env("FABRIC_HERDR_DRIVER", "driver.py")
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+}

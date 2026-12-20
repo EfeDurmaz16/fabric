@@ -112,6 +112,12 @@ enum Command {
     Dashboard,
     /// Run a manifest, repeat --goal or preview an objective with --agents.
     Run {
+        /// Run one goal through a trusted `FABRIC_HERDR_DRIVER` script (experimental).
+        #[arg(long, requires = "goals", value_name = "CONFIG", conflicts_with_all = [
+            "manifest", "agents", "plan", "follow", "approve", "repo", "include",
+            "harness", "model", "capacity", "operation_key", "from_plan",
+        ])]
+        herdr: Option<PathBuf>,
         /// Version 1 TOML manifest, or an objective with --agents.
         #[arg(required_unless_present_any = ["goals", "approve", "from_plan"])]
         manifest: Option<PathBuf>,
@@ -721,6 +727,42 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
         .into());
     }
     match cli.command {
+        Command::Run {
+            herdr: Some(config),
+            direct,
+            ..
+        } => {
+            let [goal] = direct.goals.as_slice() else {
+                return Err(contract::Usage("--herdr requires exactly one --goal.".into()).into());
+            };
+            if goal.trim().is_empty() || run.modes.json {
+                return Err(contract::Usage(
+                    "--herdr requires a nonempty goal and does not support --json.".into(),
+                )
+                .into());
+            }
+            let driver = std::env::var_os("FABRIC_HERDR_DRIVER")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && path.is_file())
+                .ok_or_else(|| {
+                    contract::Usage(
+                        "Set FABRIC_HERDR_DRIVER to the absolute path of a trusted Python script."
+                            .into(),
+                    )
+                })?;
+            let status = std::process::Command::new("python3")
+                .arg(driver)
+                .arg(config)
+                .arg(goal)
+                .status()
+                .context("starting Herdr driver")?;
+            Ok(ExitCode::from(
+                status
+                    .code()
+                    .and_then(|code| u8::try_from(code).ok())
+                    .unwrap_or(1),
+            ))
+        }
         Command::Run {
             manifest: Some(manifest),
             plan: true,

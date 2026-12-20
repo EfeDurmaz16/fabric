@@ -1,6 +1,6 @@
 # Sync alone
 
-`fabric-sync` moves a working tree between machines without a node, a pairing or a job: push it to a directory or over SSH, pull it onto another machine. It carries what `git push` leaves behind, staged and unstaged changes, untracked files and the caches such as `node_modules`, and it leaves `.env` and every other secret-shaped untracked or ignored file where it is. It is the store half of Fabric used on its own, so a tree it moves is captured and restored by the same code a suspend and a resume run.
+`fabric-sync` moves a working tree between machines without a node, a pairing or a job: push it to a directory, over SSH or through Herdr Network, pull it onto another machine. It carries what `git push` leaves behind, staged and unstaged changes, untracked files and the caches such as `node_modules`, and it leaves `.env` and every other secret-shaped untracked or ignored file where it is. It is the store half of Fabric used on its own, so a tree it moves is captured and restored by the same code a suspend and a resume run.
 
 The name is a working name, like Fabric's; a rename changes it in one place.
 
@@ -27,6 +27,18 @@ cp target/release/fabric-sync /usr/local/bin/      # any directory on the PATH
 For an SSH target, the same binary must be on the remote machine's `PATH` (or named by `FABRIC_SYNC_REMOTE`): `ssh` starts `fabric-sync serve` there for each sync and it exits after it. There is no daemon.
 
 `ssh` runs with `-o BatchMode=yes` unless the run may prompt (no `--json`, no `--non-interactive`, no nonempty `CI`, and standard input and standard error are terminals), so a host key to accept or a password fails the sync with exit 83 instead of waiting on a prompt. Add the host to `known_hosts` and use a key for scripts.
+
+## Herdr Network
+
+With a paired peer and a version of [Herdr Core](https://github.com/herdrdev/herdr-core/blob/87897769d249586853732804463d7932d8b5fcde/docs/commands.md#hc-stream) that supports `hc stream`, use `herdr://machine/absolute/store`. The peer needs Git and `fabric-sync`. The machine name must start with a letter or digit and contain only ASCII letters, digits, dots, underscores and hyphens. Use a private directory owned by the remote user.
+
+```sh
+fabric-sync push herdr://mac/Users/me/private/store --name app
+hc stream --on mac -- fabric-sync pull /Users/me/private/store --name app --tree /Users/me/private/fresh
+hc stream --on mac --cwd /Users/me/private/fresh -- cargo test
+```
+
+The store holds snapshots. Restore to a separate empty directory before running tests. A pull from a Herdr URL works in the opposite direction. The client starts `hc stream --on MACHINE -- fabric-sync serve PATH` with literal arguments. Set `FABRIC_SYNC_HC` to a local executable path and `FABRIC_SYNC_REMOTE` to a remote executable path if needed. Herdr controls peer access. Only use trusted peers and inspect the history and files before sharing them.
 
 ## A first sync
 

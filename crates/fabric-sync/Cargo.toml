@@ -3,7 +3,7 @@
 # name below and `NAME` in src/lib.rs, and nothing else in the code.
 name = "fabric-sync"
 version.workspace = true
-description = "Push and pull a working tree, with its uncommitted work and its caches, to a directory or over SSH"
+description = "Push and pull a working tree, with its uncommitted work and its caches, to a directory or over SSH or Herdr"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

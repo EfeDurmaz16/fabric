@@ -1,0 +1,52 @@
+desk: Darwin, load per CPU 0.20
+Selected desk for Darwin
+Source Darwin arm64
+Peer Darwin arm64
+ M price.py
+M  test_price.py
+?? receipt.txt
+Push 0.350s. Restored snapshot c4e4c5857576df796f8a867ebe6b598aa7f761066f668a0dc569a2792af49cb7
+HEAD, staged diff, unstaged diff and untracked receipt match. .env excluded.
+Patch SHA256 6964ec7b78533bde200041e1482009f3f6e190bc8ce70fd0f2b2926cc385b6e9
+HEAD implementation with identical tests: 2 expected failures
+test_duplicates (test_price.Basket) ... ok
+test_receipt (test_price.Basket) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.007s
+
+OK
+Removed peer scratch directory.
+Mac selected, zero creates
+desk: Darwin, load per CPU 0.20
+No matching OS. Requesting one Capsule sandbox.
+0 Creating one private sandbox
+2.797 Daytona GET 200, identity and isolation verified
+3.385 Linux x86_64
+Python 3.12.16
+git version 2.39.5
+1000
+5.697 fabric-sync hash verified
+6.462 hc hash verified
+7.262 private relay path ready
+8.989 joined 26911 17970
+box-b: Linux, load per CPU 0.23
+Selected box-b for Linux
+Source Darwin arm64
+Peer Linux x86_64
+ M price.py
+M  test_price.py
+?? receipt.txt
+Push 1.294s. Restored snapshot d2bd555835e1d4a1ffec84d12406693f6341d82e6984f934283882429052cc30
+HEAD, staged diff, unstaged diff and untracked receipt match. .env excluded.
+Patch SHA256 6964ec7b78533bde200041e1482009f3f6e190bc8ce70fd0f2b2926cc385b6e9
+HEAD implementation with identical tests: 2 expected failures
+test_duplicates (test_price.Basket.test_duplicates) ... ok
+test_receipt (test_price.Basket.test_receipt) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.019s
+
+OK
+Removed peer scratch directory.
+16.835 Deleted, independent GET 404

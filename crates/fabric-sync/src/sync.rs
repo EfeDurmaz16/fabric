@@ -19,7 +19,7 @@ use crate::copy::copy_snapshot;
 use crate::objects::{Counters, StoreObjects, has_snapshot};
 use crate::target::{DirTarget, Head, Remote, Target, TreeName, write_atomic};
 use crate::tree::{self, Beside};
-use crate::wire::SshRemote;
+use crate::wire::PipeRemote;
 use crate::{NAME, SyncError, faults, io_err};
 
 /// The state of this machine's side: a store and, per tree, the job it
@@ -240,8 +240,9 @@ pub struct PullRequest {
 fn connect(target: &Target, create: bool, interactive: bool) -> Result<Box<dyn Remote>, SyncError> {
     Ok(match target {
         Target::Dir(dir) => Box::new(DirTarget::open(dir, create)?),
+        Target::Herdr { machine, path } => Box::new(PipeRemote::herdr(machine, path, create)?),
         Target::Ssh { host, port, path } => {
-            Box::new(SshRemote::connect(host, *port, path, create, interactive)?)
+            Box::new(PipeRemote::connect(host, *port, path, create, interactive)?)
         }
     })
 }

@@ -80,7 +80,7 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     (
         "serve",
         &[(
-            "What ssh runs on the other machine",
+            "What the transport runs on the other machine",
             "fabric-sync serve <PATH>",
         )],
     ),
@@ -102,7 +102,7 @@ pub struct Cli {
 enum Sub {
     /// Capture a tree and push it to a target
     Push {
-        /// Where to: a directory, `host:path` or `ssh://host[:port]/path`
+        /// Where to: a directory, `host:path`, `ssh://host[:port]/path` or `herdr://machine/path`
         #[arg(value_name = "TARGET", value_parser = target)]
         target: Target,
         /// The tree to push; the top level when it is a repository
@@ -117,7 +117,7 @@ enum Sub {
     },
     /// Pull a tree from a target onto a directory
     Pull {
-        /// Where from: a directory, `host:path` or `ssh://host[:port]/path`
+        /// Where from: a directory, `host:path`, `ssh://host[:port]/path` or `herdr://machine/path`
         #[arg(value_name = "TARGET", value_parser = target)]
         target: Target,
         /// The directory to write; absent or empty unless `--replace`
@@ -130,7 +130,7 @@ enum Sub {
         #[arg(long)]
         replace: bool,
     },
-    /// Answer a sync on stdin and stdout; ssh runs this on the target
+    /// Answer a sync on stdin and stdout; the transport runs this on the target
     Serve {
         /// The target directory there; a leading ~/ is the home there
         #[arg(value_name = "PATH")]
