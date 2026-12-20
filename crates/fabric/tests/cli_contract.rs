@@ -774,7 +774,7 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
         if path == ["serve"] || path == ["gateway"] || path == ["dashboard"] {
             continue;
         }
-        if path.first().is_some_and(|name| name == "codex-runner") {
+        if path == ["demo", "herdr"] || path.first().is_some_and(|name| name == "codex-runner") {
             let output = sandbox.run(&args);
             let doc = error_document(&output, &name);
             assert_eq!(output.status.code(), Some(2), "{name}: {doc}");
@@ -935,6 +935,23 @@ fn the_command_reference_is_up_to_date() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn herdr_demo_requires_interactive_consent() {
+    let sandbox = Sandbox::new();
+    for mode in ["--non-interactive", "--json"] {
+        let output = sandbox.run(&["demo".into(), "herdr".into(), mode.into()]);
+        assert_eq!(output.status.code(), Some(2));
+        if mode == "--json" {
+            let doc = error_document(&output, "demo herdr");
+            assert_eq!(doc["reason"], "invalid_arguments");
+            assert!(doc["message"].as_str().unwrap().contains("confirm charges"));
+        } else {
+            assert!(stdout(&output).is_empty());
+            assert!(stderr(&output).contains("confirm charges"));
+        }
+    }
 }
 
 #[test]

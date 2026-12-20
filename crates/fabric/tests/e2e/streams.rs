@@ -56,6 +56,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
     ("ps", "direct_fleet.rs: reconnect to submitted attempts"),
     ("accept", "accept.rs: preview and apply verified outputs"),
     ("dashboard", "dashboard.rs: launch only the trusted sibling"),
+    (
+        "demo herdr",
+        "tests/cli_contract.rs: herdr_demo_requires_interactive_consent",
+    ),
     ("diff", "direct_fleet.rs: compare independent edits"),
     (
         "checkpoint-fork",

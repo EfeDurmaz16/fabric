@@ -19,6 +19,7 @@ Set up a node:
   node             Read this node's identity and pair it with other nodes
   doctor           Print this node's facts, or compare them with a paired node's before a move
   gc               Report what crashed or ended work left on this node; remove it with --yes
+  demo             Run an isolated example
 
 Work on jobs:
   job              Make, run, suspend, move and resume jobs
@@ -270,6 +271,37 @@ Examples:
     fabric gc --yes --approve <OPERATION_APPROVAL> --worker <PATH> --profile <PROFILE>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-gc
+```
+
+### `fabric demo`
+
+```text
+Usage: fabric demo <COMMAND>
+Run an isolated example
+
+Commands:
+  herdr  Run two Codex agents on Apple Silicon and Daytona via Herdr (charges may apply)
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-demo
+```
+
+#### `fabric demo herdr`
+
+```text
+Usage: fabric demo herdr
+Run two Codex agents on Apple Silicon and Daytona via Herdr (charges may apply)
+
+
+
+Global Options: See `fabric --help`
+
+Examples:
+  Try Mac and Linux workers
+    fabric demo herdr
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-demo-herdr
 ```
 
 ### `fabric job`

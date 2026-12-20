@@ -36,6 +36,9 @@ jobs:
       - name: Test stacked PR promotion
         run: python3 .github/scripts/test-promote-stacked-prs.py
 
+      - name: Herdr demo tests (no cloud)
+        run: python3 -B -m unittest discover -s examples/herdr
+
       - name: Prove the hygiene script fires
         run: scripts/test-check-hygiene.sh
 

@@ -72,6 +72,7 @@ mod codex_vm;
 mod connect;
 pub mod contract;
 mod dashboard;
+mod demo;
 mod doctor;
 mod gateway;
 mod gc;
@@ -93,6 +94,9 @@ pub(crate) struct Cli {
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 enum Command {
+    /// Run an isolated example.
+    #[command(subcommand)]
+    Demo(demo::Demo),
     /// Prepare a private local fleet and check the harness.
     Init(init::Args),
     /// Check or pair a trusted worker by its verified identity.
@@ -792,6 +796,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
     let state = state_dir(&home)?;
     let client = client(&state);
     match command {
+        Command::Demo(demo) => demo.run(run),
         Command::Run {
             manifest: Some(manifest),
             follow,
