@@ -33,6 +33,12 @@ class HerdrDemo(unittest.TestCase):
         with patch('demo.getpass.getpass', side_effect=[token, 'test']):
             self.assertEqual(demo.credentials(), dict(VERCEL_OIDC_TOKEN=token, DAYTONA_API_KEY='test'))
 
+    @patch('demo.sp.check_output', return_value='codex-cli wrong')
+    def test_reject_wrong_cli_before_paid_run(self, check):
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected local Codex'):
+            demo.check_codex('/tmp/preview', {})
+        check.assert_called_once_with(['/tmp/preview', '--version'], env={}, text=True, timeout=30)
+
     def test_profiles_use_disposable_homes(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = (demo.profile(Path(tmp) / n, '/bin') for n in ('a', 'b'))

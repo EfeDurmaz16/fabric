@@ -119,6 +119,16 @@ def credentials():
     return dict(VERCEL_OIDC_TOKEN=token, DAYTONA_API_KEY=key)
 
 
+def check_codex(mac, env):
+    # First execution of a freshly downloaded Mac binary can take seconds.
+    # Fail before provisioning Linux if the host cannot run this build.
+    started = time.monotonic()
+    version = sp.check_output([mac, '--version'], env=env, text=True, timeout=30).strip()
+    if version != 'codex-cli ' + codex_setup.VERSION:
+        raise RuntimeError('Unexpected local Codex version')
+    print(f'Mac {version} ready in {time.monotonic() - started:.2f}s', flush=True)
+
+
 def demo(root):
     path = os.environ['PATH']
     env = dict(PATH=path, HOME=str(root), TMPDIR=str(root), GIT_TERMINAL_PROMPT='0')
@@ -129,6 +139,7 @@ def demo(root):
         sync = stage(root, 'fabric-sync')
         linux = stage(root, 'fabric-sync', 'Linux x86_64')
         mac, remote = codex.result()
+        check_codex(mac, env)
         capsule = adapter.result()
         hc, worker, relay = core.result()
     auth = credentials()

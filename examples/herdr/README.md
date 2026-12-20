@@ -14,14 +14,14 @@ v0.4.0 CLI predates this command.
 fabric demo herdr
 ```
 
-For the PR preview, download the **fabric-herdr-mac-arm64** artifact from
-the CI run for the reviewed commit. Unzip it in an empty directory. This
-is an unsigned development build, available for seven days.
+For the PR preview, download the **native-pair-aarch64-apple-darwin** artifact from
+the Release workflow for the reviewed commit. Unzip it in an empty directory. This
+is an unsigned development build.
 
 ```sh
-shasum -a 256 -c fabric-mac-arm64.tar.gz.sha256
-tar -xzf fabric-mac-arm64.tar.gz
-./fabric demo herdr
+shasum -a 256 -c fabric-fleet-aarch64-apple-darwin.tar.gz.sha256
+tar -xzf fabric-fleet-aarch64-apple-darwin.tar.gz
+./fabric-fleet-aarch64-apple-darwin/fabric demo herdr
 ```
 
 1. Confirm the cost prompt. Press Enter to cancel without downloads.
@@ -38,7 +38,7 @@ tar -xzf fabric-mac-arm64.tar.gz
    Mac using Core's test relay. Capsule starts one private Linux sandbox.
    Both Codex processes check the same diff and run read only. Each has
    up to four gateway requests. This uses AI Gateway billing.
-4. Look for the Mac diagnosis, Linux assertion, overlapping gateway requests,
+4. Look for the Mac diagnosis, Linux assertion, gateway overlap measurement,
    an unchanged original diff and an independent Daytona GET 404. If cleanup
    is interrupted, check the Daytona dashboard for a remaining herdr sandbox.
 
