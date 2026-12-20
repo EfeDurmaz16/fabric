@@ -1,12 +1,58 @@
-# Test a local edit on a Herdr machine
+# Try Fabric on Herdr Network
 
-Your agent fixed a bug on your laptop. Will it pass on Linux before you commit?
+Send an uncommitted fix to a trusted machine and run its tests there.
+The quickstart uses a disposable shopping cart repo. It never sends your
+checkout. No Codex account, cloud key or paid worker is needed.
 
-Fabric sends a snapshot of the working tree over `hc stream`. Herdr runs the
-tests on the chosen peer. No Git push, shared checkout or Fabric daemon is
-required. This example uses a disposable project and leaves both checkouts alone.
+## Try it with a paired machine
 
-## Run the proof
+Use Python 3.9+ and Git on both machines. The sender needs Rust with
+Cargo, curl and a Herdr Core CLI with `hc stream`. Your trusted peer
+must allow remote commands. Replace `desk` with its Herdr Network name.
+
+```sh
+git clone --depth 1 --branch codex/herdr-quickstart https://github.com/EfeDurmaz16/fabric.git
+cd fabric
+python3 examples/herdr/quickstart.py --os Darwin desk
+```
+
+For Linux, use `--os Linux`. List several trusted peers to choose the
+least loaded matching peer. Add `--check` to probe without building or
+uploading. If `hc` is outside PATH, set `FABRIC_SYNC_HC` to its absolute path.
+
+You should see **two expected failures on HEAD**, then **two passing tests**
+with the uncommitted fix and a cleanup message. A disconnected peer may
+require manual cleanup.
+
+The sender builds from this checkout. The first build can take minutes.
+The script downloads a checksum pinned v0.3.0 receiver for Apple Silicon,
+Intel Mac or Linux x86_64 GNU. It copies the executable over `hc stream`
+to a temporary directory, verifies its hash and removes it with the demo.
+Set `FABRIC_SYNC_REMOTE` to an existing peer executable to skip the download.
+The v0.3.0 sender predates Herdr support.
+
+## Reproduce the two Codex reviews
+
+This separate experiment needs a Mac peer on this host, an isolated test
+relay and the [Daytona prerequisites](#experimental-codex-review-through-fabric-run).
+Check your setup first. Missing settings are listed together. This checks
+local files and Mac peer access but does not validate credentials or buy capacity.
+
+```sh
+python3 examples/herdr/pair.py desk
+```
+
+**Paid run.** Only after the check passes, the following command authorizes
+one ephemeral Daytona sandbox and two Codex reviews. It builds the CLIs,
+creates a temporary Git project and config, and invokes one `fabric run`.
+The Mac looks for a bug and Linux writes a regression assertion. Check for
+both answers, an unchanged source diff and a final Daytona 404.
+
+```sh
+python3 examples/herdr/pair.py desk --run
+```
+
+## Manual setup
 
 1. Pair two trusted machines on Herdr Network. Check that
    `hc stream --on linux -- uname -sm` works, replacing `linux` with your peer.
