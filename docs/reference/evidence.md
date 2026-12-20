@@ -6,6 +6,7 @@ What was run to prove a claim, kept in the repository: gate logs, A/B performanc
 
 | Entry | What it holds |
 |---|---|
+| [first-run.md](../evidence/first-run.md) | From Homebrew to the first placement |
 | [fleet-containers](../evidence/fleet-containers/README.md) | One fleet across ten isolated Linux workers |
 | [fleet-dual-loss](../evidence/fleet-dual-loss/README.md) | One manifest, two lost workers and one refused launch |
 | [fleet-faults](../evidence/fleet-faults/README.md) | Two lost runners during a local fleet burst |
