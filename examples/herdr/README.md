@@ -114,3 +114,13 @@ A Linux request triggered one network isolated Docker container on that
 same Mac. The new peer joined, passed both tests with the restored edit
 and was destroyed. This does not establish cloud provisioning or daemon
 scheduling.
+
+[Live cloud run](auto-daytona.txt). A separate local driver supplied the
+callback using Capsule's Daytona adapter and an isolated Herdr test relay.
+The Darwin job used the Mac without provisioning. The Linux job found no
+matching OS. Capsule created one private sandbox, which joined Herdr and
+passed the second probe. Both peers produced the same patch digest.
+The cloud phase took 16.835 s from creation request through confirmed
+deletion, including setup and tests. The push alone took 1.294 s.
+This single run used Python tests without model calls. The local driver
+and cloud credentials are not part of the example CLI.
