@@ -3,7 +3,7 @@
 ## Quick install
 
 The v0.4.0 release predates `fabric demo`. For the model-free walkthrough,
-use the [source build](#build) until the next release.
+use the [preview installer](../evidence/first-run.md#preview-installer) or [build from source](#build).
 
 On macOS with Homebrew:
 
@@ -11,16 +11,13 @@ On macOS with Homebrew:
 brew install EfeDurmaz16/tap/fabric-node
 ```
 
-On Linux (x86_64, glibc 2.35+), install into `~/.local/bin`:
+On macOS (Apple Silicon or Intel) or Linux (x86_64, glibc 2.35+), install with SHA256 verification in Bash or Zsh:
 
 ```sh
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/EfeDurmaz16/fabric/releases/download/v0.4.0/fabric-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C ~/.local/bin --strip-components=1 fabric-x86_64-unknown-linux-gnu/fabric && export PATH="$HOME/.local/bin:$PATH"
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Run `fabric --version`. Both paths install the CLI. The Linux shortcut trusts
-the release download. For checksum and provenance verification, use the next
-section. To keep the Linux path after closing your shell, add the export
-to your shell profile.
+Run `fabric --version`. Both paths install the CLI. The [installer](../../install.sh) checks the archive against a pinned SHA256 before replacing `~/.local/bin/fabric`. Add the export to your shell profile to keep it on PATH. For GitHub attestation verification, see below.
 
 For the dashboard and Capsule bridge, install the [fleet bundle](../fleet-install.md).
 

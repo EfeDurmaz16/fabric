@@ -74,3 +74,42 @@ All 40 runs passed. Both workers start before either readiness check in
 the native path. The local ACP stand-in runs from the same executable,
 and the CLI checks startup and completion more frequently. The comparison
 measures those changes together. It does not measure coding agent speed.
+
+## Preview installer
+
+Use Bash or Zsh with an authenticated GitHub CLI and unzip while the
+[preview artifacts](https://github.com/EfeDurmaz16/fabric/actions/runs/50687248512)
+from 579b474c remain available. Each command checks the ZIP digest, replaces
+`~/.local/bin/fabric` and runs the demo. After expiration, [build from source](../start/install.md#build).
+
+macOS on Apple Silicon
+
+```sh
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh -s -- --artifact 17390488624 ed440ff6ad880c0e21280accafb6d8adac26601d00dd7d92d75e76c6e4bbb4b4 && unset GH_TOKEN && "$HOME/.local/bin/fabric" demo)
+```
+
+Linux x86_64
+
+```sh
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh -s -- --artifact 17390568995 1e230f885ec91f8d522e4d969887de204058cd3d9fb2bfe78ee14a553837293d && unset GH_TOKEN && "$HOME/.local/bin/fabric" demo)
+```
+
+### Install through first result
+
+[Fresh hosted VMs](https://github.com/EfeDurmaz16/fabric/actions/runs/50688529054)
+used the [timing workflow](https://github.com/EfeDurmaz16/fabric/blob/a3ae7fd394a71ee1ac5fd05874381a6af12c8b69/.github/workflows/first-run.yml).
+Times in seconds are cumulative from shell launch. Install includes fetching
+the script, authenticated GitHub artifact download, SHA256 verification,
+unpacking, version check and installation. Result is the first verified
+placement line. Exit includes cleanup. The timer excludes VM startup and
+GitHub login. These preview downloads use an extra ZIP layer. Release
+downloads use a different path. This small sample cannot establish a
+latency guarantee.
+
+| VM | Installed | Workers ready | Result | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| macOS 15 arm64 2 | 1.5091 | 1.5896 | 1.7185 | 1.7442 |
+| macOS 15 arm64 3 | 1.4423 | 1.5765 | 1.7466 | 1.7770 |
+| Ubuntu 24.04 x64 1 | 3.0142 | 3.0373 | 3.0755 | 3.0819 |
+| Ubuntu 24.04 x64 2 | 1.6483 | 1.6940 | 1.7571 | 1.7798 |
+| Ubuntu 24.04 x64 3 | 1.9251 | 1.9920 | 2.0672 | 2.0974 |

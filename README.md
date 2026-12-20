@@ -19,7 +19,7 @@ Job succeeded on build. Worker tests could not resolve BUILD_CACHE.
 The agent is a local stand-in. Both workers stop on exit. No Python,
 sign-in or model call is needed.
 
-**Version note:** the demo requires [this source build](docs/start/install.md#build).
+**Version note:** use the [preview installer](docs/evidence/first-run.md#preview-installer) or [build from source](docs/start/install.md#build).
 The v0.4.0 downloads below do not include `fabric demo`.
 
 ## Install the released CLI
@@ -30,10 +30,10 @@ On macOS with Homebrew:
 brew install EfeDurmaz16/tap/fabric-node
 ```
 
-On Linux (x86_64, glibc 2.35+), install into `~/.local/bin`:
+On macOS (Apple Silicon or Intel) or Linux (x86_64, glibc 2.35+), install with SHA256 verification in Bash or Zsh:
 
 ```sh
-mkdir -p ~/.local/bin && curl -fsSL https://github.com/EfeDurmaz16/fabric/releases/download/v0.4.0/fabric-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C ~/.local/bin --strip-components=1 fabric-x86_64-unknown-linux-gnu/fabric && export PATH="$HOME/.local/bin:$PATH"
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 [Verify a download or build from source](docs/start/install.md#download-a-release).
