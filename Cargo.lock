@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "fabric"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-bridge"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "fabric-bridge",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-client"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fabric-core",
  "rustix",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "postcard",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-env"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "fabric-core",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-harness"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "fabric-core",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-journal"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fabric-core",
  "rusqlite",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-net"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fabric-core",
  "postcard",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-psf"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fabric-core",
  "serde_json",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "fabric-core",
  "fastcdc",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-sync"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "fabric-core",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "fabricd"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "fabric-bridge",

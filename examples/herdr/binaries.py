@@ -6,7 +6,7 @@ import subprocess
 import tarfile
 from pathlib import Path
 
-TAG = 'v0.4.0'
+TAG = 'v0.5.0'
 RELEASE = 'https://github.com/EfeDurmaz16/fabric/releases/download/' + TAG
 TARGETS = {
     'Darwin arm64': 'aarch64-apple-darwin',

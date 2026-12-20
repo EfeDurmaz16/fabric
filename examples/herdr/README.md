@@ -7,21 +7,10 @@ checkout. No Codex account, cloud key or paid worker is needed.
 ## Two Codex agents with one command
 
 On an Apple Silicon Mac with Xcode Command Line Tools, Python 3.9+ and
-Node 22+ with npm, use the Fabric build from this branch. The published
-v0.4.0 CLI predates this command.
+Node 22+ with npm, install Fabric v0.5.0 or later.
 
 ```sh
 fabric demo herdr
-```
-
-For the PR preview, download the **native-pair-aarch64-apple-darwin** artifact from
-the Release workflow for the reviewed commit. Unzip it in an empty directory. This
-is an unsigned development build.
-
-```sh
-shasum -a 256 -c fabric-fleet-aarch64-apple-darwin.tar.gz.sha256
-tar -xzf fabric-fleet-aarch64-apple-darwin.tar.gz
-./fabric-fleet-aarch64-apple-darwin/fabric demo herdr
 ```
 
 1. Confirm the cost prompt. Press Enter to cancel without downloads.
@@ -48,7 +37,7 @@ Use Python 3.9+ and Git on both machines. The sender needs curl and a Herdr Core
 must allow remote commands. Replace `desk` with its Herdr Network name.
 
 ```sh
-git clone --depth 1 --branch v0.4.0 https://github.com/EfeDurmaz16/fabric.git
+git clone --depth 1 --branch v0.5.0 https://github.com/EfeDurmaz16/fabric.git
 cd fabric
 python3 examples/herdr/quickstart.py --os Darwin desk
 ```
@@ -61,7 +50,7 @@ You should see **two expected failures on HEAD**, then **two passing tests**
 with the uncommitted fix and a cleanup message. A disconnected peer may
 require manual cleanup.
 
-The script downloads Fabric v0.4.0 for Apple Silicon, Intel Mac or Linux
+The script downloads Fabric v0.5.0 for Apple Silicon, Intel Mac or Linux
 x86_64 GNU (glibc 2.35+). It verifies each archive against its release
 SHA256 file and stages the executables in temporary directories. Matching
 platforms share one download. No Rust, Cargo or global install is needed.

@@ -30,7 +30,7 @@ What is attested is provenance. Each archive a tag builds gets a GitHub artifact
 ```sh
 gh attestation verify fabric-aarch64-apple-darwin.tar.gz -R EfeDurmaz16/fabric \
   --signer-workflow EfeDurmaz16/fabric/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.4.0
+  --source-ref refs/tags/v0.5.0
 ```
 
 The attestation proves where the archive was built. The two crate SBOMs cover the standalone binaries only. The fleet ZIP also contains the dashboard, a Linux guest and the pinned Capsule runtime.
@@ -42,11 +42,11 @@ The attestation proves where the archive was built. The two crate SBOMs cover th
 
    ```sh
    git fetch origin main
-   git tag v0.4.0 MERGE_COMMIT_SHA
-   git push origin refs/tags/v0.4.0
+   git tag v0.5.0 MERGE_COMMIT_SHA
+   git push origin refs/tags/v0.5.0
    ```
 
-3. The workflow runs `plan`, builds the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. In parallel, `fleet-preview.yml` builds and tests the fleet installer on each target. The `fleet-archives` job packages the three tested bundles and attests the ZIPs on tags. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.4.0-rc.1`, is published as a prerelease.
+3. The workflow runs `plan`, builds the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. In parallel, `fleet-preview.yml` builds and tests the fleet installer on each target. The `fleet-archives` job packages the three tested bundles and attests the ZIPs on tags. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.5.0-rc.1`, is published as a prerelease.
 4. Once the release is published, the GitHub archives are ready to install. Homebrew also needs the [tap setup](https://github.com/EfeDurmaz16/fabric/tree/main/packaging/homebrew-tap). After setup, the tap workflow checks the release checksums and attestations before updating the tap. A separate job installs both formulae on a clean Mac. The workflow runs hourly and can be run manually.
 
 ## Changing the pipeline
