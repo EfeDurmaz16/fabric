@@ -7,7 +7,7 @@ For the dashboard and Capsule bridge, install the [fleet bundle](../fleet-instal
 If [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases) has the version you want, download and verify the archive for your platform:
 
 ```sh
-tag=v0.3.0                    # the release to install
+tag=v0.4.0                    # the release to install
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
 base=https://github.com/EfeDurmaz16/fabric/releases/download/$tag
 curl --fail --location --remote-name "$base/fabric-$target.tar.gz" \
