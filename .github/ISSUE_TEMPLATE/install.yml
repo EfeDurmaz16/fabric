@@ -1,0 +1,39 @@
+name: I got stuck installing Fabric
+description: Tell us which step blocked your first run.
+body:
+  - type: markdown
+    attributes:
+      value: This issue is public. Remove tokens, private paths and repository names before posting.
+  - type: input
+    id: os
+    attributes:
+      label: Operating system, version and CPU
+      placeholder: macOS 15 on Apple Silicon
+    validations:
+      required: true
+  - type: dropdown
+    id: method
+    attributes:
+      label: Installation method
+      options:
+        - Homebrew
+        - Linux one line install
+        - Verified release archive
+        - Source build
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: step
+    attributes:
+      label: Which step or command stopped you?
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What did the terminal print?
+      description: Paste the relevant lines or describe what happened if there was no output.
+      render: text
+    validations:
+      required: true

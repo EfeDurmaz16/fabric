@@ -16,7 +16,6 @@ On Linux (x86_64, glibc 2.35+), install into `~/.local/bin`:
 mkdir -p ~/.local/bin && curl -fsSL https://github.com/EfeDurmaz16/fabric/releases/download/v0.4.0/fabric-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C ~/.local/bin --strip-components=1 fabric-x86_64-unknown-linux-gnu/fabric && export PATH="$HOME/.local/bin:$PATH"
 ```
 
-
 [Verify a download or build from source](docs/start/install.md#download-a-release).
 
 With Git and Python 3 installed, run this [small example](examples/first-placement/try.py)
@@ -34,6 +33,8 @@ Job succeeded on build. Worker tests could not resolve BUILD_CACHE.
 
 A local test program stands in for the agent. The script checks Fabric's
 placement record and stops both workers. No account or API key needed.
+
+[Stuck installing?](https://github.com/EfeDurmaz16/fabric/issues/new?template=install.yml) · [Tried Fabric on your own work?](https://github.com/EfeDurmaz16/fabric/issues/new?template=real-work.yml)
 
 ## Try two jobs with Codex
 

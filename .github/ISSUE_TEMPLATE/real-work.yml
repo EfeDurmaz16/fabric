@@ -1,0 +1,30 @@
+name: I tried Fabric on my own work
+description: Share one real task, what worked and where you got stuck.
+body:
+  - type: markdown
+    attributes:
+      value: This issue is public. Keep code, credentials and identifying project details private.
+  - type: textarea
+    id: task
+    attributes:
+      label: What were you trying to get done?
+      description: Describe the task and how you normally do it.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Which machines and agents did you use?
+      placeholder: One Mac, one Linux desktop and Codex
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened?
+      description: Which outputs did you use? Where did you have to step in or stop?
+    validations:
+      required: true
+  - type: input
+    id: usage
+    attributes:
+      label: Which weeks did you use Fabric for your work?
+      description: Approximate dates are fine. You can update this issue after another run.
