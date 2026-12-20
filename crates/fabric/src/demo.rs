@@ -5,6 +5,19 @@ use anyhow::{Context, Result};
 
 use crate::contract;
 
+mod placement;
+
+// Keep the optional child visible when the root defers argument definitions.
+// The help builder visits subcommands before it expands deferred arguments.
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum Commands {
+    /// See how two local workers place one job without a model or sign-in.
+    Demo {
+        #[command(subcommand)]
+        example: Option<Demo>,
+    },
+}
+
 #[derive(Debug, clap::Subcommand)]
 pub(super) enum Demo {
     /// Run two Codex agents on Apple Silicon and Daytona via Herdr (charges may apply).
@@ -45,30 +58,37 @@ fn unpack() -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
-impl Demo {
-    pub(super) fn run(self, run: &contract::Run) -> Result<ExitCode> {
-        if !run.modes.interactive {
-            return Err(contract::Usage(
-                "Run fabric demo herdr in an interactive terminal to confirm charges.".to_owned(),
-            )
-            .into());
-        }
-        match self {
-            Self::Herdr => {
-                let dir = unpack()?;
-                let status = Command::new("python3")
-                    .args(["-E", "-s", "-B"])
-                    .arg(dir.path().join("demo.py"))
-                    .current_dir(dir.path())
-                    .env("FABRIC_DEMO_CLI", std::env::current_exe()?)
-                    .status()
-                    .context("Install Python 3 and retry fabric demo herdr")?;
-                Ok(if status.success() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                })
+pub(super) fn run(example: Option<&Demo>, run: &contract::Run) -> Result<ExitCode> {
+    match example {
+        None => {
+            if run.modes.json {
+                return Err(contract::Usage("Run fabric demo without --json.".to_owned()).into());
             }
+            placement::run()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(Demo::Herdr) => {
+            if !run.modes.interactive {
+                return Err(contract::Usage(
+                    "Run fabric demo herdr in an interactive terminal to confirm charges."
+                        .to_owned(),
+                )
+                .into());
+            }
+
+            let dir = unpack()?;
+            let status = Command::new("python3")
+                .args(["-E", "-s", "-B"])
+                .arg(dir.path().join("demo.py"))
+                .current_dir(dir.path())
+                .env("FABRIC_DEMO_CLI", std::env::current_exe()?)
+                .status()
+                .context("Install Python 3 and retry fabric demo herdr")?;
+            Ok(if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
     }
 }

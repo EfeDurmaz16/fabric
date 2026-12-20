@@ -211,6 +211,7 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             "fabric gateway --authority <NODE> --cert <PATH> --key <PATH>",
         )],
     ),
+    ("demo", &[("Try local placement", "fabric demo")]),
     (
         "demo herdr",
         &[("Try Mac and Linux workers", "fabric demo herdr")],
@@ -792,7 +793,9 @@ fn parsing_command(argv: &[OsString]) -> Command {
         Some("facade") => group::<crate::managed::FacadeCommand>("facade"),
         Some("psf") => group::<crate::psf::PsfCommand>("psf"),
         Some("audit") => group::<crate::audit::AuditCommand>("audit"),
-        Some("demo") => group::<crate::demo::Demo>("demo"),
+        Some("demo") => group::<crate::demo::Demo>("demo").mut_subcommand("demo", |cmd| {
+            cmd.subcommand_required(false).arg_required_else_help(false)
+        }),
         Some("codex-runner") => group::<crate::codex_runner::RunnerCommand>("codex-runner"),
         _ => Cli::command().disable_version_flag(true).subcommand(
             Command::new("help").defer(|help| help.arg(Arg::new("command").num_args(0..))),

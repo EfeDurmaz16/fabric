@@ -19,7 +19,7 @@ Set up a node:
   node             Read this node's identity and pair it with other nodes
   doctor           Print this node's facts, or compare them with a paired node's before a move
   gc               Report what crashed or ended work left on this node; remove it with --yes
-  demo             Run an isolated example
+  demo             See how two local workers place one job without a model or sign-in
 
 Work on jobs:
   job              Make, run, suspend, move and resume jobs
@@ -276,13 +276,17 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 ### `fabric demo`
 
 ```text
-Usage: fabric demo <COMMAND>
-Run an isolated example
+Usage: fabric demo [COMMAND]
+See how two local workers place one job without a model or sign-in
 
 Commands:
   herdr  Run two Codex agents on Apple Silicon and Daytona via Herdr (charges may apply)
 
 Global Options: See `fabric --help`
+
+Examples:
+  Try local placement
+    fabric demo
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-demo
 ```
