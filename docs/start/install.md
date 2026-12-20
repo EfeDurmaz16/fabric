@@ -1,6 +1,25 @@
 # Install
 
-For the dashboard and Capsule bridge, install the [fleet bundle](../fleet-install.md). For just the CLI, follow the instructions below.
+## Quick install
+
+On macOS with Homebrew:
+
+```sh
+brew install EfeDurmaz16/tap/fabric-node
+```
+
+On Linux (x86_64, glibc 2.35+), install into `~/.local/bin`:
+
+```sh
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/EfeDurmaz16/fabric/releases/download/v0.4.0/fabric-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C ~/.local/bin --strip-components=1 fabric-x86_64-unknown-linux-gnu/fabric && export PATH="$HOME/.local/bin:$PATH"
+```
+
+Run `fabric --version`. Both paths install the CLI. The Linux shortcut trusts
+the release download. For checksum and provenance verification, use the next
+section. To keep the Linux path after closing your shell, add the export
+to your shell profile.
+
+For the dashboard and Capsule bridge, install the [fleet bundle](../fleet-install.md).
 
 ## Download a release
 
