@@ -6,30 +6,29 @@ checkout. No Codex account, cloud key or paid worker is needed.
 
 ## Try it with a paired machine
 
-Use Python 3.9+ and Git on both machines. The sender needs Rust with
-Cargo, curl and a Herdr Core CLI with `hc stream`. Your trusted peer
+Use Python 3.9+ and Git on both machines. The sender needs curl and a Herdr Core CLI with `hc stream`. Your trusted peer
 must allow remote commands. Replace `desk` with its Herdr Network name.
 
 ```sh
-git clone --depth 1 --branch codex/herdr-quickstart https://github.com/EfeDurmaz16/fabric.git
+git clone --depth 1 --branch v0.4.0 https://github.com/EfeDurmaz16/fabric.git
 cd fabric
 python3 examples/herdr/quickstart.py --os Darwin desk
 ```
 
 For Linux, use `--os Linux`. List several trusted peers to choose the
-least loaded matching peer. Add `--check` to probe without building or
+least loaded matching peer. Add `--check` to probe without downloading or
 uploading. If `hc` is outside PATH, set `FABRIC_SYNC_HC` to its absolute path.
 
 You should see **two expected failures on HEAD**, then **two passing tests**
 with the uncommitted fix and a cleanup message. A disconnected peer may
 require manual cleanup.
 
-The sender builds from this checkout. The first build can take minutes.
-The script downloads a checksum pinned v0.3.0 receiver for Apple Silicon,
-Intel Mac or Linux x86_64 GNU. It copies the executable over `hc stream`
-to a temporary directory, verifies its hash and removes it with the demo.
-Set `FABRIC_SYNC_REMOTE` to an existing peer executable to skip the download.
-The v0.3.0 sender predates Herdr support.
+The script downloads Fabric v0.4.0 for Apple Silicon, Intel Mac or Linux
+x86_64 GNU (glibc 2.35+). It verifies each archive against its release
+SHA256 file and stages the executables in temporary directories. Matching
+platforms share one download. No Rust, Cargo or global install is needed.
+Set `FABRIC_SYNC_REMOTE` to use a compatible binary already on the peer.
+For provenance checks, see the [release guide](../../docs/release.md).
 
 ## Reproduce the two Codex reviews
 
@@ -43,7 +42,7 @@ python3 examples/herdr/pair.py desk
 ```
 
 **Paid run.** Only after the check passes, the following command authorizes
-one ephemeral Daytona sandbox and two Codex reviews. It builds the CLIs,
+one ephemeral Daytona sandbox and two Codex reviews. It downloads both CLIs and the Linux receiver,
 creates a temporary Git project and config, and invokes one `fabric run`.
 The Mac looks for a bug and Linux writes a regression assertion. Check for
 both answers, an unchanged source diff and a final Daytona 404.
@@ -206,7 +205,8 @@ trusted peers. The following settings are required in this test setup.
 * Set HERDR_CAPSULE_ROOT to the absolute Capsule checkout with core and
   daytona built. Use revision 8e823ef0c0563224eb2f03cc8b373582d8e3971f.
 * Set HERDR_HC_LINUX, HERDR_SYNC_LINUX and HERDR_CODEX_LINUX to absolute
-  paths to trusted x86_64 Linux binaries. Set DAYTONA_API_KEY locally.
+  paths to trusted x86_64 Linux binaries. With `pair.py`, omit HERDR_SYNC_LINUX
+  to download the release receiver. Set DAYTONA_API_KEY locally.
 * Set FABRIC_ALLOW_DAYTONA=one for this invocation only. A confirmed OS
   mismatch permits one paid EU sandbox with a ten minute TTL. Failures
   and blocked peers do not authorize new capacity. Never retry an
