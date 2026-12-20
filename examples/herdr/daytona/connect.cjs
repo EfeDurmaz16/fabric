@@ -15,6 +15,7 @@ module.exports = async function ({
   box,
   log,
   files,
+  snapshot,
   port,
   model,
   invite,
@@ -47,6 +48,14 @@ module.exports = async function ({
     Object.entries(files).map(async ([name, file]) => {
       const bytes = fs.readFileSync(file),
         hash = createHash("sha256").update(bytes).digest("hex");
+      if (snapshot) {
+        await cmd(
+          name,
+          `cd ${root} && ln -s /opt/herdr/${name} ${name} && test -x ${name} && echo "${hash}  ${name}" | sha256sum -c -`,
+        );
+        log(name, "snapshot hash verified");
+        return;
+      }
       const chunk = 16 * 1024 * 1024;
       for (let offset = 0; offset < bytes.length; offset += chunk) {
         const part = String(offset / chunk).padStart(6, "0");

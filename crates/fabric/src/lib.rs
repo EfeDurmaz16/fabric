@@ -112,7 +112,7 @@ enum Command {
     Dashboard,
     /// Run a manifest, repeat --goal or preview an objective with --agents.
     Run {
-        /// Run one goal through a trusted `FABRIC_HERDR_DRIVER` script (experimental).
+        /// Run one or two goals through a trusted `FABRIC_HERDR_DRIVER` script (experimental).
         #[arg(long, requires = "goals", value_name = "CONFIG", conflicts_with_all = [
             "manifest", "agents", "plan", "follow", "approve", "repo", "include",
             "harness", "model", "capacity", "operation_key", "from_plan",
@@ -732,10 +732,10 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
             direct,
             ..
         } => {
-            let [goal] = direct.goals.as_slice() else {
-                return Err(contract::Usage("--herdr requires exactly one --goal.".into()).into());
-            };
-            if goal.trim().is_empty() || run.modes.json {
+            if !(1..=2).contains(&direct.goals.len()) {
+                return Err(contract::Usage("--herdr requires one or two goals.".into()).into());
+            }
+            if direct.goals.iter().any(|g| g.trim().is_empty()) || run.modes.json {
                 return Err(contract::Usage(
                     "--herdr requires a nonempty goal and does not support --json.".into(),
                 )
@@ -753,7 +753,7 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
             let status = std::process::Command::new("python3")
                 .arg(driver)
                 .arg(config)
-                .arg(goal)
+                .args(&direct.goals)
                 .status()
                 .context("starting Herdr driver")?;
             Ok(ExitCode::from(
