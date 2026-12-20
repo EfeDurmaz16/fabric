@@ -5,12 +5,13 @@ import http.server
 import json
 import secrets
 import threading
+import time
 
 MODEL = "openai/gpt-5.4-nano"
 
 
 @contextlib.contextmanager
-def gateway(token):
+def gateway(token, intervals=None):
     secret = secrets.token_hex(32)
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -30,6 +31,7 @@ def gateway(token):
             if json.loads(data).get("model") != MODEL:
                 return self.send_error(403)
             self.server.remaining -= 1
+            started = time.monotonic()
             upstream = http.client.HTTPSConnection("ai-gateway.vercel.sh", timeout=60)
             try:
                 upstream.request("POST", "/codex/v1/responses", body=data, headers={
@@ -45,6 +47,8 @@ def gateway(token):
                 self.end_headers()
                 while chunk := res.read1(16384):
                     self.wfile.write(chunk)
+                if intervals is not None:
+                    intervals.append((started, time.monotonic()))
             finally:
                 upstream.close()
 

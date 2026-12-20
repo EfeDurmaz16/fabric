@@ -938,12 +938,12 @@ fn the_command_reference_is_up_to_date() {
 }
 
 #[test]
-fn herdr_requires_a_trusted_driver_and_one_literal_goal() {
+fn herdr_requires_a_trusted_driver_and_literal_goals() {
     let sandbox = Sandbox::new();
     let driver = sandbox.path("trusted driver.py");
     std::fs::write(
         &driver,
-        "import sys\nprint(sys.argv[1])\nprint(sys.argv[2])\nsys.exit(17)\n",
+        "import sys\nprint(sys.argv[1])\nfor goal in sys.argv[2:]: print(goal)\nsys.exit(17)\n",
     )
     .unwrap();
     let command = || {
@@ -960,8 +960,15 @@ fn herdr_requires_a_trusted_driver_and_one_literal_goal() {
     let output = command().output().unwrap();
     assert_eq!(output.status.code(), Some(17), "{output:?}");
     assert_eq!(output.stdout, b"config file.json\nfix $(echo unsafe)\n");
+    let pair = command().args(["--goal", "again"]).output().unwrap();
+    assert_eq!(pair.status.code(), Some(17));
+    assert_eq!(
+        pair.stdout,
+        b"config file.json\nfix $(echo unsafe)\nagain\n"
+    );
     for extra in [
-        &["--goal", "again"][..],
+        &["--goal", "again", "--goal", "third"][..],
+        &["--goal", " "],
         &["--plan"],
         &["--follow"],
         &["--json"],

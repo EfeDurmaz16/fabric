@@ -966,7 +966,7 @@ Options:
       --from-plan <DIGEST>             Select goals in a saved preview without calling the planner again
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
       --harness <HARNESS>              Harness to launch for every goal. Defaults to codex
-      --herdr <CONFIG>                 Run one goal through a trusted `FABRIC_HERDR_DRIVER` script (experimental)
+      --herdr <CONFIG>                 Run one or two goals through a trusted `FABRIC_HERDR_DRIVER` script (experimental)
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
       --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch

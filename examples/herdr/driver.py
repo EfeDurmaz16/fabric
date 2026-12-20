@@ -1,5 +1,8 @@
-"""Opt-in, single-job Fabric driver for trusted Herdr test networks."""
+"""Opt-in, one or two job Fabric driver for trusted Herdr test networks."""
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import threading
 import json
 import os
 from pathlib import Path
@@ -72,7 +75,7 @@ def overflow(env, model_port, daytona_key):
             raise RuntimeError('Provider failed. Check cleanup log.')
 
 
-def review(peer, sync, codex, goal, port, key, env):
+def review(peer, sync, codex, goal, port, key, env, digest, barrier):
     def stream(*args, **kw):
         return invoke(HC, 'stream', '--on', peer, '--', *args, **kw)
 
@@ -91,35 +94,72 @@ def review(peer, sync, codex, goal, port, key, env):
         if not sent['snapshot'] or restored['snapshot'] != sent['snapshot']:
             raise RuntimeError('Snapshot mismatch')
         print('Verified snapshot on', peer, sent['snapshot'][:12], flush=True)
-        data = json.dumps([codex, port, MODEL, goal, key]).encode()
+        if barrier:
+            barrier.wait(timeout=120)
+        data = json.dumps([codex, port, MODEL, goal, key, digest]).encode()
         out = invoke(HC, 'stream', '--on', peer, '--cwd', dest, '--', 'python3',
                      '-I', '-c', (HERE/'peer.py').read_text(), data=data, timeout=120)
-        print(out.decode().strip())
+        print(f"[{peer}] {out.decode().strip()}", flush=True)
     finally:
         stream('rm', '-rf', '--', root)
         stream('test', '!', '-e', root)
 
 
-def main(config, goal):
-    cfg = json.loads(Path(config).read_text())
+def requirements(cfg, count):
     if set(cfg) != {'os', 'peers'} or not isinstance(cfg['peers'], list):
         raise ValueError('Expected os and peers')
+    systems = cfg['os'] if isinstance(cfg['os'], list) else [cfg['os']]
+    if len(systems) != count or count not in (1, 2) or not set(systems) <= {'Darwin', 'Linux'}:
+        raise ValueError('Specify one OS per goal')
+    if len(set(systems)) != count:
+        raise ValueError('Paired review requires distinct operating systems')
+    return systems
+
+
+def dispatch(goals, workers, gates, env, digest):
+    barrier = threading.Barrier(2) if len(goals) == 2 else None
+
+    def execute(i):
+        try:
+            review(*workers[i], goals[i], *gates[i], env, digest, barrier)
+        except BaseException:
+            if barrier:
+                barrier.abort()
+            raise
+
+    with ThreadPoolExecutor(max_workers=len(goals)) as pool:
+        list(pool.map(execute, range(len(goals))))
+
+
+def main(config, *goals):
+    cfg = json.loads(Path(config).read_text())
+    systems = requirements(cfg, len(goals))
     token = os.environ.pop('VERCEL_OIDC_TOKEN')
     daytona_key = os.environ.pop('DAYTONA_API_KEY', None)
     env = os.environ.copy()
-    if not invoke('git', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--').strip():
-        raise RuntimeError('Review requires a tracked change')
-
-    peer = choose(cfg['os'], cfg['peers'], env)
-    with gateway(token) as (port, key):
-        if peer:
-            review(peer, env.get('FABRIC_SYNC_REMOTE', 'fabric-sync'),
-                   env.get('HERDR_CODEX', 'codex'), goal, port, key, env)
-        elif cfg['os'] == 'Linux':
-            with overflow(env, port, daytona_key) as worker:
-                review(*worker, goal, port, key, env)
-        else:
-            raise RuntimeError('No eligible peer')
+    diff = invoke('git', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--')
+    if not diff.strip() or len(diff) > 16000:
+        raise RuntimeError('Review requires a tracked change of at most 16 KB')
+    digest = hashlib.sha256(diff).hexdigest()
+    peers = [choose(system, cfg['peers'], env) for system in systems]
+    if 'Darwin' in systems and not peers[systems.index('Darwin')]:
+        raise RuntimeError('No eligible Mac')
+    intervals = [[] for _ in goals]
+    with contextlib.ExitStack() as stack:
+        gates = [stack.enter_context(gateway(token, log)) for log in intervals]
+        workers = []
+        for i, peer in enumerate(peers):
+            if peer:
+                workers.append((peer, env.get('FABRIC_SYNC_REMOTE', 'fabric-sync'),
+                                env.get('HERDR_CODEX', 'codex')))
+            else:
+                workers.append(stack.enter_context(overflow(env, gates[i][0], daytona_key)))
+        dispatch(goals, workers, gates, env, digest)
+    if len(goals) == 2:
+        for name, spans in zip(systems, intervals):
+            print(name, 'gateway request intervals (monotonic seconds)', spans)
+        overlaps = [min(b, d) - max(a, c) for a, b in intervals[0] for c, d in intervals[1]]
+        print(f'Longest shared request interval: {max([0, *overlaps]):.3f}s')
 
 
 if __name__ == '__main__':

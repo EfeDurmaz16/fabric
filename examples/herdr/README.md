@@ -150,7 +150,7 @@ Use a trusted local config outside the project. The example requires
 Python 3.9+, Git, Herdr Core, and matching Codex versions. The Mac peer
 must share the coordinator's loopback interface for the model gateway.
 The CLI runs a trusted absolute driver path. It bypasses the normal daemon
-queue and supports one foreground goal without retry or session migration.
+queue and runs in the foreground without retry or session migration.
 
 For an opt-in Linux fallback change the OS to Linux and keep the same
 trusted peers. The following settings are required in this test setup.
@@ -171,3 +171,31 @@ through authenticated Daytona PTYs. A temporary bearer sent over stdin
 permits up to four Responses requests to a single model per job. The
 upstream project token stays on the coordinator. Public Herdr hosting,
 arbitrary remote networks, and production isolation are outside this demo.
+
+### Two parallel reviews
+
+With the Linux fallback configured above, run this from a trusted Git
+checkout with a tracked change of at most 16 KB. The OS list follows
+goal order. Each goal must request a different OS. Fabric selects the
+peer for each goal from the trusted list using OS and load. Only Linux
+can spill over to Daytona.
+
+```sh
+printf '%s\n' '{"os":["Darwin","Linux"],"peers":["desk"]}' > /tmp/pair.json
+FABRIC_ALLOW_DAYTONA=one fabric run --herdr /tmp/pair.json \
+  --goal "Identify the regression in total in one short sentence." \
+  --goal "Give a single Python assert regression test for total that fails after this change. Only output the assert."
+```
+
+Each peer restores a separate copy and checks the tracked diff against
+the coordinator's SHA256 digest before invoking Codex. Both restores
+must finish before either review starts. Each review has its own model
+gateway capability. A positive shared interval shows concurrent requests
+at the coordinator. It does not measure inference time or speedup.
+
+In one live run with Codex CLI 0.172.0 on both peers, the Mac identified
+the duplicate price bug in a change from sum(prices) to sum(set(prices)).
+The Daytona peer returned `assert total([1, 1, 2]) == 4`. The original
+returns 4 and the change returns 3. Gateway requests overlapped for
+3.299 s. The command took 30.063 s including provisioning and cleanup.
+A separate GET returned 404 after deletion. The source diff was unchanged.
