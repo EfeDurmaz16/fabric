@@ -938,6 +938,23 @@ fn the_command_reference_is_up_to_date() {
 }
 
 #[test]
+fn herdr_demo_requires_interactive_consent() {
+    let sandbox = Sandbox::new();
+    for mode in ["--non-interactive", "--json"] {
+        let output = sandbox.run(&["demo".into(), "herdr".into(), mode.into()]);
+        assert_eq!(output.status.code(), Some(2));
+        if mode == "--json" {
+            let doc = error_document(&output, "demo herdr");
+            assert_eq!(doc["reason"], "invalid_arguments");
+            assert!(doc["message"].as_str().unwrap().contains("confirm charges"));
+        } else {
+            assert!(stdout(&output).is_empty());
+            assert!(stderr(&output).contains("confirm charges"));
+        }
+    }
+}
+
+#[test]
 fn herdr_requires_a_trusted_driver_and_literal_goals() {
     let sandbox = Sandbox::new();
     let driver = sandbox.path("trusted driver.py");
