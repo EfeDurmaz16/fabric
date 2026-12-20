@@ -56,7 +56,7 @@ def view(root):
     ]
 
 
-def verify(machine):
+def verify(machine, receiver_file=None):
     def stream(*args):
         return run(HC, "stream", "--on", machine, "--", *args)
 
@@ -66,6 +66,23 @@ def verify(machine):
     if not re.fullmatch(r"/tmp/fabric-herdr\.[A-Za-z0-9]{10}", remote):
         raise ValueError("Unexpected temporary directory")
     try:
+        receiver = REMOTE
+        if receiver_file:
+            binary = receiver_file.read_bytes()
+            receiver = remote + '/fabric-sync'
+            install = """
+import hashlib, os, sys
+data = sys.stdin.buffer.read()
+if hashlib.sha256(data).hexdigest() != sys.argv[2]:
+    sys.exit('Receiver transfer corrupted')
+with open(sys.argv[1], 'xb') as f:
+    f.write(data)
+os.chmod(sys.argv[1], 0o700)
+"""
+            subprocess.run([HC, 'stream', '--on', machine, '--', 'python3', '-I', '-c',
+                            install, receiver, hashlib.sha256(binary).hexdigest()],
+                           input=binary, check=True, timeout=90)
+            stream(receiver, '--version')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "basket"
             root.mkdir()
@@ -75,12 +92,12 @@ def verify(machine):
             start = time.monotonic()
             pushed = json.loads(run("fabric-sync", "push", f"herdr://{machine}{remote}/store",
                                     "--tree", root, "--name", "basket", "--json",
-                                    env=dict(os.environ, FABRIC_SYNC_HOME=tmp + "/state")))["sync"]
+                                    env=dict(os.environ, FABRIC_SYNC_REMOTE=receiver, FABRIC_SYNC_HOME=tmp + "/state")))["sync"]
             elapsed = time.monotonic() - start
             if ".env" not in pushed["left_behind"]:
                 raise RuntimeError("Expected .env to be excluded")
             dest = remote + "/basket"
-            pulled = json.loads(stream("env", "FABRIC_SYNC_HOME=" + remote + "/state", REMOTE,
+            pulled = json.loads(stream("env", "FABRIC_SYNC_HOME=" + remote + "/state", receiver,
                                        "pull", remote + "/store", "--name", "basket",
                                        "--tree", dest, "--json"))["sync"]
             if not pushed["snapshot"] or pulled["snapshot"] != pushed["snapshot"]:
@@ -120,6 +137,7 @@ with tempfile.TemporaryDirectory() as tmp:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("machine", type=str)
+    parser.add_argument('--receiver', type=Path, help='Stage a trusted receiver executable temporarily')
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.machine):
         parser.error("Specify one Herdr Network peer")
@@ -128,4 +146,4 @@ if __name__ == "__main__":
         if key.startswith("GIT_"):
             del os.environ[key]
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    verify(args.machine)
+    verify(args.machine, args.receiver)
