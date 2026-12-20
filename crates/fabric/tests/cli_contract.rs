@@ -396,7 +396,7 @@ fn error_document(output: &Output, what: &str) -> serde_json::Value {
     doc
 }
 
-/// Help: `--help`, `-h` and a bare group print the same layout on stdout and exit 0.
+/// Help: `--help`, `-h` and a group requiring a subcommand print the same layout on stdout and exit 0.
 #[test]
 fn every_help_has_the_layout_and_prints_on_stdout() {
     let sandbox = Sandbox::new();
@@ -463,7 +463,7 @@ fn every_help_has_the_layout_and_prints_on_stdout() {
         let output = sandbox.run(&asked);
         assert_eq!(output.status.code(), Some(0), "fabric help {name} --json");
         assert_eq!(stdout(&output), help, "fabric help {name} --json");
-        if !is_leaf(&path) {
+        if !is_leaf(&path) && find(&path).is_subcommand_required_set() {
             let bare = sandbox.run(&path);
             assert_eq!(bare.status.code(), Some(0), "bare {name}");
             assert_eq!(stdout(&bare), help, "bare {name}");
@@ -935,6 +935,18 @@ fn the_command_reference_is_up_to_date() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn bare_demo_is_local_and_does_not_require_consent() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.run(&["--non-interactive".into(), "demo".into()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("BUILD_CACHE"));
+    assert!(stderr(&output).is_empty());
+    let output = sandbox.run(&["demo".into(), "--json".into()]);
+    let doc = error_document(&output, "demo");
+    assert_eq!(doc["reason"], "invalid_arguments");
 }
 
 #[test]

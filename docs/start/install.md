@@ -1,6 +1,25 @@
 # Install
 
-For the dashboard and Capsule bridge, install the [fleet bundle](../fleet-install.md). For just the CLI, follow the instructions below.
+## Quick install
+
+The v0.4.0 release predates `fabric demo`. For the model-free walkthrough,
+use the [preview installer](../evidence/first-run.md#preview-installer) or [build from source](#build).
+
+On macOS with Homebrew:
+
+```sh
+brew install EfeDurmaz16/tap/fabric-node
+```
+
+On macOS (Apple Silicon or Intel) or Linux (x86_64, glibc 2.35+), install with SHA256 verification in Bash or Zsh:
+
+```sh
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
+```
+
+Run `fabric --version`. Both paths install the CLI. The [installer](../../install.sh) checks the archive against a pinned SHA256 before replacing `~/.local/bin/fabric`. Add the export to your shell profile to keep it on PATH. For GitHub attestation verification, see below.
+
+For the dashboard and Capsule bridge, install the [fleet bundle](../fleet-install.md).
 
 ## Download a release
 
@@ -49,6 +68,8 @@ git clone https://github.com/EfeDurmaz16/fabric
 cd fabric
 cargo build --release -p fabric --locked
 ```
+
+Run `target/release/fabric demo` to see two local workers place a job without a model.
 
 The binary is `target/release/fabric`. Copy it to a directory on your `PATH` that you can write without `sudo`, such as `~/.local/bin`:
 

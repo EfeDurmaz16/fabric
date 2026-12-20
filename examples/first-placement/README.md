@@ -1,4 +1,10 @@
-# Run your first two Fabric jobs
+# Try placement on one laptop
+
+Run `fabric demo` with the [source build](../../docs/start/install.md#build).
+It starts two local workers and checks the actual placement of one job.
+The agent is a built-in ACP stand-in. The v0.4.0 binaries predate this command.
+
+## Run two jobs from source
 
 From the root of a Fabric checkout on macOS or Linux, run:
 
@@ -22,4 +28,4 @@ Build the project: succeeded
 
 The node, placement decision, and job journal are real. A local ACP fixture stands in for the model. No cloud account or model login is required. The script uses fresh state and stops both nodes on exit.
 
-To run a real turn locally, follow [One Mac, first run](../../README.md#one-mac-first-run). To set up your own workers, see the [managed jobs guide](../../docs/guides/managed-jobs.md#run-on-a-paired-runner-and-disconnect) and [placement rules](../../docs/adr/0026-resource-placement.md).
+To run a real turn locally, follow [Two jobs with Codex](../../README.md#try-two-jobs-with-codex). To set up your own workers, see the [managed jobs guide](../../docs/guides/managed-jobs.md#run-on-a-paired-runner-and-disconnect) and [placement rules](../../docs/adr/0026-resource-placement.md).

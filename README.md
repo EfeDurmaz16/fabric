@@ -2,9 +2,47 @@
 
 Run coding agents in parallel on your own machines. Fabric picks an eligible worker for each job. Close your terminal, then come back to compare their edits.
 
-## Try two jobs
+## Try Fabric without a model
 
-[Install Fabric](docs/start/install.md) on macOS or Linux. Check that `fabric init --help` works. Sign in to Codex and open the root of a trusted Git project with a committed README. Use a model your account can run. Model usage may cost money.
+```sh
+fabric demo
+```
+
+Two workers start on your laptop. One job needs a dummy secret called
+`BUILD_CACHE`. Fabric chooses a worker and checks the recorded decision.
+
+```text
+Two local workers ready: tests and build.
+Job succeeded on build. Worker tests could not resolve BUILD_CACHE.
+```
+
+The agent is a local stand-in. Both workers stop on exit. No Python,
+sign-in or model call is needed.
+
+**Version note:** use the [preview installer](docs/evidence/first-run.md#preview-installer) or [build from source](docs/start/install.md#build).
+The v0.4.0 downloads below do not include `fabric demo`.
+
+## Install the released CLI
+
+On macOS with Homebrew:
+
+```sh
+brew install EfeDurmaz16/tap/fabric-node
+```
+
+On macOS (Apple Silicon or Intel) or Linux (x86_64, glibc 2.35+), install with SHA256 verification in Bash or Zsh:
+
+```sh
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
+```
+
+[Verify a download or build from source](docs/start/install.md#download-a-release).
+
+[Stuck installing?](https://github.com/EfeDurmaz16/fabric/issues/new?template=install.yml) · [Tried Fabric on your own work?](https://github.com/EfeDurmaz16/fabric/issues/new?template=real-work.yml)
+
+## Try two jobs with Codex
+
+Check that `fabric init --help` works. Sign in to Codex and open the root of a trusted Git project with a committed README. Use a model your account can run. Model usage may cost money.
 
 Each Codex agent can edit its own copy of Git HEAD. Your checkout stays untouched. Add `--plan` to preview files without starting jobs.
 
@@ -33,7 +71,7 @@ The [two agent walkthrough](docs/evidence/two-codex/README.md) shows what the re
 
 The [fleet bundle](docs/fleet-install.md) packages the CLI, dashboard and Capsule together. [Choose the files each agent receives](docs/fleet-console.md#limit-each-job-to-named-files), allow one extra worker if needed and test both changes before applying them.
 
-[Nanocode Hands](examples/nanocode-hands/README.md) · [HarnessAgent v2 pilot](examples/harness-agent/README.md) · [First fleet](docs/start/first-fleet.md) · [Demo without a model](examples/first-placement/README.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Daytona recovery](examples/daytona-fleet/README.md) · [Pi recovery](examples/pi-durable/README.md)
+[Nanocode Hands](examples/nanocode-hands/README.md) · [HarnessAgent v2 pilot](examples/harness-agent/README.md) · [First fleet](docs/start/first-fleet.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Daytona recovery](examples/daytona-fleet/README.md) · [Pi recovery](examples/pi-durable/README.md)
 
 [Portable workspaces](docs/workspaces.md) · [Incremental SSH pushes](docs/delta-transfer.md#ssh-push-metadata) · [Fluid sprint and local tests](docs/fluid-sprint.md)
 
