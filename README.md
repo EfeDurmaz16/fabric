@@ -2,7 +2,27 @@
 
 Run coding agents in parallel on your own machines. Fabric picks an eligible worker for each job. Close your terminal, then come back to compare their edits.
 
-## Try Fabric in two minutes without a model
+## Try Fabric without a model
+
+```sh
+fabric demo
+```
+
+Two workers start on your laptop. One job needs a dummy secret called
+`BUILD_CACHE`. Fabric chooses a worker and checks the recorded decision.
+
+```text
+Two local workers ready: tests and build.
+Job succeeded on build. Worker tests could not resolve BUILD_CACHE.
+```
+
+The agent is a local stand-in. Both workers stop on exit. No Python,
+sign-in or model call is needed.
+
+**Version note:** the demo requires [this source build](docs/start/install.md#build).
+The v0.4.0 downloads below do not include `fabric demo`.
+
+## Install the released CLI
 
 On macOS with Homebrew:
 
@@ -17,22 +37,6 @@ mkdir -p ~/.local/bin && curl -fsSL https://github.com/EfeDurmaz16/fabric/releas
 ```
 
 [Verify a download or build from source](docs/start/install.md#download-a-release).
-
-With Git and Python 3 installed, run this [small example](examples/first-placement/try.py)
-from any directory. Two workers start on your laptop. One job needs a
-dummy secret called `BUILD_CACHE`. Fabric decides where it runs.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/0c0c6a721e21d9c196f71c3071cdff3ca60fe45b/examples/first-placement/try.py | python3 -
-```
-
-```text
-Two local workers ready: tests and build.
-Job succeeded on build. Worker tests could not resolve BUILD_CACHE.
-```
-
-A local test program stands in for the agent. The script checks Fabric's
-placement record and stops both workers. No account or API key needed.
 
 [Stuck installing?](https://github.com/EfeDurmaz16/fabric/issues/new?template=install.yml) · [Tried Fabric on your own work?](https://github.com/EfeDurmaz16/fabric/issues/new?template=real-work.yml)
 

@@ -40,12 +40,29 @@ jobs:
           with tempfile.TemporaryDirectory() as work:
               os.chdir(work)
               start = time.monotonic()
-              run('install', recipes[0 if mac else 1])
+              run('install', recipes[1 if mac else 2])
               if not mac:
                   os.environ['PATH'] = str(pathlib.Path.home()/'.local/bin') + ':' + os.environ['PATH']
               run('version', 'fabric --version')
-              run('demo', recipes[2] + ' | tee result')
-              if 'Job succeeded on build. Worker tests could not resolve BUILD_CACHE.' not in pathlib.Path('result').read_text():
-                  sys.exit('Missing placement result')
               print('total', round(time.monotonic()-start, 3))
           PY
+
+  direct-mac:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Time the verified Apple Silicon archive without Homebrew
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          base=https://github.com/EfeDurmaz16/fabric/releases/download/v0.4.0
+          file=fabric-aarch64-apple-darwin.tar.gz
+          time {
+            curl -fsSLO "$base/$file" -O "$base/$file.sha256"
+            shasum -a 256 -c "$file.sha256"
+            tar -xzf "$file"
+            mkdir -p "$HOME/.local/bin"
+            install -m 755 fabric-aarch64-apple-darwin/fabric "$HOME/.local/bin/fabric"
+            "$HOME/.local/bin/fabric" --version
+          }

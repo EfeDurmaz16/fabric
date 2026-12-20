@@ -24,11 +24,11 @@ Two local workers ready: tests and build.
 Job succeeded on build. Worker tests could not resolve BUILD_CACHE.
 ```
 
-## Reproduce
+## Reproduce the original baseline
 
-Follow the [README](../../README.md#try-fabric-in-two-minutes-without-a-model)
+Follow the [README](https://github.com/EfeDurmaz16/fabric/blob/7fcd053c/README.md)
 on a fresh Mac with Homebrew, Git and Python 3. The
-[check](../../.github/workflows/first-run.yml) used GitHub's macos-15 image
+[check](https://github.com/EfeDurmaz16/fabric/blob/7fcd053c/.github/workflows/first-run.yml) used GitHub's macos-15 image
 20261215.0602.1 with Homebrew 7.0.21. It rejected an existing Fabric command
 or default state directory and ran the README commands outside the checkout.
 VM startup, checkout, reading time and installation of prerequisites are excluded.

@@ -2,6 +2,9 @@
 
 ## Quick install
 
+The v0.4.0 release predates `fabric demo`. For the model-free walkthrough,
+use the [source build](#build) until the next release.
+
 On macOS with Homebrew:
 
 ```sh
@@ -68,6 +71,8 @@ git clone https://github.com/EfeDurmaz16/fabric
 cd fabric
 cargo build --release -p fabric --locked
 ```
+
+Run `target/release/fabric demo` to see two local workers place a job without a model.
 
 The binary is `target/release/fabric`. Copy it to a directory on your `PATH` that you can write without `sudo`, such as `~/.local/bin`:
 

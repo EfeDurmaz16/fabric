@@ -1,6 +1,8 @@
-# Try placement with the installed CLI
+# Try placement on one laptop
 
-See the [two minute walkthrough](../../README.md#try-fabric-in-two-minutes-without-a-model) or run `python3 examples/first-placement/try.py` from a checkout. This runs one example job.
+Run `fabric demo` with the [source build](../../docs/start/install.md#build).
+It starts two local workers and checks the actual placement of one job.
+The agent is a built-in ACP stand-in. The v0.4.0 binaries predate this command.
 
 ## Run two jobs from source
 
