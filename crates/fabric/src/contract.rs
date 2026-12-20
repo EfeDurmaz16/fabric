@@ -792,6 +792,7 @@ fn parsing_command(argv: &[OsString]) -> Command {
         Some("facade") => group::<crate::managed::FacadeCommand>("facade"),
         Some("psf") => group::<crate::psf::PsfCommand>("psf"),
         Some("audit") => group::<crate::audit::AuditCommand>("audit"),
+        Some("demo") => group::<crate::demo::Demo>("demo"),
         Some("codex-runner") => group::<crate::codex_runner::RunnerCommand>("codex-runner"),
         _ => Cli::command().disable_version_flag(true).subcommand(
             Command::new("help").defer(|help| help.arg(Arg::new("command").num_args(0..))),
