@@ -88,3 +88,29 @@ The cloud test driver initially timed out waiting for the local relay.
 It retried on the same sandbox. After verification, the temporary tunnel
 logged a refused reconnect as the relay shut down. The example exited
 with status 0 before the sandbox was deleted.
+
+## Choose a peer for the verification job
+
+Run from the repository root with a list of trusted, paired machines.
+The example checks membership, queries each peer over Herdr, filters by
+operating system and chooses the lowest one minute load per logical CPU.
+
+```sh
+python3 examples/herdr/route.py Linux desk buildbox
+(cd examples/herdr && python3 -m unittest test_route)
+```
+
+This example runs the disposable test above, not an agent session.
+The CLI never buys capacity. An embedding driver can pass a scoped
+`provision` callback to `route.run`. Only a confirmed Linux mismatch
+calls it once. Missing members and failed probes abort. The callback
+returns the newly paired peer name and environment. The driver owns
+credentials, enrollment, lifetime and cleanup. The router checks the new
+peer before sending the snapshot. Load is a hint, not a reservation.
+
+A local integration run used a private test relay and a separate Capsule
+driver. A Darwin request used the existing Mac peer with zero creates.
+A Linux request triggered one network isolated Docker container on that
+same Mac. The new peer joined, passed both tests with the restored edit
+and was destroyed. This does not establish cloud provisioning or daemon
+scheduling.
