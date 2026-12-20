@@ -77,6 +77,11 @@ def overflow(env, model_port, daytona_key):
             raise RuntimeError('Provider failed. Check cleanup log.')
 
 
+# Capture pins Git refs in the shared checkout. Serialize only the push,
+# leaving restores and Codex execution independent.
+_capture_lock = threading.Lock()
+
+
 def review(peer, sync, codex, goal, port, key, env, digest, barrier):
     def stream(*args, **kw):
         return invoke(HC, 'stream', '--on', peer, '--', *args, **kw)
@@ -86,7 +91,7 @@ def review(peer, sync, codex, goal, port, key, env, digest, barrier):
         raise RuntimeError('Invalid peer path')
     try:
         dest = root+'/work'
-        with tempfile.TemporaryDirectory() as state:
+        with _capture_lock, tempfile.TemporaryDirectory() as state:
             sent = json.loads(invoke('fabric-sync', 'push', f'herdr://{peer}{root}/store',
                               '--tree', '.', '--name', 'review', '--json', timeout=90,
                               env=dict(env, FABRIC_SYNC_HOME=state, FABRIC_SYNC_REMOTE=sync)))['sync']
