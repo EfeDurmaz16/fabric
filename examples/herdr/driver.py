@@ -1,0 +1,119 @@
+"""Opt-in, single-job Fabric driver for trusted Herdr test networks."""
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+from gate import gateway, MODEL
+from route import choose
+
+HERE = Path(__file__).resolve().parent
+HC = os.environ.get('FABRIC_SYNC_HC', 'hc')
+
+
+def invoke(*argv, data=b'', timeout=30, env=None):
+    p = sp.run(argv, input=data, stdout=sp.PIPE, timeout=timeout, env=env)
+    if p.returncode:
+        raise RuntimeError(f'{argv[0]} exited {p.returncode}')
+    return p.stdout
+
+
+@contextlib.contextmanager
+def overflow(env, model_port, daytona_key):
+    if os.environ.get('FABRIC_ALLOW_DAYTONA') != 'one':
+        raise RuntimeError('No eligible peer. Explicit cloud approval required.')
+    relay = int(os.environ['HERDR_RELAY_PORT'])
+    status = json.loads(invoke(HC, '--json', 'network', 'status'))
+    owner = status['own_name']
+    if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]*', owner) or any(
+            m['name'] == 'box-b' for m in status['members']):
+        raise RuntimeError('Expected a dedicated network with an unused box-b name')
+    provider = {k: os.environ[k] for k in ('PATH', 'HOME',
+                'HERDR_CAPSULE_ROOT', 'HERDR_CODEX_LINUX', 'HERDR_SYNC_LINUX', 'HERDR_HC_LINUX')}
+    if not daytona_key:
+        raise RuntimeError("Missing local Daytona credential")
+    provider['DAYTONA_API_KEY'] = daytona_key
+    provider['HERDR_MODEL_PORT'] = str(model_port)
+    invite = json.loads(invoke(HC, '--json', 'invite', '--outbound', 'off',
+                               '--inbound', owner, '--ttl', '10m'))['token']
+    print('No Linux peer. Provisioning one private Capsule worker.', flush=True)
+    proc = sp.Popen(['node', HERE/'daytona/provider.cjs'], stdin=sp.PIPE,
+                    stdout=sp.PIPE, text=True, env=provider)
+    try:
+        print(json.dumps([relay, invite+'\n']), file=proc.stdin, flush=True)
+        path = proc.stdout.readline().strip()
+        if not re.fullmatch('/tmp/h[a-f0-9]+/fabric-sync', path):
+            raise RuntimeError('Missing worker path')
+        for _ in range(40):
+            try:
+                if choose('Linux', ['box-b'], env) == 'box-b':
+                    break
+            except RuntimeError:
+                pass
+            time.sleep(.25)
+        else:
+            raise RuntimeError('Linux worker failed admission')
+        yield 'box-b', path, str(Path(path).with_name('codex'))
+    finally:
+        proc.stdin.close()
+        if proc.wait(timeout=100):
+            raise RuntimeError('Provider failed. Check cleanup log.')
+
+
+def review(peer, sync, codex, goal, port, key, env):
+    def stream(*args, **kw):
+        return invoke(HC, 'stream', '--on', peer, '--', *args, **kw)
+
+    root = stream('mktemp', '-d', '/tmp/fabric-herdr.XXXXXXXXXX').decode().strip()
+    if not re.fullmatch(r'/tmp/fabric-herdr\.[A-Za-z0-9]{10}', root):
+        raise RuntimeError('Invalid peer path')
+    try:
+        dest = root+'/work'
+        with tempfile.TemporaryDirectory() as state:
+            sent = json.loads(invoke('fabric-sync', 'push', f'herdr://{peer}{root}/store',
+                              '--tree', '.', '--name', 'review', '--json', timeout=90,
+                              env=dict(env, FABRIC_SYNC_HOME=state, FABRIC_SYNC_REMOTE=sync)))['sync']
+        restored = json.loads(stream('env', 'FABRIC_SYNC_HOME='+root+'/state', sync,
+                              'pull', root+'/store', '--name', 'review', '--tree', dest,
+                              '--json', timeout=90))['sync']
+        if not sent['snapshot'] or restored['snapshot'] != sent['snapshot']:
+            raise RuntimeError('Snapshot mismatch')
+        print('Verified snapshot on', peer, sent['snapshot'][:12], flush=True)
+        data = json.dumps([codex, port, MODEL, goal, key]).encode()
+        out = invoke(HC, 'stream', '--on', peer, '--cwd', dest, '--', 'python3',
+                     '-I', '-c', (HERE/'peer.py').read_text(), data=data, timeout=120)
+        print(out.decode().strip())
+    finally:
+        stream('rm', '-rf', '--', root)
+        stream('test', '!', '-e', root)
+
+
+def main(config, goal):
+    cfg = json.loads(Path(config).read_text())
+    if set(cfg) != {'os', 'peers'} or not isinstance(cfg['peers'], list):
+        raise ValueError('Expected os and peers')
+    token = os.environ.pop('VERCEL_OIDC_TOKEN')
+    daytona_key = os.environ.pop('DAYTONA_API_KEY', None)
+    env = os.environ.copy()
+    if not invoke('git', 'diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--').strip():
+        raise RuntimeError('Review requires a tracked change')
+
+    peer = choose(cfg['os'], cfg['peers'], env)
+    with gateway(token) as (port, key):
+        if peer:
+            review(peer, env.get('FABRIC_SYNC_REMOTE', 'fabric-sync'),
+                   env.get('HERDR_CODEX', 'codex'), goal, port, key, env)
+        elif cfg['os'] == 'Linux':
+            with overflow(env, port, daytona_key) as worker:
+                review(*worker, goal, port, key, env)
+        else:
+            raise RuntimeError('No eligible peer')
+
+
+if __name__ == '__main__':
+    main(*sys.argv[1:])

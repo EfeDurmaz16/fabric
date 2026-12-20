@@ -124,3 +124,50 @@ The cloud phase took 16.835 s from creation request through confirmed
 deletion, including setup and tests. The push alone took 1.294 s.
 This single run used Python tests without model calls. The local driver
 and cloud credentials are not part of the example CLI.
+
+## Experimental Codex review through fabric run
+
+Use a disposable Git project with a tracked change, a trusted Mac peer
+on this host and an isolated Herdr test relay. This example reviews the
+tracked diff in a read-only Codex turn on the peer. It returns text and
+leaves the checkout unchanged. The snapshot includes more than the diff.
+Inspect the entire repository before running. Never use private data.
+
+Build both binaries with `cargo build --locked -p fabric -p fabric-sync`.
+Set FABRIC_ROOT to this checkout and supply a short-lived test project
+VERCEL_OIDC_TOKEN locally. Model calls can cost money.
+
+```sh
+export PATH="$FABRIC_ROOT/target/debug:$PATH"
+export FABRIC_HERDR_DRIVER="$FABRIC_ROOT/examples/herdr/driver.py"
+export HERDR_CODEX="$(command -v codex)"
+export FABRIC_SYNC_REMOTE="$FABRIC_ROOT/target/debug/fabric-sync"
+printf '%s\n' '{"os":"Darwin","peers":["desk"]}' > /tmp/desk.json
+fabric run --herdr /tmp/desk.json --goal "Identify the bug and give a failing input"
+```
+
+Use a trusted local config outside the project. The example requires
+Python 3.9+, Git, Herdr Core, and matching Codex versions. The Mac peer
+must share the coordinator's loopback interface for the model gateway.
+The CLI runs a trusted absolute driver path. It bypasses the normal daemon
+queue and supports one foreground goal without retry or session migration.
+
+For an opt-in Linux fallback change the OS to Linux and keep the same
+trusted peers. The following settings are required in this test setup.
+
+* Use a dedicated admin network with a loopback relay. Set HERDR_RELAY_PORT
+  to its local port. Reserve the name box-b for the new peer.
+* Set HERDR_CAPSULE_ROOT to the absolute Capsule checkout with core and
+  daytona built. Use revision 8e823ef0c0563224eb2f03cc8b373582d8e3971f.
+* Set HERDR_HC_LINUX, HERDR_SYNC_LINUX and HERDR_CODEX_LINUX to absolute
+  paths to trusted x86_64 Linux binaries. Set DAYTONA_API_KEY locally.
+* Set FABRIC_ALLOW_DAYTONA=one for this invocation only. A confirmed OS
+  mismatch permits one paid EU sandbox with a ten minute TTL. Failures
+  and blocked peers do not authorize new capacity. Never retry an
+  ambiguous create until checking Daytona. Confirm the final 404.
+
+The private sandbox forwards the test relay and a process-local gateway
+through authenticated Daytona PTYs. A temporary bearer sent over stdin
+permits up to four Responses requests to a single model per job. The
+upstream project token stays on the coordinator. Public Herdr hosting,
+arbitrary remote networks, and production isolation are outside this demo.
