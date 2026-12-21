@@ -42,3 +42,18 @@ ten minutes each. A failure must be investigated before a new invocation.
 The first [live pilot](session-pilot.jsonl) stopped during Daytona extraction.
 macOS metadata warnings were mixed with stdout. The revised build excludes
 extended attributes and checks the extracted interpreter before execution.
+
+## Successful live rerun
+
+[Raw events](session-live.jsonl) show one Kanban card, one run and one
+Hermes session. E2B saved two messages and a 26,673 byte checkpoint.
+After E2B returned 404, Daytona restored the workspace and SQLite backup
+in 7.114 s. The second Sol turn recalled the random receipt without it
+appearing in the follow-up prompt. Four messages were persisted 20.497 s
+after confirmed deletion. The target passed add and twice checks, returned
+404 after cleanup, and the board marked the card done.
+
+The Fabric supervisor took 70.080 s including runtime setup, both model
+calls and cleanup. This is one successful rerun after the extraction
+failure, not a latency distribution. The model calls used the ChatGPT
+Codex session via the local relay. No live process memory was transferred.

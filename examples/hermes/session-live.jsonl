@@ -1,0 +1,10 @@
+{"phase":"a","input_tokens":461,"output_tokens":13,"ms":43819}
+{"session":"2926527f-575b-4ca4-b720-08dd8e80a14b","messages":2,"phase":"a","ms":45413}
+{"card":"t_0c311de0","run":"1","checkpoint":"d7d35acb88110e84c26b05c818e6bc154e305781935153a64e19a402d5b845bc","bytes":26673,"ms":46372}
+{"name":"e2b","deleted":true,"verified404":true,"ms":47116}
+{"restoredMs":7114}
+{"phase":"b","input_tokens":516,"output_tokens":25,"ms":66393}
+{"session":"2926527f-575b-4ca4-b720-08dd8e80a14b","messages":4,"phase":"b","ms":67613}
+{"name":"daytona","deleted":true,"verified404":true,"ms":70080}
+{"passed":true,"live":true,"card":"t_0c311de0","run":"1","sid":"2926527f-575b-4ca4-b720-08dd8e80a14b","ms":70080}
+{"card": "t_0c311de0", "run": 1, "status": "done"}
