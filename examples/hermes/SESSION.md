@@ -1,6 +1,6 @@
 # Resume a Hermes conversation on a new provider
 
-Run from examples/hermes after the [stock and SDK setup](README.md).
+Start with the [three run modes](README.md).
 Use a separate synthetic board only. This exercise moves a complete
 single-session SQLite backup and one code file. It does not copy the user's
 Hermes home, Kanban database, environment, model tokens, or a running process.
@@ -26,19 +26,6 @@ The model runs remotely at the provider. Hermes runs inside the sandboxes.
 The host sees the synthetic messages and checkpoint in memory. No durable
 host crash recovery, arbitrary tool replay or in-flight stream resume is tested.
 
-```sh
-export CAPSULE_CORE=/absolute/path/to/capsule/packages/core/dist/index.js
-bash build-linux.sh ../../../hermes-stock
-# Set HERMES_BUNDLE to the archive printed above.
-export HERMES_BUNDLE=/absolute/path/to/hermes.tar.gz
-"$PY" session.py
-# One live pair only after confirming credits and setting the provider variables.
-PI_FREE_CONFIRMED=yes HERMES_PAIR=live "$PY" session.py
-```
-
-Both commands use live model calls. The first uses two disposable local
-directories. The second requests one E2B and one Daytona machine, capped at
-ten minutes each. A failure must be investigated before a new invocation.
 The first [live pilot](session-pilot.jsonl) stopped during Daytona extraction.
 macOS metadata warnings were mixed with stdout. The revised build excludes
 extended attributes and checks the extracted interpreter before execution.

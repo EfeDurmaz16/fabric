@@ -10,6 +10,7 @@ import {runRecoverable} from '../../sdk/typescript/dist/harness.js';
 import {open} from './cloud.mjs';
 
 const [card,run] = process.argv.slice(2);
+const fixture = process.env.HERMES_PAIR === 'fixture';
 const live = process.env.HERMES_PAIR === 'live';
 const core = await import(process.env.CAPSULE_CORE);
 const hash = b => createHash('sha256').update(b).digest('hex');
@@ -78,7 +79,10 @@ async function turn(box,phase){
     assert(JSON.stringify(turns[0]).includes(proof));
     if(phase==='b')assert(!JSON.stringify(turns[2]).includes(proof));
     await grant('model');
-    const reply=spawnSync(process.env.PY,['relay.py'],{input:req,timeout:24000,encoding:'utf8'});
+    const reply=fixture ? {status:0,stdout:JSON.stringify({
+      text:phase==='a'?fixed:proof+'\ndef twice(x):\n    return add(x,x)',
+      input_tokens:0,output_tokens:0
+    })} : spawnSync(process.env.PY,['relay.py'],{input:req,timeout:24000,encoding:'utf8'});
     assert.equal(reply.status,0,reply.stderr);
     const {input_tokens,output_tokens}=JSON.parse(reply.stdout);
     log({phase,input_tokens,output_tokens,ms:ms()});
@@ -132,5 +136,5 @@ try{
     await turn(box,'b');
     assert.equal(await box.run(clean+' -c "from calc import add,twice; assert add(3,2)==5 and twice(21)==42; print(42)"'),'42');
   }});
-  log({passed:true,live,card,run,sid,ms:ms()});
+  log({passed:true,fixture,live,card,run,sid,ms:ms()});
 }finally{lines.close()}

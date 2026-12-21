@@ -1,4 +1,50 @@
-# Hermes Kanban placement pilot
+# Resume one Hermes conversation across two machines
+
+E2B runs Hermes and fixes a Python function. Fabric saves the file and
+a backup of the Hermes session, then verifies that E2B is gone before
+starting Daytona. In the same Kanban run, Hermes recalls a random receipt
+from the first message and adds a second function. Both tests must pass.
+
+## Try it without credentials
+
+From the Fabric checkout on macOS with Git, Node 22, Bun, pnpm 10.32.1
+and uv, run the following command. It downloads pinned public sources
+and builds the SDKs. No model login, sandbox account or Rust build is required.
+
+```sh
+bash examples/hermes/try.sh
+```
+
+Look for the same session ID with 2 then 4 messages, `"passed":true`
+and a final `done` card. This uses real Hermes processes in separate local
+directories with scripted model replies. The provider names are labels
+in this mode. Dependencies stay in `~/.cache/fabric-hermes` by default.
+
+## Use Sol or real sandboxes
+
+`bash examples/hermes/try.sh local` makes two real GPT 6.2 Sol calls
+using an active ChatGPT Codex login with access to that model. It keeps
+both processes local. For a paid run, use a dedicated test account for
+each provider. Store only E2B_API_KEY and DAYTONA_API_KEY as unquoted
+assignments in a private file outside the repository with mode 0600.
+Unset inherited E2B and Daytona environment variables first.
+
+```sh
+bash examples/hermes/try.sh build
+# Use the archive path printed by the build.
+export HERMES_BUNDLE=/absolute/path/to/hermes.tar.gz
+export PI_PROVIDER_FILE=/absolute/path/to/providers.env
+PI_FREE_CONFIRMED=yes bash examples/hermes/try.sh live
+```
+
+Live mode requests one E2B and one Daytona sandbox for up to ten minutes
+each. Only use synthetic data. Check the provider inventory after any error.
+[Live results](session-live.jsonl) and [protocol details](SESSION.md)
+cover a single successful rerun after [an extraction failure](session-pilot.jsonl).
+
+## Earlier experiment with the model on the host
+
+The remaining sections cover the separate file transfer baseline in `run.py`.
 
 A disposable board dispatches a fixed arithmetic repair through a custom
 worker lane. Fabric's TypeScript resolver leases a local slot first and
