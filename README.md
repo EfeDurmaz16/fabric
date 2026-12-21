@@ -4,6 +4,8 @@ Run coding agents in parallel on your own machines. Fabric picks an eligible wor
 
 ## Try Fabric without a model
 
+[Install Fabric](#install-the-released-cli), then run
+
 ```sh
 fabric demo
 ```
@@ -19,9 +21,6 @@ Job succeeded on build. Worker tests could not resolve BUILD_CACHE.
 The agent is a local stand-in. Both workers stop on exit. No Python,
 sign-in or model call is needed.
 
-**Version note:** use the [preview installer](docs/evidence/first-run.md#preview-installer) or [build from source](docs/start/install.md#build).
-The v0.4.0 downloads below do not include `fabric demo`.
-
 ## Install the released CLI
 
 On macOS with Homebrew:
@@ -33,7 +32,7 @@ brew install EfeDurmaz16/tap/fabric-node
 On macOS (Apple Silicon or Intel) or Linux (x86_64, glibc 2.35+), install with SHA256 verification in Bash or Zsh:
 
 ```sh
-(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/552fa9c1ed644cf4cd0bead402be86cc2985fcd7/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 [Verify a download or build from source](docs/start/install.md#download-a-release).

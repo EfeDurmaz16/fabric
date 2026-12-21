@@ -5,9 +5,11 @@ on:
       - README.md
       - install.sh
       - scripts/test-first-install.sh
+      - scripts/time-first-run.py
       - docs/start/install.md
       - examples/first-placement/**
       - .github/workflows/first-run.yml
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -16,6 +18,11 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, ubuntu-24.04]
+        method: [direct, brew]
+        sample: [1, 2, 3]
+        exclude:
+          - os: ubuntu-24.04
+            method: brew
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -23,44 +30,5 @@ jobs:
         with:
           persist-credentials: false
       - run: sh scripts/test-first-install.sh
-      - name: Time the README commands outside the checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import os, pathlib, re, shutil, subprocess, sys, tempfile, time
-          recipes = re.findall(r'```sh\n(.*?)\n```', pathlib.Path('README.md').read_text(), re.S)
-          mac = sys.platform == 'darwin'
-          if shutil.which('fabric') or (pathlib.Path.home()/'.fabric').exists():
-              sys.exit('Expected a fresh runner without Fabric')
-          print(os.environ['ImageOS'], os.environ['ImageVersion'], flush=True)
-          if mac:
-              subprocess.run(['brew', '--version'], check=True)
-          def run(label, cmd):
-              start = time.monotonic()
-              subprocess.run(['bash', '-eo', 'pipefail', '-c', cmd], check=True)
-              print(label, round(time.monotonic()-start, 3), flush=True)
-          with tempfile.TemporaryDirectory() as work:
-              os.chdir(work)
-              start = time.monotonic()
-              run('install', recipes[1 if mac else 2])
-              if not mac:
-                  os.environ['PATH'] = str(pathlib.Path.home()/'.local/bin') + ':' + os.environ['PATH']
-              run('version', 'fabric --version')
-              print('total', round(time.monotonic()-start, 3))
-          PY
-
-  direct-mac:
-    runs-on: macos-15
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Test the verified README installer without Homebrew
-        run: |
-          python3 - <<'PY'
-          import pathlib, re, subprocess
-          command = re.findall(r'```sh\n(.*?)\n```', pathlib.Path('README.md').read_text(), re.S)[2]
-          subprocess.run(['bash', '-eo', 'pipefail', '-c', command + ' && "$HOME/.local/bin/fabric" --version'], check=True)
-          PY
+      - name: Time README install through verified placement
+        run: python3 scripts/time-first-run.py "${{ matrix.method }}"

@@ -1,5 +1,34 @@
 # From Homebrew to the first placement
 
+## Published v0.5.0
+
+[December 21, 2026 run](https://github.com/EfeDurmaz16/fabric/actions/runs/50704588359)
+on nine independent GitHub hosted runners. Each started without Fabric.
+[The timer](../../scripts/time-first-run.py) started before the README install
+command. All times are cumulative seconds. Result means the CLI confirmed
+both the selected worker and why the other worker was excluded. Exit includes
+cleanup. Each job then checked the installed version. Runner allocation,
+checkout and preinstalled tools are outside the timer.
+
+| Platform and method | Installed | Ready | Result | Exit |
+| --- | ---: | ---: | ---: | ---: |
+| macOS 15 direct 1 | 0.6498 | 0.7419 | 0.8576 | 0.8813 |
+| macOS 15 direct 2 | 0.5287 | 0.5903 | 0.6430 | 0.6653 |
+| macOS 15 direct 3 | 0.6361 | 0.7166 | 0.8689 | 0.8932 |
+| Ubuntu 24.04 direct 1 | 0.7812 | 0.8984 | 0.9732 | 0.9942 |
+| Ubuntu 24.04 direct 2 | 0.3953 | 0.4830 | 0.5228 | 0.5299 |
+| Ubuntu 24.04 direct 3 | 1.2831 | 1.3207 | 1.3660 | 1.3763 |
+| macOS 15 brew 1 | 7.6443 | 7.7814 | 7.9197 | 7.9512 |
+| macOS 15 brew 2 | 12.6055 | 12.6729 | 12.8002 | 12.8292 |
+| macOS 15 brew 3 | 7.1779 | 7.2713 | 7.4242 | 7.4580 |
+
+All six direct installs verified the release archive and printed the result
+in under two seconds. Median time to result was 0.8576 s on Apple Silicon,
+0.9732 s on Linux x64 and 7.9197 s with Homebrew on Apple Silicon. Three
+samples per path describe these runners only. No model or cloud worker was used.
+
+## Earlier Homebrew walkthrough
+
 On 2026-12-20 UTC, the [macOS VM](https://github.com/EfeDurmaz16/fabric/actions/runs/50686174801/job/156402657746)
 printed a verified job result **about 13.88 seconds** after the install started.
 The entire command sequence including cleanup took **13.946 seconds**, below

@@ -1,8 +1,8 @@
 # Try placement on one laptop
 
-Run `fabric demo` with the [source build](../../docs/start/install.md#build).
+Run `fabric demo` with the [released CLI](../../docs/start/install.md).
 It starts two local workers and checks the actual placement of one job.
-The agent is a built-in ACP stand-in. The v0.4.0 binaries predate this command.
+The agent is a built-in ACP stand-in. Use v0.5.0 or later.
 
 ## Run two jobs from source
 
