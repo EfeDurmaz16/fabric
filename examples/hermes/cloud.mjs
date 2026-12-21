@@ -73,7 +73,8 @@ async function verify(e2b, id, key, deleted) {
   throw Error("Sandbox absence unconfirmed");
 }
 
-async function open(phase) {
+export async function open(phase, minutes = 5) {
+  assert.ok(["e2b", "daytona"].includes(phase) && [5,10].includes(minutes));
   const [source, target] = await keys();
   const e2b = phase === "e2b",
     name = e2b ? "E2B" : "Daytona";
@@ -86,7 +87,7 @@ async function open(phase) {
       const { Sandbox } = await import(pathToFileURL(sdk.resolve("e2b")));
       box = await Sandbox.create("base", {
         apiKey: key,
-        timeoutMs: 300000,
+        timeoutMs: minutes * 60000,
         secure: true,
         allowInternetAccess: false,
         network: { allowPublicTraffic: false },
@@ -119,7 +120,7 @@ async function open(phase) {
           networkBlockAll: true,
           public: false,
           autoStopInterval: 3,
-          ttlMinutes: 5,
+          ttlMinutes: minutes,
           ephemeral: true,
         },
         { timeout: 90 },
@@ -172,7 +173,7 @@ async function open(phase) {
           box.memory === 1 &&
           box.disk === 3 &&
           box.autoDeleteInterval === 0 &&
-          Date.parse(box.autoDestroyAt) - Date.parse(box.createdAt) <= 301000,
+          Date.parse(box.autoDestroyAt) - Date.parse(box.createdAt) <= minutes * 60000 + 1000,
       );
     }
   } catch {
@@ -195,6 +196,16 @@ async function open(phase) {
   }
   return {
     destroy,
+    upload: (name, data) => safe("upload", async () => {
+      assert.match(name, /^hf-[a-z0-9.]+$/);
+      if (e2b) return box.files.write("/tmp/" + name, data);
+      await box.fs.uploadFile(data, "/tmp/" + name, 90);
+    }),
+    download: name => safe("download", async () => {
+      assert.match(name, /^hf-[a-z0-9.]+$/);
+      return Buffer.from(e2b ? await box.files.read("/tmp/" + name, {format:"bytes"})
+        : await box.fs.downloadFile("/tmp/" + name));
+    }),
     get: () =>
       safe("read", async () =>
         e2b
