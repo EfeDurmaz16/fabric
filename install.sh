@@ -20,13 +20,13 @@ install_fabric() {
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64)
             target=aarch64-apple-darwin
-            digest=21f4819242fa282dba34d72e1967754dc1b1682e370e24316bf08f49b0d82daf ;;
+            digest=d1ef00c54dd1cb9f978ff1dc6e34c37e2832a874fcff73bd4d6f0349e990c2d3 ;;
         Darwin-x86_64)
             target=x86_64-apple-darwin
-            digest=9e6b2505eec17e2b900de51f096700a7e888e20d79c803fc2454f6a6a977578c ;;
+            digest=2f76c336811eeb6fa1e3b2e3d4bbd9ecc34581309832bdbac4a8281045863153 ;;
         Linux-x86_64)
             target=x86_64-unknown-linux-gnu
-            digest=867f547975d025642b80f835362179fe44590a0817d326bc15169b51dcedc646 ;;
+            digest=49bfddfcbedab15f80e14dd749f5f568df1315acbdca52e6feed05ff1ebbcb86 ;;
         *) fail "Supported targets: macOS arm64 or x86_64, Linux x86_64 with glibc 2.35+." ;;
     esac
     bin=${HOME:?Missing HOME}/.local/bin
@@ -39,7 +39,7 @@ install_fabric() {
     case "$#:${1:-}" in
         0:)
             curl -qfsSL --proto '=https' --max-time 120 -o "$tmp/$file" \
-                "https://github.com/EfeDurmaz16/fabric/releases/download/v0.4.0/$file"
+                "https://github.com/EfeDurmaz16/fabric/releases/download/v0.5.0/$file"
             verify "$tmp/$file" "$digest" ;;
         3:--artifact)
             # For pre-release tests, authenticate only to the GitHub artifact API.
