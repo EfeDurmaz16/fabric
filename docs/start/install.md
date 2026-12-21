@@ -2,9 +2,6 @@
 
 ## Quick install
 
-The v0.4.0 release predates `fabric demo`. For the model-free walkthrough,
-use the [preview installer](../evidence/first-run.md#preview-installer) or [build from source](#build).
-
 On macOS with Homebrew:
 
 ```sh
@@ -14,10 +11,11 @@ brew install EfeDurmaz16/tap/fabric-node
 On macOS (Apple Silicon or Intel) or Linux (x86_64, glibc 2.35+), install with SHA256 verification in Bash or Zsh:
 
 ```sh
-(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/cfe58efada818006d575d4ae0bee94fbbc62bf88/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/552fa9c1ed644cf4cd0bead402be86cc2985fcd7/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Run `fabric --version`. Both paths install the CLI. The [installer](../../install.sh) checks the archive against a pinned SHA256 before replacing `~/.local/bin/fabric`. Add the export to your shell profile to keep it on PATH. For GitHub attestation verification, see below.
+Run `fabric demo` to see a local job placed without an account.
+The [installer](../../install.sh) checks the archive against a pinned SHA256 before replacing `~/.local/bin/fabric`. Add the export to your shell profile to keep it on PATH. For GitHub attestation verification, see below.
 
 For the dashboard and Capsule bridge, install the [fleet bundle](../fleet-install.md).
 
