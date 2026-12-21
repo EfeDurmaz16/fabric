@@ -78,7 +78,8 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    with HTTPServer(("127.0.0.1", 8844), Handler) as server:
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        os.environ["HF_BRIDGE_PORT"] = str(server.server_port)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         sys.argv[0] = "guest.py"
         runpy.run_path("guest.py", run_name="__main__")
