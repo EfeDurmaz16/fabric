@@ -7,24 +7,27 @@ from the first message and adds a second function. Both tests must pass.
 
 ## Try it without credentials
 
-From the Fabric checkout on macOS with Git, Node 22, Bun, pnpm 10.32.1
-and uv, run the following command. It downloads pinned public sources
-and builds the SDKs. No model login, sandbox account or Rust build is required.
+[View demo runs](https://github.com/EfeDurmaz16/fabric/actions/workflows/hermes-demo.yml)
+or fork Fabric and choose **Actions → Hermes demo → Run workflow** on your fork.
+The run summary shows the same card and session before and after recovery.
+
+From a Fabric checkout with Git, Bun and uv:
 
 ```sh
 bash examples/hermes/try.sh
 ```
 
-Look for the same session ID with 2 then 4 messages, `"passed":true`
-and a final `done` card. This uses real Hermes processes in separate local
-directories with scripted model replies. The provider names are labels
-in this mode. Dependencies stay in `~/.cache/fabric-hermes` by default.
+The first run downloads pinned sources. Two real Hermes processes use
+scripted replies in separate local directories. No model login or sandbox
+account is needed. Look for one session growing from two to four messages,
+then both tests passing. Set `HERMES_OUTPUT=json` for raw events.
+Dependencies stay in `~/.cache/fabric-hermes` by default.
 
 ## Use Sol or real sandboxes
 
 `bash examples/hermes/try.sh local` makes two real GPT 6.2 Sol calls
 using an active ChatGPT Codex login with access to that model. It keeps
-both processes local. For a paid run, use a dedicated test account for
+both processes local. For a paid run, install Node 22 and pnpm 10.32.1. Use a dedicated test account for
 each provider. Store only E2B_API_KEY and DAYTONA_API_KEY as unquoted
 assignments in a private file outside the repository with mode 0600.
 Unset inherited E2B and Daytona environment variables first.

@@ -6,11 +6,15 @@ import {execFile,spawnSync} from 'node:child_process';
 import {promisify} from 'node:util';
 import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
-import {runRecoverable} from '../../sdk/typescript/dist/harness.js';
+const {runRecoverable} = await (process.versions.bun
+  ? import('../../sdk/typescript/src/recovery.ts')
+  : import('../../sdk/typescript/dist/harness.js'));
 import {open} from './cloud.mjs';
 
 const [card,run] = process.argv.slice(2);
-const fixture = process.env.HERMES_PAIR === 'fixture';
+const mode = process.env.HERMES_PAIR ?? 'fixture';
+assert(['fixture','local','live'].includes(mode), 'Unknown Hermes mode');
+const fixture = mode === 'fixture';
 const live = process.env.HERMES_PAIR === 'live';
 const core = await import(process.env.CAPSULE_CORE);
 const hash = b => createHash('sha256').update(b).digest('hex');
@@ -41,8 +45,9 @@ const resolver=Object.assign(async ({sandboxId})=>{
   attempts.push({box,name,id:sandboxId});
   return attempts.at(-1);
 },{async release(id){
-  const {box,name,id:current}=attempts.at(-1);
-  assert.equal(id,current);
+  const acquired=attempts.find(item=>item.id===id);
+  if(!acquired)return;
+  const {box,name}=acquired;
   await box.destroy();
   if(name==='e2b') deleted=ms();
   log({name,deleted:true,verified404:live,ms:ms()});
