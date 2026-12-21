@@ -1,0 +1,2 @@
+{"case":"edit","model":"gpt-5.4-mini","success":false,"inference_ms":1702,"reported_tokens":0}
+{"case":"edit","model":"gpt-6.3-astra","success":true,"inference_ms":2141,"session_input_tokens":532,"session_output_tokens":13}
