@@ -1,0 +1,204 @@
+diff --git a/cloud/paired.mjs b/cloud/paired.mjs
+index 9994e5f..465cb40 100644
+--- a/cloud/paired.mjs
++++ b/cloud/paired.mjs
+@@ -23,7 +23,14 @@ export async function paired({
+   assert(["stock", "recover"].includes(arm));
+   const stage = process.env.SF_STAGE;
+   if (stage) assert(arm === "recover" && ["B", "C", "D", "E"].includes(stage));
+-  const reuse = arm === "recover" && stage !== "B";
++  const cold = process.env.SF_POLICY_COLD === "yes";
++  const delay = process.env.SF_RESERVE_MS;
++  if (cold) {
++    assert(stage === "E");
++    assert(delay === "on-demand" || (/^[0-9]{1,5}$/.test(delay) && Number(delay) <= 60000));
++  }
++  let timer;
++  const reuse = !cold && arm === "recover" && stage !== "B";
+   const live = Boolean(archive);
+   const path = process.env.SF_IMAGE_PATH;
+   const image = live ? await import("./image.mjs") : null;
+@@ -36,6 +43,10 @@ export async function paired({
+     else {
+       await image.prepare(box, archive);
+       log({ binaryReady: true });
++      if (cold) {
++        log({ imageReady: true, fromSnapshot: false });
++        return;
++      }
+       const id = await box.createSnapshot();
+       try {
+         await writeFile(path, id, { flag: "wx", mode: 0o600 });
+@@ -171,7 +182,7 @@ export async function paired({
+       undefined,
+       async (box) => {
+         if (live) {
+-          if (["C", "D", "E"].includes(stage))
++          if (!cold && ["C", "D", "E"].includes(stage))
+             await image.readyDay(box, log, archive);
+           else await image.prepare(box, archive);
+           if (stage === "B") {
+@@ -198,7 +209,13 @@ export async function paired({
+     await sandbox(
+       "e2b",
+       async (box) => {
+-        if (stage === "E") startTarget();
++        if (cold) {
++          log({ reserveDelay: delay });
++          if (delay !== "on-demand") {
++            if (Number(delay) === 0) startTarget();
++            else timer = setTimeout(startTarget, Number(delay));
++          }
++        } else if (stage === "E") startTarget();
+         await box.upload("hf-source", input);
+         await box.run("cp hf-source repair.py");
+         await turn(box, "a");
+@@ -232,10 +249,11 @@ export async function paired({
+       setup,
+     );
+
++    clearTimeout(timer);
+     lost = now();
+     await publish("lost", "ok");
+     if (arm === "stock") return;
+-    if (stage === "D") startTarget();
++    if (stage === "D" || (cold && delay !== "on-demand" && !target)) startTarget();
+     const restored = await wait("b.in");
+     if (!target) startTarget();
+     admitted.resolve(restored);
+@@ -243,6 +261,7 @@ export async function paired({
+     assert(result);
+     await publish("b.out", result);
+   } finally {
++    clearTimeout(timer);
+     checkpoint.resolve(null);
+     admitted.resolve(null);
+     await target;
+diff --git a/cloud/provider.mjs b/cloud/provider.mjs
+index af55e65..f059859 100644
+--- a/cloud/provider.mjs
++++ b/cloud/provider.mjs
+@@ -122,7 +122,7 @@ export async function open(phase, minutes = 5, template = "base") {
+   const key = e2b ? source : target;
+   const owner = randomUUID();
+   const sdk = createRequire(join(process.env.CAPSULE_PI_DIR, "package.json"));
+-  let box, id, api, day;
++  let box, id, api, day, resources;
+   try {
+     if (e2b) {
+       const { Sandbox } = await import(pathToFileURL(sdk.resolve("e2b")));
+@@ -141,7 +141,7 @@ export async function open(phase, minutes = 5, template = "base") {
+         pathToFileURL(sdk.resolve("@daytona/sdk"))
+       );
+       api = client(Daytona, key);
+-      if (["C", "D", "E"].includes(process.env.SF_STAGE)) {
++      if (process.env.SF_POLICY_COLD !== "yes" && ["C", "D", "E"].includes(process.env.SF_STAGE)) {
+         day = await dayTemplate(api.snapshot, process.env.SF_DAY_IMAGE);
+       }
+       const image = Image.base(
+@@ -175,19 +175,29 @@ export async function open(phase, minutes = 5, template = "base") {
+     );
+   }
+   async function destroy() {
+-    try {
+-      if (e2b) await box.kill();
+-      else await box.delete(30, true);
+-      await verify(e2b, id, key, true);
+-    } catch {
+-      console.error(name, "cleanup unconfirmed for owner", owner);
+-      throw Error(name + " cleanup unconfirmed. Check owner " + owner);
++    // Only retry deletion of this exact guest. A lost acknowledgement
++    // may mean deletion succeeded, so check absence independently.
++    for (let attempt = 0; attempt < 3; attempt++) {
++      try {
++        if (e2b) await box.kill();
++        else await box.delete(30, true);
++      } catch {
++        // Require a separate 404 even on SDK success.
++      }
++      try {
++        await verify(e2b, id, key, true);
++        return;
++      } catch {
++        if (attempt < 2) await delay(500);
++      }
+     }
++    throw Error(name + " cleanup unconfirmed. Check owner " + owner);
+   }
+   try {
+     await verify(e2b, id, key, false);
+     if (e2b) {
+       const info = await box.getInfo();
++      resources = { cpuCount: info.cpuCount, memoryMB: info.memoryMB };
+       assert.ok(
+         info.sandboxId === id &&
+           info.metadata.owner === owner &&
+@@ -198,6 +208,7 @@ export async function open(phase, minutes = 5, template = "base") {
+           info.memoryMB <= 2048,
+       );
+     } else {
++      resources = { cpuCount: box.cpu, memoryMB: box.memory * 1024 };
+       assert.ok(
+         box.labels.owner === owner &&
+           box.networkBlockAll === true &&
+@@ -236,6 +247,7 @@ export async function open(phase, minutes = 5, template = "base") {
+   let snapshotAllowed = e2b && template === "base";
+   let dayAllowed = !e2b && !day && process.env.SF_STAGE === "B";
+   const worker = {
++    resources,
+     async createDaySnapshot() {
+       assert(dayAllowed);
+       dayAllowed = false;
+diff --git a/cloud/run.mjs b/cloud/run.mjs
+index 2289205..60a602d 100644
+--- a/cloud/run.mjs
++++ b/cloud/run.mjs
+@@ -98,13 +98,14 @@ async function sandbox(name, fn, image, setup) {
+   log({ name, opening: true });
+   const box = live ? await open(name, 10, image) : await local();
+   try {
+-    log({ name, opened: true });
++    log({ name, opened: true, ...box.resources });
+     if (setup) await setup(box);
+     await box.upload("hf-task", task);
+     await box.upload("hf-check.py", checker);
+     await box.run("cp hf-task TASK.md && python3 --version");
+     return await fn(box);
+   } finally {
++    log({ name, destroyRequested: true });
+     await box.destroy();
+     log({ name, deleted: true, verified404: live });
+   }
+diff --git a/paired.py b/paired.py
+index 058ba52..3a6be49 100644
+--- a/paired.py
++++ b/paired.py
+@@ -53,8 +53,18 @@ env.update(
+     SF_BURST="0",
+     SF_ALLOW_SOL="yes" if args.live else "no",
+ )
++cold = os.environ.get("SF_POLICY_COLD") == "yes"
++if cold:
++    delay = os.environ.get("SF_RESERVE_MS", "")
++    if args.stage != "E" or args.arm != "recover":
++        sys.exit("Cold comparison requires recover --stage E")
++    if delay != "on-demand" and not (
++        delay.isascii() and delay.isdecimal() and len(delay) <= 5 and int(delay) <= 60000
++    ):
++        sys.exit("Expected on-demand or 0..60000 ms")
++    env.update(SF_POLICY_COLD="yes", SF_RESERVE_MS=delay)
+ if args.live:
+-    if not os.environ.get("SF_IMAGE_PATH"):
++    if not cold and not os.environ.get("SF_IMAGE_PATH"):
+         sys.exit("Set SF_IMAGE_PATH to a fresh private ledger path")
+     for name in (
+         "PI_PROVIDER_FILE",
+@@ -75,7 +85,7 @@ if args.stage:
+     env["SF_STOP_BIN"] = str(
+         Path(os.environ.get("SF_STOP_BIN", here / "runs/stop")).resolve(strict=True)
+     )
+-if args.live:
++if args.live and not cold:
+     existing = args.arm == "recover" and args.stage != "B"
+     paths = set()
+     for key in ["SF_IMAGE_PATH", "SF_DAY_IMAGE"] if args.stage else ["SF_IMAGE_PATH"]:
