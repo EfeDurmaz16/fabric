@@ -1007,6 +1007,7 @@ Options:
       --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
       --plan                           Check routes and declared costs offline without starting jobs
+      --policy <POLICY>                Choose auto-cost, auto-balance or auto-performance for approved overflow
       --replay-safe                    Confirm selected goals can restart from an acknowledged checkpoint
       --repo <REPO>                    Project root. Defaults to the current directory
 

@@ -22,6 +22,7 @@ mod audit;
 mod checkpoint_consumer;
 mod crashpoint;
 mod facade;
+mod history;
 mod model_gate;
 mod project;
 mod provider;

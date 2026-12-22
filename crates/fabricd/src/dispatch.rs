@@ -52,6 +52,7 @@ use crate::package::build_for_continue;
 use crate::placement::PlacementAsk;
 
 pub(crate) mod batch;
+mod policy;
 
 /// How long the loop waits before it tries a launch again whose node
 /// could not be reached, when no commit wakes it first.
@@ -380,21 +381,39 @@ struct OverflowWait {
     wake: Option<Instant>,
 }
 
+#[test]
+fn explicit_policy_does_not_contribute_to_or_expire_on_pool_bursts() {
+    let mut wait = OverflowWait::default();
+    let now = Instant::now();
+    let key = |n| (JobId::from_bytes([n; 16]), OperationId::from_bytes([n; 16]));
+    let grace = Duration::from_secs(10);
+    assert!(wait.defer(key(1), grace, None, now));
+    assert!(wait.defer(key(2), grace, Some(2), now));
+    assert_eq!(wait.wake, Some(now + grace));
+    assert!(wait.defer(key(3), grace, Some(2), now));
+    assert_eq!(wait.deadlines[&key(2)], now);
+    assert_eq!(wait.deadlines[&key(1)], now + grace);
+}
+
 impl OverflowWait {
     // Count only eligible jobs denied a steady grant in this pass. On a
     // burst, wake dispatch immediately and try again in journal order.
     // A restart can extend a grace period but cannot renew a paid lease.
-    fn defer(&mut self, effect: &PendingEffect, pool: &Pool, now: Instant) -> bool {
-        let key = (effect.job, effect.operation);
-        let deadline = *self
-            .deadlines
-            .entry(key)
-            .or_insert(now + pool.steady_wait());
+    fn defer(
+        &mut self,
+        key: (JobId, OperationId),
+        grace: Duration,
+        burst: Option<usize>,
+        now: Instant,
+    ) -> bool {
+        let deadline = *self.deadlines.entry(key).or_insert(now + grace);
         if deadline <= now {
             return false;
         }
-        self.waiting.push(key);
-        if let Some(limit) = pool.burst_at()
+        if burst.is_some() {
+            self.waiting.push(key);
+        }
+        if let Some(limit) = burst
             && self.waiting.len() >= limit
         {
             if self.waiting.len() == limit {
@@ -705,6 +724,48 @@ async fn probe_create(
     }
 }
 
+async fn defer_create(
+    authority: &Authority,
+    pool: &Pool,
+    automatic: Option<AutomaticPlacement>,
+    job: &fabric_core::managed::ManagedJob,
+    decision: &PlacementDecision,
+    wait: &mut OverflowWait,
+    effect: &PendingEffect,
+) -> Result<bool, AuthorityError> {
+    let primaries = automatic.as_ref().map_or_else(
+        || pool.overflow_primaries(),
+        |auto| std::slice::from_ref(&auto.primary),
+    );
+    if primaries
+        .iter()
+        .any(|&node| authority.empty_exclusion(node, job).is_none())
+    {
+        let key = (effect.job, effect.operation);
+        let grace = if wait.deadlines.contains_key(&key) {
+            Duration::ZERO
+        } else {
+            policy::grace(
+                authority,
+                pool,
+                automatic,
+                job.intent.acceptance.first(),
+                decision,
+            )
+            .await?
+        };
+        let burst = if automatic.is_some_and(|a| a.policy.is_some()) {
+            None
+        } else {
+            pool.burst_at()
+        };
+        if wait.defer(key, grace, burst, Instant::now()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Places `effect`'s create once and records the decision.
 async fn place_create(
     authority: &Authority,
@@ -782,24 +843,20 @@ async fn place_create(
                 Err(error) => return Err(error),
             }
         }
+        if pool.batch_spent(&state) {
+            tracing::warn!(job = %effect.job, "Capsule batch start limit exhausted, only steady capacity remains");
+        } else {
+            if defer_create(authority, pool, automatic, job, &decision, wait, effect).await? {
+                return Ok(PlacementProgress::WaitingForSteady);
+            }
+            if pool.reserve_overflow(authority, effect, &state).await? {
+                return Ok(wait.after_reservation(effect, pool, automatic.is_some()));
+            }
+        }
         let primaries = automatic.as_ref().map_or_else(
             || pool.overflow_primaries(),
             |auto| std::slice::from_ref(&auto.primary),
         );
-        if pool.batch_spent(&state) {
-            tracing::warn!(job = %effect.job, "Capsule batch start limit exhausted, only steady capacity remains");
-        } else if !pool.steady_wait().is_zero()
-            && primaries
-                .iter()
-                .any(|&node| authority.empty_exclusion(node, job).is_none())
-            && wait.defer(effect, pool, Instant::now())
-        {
-            // The wait timer supplies its own wakeup. A commit in the
-            // meantime can immediately give this job a steady worker.
-            return Ok(PlacementProgress::WaitingForSteady);
-        } else if pool.reserve_overflow(authority, effect, &state).await? {
-            return Ok(wait.after_reservation(effect, pool, automatic.is_some()));
-        }
         record_overflow_exclusions(authority, primaries, job, &mut decision);
     }
     let placed = authority
