@@ -1,0 +1,11 @@
+trial,losses,trials,baseline_ms,current_ms,elapsed_ms,decision
+0-auto-balance-loss,2,3,242,235,2114,on-demand
+0-auto-balance-healthy,3,4,239,235,2039,on-demand
+1-auto-balance-loss,4,7,231,239,1687,on-demand
+1-auto-balance-healthy,5,8,233,217,2090,on-demand
+2-auto-balance-loss,6,10,237,221,1652,on-demand
+2-auto-balance-healthy,7,11,246,226,2169,on-demand
+3-auto-balance-loss,11,21,236,241,2090,on-demand
+3-auto-balance-healthy,11,20,231,237,1720,on-demand
+4-auto-balance-loss,13,25,233,224,1671,on-demand
+4-auto-balance-healthy,13,24,245,226,2197,on-demand

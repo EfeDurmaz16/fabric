@@ -4,6 +4,7 @@
 
 # Start here
 
+- [Showcase](showcase/README.md)
 - [Install](start/install.md)
 - [Install the fleet bundle](fleet-install.md)
 - [Prepare a Capsule route](fleet-readiness.md)

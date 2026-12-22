@@ -1,5 +1,7 @@
 # Fabric
 
+[See Fabric and Capsule in action](showcase/README.md)
+
 [Run two agents](start/first-fleet.md) on independent copies of a project.
 Fabric picks eligible workers, tracks progress and lets you
 [review the combined changes](fleet-console.md#apply-a-selection) before
