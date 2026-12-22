@@ -35,8 +35,63 @@ use crate::path::RelPath;
 pub const DIRECT_CODEX_MODEL: &str = "fabric.direct-fleet.codex-model.v1:";
 
 /// Owner approval for a direct job to use one named overflow primary.
-/// The suffix is the canonical node ID and the batch start limit, separated by ':'.
+/// The suffix includes the node, start limit and optional policy.
 pub const DIRECT_CAPSULE_AUTO: &str = "fabric.direct-fleet.capsule-auto.v1:";
+
+/// Owner-selected timing for an already authorized overflow route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoPolicy {
+    /// Prefer a steady runner even during a short burst.
+    #[serde(rename = "auto-cost")]
+    Cost,
+    /// Estimate a grace period from recent durations.
+    #[serde(rename = "auto-balance")]
+    Balance,
+    /// Request capacity immediately after a failed steady placement.
+    #[serde(rename = "auto-performance")]
+    Performance,
+}
+
+impl AutoPolicy {
+    /// Milliseconds before speculative capacity, or None for demand only.
+    /// The caller supplies the estimated time until demand and provisioning
+    /// lead time. Missing history leaves the operator's fallback unchanged.
+    #[must_use]
+    pub fn reserve_ms(self, demand: &[u64], lead: &[u64], fallback: Option<u64>) -> Option<u64> {
+        fn median(samples: &[u64]) -> Option<u64> {
+            let n = samples.len();
+            (n >= 3).then(|| *samples.to_vec().select_nth_unstable(n / 2).1)
+        }
+        match self {
+            Self::Cost => None,
+            Self::Performance => Some(0),
+            Self::Balance => match (median(demand), median(lead)) {
+                (Some(need), Some(start)) => Some(need.saturating_sub(start).min(60_000)),
+                _ => fallback,
+            },
+        }
+    }
+
+    /// Stable spelling in the approved plan and placement marker.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cost => "auto-cost",
+            Self::Balance => "auto-balance",
+            Self::Performance => "auto-performance",
+        }
+    }
+}
+
+impl std::str::FromStr for AutoPolicy {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        [Self::Cost, Self::Balance, Self::Performance]
+            .into_iter()
+            .find(|policy| policy.as_str() == text)
+            .ok_or_else(|| "expected auto-cost, auto-balance or auto-performance".to_owned())
+    }
+}
 
 /// The bounded overflow grant for an otherwise unpinned direct job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +102,8 @@ pub struct AutomaticPlacement {
     pub primary: NodeId,
     /// Total paid starts for this batch. Version one admits exactly one.
     pub max_starts: u16,
+    /// Without a selection the operator configuration applies unchanged.
+    pub policy: Option<AutoPolicy>,
 }
 
 impl AutomaticPlacement {
@@ -73,13 +130,20 @@ impl AutomaticPlacement {
         {
             return None;
         }
-        let primary = marker
-            .strip_prefix(DIRECT_CAPSULE_AUTO)?
-            .strip_suffix(":1")?;
+        let mut fields = marker.strip_prefix(DIRECT_CAPSULE_AUTO)?.split(':');
+        let primary = fields.next()?;
+        if fields.next()? != "1" {
+            return None;
+        }
+        let policy = fields.next().map(str::parse).transpose().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
         Some(Self {
             batch: direct_fleet_batch(key)?,
             primary: primary.parse().ok()?,
             max_starts: 1,
+            policy,
         })
     }
 }

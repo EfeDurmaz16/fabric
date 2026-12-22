@@ -339,21 +339,29 @@ fi
 if [ "$1" = exec ]; then
     for arg do goal=$arg; done
     case "$FABRIC_HOME/$goal" in
-        */authority/Write\ greetings) file=src/greet.txt; model=local ;;
+        */authority/Write\ greetings*) file=src/greet.txt; model=local ;;
         */authority/Document\ greetings)
-            [ "$(cat README.md)" = "$goal" ] && [ ! -e after-cut ] || exit 1
-            [ ! -e src/greet.txt ] && [ ! -e package.json ] || exit 1
-            printf '%s\n' "$@" | grep -Fxq 'model="local"'
-            touch "$FABRIC_HOME/restored"
-            export FAKE_CODEX_BURST_DELAY=0
-            exec fixture-codex "$@" ;;
+            if [ -f "$FABRIC_HOME/timed" ]; then
+                file=README.md; model=local
+            else
+                [ "$(cat README.md)" = "$goal" ] && [ ! -e after-cut ] || exit 1
+                [ ! -e src/greet.txt ] && [ ! -e package.json ] || exit 1
+                printf '%s\n' "$@" | grep -Fxq 'model="local"'
+                touch "$FABRIC_HOME/restored"
+                export FAKE_CODEX_BURST_DELAY=0
+                exec fixture-codex "$@"
+            fi ;;
         */burst/Document\ greetings) file=README.md; model=BURST_MODEL ;;
         *) exit 1 ;;
     esac
     printf '%s\n' "$@" | grep -Fxq "model=\"$model\""
     echo "$goal" > "$file"
     touch "$FABRIC_HOME/agent-ready"
-    IFS= read -r release < "$FABRIC_HOME/f7-gate-mixed"
+    if [ -f "$FABRIC_HOME/timed" ]; then
+        sleep 4
+    else
+        IFS= read -r release < "$FABRIC_HOME/f7-gate-mixed"
+    fi
     export FAKE_CODEX_BURST_DELAY=0
 fi
 exec fixture-codex "$@"

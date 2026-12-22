@@ -14,7 +14,7 @@ use fabric_core::{
     id::{ChunkId, JobId, NodeId, SnapshotId},
     managed::{
         OperationKey,
-        launch::{DIRECT_CAPSULE_AUTO, DIRECT_CODEX_MODEL},
+        launch::{AutoPolicy, DIRECT_CAPSULE_AUTO, DIRECT_CODEX_MODEL},
     },
 };
 use fabric_harness::ModelName;
@@ -65,6 +65,9 @@ pub(crate) struct Direct {
     /// Allow one paid start. Omit NODE to use the sole configured overflow primary.
     #[arg(long, group = "capacity", requires_all = ["plan_source", "eligible_goal", "replay_safe"], num_args = 0..=1, default_missing_value = "pool", value_name = "NODE")]
     capsule_auto: Option<Primary>,
+    /// Choose auto-cost, auto-balance or auto-performance for approved overflow.
+    #[arg(long, requires = "capsule_auto", value_name = "POLICY")]
+    policy: Option<AutoPolicy>,
     /// Goal number eligible for Capsule, starting at 1. Repeat to select more.
     #[arg(long, requires = "capsule_auto", value_name = "N", value_parser = clap::value_parser!(u8).range(1..=10))]
     eligible_goal: Vec<u8>,
@@ -94,6 +97,8 @@ pub(super) struct Automatic {
     pub(super) model: String,
     pub(super) goal_indices: Vec<usize>,
     pub(super) max_starts: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) policy: Option<AutoPolicy>,
     replay_safe: bool,
 }
 
@@ -101,6 +106,15 @@ impl Automatic {
     pub(super) fn bind(&self, base: &str) -> Result<String> {
         let routed = serde_json::to_vec(&("direct-automatic-v1", base, self))?;
         Ok(ChunkId::of(&routed).to_string())
+    }
+
+    fn marker(&self) -> String {
+        let mut marker = format!("{DIRECT_CAPSULE_AUTO}{}:{}", self.primary, self.max_starts);
+        if let Some(policy) = self.policy {
+            marker.push(':');
+            marker.push_str(policy.as_str());
+        }
+        marker
     }
 
     fn validate(&self, count: usize, model: Option<&ModelName>) -> Result<()> {
@@ -192,6 +206,7 @@ impl Direct {
                 .to_owned(),
             goal_indices,
             max_starts: 1,
+            policy: self.policy,
             replay_safe: self.replay_safe,
         };
         route.validate(count, model)?;
@@ -696,10 +711,7 @@ impl BatchIdentity {
             .map(|name| format!("{DIRECT_CODEX_MODEL}{}", name.as_str()))
             .collect();
         let policy = if let Some(auto) = self.eligible(index) {
-            acceptance.push(format!(
-                "{DIRECT_CAPSULE_AUTO}{}:{}",
-                auto.primary, auto.max_starts
-            ));
+            acceptance.push(auto.marker());
             capsule_policy(None)
         } else {
             fixed.and_then(|(primary, _)| capsule_policy(Some(*primary)))
@@ -878,6 +890,56 @@ async fn submit_staged(
 #[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn policy_is_bound_to_the_approved_route() -> Result<()> {
+        use clap::Parser;
+        let original = r#"{"primary":"pool","model":"codex","goal_indices":[0],"max_starts":1,"replay_safe":true}"#;
+        let mut route: Automatic = serde_json::from_str(original)?;
+        assert_eq!(serde_json::to_string(&route)?, original);
+        assert_eq!(route.marker(), format!("{DIRECT_CAPSULE_AUTO}pool:1"));
+        let mut keys = std::collections::BTreeSet::from([route.bind("base")?]);
+        let valid = |value| {
+            crate::Cli::try_parse_from([
+                "fabric",
+                "run",
+                "--from-plan",
+                "preview",
+                "--capsule-auto",
+                "--eligible-goal",
+                "1",
+                "--replay-safe",
+                "--policy",
+                value,
+            ])
+            .is_ok()
+        };
+        for value in ["auto-cost", "auto-balance", "auto-performance"] {
+            assert!(valid(value));
+            route.policy = Some(value.parse().map_err(anyhow::Error::msg)?);
+            assert_eq!(json!(route)["policy"], value);
+            assert_eq!(
+                route.marker(),
+                format!("{DIRECT_CAPSULE_AUTO}pool:1:{value}")
+            );
+            assert!(keys.insert(route.bind("base")?));
+        }
+        assert!(!valid("fast"));
+        for flag in ["--approve", "--goal"] {
+            assert!(
+                crate::Cli::try_parse_from([
+                    "fabric",
+                    "run",
+                    flag,
+                    "example",
+                    "--policy",
+                    "auto-performance"
+                ])
+                .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_capacity_never_implies_free_slots() {

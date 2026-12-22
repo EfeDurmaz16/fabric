@@ -88,7 +88,7 @@ disk_bytes = 4294967296"#,
     authority.start(None)?;
 
     let cli = |args: &[&str]| project_cli(&env, &authority, args);
-    let plan = preview(&env, &runner, goals, eligible, cli)?;
+    let plan = preview(&env, &runner, goals, eligible, None, cli)?;
     let batch = plan["batch"].as_str().ok_or("batch")?;
     let leases = authority.state().join("capsule-pool.leases");
     let receipt = leases.join(format!("{batch}.start"));
@@ -198,6 +198,7 @@ fn preview(
     runner: &Node,
     goals: [&str; 2],
     eligible: usize,
+    policy: Option<&str>,
     cli: impl Fn(&[&str]) -> Fallible<Value>,
 ) -> Fallible<Value> {
     let original = cli(&[
@@ -228,6 +229,9 @@ fn preview(
         "--replay-safe",
         "--json",
     ]);
+    if let Some(name) = policy {
+        args.extend(["--policy", name]);
+    }
     let plan = cli(&args)?;
     assert_eq!(plan["automatic"]["primary"], runner.id);
     assert_eq!(plan["goals"], json!(goals));
@@ -353,5 +357,132 @@ test "$(cat README.md)" = "Document greetings"
         fs::read_to_string(env.repo.join("README.md"))?,
         "Document greetings\n"
     );
+    Ok(())
+}
+
+// Compare real CLI dispatch under identical one-slot saturation. Use a timed
+// fixture instead of the two-runner barrier so serial execution can finish.
+#[test]
+#[ignore = "local wall-clock experiment with a scripted harness and Capsule actuator"]
+fn compare_overflow_policies() -> Fallible {
+    for (policy, seeds) in [
+        ("auto-cost", 0),
+        ("auto-balance", 0),
+        ("auto-performance", 0),
+        ("auto-balance", 3),
+    ] {
+        let env = Env::new()?;
+        let goals = ["Write greetings", "Document greetings"];
+        install_mixed_harness(&env, goals, "local")?;
+        let (mut authority, runner, spare) = mixed_pool(&env)?;
+        for node in [&authority, &runner] {
+            fs::write(node.state().join("timed"), "")?;
+        }
+        write_authority_config(
+            &authority,
+            &format!("[runner_slots]\n\"{}\" = 1\n", authority.id),
+        )?;
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(authority.state().join("capsule-pool.toml"))?,
+            r#"[overflow]
+primaries = ["{}"]
+max_active_routes = 1
+steady_wait_ms = 5000
+disk_bytes = 4294967296"#,
+            runner.id
+        )?;
+        authority.daemon_env("FABRIC_LOG", "info".into());
+        authority.start(None)?;
+        let cli = |args: &[&str]| project_cli(&env, &authority, args);
+        seed_history(&env, &runner, goals, seeds, cli)?;
+        fs::write(
+            env.home.join("goals"),
+            serde_json::to_vec(&json!({"goals":goals}))?,
+        )?;
+        let plan = preview(&env, &runner, goals, 1, Some(policy), cli)?;
+        let batch = plan["batch"].as_str().ok_or("batch")?;
+        let start = Instant::now();
+        let submitted = cli(&[
+            "run",
+            "--approve",
+            plan["digest"].as_str().ok_or("digest")?,
+            "--json",
+        ])?;
+        let status = loop {
+            let status = cli(&["ps", batch, "--json"])?;
+            if status["outcomes"][0]["state"] == "succeeded"
+                && status["outcomes"][1]["state"] == "succeeded"
+            {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                return Err(format!("batch timeout {status}").into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let elapsed = start.elapsed().as_millis();
+        if policy == "auto-balance" {
+            for line in authority
+                .log()
+                .lines()
+                .filter(|line| line.contains("automatic balance decision"))
+                .take(1)
+            {
+                eprintln!("{line}");
+            }
+        }
+        let burst = status["outcomes"][1]["runner"] == runner.id;
+        assert_eq!(status["outcomes"][0]["runner"], authority.id);
+        assert!(!spare.state().join("requests").exists());
+        let requests = runner.state().join("requests");
+        if burst {
+            wait_for(&runner.state().join("stopped"), "release")?;
+            assert_eq!(fs::read_to_string(requests)?.lines().count(), 1);
+        } else {
+            assert!(!requests.exists());
+        }
+        review(&env, &authority, batch, &submitted["jobs"], 1)?;
+        println!(
+            "{}",
+            json!({"seeds":seeds,"policy":policy,"elapsed_ms":elapsed,"simulated_paid_starts":u8::from(burst),"eligible_queue_ms":status["outcomes"][1]["queue_ms"],"eligible_active_ms":status["outcomes"][1]["active_ms"]})
+        );
+    }
+    Ok(())
+}
+
+fn seed_history(
+    env: &Env,
+    runner: &Node,
+    goals: [&str; 2],
+    seeds: usize,
+    cli: impl Fn(&[&str]) -> Fallible<serde_json::Value> + Copy,
+) -> Fallible {
+    for seed in 0..seeds {
+        let warm = format!("Write greetings {seed}");
+        let warm_goals = [warm.as_str(), goals[1]];
+        fs::write(
+            env.home.join("goals"),
+            serde_json::to_vec(&json!({"goals":warm_goals}))?,
+        )?;
+        let warm_plan = preview(env, runner, warm_goals, 1, Some("auto-performance"), cli)?;
+        cli(&[
+            "run",
+            "--approve",
+            warm_plan["digest"].as_str().ok_or("digest")?,
+            "--json",
+        ])?;
+        let warm_result = cli(&[
+            "ps",
+            warm_plan["batch"].as_str().ok_or("batch")?,
+            "--watch",
+            "--json",
+        ])?;
+        assert_eq!(warm_result["succeeded"], 2);
+        wait_for(&runner.state().join("stopped"), "release")?;
+        fs::remove_file(runner.state().join("stopped"))?;
+        fs::remove_file(runner.state().join("requests"))?;
+    }
     Ok(())
 }

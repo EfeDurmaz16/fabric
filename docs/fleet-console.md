@@ -295,3 +295,32 @@ leaving submitted jobs with the daemon.
 The dashboard uses Laravel Rust and Inertia with React. Its assets ship inside
 the optional binary. It binds to loopback and requires a session cookie and
 a tab secret for API calls. Use a trusted machine and browser profile.
+
+## Choose when to request overflow
+
+Add a policy to the routed preview, then approve the new digest as usual.
+
+```sh
+fabric run --from-plan "$PLAN_DIGEST" --capsule-auto --eligible-goal 2 --replay-safe --policy auto-balance
+```
+
+All three try steady placement first. The policy only changes when Fabric
+requests an eligible overflow worker. Approval, forecast vetoes, the start
+limit and lease checks still apply. Without a policy, pool grace and burst
+settings apply unchanged. Explicit policies ignore the pool burst shortcut.
+
+* `auto-cost` waits at least ten seconds or the configured grace, whichever
+  is longer. It can still spend. Omit cloud approval for local only.
+* `auto-performance` skips grace. It can pay for capacity just before a
+  steady slot opens.
+* `auto-balance` uses configured grace until three successful first attempts
+  on each side match the model and candidate nodes. The daemon reads up to
+  16 samples per side from the last 128 attempts. A new primary ID starts
+  a fresh history. The heuristic pools tasks of different sizes.
+
+Balance compares median overflow time from job creation (including queue
+and provisioning) to median steady execution time plus 25% for contention.
+When overflow is faster or tied, request now. Otherwise wait one steady
+duration plus the difference, capped at ten seconds. Reevaluate on the next
+job. Previous waits can inflate overflow estimates. This is a timing
+heuristic, not a price guarantee.

@@ -290,6 +290,9 @@ fn save(dir: &Path, plan: &Plan, staged: &source::Staged, run: &contract::Run) -
             }
         }
         if let Some(route) = &plan.automatic {
+            if let Some(policy) = route.policy {
+                Notes::Stdout.print(&[format!("Overflow policy: {}.", policy.as_str())])?;
+            }
             let numbers: Vec<_> = route.goal_indices.iter().map(|i| i + 1).collect();
             Notes::Stdout.print(&[format!(
                 "Goals {numbers:?} prefer existing runners and may use Capsule primary {} with model {}. At most one paid start across the batch. These goals may restart from an acknowledged checkpoint. Each receives only the files listed under its goal.",

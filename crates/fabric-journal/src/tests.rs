@@ -2199,3 +2199,56 @@ fn ready_group_rejects_non_creates_and_rolls_back_a_late_conflict() {
     assert_eq!(count(&f.path(), "events"), 0);
     f.journal.verify().unwrap();
 }
+
+#[test]
+fn direct_history_scopes_model_and_runner_and_excludes_steady_queue() {
+    let mut f = Fixture::new();
+    let mut command = create();
+    if let Command::CreateJob { intent, .. } = &mut command {
+        intent.acceptance.push(format!(
+            "{}test",
+            fabric_core::managed::launch::DIRECT_CODEX_MODEL
+        ));
+    }
+    let key = format!("direct-fleet-v1:{}:0", "0".repeat(64));
+    let job = accepted(&f.submit(&key, None, command)).job;
+    let primary = f.journal.job(job).unwrap().unwrap().job.primary;
+    let grant = accepted(&f.submit("start", Some(job), start(primary))).operation;
+    f.journal
+        .mark_authority(job, grant, OperationMark::Dispatched, 2000)
+        .unwrap();
+    let a = f.journal.job(job).unwrap().unwrap().attempts[0].clone();
+    let other = NodeId::from_bytes([7; 32]);
+    let history =
+        |f: &Fixture, model: &str, node| f.journal.direct_history(model, node, &[NODE]).unwrap();
+    assert_eq!(history(&f, "test", other), (vec![], vec![]));
+    f.journal
+        .observe_authority(
+            job,
+            &Observation::Started {
+                attempt: a.id,
+                generation: a.generation,
+            },
+            2001,
+        )
+        .unwrap();
+    f.journal
+        .observe_authority(
+            job,
+            &Observation::Exited {
+                attempt: a.id,
+                generation: a.generation,
+                outcome: fabric_core::managed::ExitOutcome::Succeeded,
+            },
+            3000,
+        )
+        .unwrap();
+    f.reopen();
+    assert_eq!(history(&f, "test", other), (vec![1998], vec![]));
+    assert_eq!(history(&f, "test", NODE), (vec![], vec![1999]));
+    assert_eq!(history(&f, "other", NODE), (vec![], vec![]));
+    assert_eq!(
+        f.journal.direct_history("test", other, &[]).unwrap(),
+        (vec![], vec![])
+    );
+}
