@@ -19,6 +19,10 @@
     "./fleet": {
       "types": "./dist/fleet.d.ts",
       "default": "./dist/fleet.js"
+    },
+    "./daemon-harness": {
+      "types": "./dist/daemon-harness.d.ts",
+      "default": "./dist/daemon-harness.js"
     }
   },
   "files": [
