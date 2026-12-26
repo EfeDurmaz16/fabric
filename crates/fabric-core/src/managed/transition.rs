@@ -98,6 +98,13 @@ pub fn accept_command(
         }
         // The primary task is a harness task (`TaskClass::Harness` below).
         admit_recovery(policy.recovery, TaskClass::Harness.outcome_policy())?;
+        if policy.recovery == RecoveryPolicy::RestartFromSource
+            && !matches!(source, SourceBinding::Snapshot { .. })
+        {
+            return Err(DomainError::RecoveryUnsupported {
+                kind: "sourceless".to_owned(),
+            });
+        }
         // The create's effect is the initial placement (ADR 0026).
         return Ok(Transition {
             revision: WorkRevision::FIRST,
@@ -148,15 +155,16 @@ pub fn accept_command(
     Ok(Transition { revision, events })
 }
 
-/// `RestartFromAcknowledged` is admitted only for a primary task the
+/// An automatic restart is admitted only for a primary task the
 /// authority may restart by itself: never an `opaque` one (ADR 0028).
 pub fn admit_recovery(recovery: RecoveryPolicy, outcome: OutcomePolicy) -> Result<(), DomainError> {
     match (recovery, outcome) {
-        (RecoveryPolicy::RestartFromAcknowledged, OutcomePolicy::Block) => {
-            Err(DomainError::RecoveryUnsupported {
-                kind: outcome.name().to_owned(),
-            })
-        }
+        (
+            RecoveryPolicy::RestartFromAcknowledged | RecoveryPolicy::RestartFromSource,
+            OutcomePolicy::Block,
+        ) => Err(DomainError::RecoveryUnsupported {
+            kind: outcome.name().to_owned(),
+        }),
         _ => Ok(()),
     }
 }
@@ -458,7 +466,9 @@ fn command_events(
             reason,
         } => {
             let old = unknown_attempt(state, *attempt)?;
-            if !state.acknowledged().iter().any(|a| a.snapshot == *from) {
+            if !state.acknowledged().iter().any(|a| a.snapshot == *from)
+                && source_restart(state, old.task) != Some(*from)
+            {
                 return Err(DomainError::NotAcknowledged { snapshot: *from });
             }
             open_task(state, old.task)?;
@@ -1656,12 +1666,33 @@ fn open_recover_of(job: &ManagedState, task: TaskId) -> bool {
     })
 }
 
-/// The admission rule of `RestartFromAcknowledged`, pure (ADR 0028): given
+/// How often the authority restarts one job by itself under
+/// `RestartFromSource`. A goal that takes its machine down, or two laptops
+/// that sleep in turn, must not start an agent forever.
+pub const MAX_SOURCE_RESTARTS: usize = 3;
+
+/// The snapshot a lost `task` may start again from when nothing of it was
+/// acknowledged: the job's own source, which the authority imported and
+/// holds, and only for the primary task of a job that asked for it.
+fn source_restart(state: &ManagedState, task: TaskId) -> Option<SnapshotId> {
+    match state.job.source {
+        SourceBinding::Snapshot { snapshot }
+            if state.job.policy.recovery == RecoveryPolicy::RestartFromSource
+                && task == state.job.primary =>
+        {
+            Some(snapshot)
+        }
+        _ => None,
+    }
+}
+
+/// The admission rule of an automatic restart, pure (ADR 0028): given
 /// the job, the unavailable attempt, its task's outcome policy and what
 /// the authority found, either the `Recover` to submit or why not. A
 /// `cancel_and_restart` task restarts from the job's newest acknowledged
 /// checkpoint, a `checkpoint` task only from the attempt's own newest one,
-/// and a `block` task never.
+/// and a `block` task never. Under `RestartFromSource` the primary task falls
+/// back to the job's newest acknowledged checkpoint, then to its source.
 pub fn recovery_decision(
     state: &ManagedState,
     attempt: AttemptId,
@@ -1681,7 +1712,31 @@ pub fn recovery_decision(
             .find(|a| a.attempt == attempt)
             .map(|a| a.snapshot),
     };
-    let from = from.ok_or(RecoveryBlock::NoAcknowledgedCheckpoint)?;
+    let source = state
+        .attempt(attempt)
+        .and_then(|a| source_restart(state, a.task));
+    if source.is_some() {
+        let restarts = state
+            .operations
+            .iter()
+            .filter(|o| o.kind == CommandKind::Recover)
+            .count();
+        if restarts >= MAX_SOURCE_RESTARTS {
+            return Err(RecoveryBlock::Refused {
+                refusal: format!("the job was already restarted {restarts} times"),
+            });
+        }
+    }
+    let from = from
+        .or_else(|| {
+            source.map(|snapshot| {
+                state
+                    .acknowledged()
+                    .first()
+                    .map_or(snapshot, |a| a.snapshot)
+            })
+        })
+        .ok_or(RecoveryBlock::NoAcknowledgedCheckpoint)?;
     if !blockers.is_empty() {
         return Err(RecoveryBlock::ReplacementBlocked {
             blockers: blockers.to_vec(),
@@ -1698,7 +1753,11 @@ pub fn recovery_decision(
     Ok(Command::Recover {
         attempt,
         from,
-        reason: format!("automatic restart from acknowledged checkpoint {from}"),
+        reason: if state.acknowledged().iter().any(|a| a.snapshot == from) {
+            format!("automatic restart from acknowledged checkpoint {from}")
+        } else {
+            format!("automatic restart from the source snapshot {from}")
+        },
     })
 }
 

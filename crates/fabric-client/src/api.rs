@@ -2787,6 +2787,8 @@ pub enum RecoveryName {
     Block,
     /// The authority restarts from an acknowledged checkpoint by itself.
     RestartFromAcknowledged,
+    /// As above, or from the job's source snapshot when it has no checkpoint.
+    RestartFromSource,
 }
 
 /// A note on a managed job's history (ADR 0024). On the wire it is an

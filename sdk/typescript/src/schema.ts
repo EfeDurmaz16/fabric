@@ -972,7 +972,7 @@ export const ManagedPolicy = z.object({
   platform: optional(RunnerPlatform),
   pin: NodeId.nullable().default(null),
   /** What the authority does when the job's node goes silent (ADR 0028); `block` when absent. */
-  recovery: optional(z.enum(["block", "restart_from_acknowledged"])),
+  recovery: optional(z.enum(["block", "restart_from_acknowledged", "restart_from_source"])),
 });
 export type ManagedPolicy = z.infer<typeof ManagedPolicy>;
 

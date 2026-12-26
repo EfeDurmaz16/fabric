@@ -287,6 +287,10 @@ async fn pass_with_pool(
                             seen.probe_again.insert(key, Instant::now() + RETRY);
                             continue;
                         }
+                        if matches!(&placed, Ok(PlacementProgress::NoMachine)) {
+                            seen.probe_again.insert(key, Instant::now() + LOAD_RETRY);
+                            continue;
+                        }
                         if let Err(error) = &placed {
                             if error.runner_probe_deferred() {
                                 seen.probe_again.insert(key, Instant::now() + RETRY);
@@ -455,6 +459,8 @@ enum PlacementProgress {
     Granted(NodeId, AttemptId),
     WaitingForSteady,
     PendingWorker,
+    /// No other machine can take a lost job yet; it is asked for again.
+    NoMachine,
 }
 
 fn committed_placement(
@@ -1001,6 +1007,19 @@ async fn place_failover(
         && needs_capsule_worker(&decision, node)
     {
         return Ok(PlacementProgress::PendingWorker);
+    }
+    if decision.chosen.is_none() && state.job.policy.recovery == RecoveryPolicy::RestartFromSource {
+        let ended = authority
+            .job(effect.job)
+            .await?
+            .is_none_or(|now| now.job.state != fabric_core::managed::JobState::Active);
+        if ended {
+            // Cancelled while it waited: stop asking for a machine.
+            return Ok(PlacementProgress::Settled);
+        }
+        // Parking would end the only recovery this job gets. It waits, and
+        // starts again on the first other machine that can run it.
+        return Ok(PlacementProgress::NoMachine);
     }
     let commit = Instant::now();
     let placed = authority

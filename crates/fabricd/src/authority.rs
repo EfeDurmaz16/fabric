@@ -1826,7 +1826,7 @@ fn recover_after_proof(
 
 /// Runs the recovery policy for one attempt that has been unavailable for
 /// the threshold (ADR 0028): under `Block` nothing; under
-/// `RestartFromAcknowledged` the pure decision, judged by the attempt's
+/// a restart policy the pure decision, judged by the attempt's
 /// own task, then the `Recover` it names under its derived key, or the
 /// reason it did not restart, recorded once per silence and reason. The
 /// `Recover` takes the grant; its failover is placed by the dispatch with
@@ -1853,7 +1853,7 @@ fn recover(
         presence.forget(o.attempt);
         return Ok(());
     }
-    if state.job.policy.recovery != RecoveryPolicy::RestartFromAcknowledged {
+    if state.job.policy.recovery == RecoveryPolicy::Block {
         return Ok(());
     }
     let Some(task) = state.task(attempt.task) else {
@@ -1895,7 +1895,7 @@ fn recover(
             *wrote |= !answer.replayed;
             match answer.result {
                 StoredResult::Accepted(accepted) => {
-                    tracing::info!(job = %o.job, attempt = %o.attempt, operation = %accepted.operation, "recovered an unavailable attempt from its acknowledged checkpoint");
+                    tracing::info!(job = %o.job, attempt = %o.attempt, operation = %accepted.operation, "recovered an unavailable attempt");
                     presence.forget(o.attempt);
                     note(place, presence, o.job, &accepted.events, now);
                     return Ok(());

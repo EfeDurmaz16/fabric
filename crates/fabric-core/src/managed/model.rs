@@ -96,6 +96,11 @@ pub enum RecoveryPolicy {
     /// `unknown`, then as long again without a heartbeat), when every
     /// admission condition of `recovery_decision` holds.
     RestartFromAcknowledged,
+    /// As above, but with no acknowledged checkpoint the work starts again
+    /// from the job's own source snapshot. Only for work whose effects stay
+    /// in its workspace: the lost runner may still be doing the same goal,
+    /// and only its writes to Fabric are refused.
+    RestartFromSource,
 }
 
 impl RecoveryPolicy {
@@ -105,6 +110,7 @@ impl RecoveryPolicy {
         match self {
             RecoveryPolicy::Block => "block",
             RecoveryPolicy::RestartFromAcknowledged => "restart_from_acknowledged",
+            RecoveryPolicy::RestartFromSource => "restart_from_source",
         }
     }
 }
@@ -1587,9 +1593,10 @@ pub enum DomainError {
         /// Its status.
         status: AttemptStatus,
     },
-    /// `CreateJob` with `RestartFromAcknowledged` for a primary task whose
-    /// outcome policy is `block` (an `opaque` task). Refused at admission.
-    #[error("restart_from_acknowledged is not supported for a {kind} task")]
+    /// `CreateJob` with an automatic restart for a primary task whose
+    /// outcome policy is `block` (an `opaque` task), or a restart from the
+    /// source for a job without a source snapshot. Refused at admission.
+    #[error("an automatic restart is not supported for a {kind} task")]
     RecoveryUnsupported {
         /// The outcome policy's name.
         kind: String,

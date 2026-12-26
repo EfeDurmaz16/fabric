@@ -180,6 +180,9 @@ pub(crate) fn policy_from(policy: Option<&ManagedPolicy>) -> Result<JobPolicy, R
             fabric_client::api::RecoveryName::RestartFromAcknowledged => {
                 fabric_core::managed::RecoveryPolicy::RestartFromAcknowledged
             }
+            fabric_client::api::RecoveryName::RestartFromSource => {
+                fabric_core::managed::RecoveryPolicy::RestartFromSource
+            }
         };
     }
     if let Some(allowed) = &policy.allowed_fidelity {
@@ -1106,12 +1109,12 @@ fn rank_wire(reason: &RankReason) -> RankWire {
         }))),
         RankReason::Identity => RankWire::Named("identity".into()),
         RankReason::Load { milli } => RankWire::Detailed(object(json!({ "load": milli }))),
-    }
-}
-
         RankReason::Running { jobs } => {
             RankWire::Detailed(object(json!({ "running": jobs.to_string() })))
         }
+    }
+}
+
 fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
     let detailed = |value: Value| ExclusionWire::Detailed(object(value));
     match reason {
@@ -1291,9 +1294,15 @@ fn policy_json(policy: &JobPolicy) -> Value {
         pin: policy.placement.pin,
         // Named only when it is not the default, so a block job reads as
         // it did before the field existed.
-        recovery: (policy.recovery
-            == fabric_core::managed::RecoveryPolicy::RestartFromAcknowledged)
-            .then_some(fabric_client::api::RecoveryName::RestartFromAcknowledged),
+        recovery: match policy.recovery {
+            fabric_core::managed::RecoveryPolicy::Block => None,
+            fabric_core::managed::RecoveryPolicy::RestartFromAcknowledged => {
+                Some(fabric_client::api::RecoveryName::RestartFromAcknowledged)
+            }
+            fabric_core::managed::RecoveryPolicy::RestartFromSource => {
+                Some(fabric_client::api::RecoveryName::RestartFromSource)
+            }
+        },
     })
 }
 
