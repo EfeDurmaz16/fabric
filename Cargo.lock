@@ -467,6 +467,7 @@ dependencies = [
 name = "fabric-net"
 version = "0.5.0"
 dependencies = [
+ "blake3",
  "fabric-core",
  "postcard",
  "proptest",

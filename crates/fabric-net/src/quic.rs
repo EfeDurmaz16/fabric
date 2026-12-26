@@ -161,10 +161,10 @@ async fn accept_loop(endpoint: quinn::Endpoint, handshakes: Handshakes) {
                 source: Box::new(err),
             })?;
             match identity_of(&connection) {
-                Ok(peer) => Ok(Box::new(QuicConnection {
+                Ok(peer) => Ok(Some(Box::new(QuicConnection {
                     inner: connection,
                     peer,
-                }) as Box<dyn Connection>),
+                }) as Box<dyn Connection>)),
                 Err(err) => {
                     connection.close(VarInt::from_u32(1), b"no node certificate");
                     Err(err.into())

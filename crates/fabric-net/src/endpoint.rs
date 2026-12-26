@@ -15,9 +15,10 @@ use std::time::Duration;
 use fabric_core::id::NodeId;
 
 use crate::identity::NodeIdentity;
+use crate::invite::{InviteCode, JoinError};
 use crate::peers::HostPort;
 use crate::quic::QuicTransport;
-use crate::tcp::TcpTlsTransport;
+use crate::tcp::{JoinTry, TcpTlsTransport};
 use crate::tls::{TlsError, Trust};
 use crate::transport::{Connection, DIAL_TIMEOUT, Transport, TransportError};
 
@@ -59,6 +60,34 @@ fn first_resolved(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr
         }
     }
     kept
+}
+
+/// The addresses to dial for `host`, its lookup bounded by `DIAL_TIMEOUT`.
+async fn resolve(host: &HostPort) -> Result<Vec<SocketAddr>, TransportError> {
+    let (name, port) = match host {
+        HostPort::Addr(addr) => return Ok(vec![*addr]),
+        HostPort::Name(name, port) => (name.as_str(), *port),
+    };
+    match tokio::time::timeout(DIAL_TIMEOUT, tokio::net::lookup_host((name, port))).await {
+        Ok(Ok(addrs)) => Ok(first_resolved(addrs)),
+        Ok(Err(err)) => {
+            tracing::debug!(%host, error = %err, "name did not resolve");
+            Err(TransportError::Io(err))
+        }
+        Err(_) => {
+            tracing::debug!(%host, "name lookup timed out");
+            Err(TransportError::Timeout(DIAL_TIMEOUT))
+        }
+    }
+}
+
+/// The failure to report for a join: a node that answered and refused says more than an address where none did.
+fn unless_refused(last: JoinError, next: JoinError) -> JoinError {
+    if matches!(last, JoinError::Refused) {
+        last
+    } else {
+        next
+    }
 }
 
 /// A connection and, when QUIC was not used, why.
@@ -182,7 +211,11 @@ impl Endpoint {
                 });
             }
         }
-        let quic_failure =
+        let quic_failure = if self.local_addr()?.ip().is_loopback() && !addr.ip().is_loopback() {
+            // A UDP socket bound to loopback cannot send off this machine,
+            // so waiting for QUIC would only cost the timeout.
+            TransportError::Io(std::io::ErrorKind::AddrNotAvailable.into())
+        } else {
             match tokio::time::timeout(self.quic_timeout, self.quic.connect(peer, addr)).await {
                 Ok(Ok(connection)) => {
                     return Ok(Dialed {
@@ -193,7 +226,8 @@ impl Endpoint {
                 Ok(Err(TransportError::Tls(err))) => return Err(TransportError::Tls(err)),
                 Ok(Err(err)) => err,
                 Err(_) => TransportError::Timeout(self.quic_timeout),
-            };
+            }
+        };
         tracing::info!(%peer, %addr, quic = %quic_failure, "falling back to tcp+tls");
         let connection = self.tcp.connect(peer, addr).await?;
         Ok(Dialed {
@@ -221,23 +255,11 @@ impl Endpoint {
     ) -> Result<Dialed, TransportError> {
         let mut last = TransportError::NoAddress(peer);
         for host in addrs {
-            let resolved: Vec<SocketAddr> = match host {
-                HostPort::Addr(addr) => vec![*addr],
-                HostPort::Name(name, port) => {
-                    let lookup = tokio::net::lookup_host((name.as_str(), *port));
-                    match tokio::time::timeout(DIAL_TIMEOUT, lookup).await {
-                        Ok(Ok(iter)) => first_resolved(iter),
-                        Ok(Err(err)) => {
-                            tracing::debug!(%host, error = %err, "name did not resolve");
-                            last = TransportError::Io(err);
-                            continue;
-                        }
-                        Err(_) => {
-                            tracing::debug!(%host, "name lookup timed out");
-                            last = TransportError::Timeout(DIAL_TIMEOUT);
-                            continue;
-                        }
-                    }
+            let resolved = match resolve(host).await {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    last = err;
+                    continue;
                 }
             };
             for addr in resolved {
@@ -250,6 +272,37 @@ impl Endpoint {
                         tracing::debug!(%peer, %addr, error = %err, "dial failed");
                         last = err;
                     }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Presents `code` to the node that made it, at the first of its
+    /// addresses where that node answers, and returns that address.
+    ///
+    /// `ours` is where this node can be dialed, for the other to keep. The
+    /// caller pairs the inviting node once this returns `Ok`. The secret is
+    /// sent at most once: after it left, no other address is tried.
+    pub async fn join(&self, code: &InviteCode, ours: &[HostPort]) -> Result<HostPort, JoinError> {
+        let request = code.request(ours).map_err(JoinError::NoAnswer)?;
+        let mut last = JoinError::Unreachable(TransportError::NoAddress(code.node()));
+        for host in code.addrs() {
+            let resolved = match resolve(host).await {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    last = unless_refused(last, JoinError::Unreachable(err));
+                    continue;
+                }
+            };
+            for addr in resolved {
+                match self.tcp.join(code.node(), addr, &request).await {
+                    Ok(()) => return Ok(host.clone()),
+                    Err(JoinTry::Next(err)) => {
+                        tracing::debug!(%addr, error = %err, "join failed at an address");
+                        last = unless_refused(last, err);
+                    }
+                    Err(JoinTry::Stop(err)) => return Err(err),
                 }
             }
         }

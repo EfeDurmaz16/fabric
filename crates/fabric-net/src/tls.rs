@@ -30,6 +30,8 @@ use rustls::{
 };
 
 use crate::identity::NodeIdentity;
+use crate::invite::{JOIN_ALPN, Secret};
+use crate::peers::HostPort;
 
 /// The DER prefix of an ed25519 `SubjectPublicKeyInfo`; the 32 key bytes follow it.
 pub(crate) const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -91,6 +93,28 @@ pub trait Trust: Send + Sync + fmt::Debug {
 
     /// Brings the decision up to date; it may block on file IO.
     fn refresh(&self) {}
+
+    /// Returns true while this node has an invite open, without blocking.
+    fn invite_open(&self) -> bool {
+        false
+    }
+
+    /// Pairs `node`, which listens at `addrs`, if `secret` is the open
+    /// invite's, and returns whether it did; it may block on file IO.
+    fn redeem(&self, node: NodeId, secret: &Secret, addrs: &[HostPort]) -> bool {
+        let _ = (node, secret, addrs);
+        false
+    }
+}
+
+/// Lets any node finish a handshake, for the join exchange alone.
+#[derive(Debug)]
+struct AnyNode;
+
+impl Trust for AnyNode {
+    fn is_paired(&self, _node: NodeId) -> bool {
+        true
+    }
 }
 
 /// The one crypto provider of the crate, ring, shared by TLS and key generation.
@@ -211,6 +235,24 @@ impl Credentials {
             .with_single_cert(vec![self.cert.clone()], self.key.clone_key())
             .map_err(TlsError::Config)?;
         Ok(finish_server(config))
+    }
+
+    /// `client_config` for the join exchange.
+    pub(crate) fn join_client_config(
+        &self,
+        expected: NodeId,
+        refusal: &Arc<Refusal>,
+    ) -> Result<rustls::ClientConfig, TlsError> {
+        let mut config = self.client_config(expected, refusal)?;
+        config.alpn_protocols = vec![JOIN_ALPN.to_vec()];
+        Ok(config)
+    }
+
+    /// A server configuration that accepts any node, and speaks nothing but the join exchange.
+    pub(crate) fn join_server_config(&self) -> Result<rustls::ServerConfig, TlsError> {
+        let mut config = self.server_config(Arc::new(AnyNode))?;
+        config.alpn_protocols = vec![JOIN_ALPN.to_vec()];
+        Ok(config)
     }
 }
 

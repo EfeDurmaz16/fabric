@@ -1,7 +1,6 @@
 //! The peer book: which nodes this node trusts and where it last found them.
 //!
-//! Invariant: a node id enters the book only through pairing, which the user
-//! does with an id read from the other machine's screen. The book is the
+//! Invariant: a node id enters the book only through pairing. The book is the
 //! only input to the accept-side trust decision, it is written whole and
 //! atomically, and its text form is one line per peer so a user can read it.
 //! The daemon writes the book when `fabric node add` asks it to, and the
@@ -15,11 +14,9 @@
 //! never holds a book under content it was not parsed from. The check
 //! inside the handshake reads only the book in memory.
 //!
-//! Pairing v0 is out of band: `fabric node add <id> <host>:<port>` on the
-//! dialing side and `fabric node add <id>` on a node behind a NAT
-//! (`docs/net.md`). A short pairing code, where one side shows six words and the other
-//! types them to fetch and confirm the id over the connection, is the
-//! documented follow-up; it needs a key exchange that this phase does not.
+//! A node enters the book in one of two ways: the user names its id
+//! (`fabric node add`), or it presents the secret of the invite open here
+//! (`invite`, ADR 0033), which proves the user carried a code to it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -31,11 +28,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use fabric_core::id::{NodeId, ParseIdError};
 
 use crate::checkpoint;
 use crate::durable::{sync_parent, temp_sibling};
+use crate::invite::{Invites, NoRandomness, Secret};
 use crate::tls::Trust;
 
 /// The most addresses kept per peer; the newest address is first.
@@ -413,6 +412,14 @@ impl PeerBook {
         }
     }
 
+    /// Pairs `node` at each of `addrs`, the first of them kept first.
+    pub fn pair_at(&mut self, node: NodeId, addrs: &[HostPort]) {
+        self.pair(node, None);
+        for addr in addrs.iter().rev() {
+            self.pair(node, Some(addr.clone()));
+        }
+    }
+
     /// Forgets `node`; returns whether it was paired.
     pub fn unpair(&mut self, node: NodeId) -> bool {
         self.peers.remove(&node).is_some()
@@ -546,6 +553,7 @@ pub struct Peers {
     path: PathBuf,
     cache: Mutex<Cached>,
     swapping: Mutex<()>,
+    invites: Invites,
 }
 
 impl Peers {
@@ -564,7 +572,14 @@ impl Peers {
                 bytes: Some(bytes),
             }),
             swapping: Mutex::new(()),
+            invites: Invites::default(),
         }))
+    }
+
+    /// Opens an invite for `ttl` and returns its secret, which pairs one
+    /// node. It is kept in memory only, and closes the invite before it.
+    pub fn invite(&self, ttl: Duration) -> Result<Secret, NoRandomness> {
+        self.invites.open(ttl)
     }
 
     /// Returns a copy of the book as the file holds it now.
@@ -660,6 +675,29 @@ impl Trust for Peers {
 
     fn refresh(&self) {
         self.reload();
+    }
+
+    fn invite_open(&self) -> bool {
+        self.invites.is_open()
+    }
+
+    fn redeem(&self, node: NodeId, secret: &Secret, addrs: &[HostPort]) -> bool {
+        // Spent first: a crash or a failed write pairs no one, and the
+        // user makes a new code.
+        if !self.invites.spend(secret) {
+            tracing::info!(peer = %node, "refused a node whose join code is not the open invite's");
+            return false;
+        }
+        match self.update(|book| book.pair_at(node, addrs)) {
+            Ok(()) => {
+                tracing::info!(peer = %node, "paired a node that joined with this node's invite");
+                true
+            }
+            Err(err) => {
+                tracing::error!(peer = %node, error = %err, "a node joined and could not be paired");
+                false
+            }
+        }
     }
 }
 

@@ -320,12 +320,14 @@ fn hex_val(c: u8) -> Option<u8> {
 }
 
 /// RFC 4648 base32, lowercase, without padding.
-mod base32 {
+pub mod base32 {
     use super::ParseIdError;
 
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-    pub(super) fn encode(bytes: &[u8]) -> String {
+    /// Writes `bytes` as text.
+    #[must_use]
+    pub fn encode(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len().div_ceil(5) * 8);
         let mut buffer: u32 = 0;
         let mut bits = 0;
@@ -345,7 +347,8 @@ mod base32 {
         out
     }
 
-    pub(super) fn decode(text: &str) -> Result<Vec<u8>, ParseIdError> {
+    /// Reads text `encode` wrote; each value has one text.
+    pub fn decode(text: &str) -> Result<Vec<u8>, ParseIdError> {
         let mut out = Vec::with_capacity(text.len() * 5 / 8);
         let mut buffer: u32 = 0;
         let mut bits = 0;
