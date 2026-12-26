@@ -34,7 +34,7 @@ Managed jobs:
   ps               List managed attempts or follow a batch
   diff             Compare verified outputs from a direct batch
   accept           Preview or apply verified edits to a clean checkout
-  dashboard        Start the optional local fleet dashboard
+  dashboard        Start the local fleet dashboard
   managed          Make, cancel and read managed jobs, and the M5 operations on them (experimental)
   facade           Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
   gateway          Serve the scoped job facade over HTTPS for one authority
@@ -1108,7 +1108,7 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 
 ```text
 Usage: fabric dashboard
-Start the optional local fleet dashboard
+Start the local fleet dashboard
 
 
 

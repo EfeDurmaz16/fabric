@@ -112,7 +112,7 @@ enum Command {
     Diff(managed::diff::Args),
     /// Preview or apply verified edits to a clean checkout.
     Accept(managed::accept::Args),
-    /// Start the optional local fleet dashboard.
+    /// Start the local fleet dashboard.
     Dashboard,
     /// Run a manifest, repeat --goal or preview an objective with --agents.
     Run {
