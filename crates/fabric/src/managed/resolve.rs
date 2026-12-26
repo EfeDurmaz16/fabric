@@ -16,6 +16,7 @@ use fabric_client::api::ManagedReviewPreviewRequest;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{ChunkId, JobId};
 use fabric_core::path::RelPath;
+use fabric_harness::ModelName;
 use fabric_store::policy::IgnorePolicy;
 use serde::Serialize;
 
@@ -26,6 +27,9 @@ use crate::contract;
 const INPUTS: &str = "fabric-merge";
 /// A failed merge gets one more agent, then a person.
 const ROUNDS: usize = 2;
+/// The whole request, the goals and the file list, is one command line
+/// argument of the agent. Linux takes at most 128 KiB in one.
+const MAX_PROMPT: usize = 100 * 1024;
 const POLL: Duration = Duration::from_millis(500);
 
 /// One task whose edits take part: its goal and the files it changed.
@@ -39,6 +43,7 @@ pub(super) struct Task {
 
 /// What a merge needs, collected by `accept`.
 pub(super) struct Merge<'a> {
+    pub(super) project: &'a Path,
     /// The verified copy of the checkout every task started from.
     pub(super) base: &'a Path,
     /// `new` holds the edits Git merged, `versions/N` what task N wrote.
@@ -49,6 +54,10 @@ pub(super) struct Merge<'a> {
     /// The paths Git could not merge. Empty when the edits merged as text and
     /// the owner's check failed on the result.
     pub(super) conflicts: &'a BTreeSet<String>,
+    /// The owner's check that a repair is for.
+    pub(super) script: Option<String>,
+    /// The model the tasks ran with, when the batch named one.
+    pub(super) model: Option<ModelName>,
     /// The exact outputs being merged.
     pub(super) selection: String,
 }
@@ -61,6 +70,8 @@ pub(super) struct Merged {
     pub(super) files: BTreeSet<String>,
     /// Files whose merge is what one task wrote, by its job.
     pub(super) one_sided: BTreeMap<String, String>,
+    /// Files that are the original again, with the jobs that had changed them.
+    pub(super) undone: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
     pub(super) request: ManagedReviewPreviewRequest,
 }
@@ -78,12 +89,13 @@ pub(super) enum Start {
 
 impl Merge<'_> {
     fn id(&self, round: usize) -> Result<String> {
-        let kind = if self.conflicts.is_empty() {
-            "check"
+        // A repair answers one script. When the owner changes it, the edits
+        // that merged as text are judged again.
+        let bytes = if self.conflicts.is_empty() {
+            serde_json::to_vec(&("merge-v1", &self.selection, "check", &self.script, round))?
         } else {
-            "conflict"
+            serde_json::to_vec(&("merge-v1", &self.selection, "conflict", round))?
         };
-        let bytes = serde_json::to_vec(&("merge-v1", &self.selection, kind, round))?;
         Ok(ChunkId::of(&bytes).to_string())
     }
 
@@ -124,6 +136,9 @@ impl Merge<'_> {
         while round < ROUNDS {
             if !batch::complete(&self.id(round)?)? {
                 if start == Start::Never {
+                    if self.conflicts.is_empty() {
+                        return Ok(None);
+                    }
                     bail!("the merge by an agent failed: {reason}. Preview again to retry it");
                 }
                 self.submit(
@@ -172,6 +187,11 @@ impl Merge<'_> {
             "a file to merge is excluded by Fabric policy"
         );
         let harness = &self.tasks.first().context("no task to merge")?.harness;
+        let prompt = self.prompt(round, earlier.is_some());
+        ensure!(
+            prompt.len() <= MAX_PROMPT,
+            "these jobs have too much text in their goals for one merge, choose with --job"
+        );
         run.notes().print(&[if self.conflicts.is_empty() {
             "The combined edits fail fabric-verify. An agent is fixing them.".to_owned()
         } else {
@@ -186,8 +206,8 @@ impl Merge<'_> {
         batch::submit_merge(
             client,
             staged,
-            self.prompt(round, earlier.is_some()),
-            harness.clone(),
+            prompt,
+            (harness.clone(), self.model.clone()),
             self.id(round)?,
             run,
         )
@@ -227,11 +247,13 @@ impl Merge<'_> {
         for name in self.asked() {
             if let Some(version) = base.get(name) {
                 let to = root.join(INPUTS).join("original").join(name);
-                accept::copy(&self.base.join(name), &to, version)?;
+                if accept::is_text(&self.base.join(name))? {
+                    accept::copy(&self.base.join(name), &to, version)?;
+                }
             }
             for n in 1..=self.tasks.len() {
                 let from = self.stage.join("versions").join(n.to_string());
-                if from.join(name).exists() {
+                if from.join(name).exists() && accept::is_text(&from.join(name))? {
                     let version = accept::version(&from.join(name))?;
                     let to = root.join(INPUTS).join(format!("task-{n}")).join(name);
                     accept::copy(&from.join(name), &to, &version)?;
@@ -319,16 +341,32 @@ impl Merge<'_> {
             return Ok(Err("its job left no verified output".to_owned()));
         };
         let dir = private("fabric-merged-")?;
-        diff::with_preview(client, request, |root| {
+        let usable = diff::with_preview(client, request, |root| {
             let child = root.join("child");
-            for (name, version) in accept::files(&child)? {
+            // What the agent left is its answer, so an unusable tree is a
+            // failed merge and gets the same second try.
+            let files = match accept::files(&child) {
+                Ok(files) => files,
+                Err(why) => return Ok(Err(format!("{why:#}"))),
+            };
+            for (name, version) in files {
                 if name.split('/').next() != Some(INPUTS) {
                     accept::copy(&child.join(&name), &dir.path().join(&name), &version)?;
                 }
             }
-            Ok(())
+            Ok(Ok(()))
         })
         .await?;
+        if let Err(why) = usable {
+            return Ok(Err(why));
+        }
+        match restage(self.project, self.base, dir.path()) {
+            Ok((_, changed)) if changed.is_empty() => {
+                return Ok(Err("it undid every edit".to_owned()));
+            }
+            Ok(_) => {}
+            Err(why) => return Ok(Err(format!("{why:#}"))),
+        }
         if let Some(name) = self.unmerged(dir.path())? {
             return Ok(Err(format!("it left {name:?} unmerged")));
         }
@@ -338,6 +376,7 @@ impl Merge<'_> {
                 job: job.clone(),
                 files: self.asked().clone(),
                 one_sided: self.one_sided(dir.path())?,
+                undone: self.undone(dir.path())?,
                 request,
             },
             dir,
@@ -357,17 +396,44 @@ impl Merge<'_> {
 
     fn one_sided(&self, result: &Path) -> Result<BTreeMap<String, String>> {
         let mut found = BTreeMap::new();
-        for name in self.conflicts {
+        for name in self.changed {
             let merged = version_at(result, name)?;
-            for (i, task) in self.tasks.iter().enumerate() {
-                let versions = self.stage.join("versions").join((i + 1).to_string());
-                if task.changed.contains_key(name) && version_at(&versions, name)? == merged {
+            // What Git merged from every task can equal one of them.
+            if !self.conflicts.contains(name)
+                && merged == version_at(&self.stage.join("new"), name)?
+            {
+                continue;
+            }
+            let authors = self.authors(name);
+            for &(n, task) in &authors {
+                let versions = self.stage.join("versions").join(n.to_string());
+                if authors.len() > 1 && version_at(&versions, name)? == merged {
                     found.insert(name.clone(), task.job.clone());
                     break;
                 }
             }
         }
         Ok(found)
+    }
+
+    fn undone(&self, result: &Path) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut found = BTreeMap::new();
+        for name in self.changed {
+            if version_at(result, name)? == version_at(self.base, name)? {
+                let authors = self.authors(name);
+                let jobs = authors.iter().map(|(_, task)| task.job.clone());
+                found.insert(name.clone(), jobs.collect());
+            }
+        }
+        Ok(found)
+    }
+
+    /// The tasks that changed `name`, with their numbers.
+    fn authors(&self, name: &str) -> Vec<(usize, &Task)> {
+        (1..)
+            .zip(&self.tasks)
+            .filter(|(_, task)| task.changed.contains_key(name))
+            .collect()
     }
 }
 

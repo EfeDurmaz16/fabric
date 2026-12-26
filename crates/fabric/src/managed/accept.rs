@@ -162,6 +162,11 @@ pub(super) fn version(path: &Path) -> Result<diff::Version> {
     })
 }
 
+pub(super) fn is_text(path: &Path) -> Result<bool> {
+    let bytes = diff::file_bytes(path)?;
+    Ok(!bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok())
+}
+
 pub(super) fn copy(from: &Path, to: &Path, expected: &diff::Version) -> Result<()> {
     fs::create_dir_all(to.parent().context("missing patch directory")?)?;
     let bytes = diff::file_bytes(from)?;
@@ -211,6 +216,14 @@ fn combine(
     if current.as_ref() == revised {
         return Ok(true);
     }
+    // Neither Git nor an agent merges anything else, whatever the two did.
+    for (exists, path) in [
+        (original.is_some(), old.clone()),
+        (current.is_some(), new.clone()),
+        (revised.is_some(), child.join(name)),
+    ] {
+        ensure!(!exists || is_text(&path)?, "expected text");
+    }
     let (Some(base), Some(edit), Some(current)) = (original, revised, current) else {
         return Ok(false);
     };
@@ -221,13 +234,6 @@ fn combine(
     let input = tempfile::tempdir_in(stage)?;
     let incoming = input.path().join("incoming");
     copy(&child.join(name), &incoming, edit)?;
-    for path in [&old, &new, &incoming] {
-        let bytes = diff::file_bytes(path)?;
-        ensure!(
-            !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok(),
-            "expected text"
-        );
-    }
     // Only exit code zero means Git found a clean three way merge. Never
     // expose conflict markers or accept a best effort partial result.
     let output = input.path().join("merged");
@@ -299,10 +305,25 @@ fn collect(
         if let Some(revised) = after.get(name) {
             copy(&child.join(name), &versions.join(name), revised)?;
         }
+        let there = stage.join("new");
+        if after.contains_key(name)
+            && let Some(other) = edits
+                .changed
+                .iter()
+                .find(|other| nested(other, name) && there.join(other).is_file())
+        {
+            anyhow::bail!(
+                "conflicting job edits: {other:?} and {name:?} cannot both be there, select one job"
+            );
+        }
         if !edits.changed.insert(name.clone()) {
-            if !edits.conflicts.contains(name)
-                && !combine(stage, name, &child, before.get(name), after.get(name))
-                    .with_context(|| format!("conflicting job edits to {name:?}, select one job"))?
+            if edits.conflicts.contains(name) {
+                ensure!(
+                    !after.contains_key(name) || is_text(&child.join(name))?,
+                    "conflicting job edits to {name:?}, select one job: expected text"
+                );
+            } else if !combine(stage, name, &child, before.get(name), after.get(name))
+                .with_context(|| format!("conflicting job edits to {name:?}, select one job"))?
             {
                 edits.conflicts.insert(name.clone());
             }
@@ -318,6 +339,15 @@ fn collect(
         }
     }
     Ok((local, changed))
+}
+
+// Whether one path needs a directory where the other is a file.
+fn nested(a: &str, b: &str) -> bool {
+    let under = |parent: &str, name: &str| {
+        name.strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    under(a, b) || under(b, a)
 }
 
 pub(super) fn patch_directory() -> Result<tempfile::TempDir> {
@@ -690,9 +720,9 @@ impl Selected<'_> {
         base: &Path,
         merge: Option<&Merge<'_>>,
         mut proposal: Proposal,
+        script: Option<Vec<u8>>,
         run: &contract::Run,
     ) -> Result<(Proposal, Option<Check>)> {
-        let script = owner_script(self.project)?;
         loop {
             let check = script
                 .clone()
@@ -827,16 +857,22 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         sources,
         requests,
     };
+    let script = owner_script(&project)?;
     // A merge is one more job over the whole source. Jobs that were each
     // allowed to see only some files have not agreed to that.
     let merge = (!selected.sources.scoped() && tasks.len() > 1)
         .then(|| {
             anyhow::Ok(Merge {
+                project: &project,
                 base: base.path(),
                 stage: stage.path(),
                 tasks,
                 changed: &edits.changed,
                 conflicts: &edits.conflicts,
+                script: script
+                    .as_ref()
+                    .map(|script| ChunkId::of(script).to_string()),
+                model: super::batch::batch_model(&args.batch)?,
                 selection: ChunkId::of(&serde_json::to_vec(&selected.requests)?).to_string(),
             })
         })
@@ -862,7 +898,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         selected.propose(stage.path(), edits.changed.clone())?
     };
     let (proposal, check) = selected
-        .check(&args, base.path(), merge.as_ref(), proposal, run)
+        .check(&args, base.path(), merge.as_ref(), proposal, script, run)
         .await?;
     let digest = match &check {
         Some(check) => check.digest(&args)?.to_owned(),
@@ -933,6 +969,13 @@ fn report(
                     out,
                     "  {file:?} is only what {} wrote. Check that nothing is missing.",
                     format_args!("job {task}")
+                )?;
+            }
+            for (file, tasks) in &merged.undone {
+                writeln!(
+                    out,
+                    "  {file:?} is back to the original. The edits of job {} are gone.",
+                    tasks.join(" and job ")
                 )?;
             }
         }

@@ -18,6 +18,8 @@ if [ "$1" = exec ]; then
             printf '%s\n---\n' "$last" >> '@ROOT@/merges'
             . '@ROOT@/merger' ;;
         slot*) printf '%s\n' "$last" > "$last" ;;
+        binary*) printf '%s\0' "$last" > logo.bin ;;
+        path*) mkdir -p "$(dirname "${last#path }")"; echo new > "${last#path }" ;;
         *) printf '%s\n' "$last" > hello.txt ;;
     esac
 fi
@@ -187,5 +189,105 @@ fn a_combination_that_fails_the_owners_check_is_repaired_by_an_agent() -> Fallib
         return Err("expected one repair".into());
     };
     assert!(asked.contains("check fails on the result"), "{asked}");
+    Ok(())
+}
+
+/// The one file of the batches directory that is not `batch`: its merge.
+fn merge_index(world: &World, batch: &Value) -> Fallible<std::path::PathBuf> {
+    let known = batch["batch"].as_str().ok_or("batch")?;
+    let dir = world.node.state().join("batches");
+    fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.len() == 64 && name != known)
+        })
+        .ok_or_else(|| "no merge".into())
+}
+
+#[test]
+fn a_merge_stopped_before_its_job_was_admitted_is_picked_up_again() -> Fallible {
+    let world = World::new()?;
+    let batch = world.batch(["first", "second"])?;
+    world.merger(BOTH)?;
+    let preview = answer(&world.accept(&batch, &["--json"], true)?)?;
+    let path = merge_index(&world, &batch)?;
+    let mut index: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    index["jobs"] = serde_json::json!([]);
+    fs::write(&path, index.to_string())?;
+
+    let again = answer(&world.accept(&batch, &["--json"], true)?)?;
+    assert_eq!(again["digest"], preview["digest"]);
+    assert_eq!(world.merges().len(), 1, "a second agent ran");
+    Ok(())
+}
+
+#[test]
+fn goals_too_long_for_one_merge_leave_nothing_behind() -> Fallible {
+    let world = World::new()?;
+    let (a, b) = ("a".repeat(60 * 1024), "b".repeat(60 * 1024));
+    let batch = world.batch([&a, &b])?;
+    for _ in 0..2 {
+        let refusal = world.accept(&batch, &[], false)?;
+        assert!(
+            refusal.contains("too much text in their goals"),
+            "{refusal}"
+        );
+    }
+    assert!(merge_index(&world, &batch).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_binary_conflict_and_a_file_in_the_way_of_a_directory_never_reach_an_agent() -> Fallible {
+    let world = World::new()?;
+    world.merger(BOTH)?;
+    let binary = world.batch(["binary one", "binary two"])?;
+    let refusal = world.accept(&binary, &[], false)?;
+    assert!(refusal.contains("expected text"), "{refusal}");
+    let nested = world.batch(["path node", "path node/inner"])?;
+    let refusal = world.accept(&nested, &[], false)?;
+    assert!(refusal.contains("cannot both be there"), "{refusal}");
+    assert_eq!(world.merges().len(), 0);
+    Ok(())
+}
+
+#[test]
+fn an_unusable_merge_gets_the_second_try() -> Fallible {
+    let world = World::new()?;
+    let batch = world.batch(["first", "second"])?;
+    world.merger(&format!(
+        "{BOTH}\nif [ ! -f '{0}/tried' ]; then touch '{0}/tried'; ln -s hello.txt link; fi",
+        world.env.root.display()
+    ))?;
+    let preview = answer(&world.accept(&batch, &["--json"], true)?)?;
+    assert_eq!(preview["files"], serde_json::json!(["hello.txt"]));
+    assert_eq!(world.merges().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_repair_names_the_edits_it_dropped_and_ends_with_the_script_it_was_for() -> Fallible {
+    let world = World::new()?;
+    let batch = world.batch(["slot1", "slot2"])?;
+    world.check("test ! -f slot2")?;
+    world.merger("rm slot2")?;
+    let checked = answer(&world.accept(&batch, &["--verify", "--json"], true)?)?;
+    assert_eq!(checked["files"], serde_json::json!(["slot1"]));
+    assert_eq!(
+        checked["merge"]["undone"],
+        serde_json::json!({"slot2": [batch["jobs"][1]]})
+    );
+    let text = world.accept(&batch, &[], true)?;
+    assert!(text.contains("is back to the original"), "{text}");
+
+    // A new script judges what the jobs wrote, not the old repair.
+    world.check("test -f slot2")?;
+    let fresh = answer(&world.accept(&batch, &["--verify", "--json"], true)?)?;
+    assert_eq!(fresh["merge"], Value::Null);
+    assert_eq!(fresh["files"], serde_json::json!(["slot1", "slot2"]));
+    assert_eq!(world.merges().len(), 1);
     Ok(())
 }

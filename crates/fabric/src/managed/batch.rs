@@ -244,6 +244,9 @@ struct Index {
     // Absent in a batch made before restarts, which must replay as it was sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     restart: bool,
+    // A later merge of these jobs uses the same model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     // An earlier goal can still be pending while a later, restricted goal runs.
     jobs: Vec<Option<String>>,
 }
@@ -382,7 +385,20 @@ pub(super) fn exists(batch: &str) -> Result<bool> {
 
 /// Whether every job of the batch was admitted.
 pub(super) fn complete(batch: &str) -> Result<bool> {
-    Ok(exists(batch)? && read(batch)?.jobs.iter().all(Option::is_some))
+    if !exists(batch)? {
+        return Ok(false);
+    }
+    // The index is written before the first submission, with no job in it.
+    let jobs = read(batch)?.jobs;
+    Ok(!jobs.is_empty() && jobs.iter().all(Option::is_some))
+}
+
+/// The model the batch was run with, when one was named.
+pub(super) fn batch_model(batch: &str) -> Result<Option<ModelName>> {
+    let model = read(batch)?.model;
+    model
+        .map(|name| ModelName::parse(&name).map_err(anyhow::Error::msg))
+        .transpose()
 }
 
 pub(crate) fn batch_jobs(batch: &str) -> Result<Vec<String>> {
@@ -802,7 +818,7 @@ async fn new_index(
     staged: &source::Staged,
     fingerprint: &str,
     scope: Option<Scope>,
-    restart: bool,
+    (restart, model): (bool, Option<String>),
 ) -> Result<Index> {
     // Keep the common base on the authority. Import all projections before
     // admitting the first job so a failed copy cannot start a partial batch.
@@ -826,6 +842,7 @@ async fn new_index(
         base: base.to_string(),
         scoped,
         restart,
+        model,
         jobs: Vec::new(),
     })
 }
@@ -836,14 +853,14 @@ pub(super) async fn submit_merge(
     client: &Client,
     staged: source::Staged,
     goal: String,
-    kind: fabric_core::harness::HarnessKind,
+    (kind, model): (fabric_core::harness::HarnessKind, Option<ModelName>),
     batch: String,
     run: &contract::Run,
 ) -> Result<()> {
     let identity = BatchIdentity {
         fingerprint: batch.clone(),
         batch,
-        model: None,
+        model,
         capsule: None,
         automatic: None,
         scope: None,
@@ -920,7 +937,10 @@ async fn admit(
             &staged,
             &identity.fingerprint,
             identity.scope.take(),
-            identity.restart,
+            (
+                identity.restart,
+                identity.model.as_ref().map(|name| name.as_str().to_owned()),
+            ),
         )
         .await?;
         persist(&path, &index)?;
