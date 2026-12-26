@@ -803,7 +803,7 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
         } else {
             assert_eq!(output.status.code(), Some(80), "{name}: {doc}");
             assert_eq!(doc["reason"], "no_daemon", "{name}: {doc}");
-            assert_eq!(doc["next"][0]["command"], "fabric serve", "{name}: {doc}");
+            assert_eq!(doc["next"][0]["command"], "fabric init", "{name}: {doc}");
         }
         assert_eq!(
             doc["data"]["operation_key"].is_string(),
@@ -824,7 +824,7 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             "{name}: {err}"
         );
         assert!(
-            err.contains("\n  Start one:\n    fabric serve\n"),
+            err.contains("\n  Start one:\n    fabric init\n"),
             "{name}: {err}"
         );
     }

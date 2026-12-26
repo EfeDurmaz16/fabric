@@ -38,7 +38,7 @@ This page describes the behaviour, not the names: the command vocabulary (`job n
 - A failure under `--json` writes nothing to standard output and exactly one single-line JSON document to standard error, the last line there:
 
   ```json
-  {"status":"error","reason":"no_daemon","message":"No Fabric node is running for this user.","next":[{"command":"fabric serve","argv":["fabric","serve"]}],"data":{"socket":"/tmp/fabric-try/fabric.sock"},"retryable":true}
+  {"status":"error","reason":"no_daemon","message":"No Fabric node is running for this user.","next":[{"command":"fabric init","argv":["fabric","init"]}],"data":{"socket":"/tmp/fabric-try/fabric.sock"},"retryable":true}
   ```
 
   | Field | Rule |
@@ -90,7 +90,7 @@ Error: No Fabric node is running for this user.
   Cause           No such file or directory (os error 2)
 
   Start one:
-    fabric serve
+    fabric init
 ```
 
 - The first line is the headline: what failed and the known cause, as one sentence. On a terminal it starts with `✗` instead of `Error:`.

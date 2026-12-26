@@ -34,7 +34,7 @@ use crate::frame::{self, FrameError};
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// No node listens on the socket.
-    #[error("no fabric daemon at {path} ({source}); start one with `fabric serve`")]
+    #[error("no fabric daemon at {path} ({source}); start one with `fabric init`")]
     NoDaemon {
         /// The socket.
         path: PathBuf,

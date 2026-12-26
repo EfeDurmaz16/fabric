@@ -2001,7 +2001,7 @@ fn client_failure(error: &ClientError) -> Failure {
                 ("Socket".to_owned(), path.display().to_string()),
                 ("Cause".to_owned(), source.to_string()),
             ],
-            next: Some(Next::text("Start one", "fabric serve", None)),
+            next: Some(Next::text("Start one", "fabric init", None)),
             data: Some(json!({ "socket": path.display().to_string() })),
             retryable: Some(true),
             user_action_required: false,
