@@ -844,6 +844,29 @@ impl Journal {
         Self::read_owner(&conn)
     }
 
+    /// How many jobs of a stopped authority a start could still run: active
+    /// jobs that never got an attempt, have a command waiting, or whose
+    /// latest attempt of a task did not end. It migrates nothing and
+    /// changes no job. It takes the normal connection: after a crash the
+    /// close can checkpoint the WAL, which must be as durable as ever.
+    pub fn count_unfinished(path: &Path) -> Result<u64, CommitError> {
+        let conn = connect(path)?;
+        // Any job, attempt or command this query does not know as ended counts.
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM jobs j WHERE j.state = 'active' AND (
+               NOT EXISTS (SELECT 1 FROM attempts a WHERE a.job_id = j.job_id)
+               OR EXISTS (SELECT 1 FROM operations o
+                 WHERE o.job_id = j.job_id AND o.status = 'accepted')
+               OR EXISTS (SELECT 1 FROM attempts a WHERE a.job_id = j.job_id
+                 AND a.status NOT IN ('succeeded','failed','cancelled')
+                 AND NOT EXISTS (SELECT 1 FROM attempts later
+                   WHERE later.task_id = a.task_id AND later.generation > a.generation)))",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.unsigned_abs())
+    }
+
     fn read_owner(conn: &Connection) -> Result<NodeId, CommitError> {
         let text: String = conn.query_row(
             "SELECT value FROM meta WHERE key = 'authority_node'",

@@ -600,6 +600,28 @@ fn running(f: &mut Fixture) -> (JobId, GrantToken) {
     (job, token)
 }
 
+#[test]
+fn a_job_counts_as_unfinished_until_it_can_no_longer_run() {
+    let mut f = Fixture::new();
+    let path = f.path();
+    assert_eq!(Journal::count_unfinished(&path).unwrap(), 0);
+    let job = accepted(&f.submit("create", None, create())).job;
+    assert_eq!(Journal::count_unfinished(&path).unwrap(), 1, "waiting");
+    f.submit(
+        "cancel",
+        Some(job),
+        Command::CancelJob {
+            reason: "done".into(),
+        },
+    );
+    assert_eq!(Journal::count_unfinished(&path).unwrap(), 0, "cancelled");
+
+    let mut f = Fixture::new();
+    running(&mut f);
+    let path = f.path();
+    assert_eq!(Journal::count_unfinished(&path).unwrap(), 1, "running");
+}
+
 fn captured(f: &mut Fixture, token: &GrantToken, n: u8) -> (SnapshotId, CutDigest) {
     let snapshot = SnapshotId::of(&[n; 3]);
     let cut = CutDigest::from_bytes([n; 32]);
