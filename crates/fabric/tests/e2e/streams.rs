@@ -477,15 +477,7 @@ fn gc_keeps_its_streams(asked: &mut Asked, a: &Node) -> Fallible {
     Ok(())
 }
 
-#[test]
-fn e2e_every_answer_keeps_its_streams_in_words_and_as_json() -> Fallible {
-    let mut asked = Asked::default();
-    serve_keeps_its_streams(&mut asked)?;
-    let p = setup(Wire::TcpTls, None, None)?;
-    let (a, b) = (&p.a, &p.b);
-    let repo = p.env.repo.to_str().ok_or("the repository is not UTF-8")?;
-
-    // The node.
+fn node_keeps_its_streams(asked: &mut Asked, a: &Node, b: &Node) -> Fallible {
     assert_eq!(asked.words(a, &["node", "id"])?, format!("{}\n", a.id));
     assert_eq!(
         asked.read(a, &["node", "id"], "node")?["node"]["node"],
@@ -500,6 +492,18 @@ fn e2e_every_answer_keeps_its_streams_in_words_and_as_json() -> Fallible {
     asked.change(a, &["node", "rm", &b.id], &b.id)?;
     asked.changed(a, &["node", "rm", &b.id], "node", "removed")?;
     a.ok(&["node", "add", &b.id, &b.addr()])?;
+    Ok(())
+}
+
+#[test]
+fn e2e_every_answer_keeps_its_streams_in_words_and_as_json() -> Fallible {
+    let mut asked = Asked::default();
+    serve_keeps_its_streams(&mut asked)?;
+    let p = setup(Wire::TcpTls, None, None)?;
+    let (a, b) = (&p.a, &p.b);
+    let repo = p.env.repo.to_str().ok_or("the repository is not UTF-8")?;
+
+    node_keeps_its_streams(&mut asked, a, b)?;
     assert!(!asked.words(a, &["doctor"])?.is_empty());
     asked.json(a, &["doctor"])?;
 
