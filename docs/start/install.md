@@ -100,7 +100,13 @@ fabric init
 
 The fleet commands require Fabric 0.2.0 or later. If the first command is missing, check `command -v fabric` and `fabric --version` before installing a newer archive or building from source.
 
-A fresh `fabric init` starts a local daemon and checks Codex by default. It makes no model call. Check that your default Codex model is available to your account. An existing stopped node needs an explicit restart.
+A fresh `fabric init` starts a local daemon and makes no model call. In releases after 0.5.0 it also:
+
+- finds Claude Code and Codex by itself, and `fabric run` uses the one it found. With both, new jobs use Codex until you run `fabric init --harness claude`.
+- finds an agent installed later in a usual user directory such as `~/.local/bin`. For any other directory it says which node to stop first.
+- starts a stopped node, such as after a reboot, with the settings it last ran with. If jobs were unfinished it stops and asks, because running them can use your model account. `fabric init --resume` goes on.
+
+Release 0.5.0 checks Codex unless you pass `--harness claude`, and a stopped node needs its original `fabric serve` command. The first start after an upgrade from 0.5.0 needs that command once more.
 
 ## Optional foreground node
 

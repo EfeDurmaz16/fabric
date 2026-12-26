@@ -10,8 +10,8 @@ fabric run --goal "Shorten the README opening" --goal "Add a README example" --p
 ```
 
 A fresh node listens on loopback. An existing running node keeps its
-configuration and can send jobs to eligible peers. For a stopped node, start
-it deliberately with `fabric serve`. Use `fabric init --check` to diagnose setup.
+configuration and can send jobs to eligible peers. For a stopped node, see
+[what init does](install.md#check-it). Use `fabric init --check` to diagnose setup.
 
 A manual preview also asks the local daemon for its slot ceiling and current
 blockers. The estimate describes a fresh batch on this machine. It does not
