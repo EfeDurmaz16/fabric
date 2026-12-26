@@ -80,6 +80,7 @@ mod init;
 mod managed;
 mod psf;
 mod render;
+mod setup;
 mod terminal;
 mod workspace;
 
@@ -906,6 +907,11 @@ async fn serve(
         Wire::Quic => DialOrder::QuicOnly,
         Wire::TcpTls => DialOrder::TcpOnly,
     };
+    // Read by `fabric init` after a stop. An endpoint from the environment
+    // stays there.
+    let saved = setup::Serve::new(args.listen, args.wire, args.otlp_endpoint.as_ref());
+    let root = state.root().to_owned();
+    let standby = args.standby_for.is_some();
     let otlp = match args.otlp_endpoint {
         Some(endpoint) => Some(endpoint),
         None => otlp_from_env(run)?,
@@ -927,6 +933,17 @@ async fn serve(
     } else {
         Node::start(cfg)?
     };
+    // A standby's node must not come back as an ordinary one.
+    let kept = if standby {
+        setup::Serve::forget(&root)
+    } else {
+        saved.write(&root)
+    };
+    if let Err(error) = kept {
+        run.notes().print(&[format!(
+            "fabric init may not start this node the same way again: {error:#}"
+        )])?;
+    }
     // The node runs until stopped, so its identity is context, on
     // standard error; under `--json` it is the one document.
     let listen = node.local_addr()?;

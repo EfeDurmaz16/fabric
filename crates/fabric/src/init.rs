@@ -1,28 +1,35 @@
 //! Start a fresh loopback node or inspect the one already running.
+use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use fabric_client::api::{DoctorReport, Fact, NodeIdentity, RefusalKind};
 use fabric_client::{Client, ClientError};
+use fabricd::paths::StateDir;
 use serde_json::json;
 use tokio::time::{sleep, timeout};
 
+use crate::setup::{self, AGENTS, Serve};
 use crate::{Refused, client, contract, home, state_dir};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
-    /// Check the local harness installation and login without printing credentials.
-    #[arg(long, default_value = "codex", value_parser = ["codex", "claude"])]
-    harness: String,
+    /// Set up this agent and use it for new jobs. Without it, init finds the installed ones.
+    #[arg(long, value_parser = AGENTS)]
+    harness: Option<String>,
+    /// Start a stopped node even when it has unfinished jobs, which can use your model account.
+    #[arg(long, conflicts_with = "check")]
+    resume: bool,
     /// Check an existing daemon without starting one.
     #[arg(long)]
     check: bool,
     /// Validate a pinned Linux worker image spec without starting a node.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["check", "harness"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["check", "harness", "resume"])]
     image_spec: Option<PathBuf>,
     /// Write a new Docker build context. No image is built or published.
     #[arg(long, value_name = "DIR", requires = "image_spec")]
@@ -37,12 +44,34 @@ fn fresh(root: &Path) -> Result<bool> {
     }
 }
 
-fn launch(home: &Path) -> Result<Child> {
+/// Where agents install themselves for one user. The node looks here last,
+/// so an agent installed later is found without a restart.
+const USER_BINS: [&str; 5] = [
+    ".local/bin",
+    ".claude/local",
+    ".bun/bin",
+    ".npm-global/bin",
+    ".volta/bin",
+];
+
+fn node_path(home: &Path) -> Result<OsString> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    for dir in USER_BINS.map(|dir| home.join(dir)) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    Ok(std::env::join_paths(dirs)?)
+}
+
+fn launch(home: &Path, args: &[String]) -> Result<Child> {
     // Do not pin the repository as the daemon's working directory or keep
     // the terminal and the caller's pipes open. The daemon owns its lock.
     Command::new(std::env::current_exe()?)
-        .args(["serve", "--listen", "127.0.0.1:0"])
+        .args(args)
         .current_dir(home)
+        .env("PATH", node_path(home)?)
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -51,17 +80,56 @@ fn launch(home: &Path) -> Result<Child> {
         .context("start local Fabric node")
 }
 
-async fn ready(client: &Client, child: &mut Child) -> Result<NodeIdentity> {
+/// How to start the node here: as it last ran, or on loopback the first time.
+fn start_args(state: &StateDir, resume: bool) -> Result<Vec<String>> {
+    if fresh(state.root())? {
+        return Ok(["serve", "--listen", "127.0.0.1:0"]
+            .map(str::to_owned)
+            .into());
+    }
+    let saved = Serve::read(state.root())?.context(
+        "An earlier Fabric set this node up and did not save its settings. Start it once with its original fabric serve settings. After that, fabric init can start it.",
+    )?;
+    // A start can run waiting jobs, and those cost money.
+    if !resume {
+        let unfinished = fabricd::unfinished_jobs(state)
+            .context("Cannot tell whether this node has unfinished jobs. To start it anyway, run fabric init --resume")?;
+        if unfinished > 0 {
+            let jobs = if unfinished == 1 { "job" } else { "jobs" };
+            let mut refusal = Refused::local(
+                RefusalKind::Failed,
+                "unfinished_jobs",
+                format!(
+                    "This node stopped with {unfinished} unfinished {jobs}. Starting it can run that work and use your model account. To go on, run fabric init --resume."
+                ),
+            );
+            refusal.data = Some(json!({ "unfinished": unfinished }));
+            return Err(refusal.into());
+        }
+    }
+    Ok(saved.args())
+}
+
+async fn ready(client: &Client, child: &mut Child, args: &[String]) -> Result<NodeIdentity> {
     loop {
         if let Ok(identity) = client.node_id(|_| {}).await {
             return Ok(identity);
         }
         if let Some(status) = child.try_wait()? {
             bail!(
-                "Local node exited ({status}). Run fabric serve --listen 127.0.0.1:0 to see startup diagnostics."
+                "Local node exited ({status}). Run fabric {} to see why.",
+                args.join(" ")
             );
         }
         sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn product(harness: &str) -> &'static str {
+    if harness == "claude" {
+        "Claude Code"
+    } else {
+        "Codex"
     }
 }
 
@@ -72,12 +140,11 @@ fn missing(facts: &[Fact], harness: &str) -> Option<(&'static str, String)> {
             .find(|f| f.name == name)
             .map(|f| f.value.as_str())
     };
+    let name = product(harness);
     if get(&format!("{harness}.version")).is_none_or(|v| v.trim().is_empty()) {
         return Some((
             "harness_missing",
-            format!(
-                "Install {harness} on the daemon PATH, then retry fabric init --harness {harness}."
-            ),
+            format!("Install {name}, then run fabric init again."),
         ));
     }
     if get(&format!("{harness}.login")) != Some("yes") {
@@ -88,10 +155,65 @@ fn missing(facts: &[Fact], harness: &str) -> Option<(&'static str, String)> {
         };
         return Some((
             "login_required",
-            format!("Run {login} as the daemon user, then retry fabric init --harness {harness}."),
+            format!("Sign in to {name} with {login}, then run fabric init again."),
         ));
     }
     None
+}
+
+/// The wanted agents that are ready, or why none is.
+fn agents(
+    facts: &[Fact],
+    wanted: Option<&str>,
+) -> Result<Vec<&'static str>, (&'static str, String)> {
+    let checked: Vec<_> = AGENTS
+        .into_iter()
+        .filter(|name| wanted.is_none_or(|wanted| wanted == *name))
+        .map(|name| (name, missing(facts, name)))
+        .collect();
+    let ready: Vec<_> = checked
+        .iter()
+        .filter(|(_, problem)| problem.is_none())
+        .map(|(name, _)| *name)
+        .collect();
+    if !ready.is_empty() {
+        return Ok(ready);
+    }
+    // One that only needs a login is closer to ready than one to install.
+    let mut problems: Vec<_> = checked
+        .into_iter()
+        .filter_map(|(_, problem)| problem)
+        .collect();
+    if let Some(at) = problems
+        .iter()
+        .position(|(reason, _)| *reason == "login_required")
+    {
+        return Err(problems.swap_remove(at));
+    }
+    match problems.pop() {
+        Some(problem) if wanted.is_some() => Err(problem),
+        _ => Err((
+            "harness_missing",
+            "Install Claude Code or Codex, then run fabric init again.".to_owned(),
+        )),
+    }
+}
+
+/// Whether this shell finds an agent the running node did not.
+fn shell_finds(wanted: Option<&str>) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| {
+            AGENTS
+                .into_iter()
+                .filter(move |name| wanted.is_none_or(|wanted| wanted == *name))
+                .map(move |name| dir.join(name))
+        })
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
 }
 
 fn image(spec: &Path, output: Option<&Path>, run: &contract::Run) -> Result<ExitCode> {
@@ -158,14 +280,9 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
                     ErrorKind::NotFound | ErrorKind::ConnectionRefused
                 ) =>
         {
-            // Starting a stopped authority can resume pending paid work.
-            // Only bootstrap a new one. Never rewrite an operator's config.
-            ensure!(
-                fresh(state.root())?,
-                "Existing Fabric state found. Start the node with its original fabric serve settings, then rerun fabric init."
-            );
-            let mut child = launch(&home)?;
-            let identity = timeout(Duration::from_secs(15), ready(&client, &mut child))
+            let serve = start_args(&state, args.resume)?;
+            let mut child = launch(&home, &serve)?;
+            let identity = timeout(Duration::from_secs(15), ready(&client, &mut child, &serve))
                 .await
                 .with_context(|| format!("Timed out waiting for the local node (PID {}). Check fabric node id before retrying.", child.id()))??;
             let pid = child.try_wait()?.is_none().then(|| child.id());
@@ -175,8 +292,9 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     };
     let node = identity.node.to_string();
     let listen = identity.listen.to_string();
-    let harness = args.harness.as_str();
-    let mut info = json!({"node":node, "listen":listen, "started":pid.is_some(), "pid":pid, "harness":harness});
+    let wanted = args.harness.as_deref();
+    let mut info =
+        json!({"node":node, "listen":listen, "started":pid.is_some(), "pid":pid, "harness":wanted});
     // Ask about the actual daemon environment. Passing ClientEnv would
     // replace the tools a previously running worker resolves.
     let DoctorReport::Facts { facts } = client
@@ -190,22 +308,55 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
         || "Using running node".to_owned(),
         |pid| format!("Started node (PID {pid})"),
     );
-    if let Some((reason, fix)) = missing(&facts, harness) {
-        let mut refusal = Refused::local(
-            RefusalKind::Failed,
-            reason,
-            format!("{action} at {listen}. {fix}"),
-        );
-        refusal.data = Some(info);
-        return Err(refusal.into());
+    let ready = match agents(&facts, wanted) {
+        Ok(ready) => ready,
+        Err((reason, mut fix)) => {
+            if reason == "harness_missing"
+                && pid.is_none()
+                && let Some(found) = shell_finds(wanted)
+            {
+                let stop = Serve::read(state.root()).ok().flatten().map_or_else(
+                    || "Stop the node".to_owned(),
+                    |saved| format!("Stop the node with kill {}", saved.pid),
+                );
+                fix = format!(
+                    "This shell finds {}, but the node started without that directory. {stop}, then run fabric init again. Jobs running on it now will be interrupted.",
+                    found.display()
+                );
+            }
+            let mut refusal = Refused::local(
+                RefusalKind::Failed,
+                reason,
+                format!("{action} at {listen}. {fix}"),
+            );
+            refusal.data = Some(info);
+            return Err(refusal.into());
+        }
+    };
+    // Keep an earlier choice while that agent still works.
+    let kept = setup::agent(state.root());
+    let harness = ready
+        .iter()
+        .copied()
+        .find(|name| *name == kept)
+        .unwrap_or(ready[0]);
+    if !args.check {
+        setup::save_agent(state.root(), harness)?;
     }
+    info["harness"] = harness.into();
+    info["agents"] = json!(ready);
     info["ready"] = true.into();
     if run.modes.json {
         contract::print_document(run.modes, &info)?;
     } else {
         writeln!(
             std::io::stdout().lock(),
-            "{action} at {listen}\nNode: {node}\n{harness} is installed and signed in."
+            "{action} at {listen}\nNode: {node}\n{} installed and signed in. New jobs use {}.",
+            match ready.as_slice() {
+                [one] => format!("{} is", product(one)),
+                _ => "Codex and Claude Code are".to_owned(),
+            },
+            product(harness)
         )?;
     }
     Ok(ExitCode::SUCCESS)
@@ -237,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_does_not_start_a_stopped_authority() -> Result<()> {
+    fn a_home_with_settings_and_no_saved_start_is_not_new() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let state = dir.path().join("state");
         assert!(fresh(&state)?);

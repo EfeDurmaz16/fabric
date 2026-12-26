@@ -304,7 +304,7 @@ fn apply(root: &Path, patch: &Path, check: bool) -> Result<()> {
 
 // The owner installs a shell script in Git metadata, outside the staged source.
 // Neither a checkout file nor a job's proposed edits can nominate a command.
-pub(super) fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_owned(path: &Path) -> Result<Option<Vec<u8>>> {
     let file = match fs::File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)

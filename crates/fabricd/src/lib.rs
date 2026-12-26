@@ -13,6 +13,7 @@
 
 mod audit;
 mod authority;
+pub use authority::unfinished_jobs;
 mod authority_config;
 mod capsule_pool;
 mod capturer;

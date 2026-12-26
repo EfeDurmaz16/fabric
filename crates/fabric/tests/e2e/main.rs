@@ -45,6 +45,7 @@ mod footprint;
 mod gc;
 mod gemini;
 mod headless;
+mod init;
 mod launch;
 mod legacy;
 mod managed;

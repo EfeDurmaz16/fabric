@@ -47,7 +47,7 @@ pub(crate) struct Direct {
     /// Select only these regular files from disk instead of Git HEAD.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"], value_name = "FILE")]
     include: Vec<PathBuf>,
-    /// Harness to launch for every goal. Defaults to codex.
+    /// Harness to launch for every goal. Defaults to the agent fabric init chose, or codex.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     harness: Option<String>,
     /// Codex model for planning and all jobs except a fixed --capsule-last goal.
@@ -568,7 +568,13 @@ pub(crate) async fn direct(
         (1..=1000).contains(&args.goals.len()) && args.goals.iter().all(|g| !g.trim().is_empty()),
         "expected 1 to 1000 nonempty goals"
     );
-    let harness = args.harness.as_deref().unwrap_or("codex");
+    let chosen = match (&args.harness, &args.model) {
+        (Some(harness), _) => harness.clone(),
+        // Only Codex takes a model here.
+        (None, Some(_)) => "codex".to_owned(),
+        (None, None) => crate::setup::agent(crate::state_dir(&crate::home()?)?.root()),
+    };
+    let harness = chosen.as_str();
     let kind = harness_arg(harness).map_err(anyhow::Error::msg)?;
     ensure!(
         args.model.is_none() || kind == fabric_core::harness::HarnessKind::Codex,

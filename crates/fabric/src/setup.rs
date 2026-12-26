@@ -1,0 +1,140 @@
+//! What setup remembers in the Fabric home: how the node was last started,
+//! and which agent new jobs use.
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use clap::ValueEnum;
+use fabricd::otel::OtlpEndpoint;
+use serde::{Deserialize, Serialize};
+
+use crate::Wire;
+
+const SERVE: &str = "serve.json";
+const AGENT: &str = "agent";
+
+/// The agents `fabric init` can set up, the default first.
+pub(crate) const AGENTS: [&str; 2] = ["codex", "claude"];
+
+/// The settings of the last ordinary `fabric serve`, and its process.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Serve {
+    listen: SocketAddr,
+    wire: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    otlp_endpoint: Option<String>,
+    /// Current only while the node answers.
+    pub(crate) pid: u32,
+}
+
+impl Serve {
+    pub(crate) fn new(listen: SocketAddr, wire: Wire, otlp: Option<&OtlpEndpoint>) -> Self {
+        Self {
+            listen,
+            wire: wire
+                .to_possible_value()
+                .map(|value| value.get_name().to_owned())
+                .unwrap_or_default(),
+            // It prints where it posts; `serve` takes the URL before that path.
+            otlp_endpoint: otlp.map(|endpoint| {
+                let url = endpoint.to_string();
+                url.strip_suffix("/v1/traces").unwrap_or(&url).to_owned()
+            }),
+            pid: std::process::id(),
+        }
+    }
+
+    pub(crate) fn write(&self, root: &Path) -> Result<()> {
+        replace(root, SERVE, &serde_json::to_vec(self)?)
+    }
+
+    pub(crate) fn forget(root: &Path) -> Result<()> {
+        match std::fs::remove_file(root.join(SERVE)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The saved settings, or `None` when no node saved any. A file that
+    /// does not read is an error: a guess could open or close a port.
+    pub(crate) fn read(root: &Path) -> Result<Option<Self>> {
+        let Some(bytes) = crate::managed::accept::read_owned(&root.join(SERVE))? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("read {}", root.join(SERVE).display()))
+            .map(Some)
+    }
+
+    /// The arguments that start the node the same way.
+    pub(crate) fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            "serve".to_owned(),
+            "--listen".to_owned(),
+            self.listen.to_string(),
+            "--wire".to_owned(),
+            self.wire.clone(),
+        ];
+        if let Some(endpoint) = &self.otlp_endpoint {
+            args.extend(["--otlp-endpoint".to_owned(), endpoint.clone()]);
+        }
+        args
+    }
+}
+
+/// The agent new jobs use when a command names none.
+pub(crate) fn agent(root: &Path) -> String {
+    std::fs::read_to_string(root.join(AGENT))
+        .ok()
+        .filter(|name| AGENTS.contains(&name.as_str()))
+        .unwrap_or_else(|| AGENTS[0].to_owned())
+}
+
+pub(crate) fn save_agent(root: &Path, name: &str) -> Result<()> {
+    replace(root, AGENT, name.as_bytes())
+}
+
+/// A reader sees the old file or the new one, and only this user can.
+fn replace(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    file.write_all(bytes)?;
+    file.persist(root.join(name))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_node_starts_with_the_same_arguments() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(Serve::read(dir.path())?.is_none());
+        let endpoint: OtlpEndpoint = "http://127.0.0.1:4318".parse()?;
+        let listen = "0.0.0.0:7777".parse()?;
+        Serve::new(listen, Wire::TcpTls, Some(&endpoint)).write(dir.path())?;
+        let args = Serve::read(dir.path())?.context("nothing saved")?.args();
+        assert_eq!(
+            args[..5],
+            ["serve", "--listen", "0.0.0.0:7777", "--wire", "tcp-tls"]
+        );
+        assert_eq!(args[6].parse::<OtlpEndpoint>()?, endpoint);
+        std::fs::write(dir.path().join(SERVE), "{}")?;
+        assert!(Serve::read(dir.path()).is_err());
+        Serve::forget(dir.path())?;
+        assert!(Serve::read(dir.path())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_saved_agent_is_not_used() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(agent(dir.path()), "codex");
+        save_agent(dir.path(), "claude")?;
+        assert_eq!(agent(dir.path()), "claude");
+        std::fs::write(dir.path().join(AGENT), "other")?;
+        assert_eq!(agent(dir.path()), "codex");
+        Ok(())
+    }
+}

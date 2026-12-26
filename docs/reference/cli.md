@@ -71,9 +71,10 @@ Prepare a private local fleet and check the harness
 
 Options:
       --check               Check an existing daemon without starting one
-      --harness <HARNESS>   Check the local harness installation and login without printing credentials [default: codex] [possible values: codex, claude]
+      --harness <HARNESS>   Set up this agent and use it for new jobs. Without it, init finds the installed ones [possible values: codex, claude]
       --image-output <DIR>  Write a new Docker build context. No image is built or published
       --image-spec <FILE>   Validate a pinned Linux worker image spec without starting a node
+      --resume              Start a stopped node even when it has unfinished jobs, which can use your model account
 
 Global Options: See `fabric --help`
 
@@ -1001,7 +1002,7 @@ Options:
       --follow                         Wait for all jobs and report progress. Interrupting leaves them running
       --from-plan <DIGEST>             Select goals in a saved preview without calling the planner again
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
-      --harness <HARNESS>              Harness to launch for every goal. Defaults to codex
+      --harness <HARNESS>              Harness to launch for every goal. Defaults to the agent fabric init chose, or codex
       --herdr <CONFIG>                 Run one or two goals through a trusted `FABRIC_HERDR_DRIVER` script (experimental)
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
       --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal

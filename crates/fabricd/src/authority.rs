@@ -74,6 +74,19 @@ pub(crate) fn managed_dir(state: &StateDir) -> PathBuf {
     state.root().join("managed")
 }
 
+/// How many managed jobs a stopped node could still run once it starts.
+///
+/// # Errors
+///
+/// When the journal does not read; a caller must not take that for none.
+pub fn unfinished_jobs(state: &StateDir) -> Result<u64, fabric_journal::CommitError> {
+    let path = managed_dir(state).join(fabric_journal::FILE_NAME);
+    if !path.is_file() {
+        return Ok(0);
+    }
+    fabric_journal::Journal::count_unfinished(&path)
+}
+
 /// The managed journal's path inside a state directory.
 #[cfg(test)]
 pub(crate) fn journal_path(state: &StateDir) -> PathBuf {
