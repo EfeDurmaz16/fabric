@@ -17,7 +17,7 @@ body:
       label: Installation method
       options:
         - Homebrew
-        - Linux one line install
+        - One line install
         - Verified release archive
         - Source build
         - Other

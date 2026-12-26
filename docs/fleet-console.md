@@ -294,6 +294,9 @@ and application flow remains available.
 
 ## Use the dashboard
 
+In releases after 0.5.0 the [normal install](start/install.md) includes the
+dashboard. For 0.5.0 use the [fleet bundle](fleet-install.md).
+
 If building from source, start in the repository root. This needs
 Bun 1.3.14 and a stable Rust toolchain at least 1.99 for the separate server.
 The CLI keeps its own pinned toolchain.
@@ -321,7 +324,7 @@ leaving submitted jobs with the daemon.
   can make the sum larger. Neither value measures savings or a cloud bill.
 
 The dashboard uses Laravel Rust and Inertia with React. Its assets ship inside
-the optional binary. It binds to loopback and requires a session cookie and
+its binary. It binds to loopback and requires a session cookie and
 a tab secret for API calls. Use a trusted machine and browser profile.
 
 ## Choose when to request overflow
