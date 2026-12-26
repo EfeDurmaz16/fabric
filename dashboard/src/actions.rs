@@ -883,7 +883,16 @@ mod tests {
         assert!(action("run", json!({"digest":digest})).required().unwrap() != approved);
         assert_eq!(
             apply(&batch).args(),
-            ["accept", &batch, "--json", "--no-merge", "--job", JOB, "--apply", &digest]
+            [
+                "accept",
+                &batch,
+                "--json",
+                "--no-merge",
+                "--job",
+                JOB,
+                "--apply",
+                &digest
+            ]
         );
         for jobs in [
             json!([]),
