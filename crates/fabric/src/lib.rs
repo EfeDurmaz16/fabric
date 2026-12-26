@@ -77,6 +77,7 @@ mod doctor;
 mod gateway;
 mod gc;
 mod init;
+mod invite;
 mod managed;
 mod psf;
 mod render;
@@ -99,6 +100,10 @@ enum Command {
     Demo(demo::Commands),
     /// Prepare a private local fleet and check the harness.
     Init(init::Args),
+    /// Let another machine join this one: print a code that works once, for 10 minutes.
+    Invite(invite::InviteArgs),
+    /// Join the machine that made a code with fabric invite, starting this machine's node if needed.
+    Join(invite::JoinArgs),
     /// Check or pair a trusted worker by its verified identity.
     Connect(connect::Args),
     /// Restore two independent workspace copies from one local checkpoint (offline).
@@ -814,6 +819,8 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Diff(args) => Box::pin(managed::diff::run(&client, args, run)).await,
         Command::Ps(args) => Box::pin(managed::ps::run(&client, args, run)).await,
         Command::Init(args) => Box::pin(init::run(args, run)).await,
+        Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
+        Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
         Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,
         Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
         Command::Workspace(command) => workspace::run(&state, &command, run),
@@ -840,8 +847,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
             codex_handoff::run(args).await
         }
         Command::Node(command) => {
-            let request = node_request(command);
-            let reply = ask(&client, &request, run.notes()).await?;
+            let reply = ask(&client, &node_request(command), run.notes()).await?;
             answer(run, &reply, None)?;
             Ok(ExitCode::SUCCESS)
         }

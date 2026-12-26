@@ -46,7 +46,7 @@ impl Node {
     }
 
     fn invite(&self, ttl: Duration) -> Result<InviteCode, Box<dyn Error + Send + Sync>> {
-        Ok(self.code(self.peers.invite(ttl)?)?)
+        self.code(self.peers.invite(ttl)?)
     }
 
     fn code(&self, secret: Secret) -> Result<InviteCode, Box<dyn Error + Send + Sync>> {

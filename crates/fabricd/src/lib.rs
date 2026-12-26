@@ -35,6 +35,7 @@ mod fake_tool;
 mod faults;
 mod gc;
 pub mod harnesses;
+mod invite;
 mod job;
 mod launch;
 mod ledger_file;

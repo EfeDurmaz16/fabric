@@ -264,37 +264,40 @@ fn image(spec: &Path, output: Option<&Path>, run: &contract::Run) -> Result<Exit
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
-    if let Some(spec) = &args.image_spec {
-        return image(spec, args.image_output.as_deref(), run);
-    }
-    let home = home()?;
-    let state = state_dir(&home)?;
-    let client = client(&state);
-    let (identity, pid) = match client.node_id(|_| {}).await {
-        Ok(identity) => (identity, None),
+/// The node of this machine, started if none runs, and the process this call started.
+pub(crate) async fn local_node(
+    client: &Client,
+    home: &Path,
+    state: &StateDir,
+    resume: bool,
+) -> Result<(NodeIdentity, Option<u32>)> {
+    match client.node_id(|_| {}).await {
+        Ok(identity) => Ok((identity, None)),
         Err(ClientError::NoDaemon { source, .. })
-            if !args.check
-                && matches!(
-                    source.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                ) =>
+            if matches!(
+                source.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
         {
-            let serve = start_args(&state, args.resume)?;
-            let mut child = launch(&home, &serve)?;
-            let identity = timeout(Duration::from_secs(15), ready(&client, &mut child, &serve))
+            let serve = start_args(state, resume)?;
+            let mut child = launch(home, &serve)?;
+            let identity = timeout(Duration::from_secs(15), ready(client, &mut child, &serve))
                 .await
                 .with_context(|| format!("Timed out waiting for the local node (PID {}). Check fabric node id before retrying.", child.id()))??;
             let pid = child.try_wait()?.is_none().then(|| child.id());
-            (identity, pid)
+            Ok((identity, pid))
         }
-        Err(error) => return Err(Refused::from_client(error)),
-    };
-    let node = identity.node.to_string();
-    let listen = identity.listen.to_string();
-    let wanted = args.harness.as_deref();
-    let mut info =
-        json!({"node":node, "listen":listen, "started":pid.is_some(), "pid":pid, "harness":wanted});
+        Err(error) => Err(Refused::from_client(error)),
+    }
+}
+
+/// The wanted agents that are ready on the running node, or why none is.
+pub(crate) async fn ready_agents(
+    client: &Client,
+    state: &StateDir,
+    wanted: Option<&str>,
+    started: bool,
+) -> Result<Result<Vec<&'static str>, (&'static str, String)>> {
     // Ask about the actual daemon environment. Passing ClientEnv would
     // replace the tools a previously running worker resolves.
     let DoctorReport::Facts { facts } = client
@@ -304,26 +307,71 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     else {
         bail!("Expected local doctor facts");
     };
+    let mut found = agents(&facts, wanted);
+    if let Err((reason, fix)) = &mut found
+        && *reason == "harness_missing"
+        && !started
+        && let Some(found) = shell_finds(wanted)
+    {
+        let stop = Serve::read(state.root()).ok().flatten().map_or_else(
+            || "Stop the node".to_owned(),
+            |saved| format!("Stop the node with kill {}", saved.pid),
+        );
+        *fix = format!(
+            "This shell finds {}, but the node started without that directory. {stop}, then run fabric init again. Jobs running on it now will be interrupted.",
+            found.display()
+        );
+    }
+    Ok(found)
+}
+
+/// The agent new jobs use: an earlier choice while that agent still works.
+pub(crate) fn chosen(state: &StateDir, ready: &[&'static str]) -> &'static str {
+    let kept = setup::agent(state.root());
+    ready
+        .iter()
+        .copied()
+        .find(|name| *name == kept)
+        .unwrap_or(ready[0])
+}
+
+/// Says which agents are ready and which one new jobs use.
+pub(crate) fn agents_line(ready: &[&'static str], harness: &str) -> String {
+    let which = match ready {
+        [one] => format!("{} is", product(one)),
+        _ => "Codex and Claude Code are".to_owned(),
+    };
+    format!(
+        "{which} installed and signed in. New jobs use {}.",
+        product(harness)
+    )
+}
+
+pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
+    if let Some(spec) = &args.image_spec {
+        return image(spec, args.image_output.as_deref(), run);
+    }
+    let home = home()?;
+    let state = state_dir(&home)?;
+    let client = client(&state);
+    let (identity, pid) = if args.check {
+        let running = client.node_id(|_| {}).await;
+        (running.map_err(Refused::from_client)?, None)
+    } else {
+        local_node(&client, &home, &state, args.resume).await?
+    };
+    let node = identity.node.to_string();
+    let listen = identity.listen.to_string();
+    let wanted = args.harness.as_deref();
+    let mut info =
+        json!({"node":node, "listen":listen, "started":pid.is_some(), "pid":pid, "harness":wanted});
     let action = pid.map_or_else(
         || "Using running node".to_owned(),
         |pid| format!("Started node (PID {pid})"),
     );
-    let ready = match agents(&facts, wanted) {
+    let ready = match ready_agents(&client, &state, wanted, pid.is_some()).await? {
         Ok(ready) => ready,
-        Err((reason, mut fix)) => {
-            if reason == "harness_missing"
-                && pid.is_none()
-                && let Some(found) = shell_finds(wanted)
-            {
-                let stop = Serve::read(state.root()).ok().flatten().map_or_else(
-                    || "Stop the node".to_owned(),
-                    |saved| format!("Stop the node with kill {}", saved.pid),
-                );
-                fix = format!(
-                    "This shell finds {}, but the node started without that directory. {stop}, then run fabric init again. Jobs running on it now will be interrupted.",
-                    found.display()
-                );
-            }
+        Err((reason, fix)) => {
             let mut refusal = Refused::local(
                 RefusalKind::Failed,
                 reason,
@@ -333,13 +381,7 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
             return Err(refusal.into());
         }
     };
-    // Keep an earlier choice while that agent still works.
-    let kept = setup::agent(state.root());
-    let harness = ready
-        .iter()
-        .copied()
-        .find(|name| *name == kept)
-        .unwrap_or(ready[0]);
+    let harness = chosen(&state, &ready);
     if !args.check {
         setup::save_agent(state.root(), harness)?;
     }
@@ -351,12 +393,8 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     } else {
         writeln!(
             std::io::stdout().lock(),
-            "{action} at {listen}\nNode: {node}\n{} installed and signed in. New jobs use {}.",
-            match ready.as_slice() {
-                [one] => format!("{} is", product(one)),
-                _ => "Codex and Claude Code are".to_owned(),
-            },
-            product(harness)
+            "{action} at {listen}\nNode: {node}\n{}",
+            agents_line(&ready, harness)
         )?;
     }
     Ok(ExitCode::SUCCESS)

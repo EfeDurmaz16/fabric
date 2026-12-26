@@ -1,0 +1,7 @@
+{
+  "kind": "failed",
+  "reason": {
+    "code": "no_invite_address"
+  },
+  "message": "this machine has no network address to put in a code"
+}

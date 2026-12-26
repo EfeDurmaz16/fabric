@@ -47,6 +47,7 @@ mod gc;
 mod gemini;
 mod headless;
 mod init;
+mod invite;
 mod launch;
 mod legacy;
 mod managed;

@@ -26,6 +26,14 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "scripts/zero-fleet-smoke.py: fresh setup and a second check",
     ),
     (
+        "invite",
+        "invite.rs: a_reachable_node_keeps_its_address_and_a_code_can_come_on_stdin",
+    ),
+    (
+        "join",
+        "invite.rs: a_second_machine_joins_with_one_command_and_stays_paired",
+    ),
+    (
         "connect",
         "placement/connect.rs: pinned pairing and reachability",
     ),

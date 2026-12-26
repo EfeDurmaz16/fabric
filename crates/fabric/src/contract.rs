@@ -62,7 +62,9 @@ const GLOBALS: &[(&str, &str, Option<char>, &str)] = &[
 const GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up a node",
-        &["init", "connect", "serve", "node", "doctor", "gc", "demo"],
+        &[
+            "init", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo",
+        ],
     ),
     (
         "Work on jobs",
@@ -217,6 +219,29 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         &[("Try Mac and Linux workers", "fabric demo herdr")],
     ),
     ("init", &[("Check the local worker", "fabric init --check")]),
+    (
+        "invite",
+        &[
+            ("Let another machine join this one", "fabric invite"),
+            (
+                "Name the address the other machine uses",
+                "fabric invite --addr <HOST:PORT>",
+            ),
+        ],
+    ),
+    (
+        "join",
+        &[
+            (
+                "Join with the code fabric invite printed",
+                "fabric join <CODE>",
+            ),
+            (
+                "Type the code instead, out of the shell history",
+                "fabric join",
+            ),
+        ],
+    ),
     (
         "connect",
         &[("Check a paired worker", "fabric connect <NODE>")],

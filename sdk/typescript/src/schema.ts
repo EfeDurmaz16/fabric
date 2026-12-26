@@ -72,6 +72,8 @@ export const OPS = [
   "audit_export",
   "managed_supersede",
   "managed_recover",
+  "node_invite",
+  "node_join",
 ] as const;
 
 /** The name of a request, which is also the kind of its reply. */
@@ -458,6 +460,8 @@ const reasonOptions = [
   z.object({ code: z.literal("no_snapshot"), job: JobId }),
   z.object({ code: z.literal("workspace_occupied"), root: Path }),
   z.object({ code: z.literal("bad_address"), text: UnicodeText }),
+  z.object({ code: z.literal("invite_refused") }),
+  z.object({ code: z.literal("no_invite_address") }),
   z.object({ code: z.literal("peer"), peer: NodeId }),
   z.object({ code: z.literal("fetch"), snapshot: SnapshotId, peer: NodeId }),
   z.object({ code: z.literal("peer_ahead"), job: JobId, peer: NodeId, epoch: Epoch }),
@@ -551,6 +555,8 @@ export const REASON_KIND: Readonly<Record<KnownReason["code"], RefusalKind>> = {
   managed_refused: "job_state",
   fork_behind: "failed",
   bad_address: "failed",
+  invite_refused: "failed",
+  no_invite_address: "failed",
   peer: "failed",
   fetch: "failed",
   peer_ahead: "failed",
@@ -1506,6 +1512,8 @@ export const Request = z.discriminatedUnion("op", [
     from: optional(SnapshotId),
     reason: UnicodeText,
   }),
+  z.object({ op: z.literal("node_invite"), addr: optional(UnicodeText), ttl_ms: optional(count) }),
+  z.object({ op: z.literal("node_join"), code: UnicodeText }),
 ]);
 export type Request = z.infer<typeof Request>;
 export type RequestOf<K extends Op> = Extract<Request, { op: K }>;
@@ -1792,14 +1800,24 @@ export const Reply = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("audit_export"), records: z.array(AuditRecord), next: optional(UnicodeText) }),
   z.object({ kind: z.literal("managed_supersede"), ...managedOperation }),
   z.object({ kind: z.literal("managed_recover"), ...managedOperation }),
+  /** `code` lets its holder pair one machine with the node; keep it out of logs. */
+  z.object({
+    kind: z.literal("node_invite"),
+    code: UnicodeText,
+    listen: SocketAddr,
+    addrs: z.array(UnicodeText),
+    ttl_ms: count,
+  }),
+  z.object({ kind: z.literal("node_join"), node: NodeId, addr: optional(UnicodeText) }),
 ]);
 export type Reply = z.infer<typeof Reply>;
 export type ReplyTo<K extends Op> = Extract<Reply, { kind: K }>;
 
 export type NodeIdentity = ReplyTo<"node_id">;
-export type Paired = ReplyTo<"node_add">;
+export type Paired = ReplyTo<"node_add" | "node_join">;
 export type PeerList = ReplyTo<"node_list">;
 export type Pong = ReplyTo<"node_ping">;
+export type Invited = ReplyTo<"node_invite">;
 export type JobCreated = ReplyTo<"job_new">;
 export type JobList = ReplyTo<"job_list">;
 export type JobStatus = ReplyTo<"job_status">;

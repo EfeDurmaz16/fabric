@@ -49,6 +49,20 @@ impl Serve {
         replace(root, SERVE, &serde_json::to_vec(self)?)
     }
 
+    /// Makes the next start listen on `listen`, if the saved address is one
+    /// only this machine reaches. Returns false when nothing was saved, so
+    /// there was nothing to change.
+    pub(crate) fn widen(root: &Path, listen: SocketAddr) -> Result<bool> {
+        let Some(mut saved) = Self::read(root)? else {
+            return Ok(false);
+        };
+        if saved.listen.ip().is_loopback() && !listen.ip().is_loopback() {
+            saved.listen = listen;
+            saved.write(root)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn forget(root: &Path) -> Result<()> {
         match std::fs::remove_file(root.join(SERVE)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
@@ -124,6 +138,20 @@ mod tests {
         assert!(Serve::read(dir.path()).is_err());
         Serve::forget(dir.path())?;
         assert!(Serve::read(dir.path())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reachable_address_replaces_a_saved_loopback_one_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let (open, other) = ("0.0.0.0:7777".parse()?, "0.0.0.0:9".parse()?);
+        assert!(!Serve::widen(root, open)?);
+        Serve::new("127.0.0.1:0".parse()?, Wire::Auto, None).write(root)?;
+        for listen in [open, other, "127.0.0.1:5".parse()?] {
+            assert!(Serve::widen(root, listen)?);
+            assert_eq!(Serve::read(root)?.context("not saved")?.listen, open);
+        }
         Ok(())
     }
 

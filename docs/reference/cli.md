@@ -14,6 +14,8 @@ Move a development job between your machines and harnesses
 
 Set up a node:
   init             Prepare a private local fleet and check the harness
+  invite           Let another machine join this one: print a code that works once, for 10 minutes
+  join             Join the machine that made a code with fabric invite, starting this machine's node if needed
   connect          Check or pair a trusted worker by its verified identity
   serve            Run the node daemon in the foreground
   node             Read this node's identity and pair it with other nodes
@@ -83,6 +85,49 @@ Examples:
     fabric init --check
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-init
+```
+
+### `fabric invite`
+
+```text
+Usage: fabric invite [OPTIONS]
+Let another machine join this one: print a code that works once, for 10 minutes
+
+Options:
+      --addr <HOST:PORT>  Where the other machine reaches this one. Without it, the code holds this machine's own network addresses
+      --ttl-ms <MS>       Close the invite sooner than after 10 minutes, in milliseconds [default: 600000]
+
+Global Options: See `fabric --help`
+
+Examples:
+  Let another machine join this one
+    fabric invite
+
+  Name the address the other machine uses
+    fabric invite --addr <HOST:PORT>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-invite
+```
+
+### `fabric join`
+
+```text
+Usage: fabric join [CODE]
+Join the machine that made a code with fabric invite, starting this machine's node if needed
+
+Arguments:
+  [CODE]  The code fabric invite printed on the other machine. Without it, the code is read from the terminal or stdin
+
+Global Options: See `fabric --help`
+
+Examples:
+  Join with the code fabric invite printed
+    fabric join <CODE>
+
+  Type the code instead, out of the shell history
+    fabric join
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-join
 ```
 
 ### `fabric connect`

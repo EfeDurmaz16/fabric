@@ -33,6 +33,9 @@ pub(crate) const MAX_HANDSHAKES: usize = 32;
 /// The most handshakes one source may run at once; a socket over it is refused.
 pub(crate) const MAX_PER_SOURCE: usize = 4;
 
+/// What a handshake ends in; `None` when the connection was served whole (`Handshakes::run`).
+type Accepted = Result<Option<Box<dyn Connection>>, TransportError>;
+
 /// How many finished connections wait for `accept` before handshakes wait instead.
 const QUEUE: usize = 16;
 
@@ -160,7 +163,7 @@ impl Handshakes {
     /// Returns false once nobody reads the queue, so the accept loop can stop.
     pub(crate) async fn run<H>(&self, remote: SocketAddr, handshake: H) -> bool
     where
-        H: Future<Output = Result<Option<Box<dyn Connection>>, TransportError>> + Send + 'static,
+        H: Future<Output = Accepted> + Send + 'static,
     {
         let Some(claim) = SourceClaim::take(&self.sources, remote.ip()) else {
             tracing::debug!(%remote, "refusing a socket over the per-source handshake cap");
@@ -224,7 +227,7 @@ mod tests {
 
     /// A handshake that never ends and reports when it is dropped.
     fn stalled() -> (
-        impl Future<Output = Result<Option<Box<dyn Connection>>, TransportError>> + Send + 'static,
+        impl Future<Output = Accepted> + Send + 'static,
         oneshot::Receiver<()>,
     ) {
         let (alive, dropped) = oneshot::channel::<()>();

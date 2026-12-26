@@ -275,6 +275,8 @@ fn reason_variant(reason: &Reason) -> (Option<usize>, usize) {
             Reason::NoSnapshot { .. },
             Reason::WorkspaceOccupied { .. },
             Reason::BadAddress { .. },
+            Reason::InviteRefused,
+            Reason::NoInviteAddress,
             Reason::Peer { .. },
             Reason::Fetch { .. },
             Reason::PeerAhead { .. },

@@ -11,19 +11,25 @@ use crate::placement::answer;
 use crate::world::{Env, Fallible, Node, Wire, alive, finish, text};
 
 /// A user with an empty Fabric home. Stops the node `init` left behind.
-struct User {
-    env: Arc<Env>,
-    state: PathBuf,
+pub struct User {
+    pub env: Arc<Env>,
+    pub state: PathBuf,
 }
 
 impl User {
     fn new() -> Fallible<Self> {
-        let env = Env::new()?;
-        let state = env.root.join("user");
-        Ok(Self { env, state })
+        Ok(Self::on(&Env::new()?, "user"))
     }
 
-    fn fabric(&self, args: &[&str]) -> Fallible<(bool, String)> {
+    /// The user's machine called `name`, beside others in one `env`.
+    pub fn on(env: &Arc<Env>, name: &str) -> Self {
+        Self {
+            env: Arc::clone(env),
+            state: env.root.join(name),
+        }
+    }
+
+    pub fn fabric(&self, args: &[&str]) -> Fallible<(bool, String)> {
         let mut command = self.env.command(self.env.fabric(), &self.state);
         command
             .args(args)
@@ -33,7 +39,7 @@ impl User {
         Ok((output.status.success(), text(&output)))
     }
 
-    fn ok(&self, args: &[&str]) -> Fallible<Value> {
+    pub fn ok(&self, args: &[&str]) -> Fallible<Value> {
         let (passed, said) = self.fabric(args)?;
         if !passed {
             return Err(format!("fabric {} failed:\n{said}", args.join(" ")).into());
@@ -41,7 +47,7 @@ impl User {
         answer(&said)
     }
 
-    fn refused(&self, args: &[&str]) -> Fallible<String> {
+    pub fn refused(&self, args: &[&str]) -> Fallible<String> {
         let (passed, said) = self.fabric(args)?;
         if passed {
             return Err(format!("fabric {} succeeded:\n{said}", args.join(" ")).into());
@@ -50,7 +56,7 @@ impl User {
     }
 
     /// Ends the node as a reboot does: no goodbye.
-    fn reboot(&self) -> Fallible {
+    pub fn reboot(&self) -> Fallible {
         let Some(pid) = self.pid() else {
             return Ok(());
         };
@@ -67,7 +73,7 @@ impl User {
         Ok(())
     }
 
-    fn pid(&self) -> Option<i32> {
+    pub fn pid(&self) -> Option<i32> {
         let saved = fs::read(self.state.join("serve.json")).ok()?;
         let saved: Value = serde_json::from_slice(&saved).ok()?;
         i32::try_from(saved["pid"].as_i64()?).ok()

@@ -358,6 +358,8 @@ pub(crate) fn observation_end(span: &mut OpSpan, recorded: Result<&Transition, &
 pub(crate) fn request_begin(request: &Request) -> Option<OpSpan> {
     let (op, job) = match request {
         Request::NodeAdd { .. } => (SpanOp::NODE_ADD, None),
+        Request::NodeInvite { .. } => (SpanOp::NODE_INVITE, None),
+        Request::NodeJoin { .. } => (SpanOp::NODE_JOIN, None),
         Request::JobNew { .. } => (SpanOp::JOB_NEW, None),
         Request::JobRun { job, .. } => (SpanOp::JOB_RUN, Some(*job)),
         Request::JobResume { job, .. } => (SpanOp::JOB_RESUME, Some(*job)),

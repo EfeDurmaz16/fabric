@@ -247,6 +247,7 @@ goals = ["demo"]
             sandbox.path("repo").display().to_string()
         }
         "goal" | "prompt" | "reason" | "note" | "TEXT" | "label" | "question" => "demo".to_owned(),
+        "code" | "CODE" => "fabjoin1example".to_owned(),
         "addr" | "HOST:PORT" => "127.0.0.1:7777".to_owned(),
         "operation_key" | "KEY" => "retry-1".to_owned(),
         "REVISION" => "3".to_owned(),
@@ -718,6 +719,14 @@ fn mints_operation_key(path: &[String]) -> bool {
             .any(|arg| arg.get_id() == "operation_key" && !arg.is_required_set())
 }
 
+/// Commands whose sample lacks what they would read or ask for: a join
+/// has no code on standard input, and the others need a terminal or a host.
+fn misses_input(path: &[String]) -> bool {
+    path == ["join"]
+        || path == ["demo", "herdr"]
+        || path.first().is_some_and(|name| name == "codex-runner")
+}
+
 /// Two failures every command can meet: a state directory that is not an
 /// absolute path, before any work, and no node to answer.
 #[test]
@@ -774,7 +783,7 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
         if path == ["serve"] || path == ["gateway"] || path == ["dashboard"] {
             continue;
         }
-        if path == ["demo", "herdr"] || path.first().is_some_and(|name| name == "codex-runner") {
+        if misses_input(&path) {
             let output = sandbox.run(&args);
             let doc = error_document(&output, &name);
             assert_eq!(output.status.code(), Some(2), "{name}: {doc}");

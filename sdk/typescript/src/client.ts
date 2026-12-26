@@ -75,6 +75,7 @@ import {
   type GcReport,
   type GcWorker,
   type InspectReport,
+  type Invited,
   type AttemptId,
   type AuditPage,
   type Counter,
@@ -253,6 +254,20 @@ export class FabricClient {
   /** Dials a peer and pings it. */
   nodePing(node: NodeId, options?: CallOptions): Promise<Pong> {
     return this.call({ op: "node_ping", node }, options);
+  }
+
+  /**
+   * Opens an invite another machine joins with once, at `addr` or this
+   * machine's network addresses. It can open a port on a node that listens
+   * on loopback only; start the node at the reply's `listen` from then on.
+   */
+  nodeInvite(options: CallOptions & { readonly addr?: string; readonly ttlMs?: number } = {}): Promise<Invited> {
+    return this.call({ op: "node_invite", addr: options.addr, ttl_ms: options.ttlMs }, options);
+  }
+
+  /** Pairs the node with the one whose invite gave `code`. */
+  nodeJoin(code: string, options?: CallOptions): Promise<Paired> {
+    return this.call({ op: "node_join", code }, options);
   }
 
   /**

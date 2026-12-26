@@ -52,9 +52,11 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                 paired.node
             ),
         }],
+        Reply::NodeInvite(invited) => vec![format!("fabric join {}", invited.code.as_str())],
+        Reply::NodeJoin(paired) => vec![format!("paired with {}", paired.node)],
         Reply::NodeList(list) if list.peers.is_empty() && list.left_out == 0 => {
             vec![
-                "no paired nodes; pair one with `fabric node add <node-id> <host:port>`".to_owned(),
+                "no paired nodes; run `fabric invite` here and the line it prints on the other machine".to_owned(),
             ]
         }
         Reply::NodeList(list) => (list.left_out > 0)
@@ -1036,7 +1038,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
             Answer { result, notes }
         }
         Reply::NodeId(identity) => id(identity.node.to_string(), lines.split_off(1)),
-        Reply::NodeAdd(paired) => id(paired.node.to_string(), lines),
+        Reply::NodeAdd(paired) | Reply::NodeJoin(paired) => id(paired.node.to_string(), lines),
         Reply::JobNew(created) => id(created.job.to_string(), lines.split_off(1)),
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
@@ -1083,6 +1085,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         | Reply::ManagedReviewBatchDiff { .. }
         | Reply::NodeList(_)
         | Reply::NodePing(_)
+        | Reply::NodeInvite(_)
         | Reply::JobList(_)
         | Reply::JobStatus(_)
         | Reply::JobLog(_)
@@ -1128,6 +1131,8 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
     };
     match reply {
         Reply::NodeId(_) | Reply::NodePing(_) => json!({ "node": fields }),
+        Reply::NodeInvite(_) => json!({ "invite": fields }),
+        Reply::NodeJoin(_) => json!({ "node": fields, "outcome": "joined" }),
         Reply::NodeAdd(_) => json!({ "node": fields, "outcome": "added" }),
         Reply::JobNew(_) => json!({ "job": fields, "outcome": "created" }),
         Reply::JobStatus(_) | Reply::ManagedStatus(_) | Reply::ManagedInspect(_) => {

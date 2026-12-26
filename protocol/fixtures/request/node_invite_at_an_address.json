@@ -1,0 +1,5 @@
+{
+  "op": "node_invite",
+  "addr": "air.local:7777",
+  "ttl_ms": 60000
+}

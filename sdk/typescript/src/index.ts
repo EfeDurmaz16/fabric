@@ -190,6 +190,7 @@ export {
   type Paired,
   Peer,
   type PeerList,
+  type Invited,
   Pid,
   type Pong,
   PreflightRow,

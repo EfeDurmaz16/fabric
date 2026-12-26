@@ -105,6 +105,15 @@ enum Asked {
     Status(Fenced<MoveState>),
 }
 
+/// Reads an address the user typed.
+pub(crate) fn host_port(text: &str) -> Result<HostPort, NodeError> {
+    text.parse()
+        .map_err(|e: fabric_net::peers::SpecError| NodeError::BadAddress {
+            text: text.to_owned(),
+            reason: e.to_string(),
+        })
+}
+
 impl Node {
     #[expect(
         clippy::too_many_lines,
@@ -129,6 +138,10 @@ impl Node {
             }
             Request::NodeList => Reply::NodeList(self.node_list()),
             Request::NodePing { node } => Reply::NodePing(self.node_ping(node).await?),
+            Request::NodeInvite { addr, ttl_ms } => {
+                Reply::NodeInvite(self.node_invite(addr.as_deref(), ttl_ms)?)
+            }
+            Request::NodeJoin { code } => Reply::NodeJoin(self.node_join(&code).await?),
             Request::JobNew {
                 repo,
                 goal,
@@ -306,6 +319,8 @@ impl Node {
                 | Request::NodeAdd { .. }
                 | Request::NodeList
                 | Request::NodePing { .. }
+                | Request::NodeInvite { .. }
+                | Request::NodeJoin { .. }
                 | Request::Doctor { .. }
         );
         if reads && !self.is_recovered() {
@@ -330,15 +345,7 @@ impl Node {
     }
 
     async fn node_add(&self, node: NodeId, addr: Option<&str>) -> Result<Paired, NodeError> {
-        let addr: Option<HostPort> = addr
-            .map(|text| {
-                text.parse()
-                    .map_err(|e: fabric_net::peers::SpecError| NodeError::BadAddress {
-                        text: text.to_owned(),
-                        reason: e.to_string(),
-                    })
-            })
-            .transpose()?;
+        let addr = addr.map(host_port).transpose()?;
         let peers = Arc::clone(&self.peers);
         let shown = addr.as_ref().map(ToString::to_string);
         tokio::task::spawn_blocking(move || peers.update(|book| book.pair(node, addr)))

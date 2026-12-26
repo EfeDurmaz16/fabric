@@ -605,7 +605,7 @@ static NEXT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::n
 /// node another test starts while this one is down. Another process, such
 /// as a run in a sibling worktree, can still bind it between this probe and
 /// the daemon's start; the first start then moves to the next port.
-fn free_port() -> Fallible<u16> {
+pub fn free_port() -> Fallible<u16> {
     use std::sync::atomic::Ordering;
     let base = 20_000 + u16::try_from(std::process::id() % 10_000)?;
     let _ = NEXT_PORT.compare_exchange(0, base, Ordering::SeqCst, Ordering::SeqCst);
