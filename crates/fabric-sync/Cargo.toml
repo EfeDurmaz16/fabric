@@ -20,6 +20,7 @@ formula = "fabric-sync"
 [package.metadata.dist.binaries]
 aarch64-apple-darwin = ["fabric-sync"]
 x86_64-apple-darwin = ["fabric-sync"]
+aarch64-unknown-linux-gnu = ["fabric-sync"]
 x86_64-unknown-linux-gnu = ["fabric-sync"]
 
 [features]

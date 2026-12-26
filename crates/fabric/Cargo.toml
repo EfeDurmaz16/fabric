@@ -24,6 +24,7 @@ include = ["../../dashboard/target/release/fabric-dashboard", "../../dashboard/l
 [package.metadata.dist.binaries]
 aarch64-apple-darwin = ["fabric"]
 x86_64-apple-darwin = ["fabric"]
+aarch64-unknown-linux-gnu = ["fabric"]
 x86_64-unknown-linux-gnu = ["fabric"]
 
 [features]

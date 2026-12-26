@@ -5,7 +5,7 @@ name: release-smoke
 # every pull request. Each archive is downloaded to a clean runner that did
 # not build it and has no Rust toolchain step, and scripts/release-smoke.sh
 # runs it for every app the plan ships: the checksum, the version, the CLI
-# contract, what the binary is for, and on macOS the quarantine behaviour the
+# contract, what the binary is for with the dashboard, and on macOS the quarantine behaviour the
 # README describes. A
 # failure here stops the release before the GitHub Release exists.
 on:
@@ -30,8 +30,10 @@ jobs:
             runner: macos-15
           - target: x86_64-apple-darwin
             runner: macos-15-intel
-          # The archive is built on ubuntu-22.04; a newer image proves it
-          # runs on a machine other than the one that built it.
+          # The Linux archives are built on ubuntu-22.04; a newer image proves
+          # they run on a machine other than the one that built them.
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}

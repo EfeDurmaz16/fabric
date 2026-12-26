@@ -22,11 +22,11 @@ allow-dirty = ["ci"]
 # each in its own archives and its own formula (their Cargo.toml). The test
 # doubles stay out.
 dist = false
-# The three platforms a node runs on. Linux is gnu, not musl: musl's
+# The four platforms a node runs on, each built on a runner of its own kind. Linux is gnu, not musl: musl's
 # allocator is measurably slower for a daemon that hashes and copies
 # snapshots, and the time budget is measured on gnu. The build runs on
-# ubuntu-22.04, so the binary needs glibc 2.35 or newer.
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
+# ubuntu-22.04 (-arm), so the binary needs glibc 2.35 or newer.
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 # Builds the dashboard before the archives, on each target's own runner.
 github-build-setup = "../release-build-setup.yml"
 unix-archive = ".tar.gz"
@@ -45,7 +45,7 @@ cargo-cyclonedx = true
 # SLSA build provenance for every built artifact, signed by GitHub through
 # Sigstore; `gh attestation verify` checks it. Nothing is code signed.
 github-attestations = true
-# Every pull request builds all three targets and runs the release smoke on
+# Every pull request builds all four targets and runs the release smoke on
 # clean runners, so the release path cannot break unnoticed before a tag.
 pr-run-mode = "upload"
 # The built archives are downloaded and run on clean runners before anything
