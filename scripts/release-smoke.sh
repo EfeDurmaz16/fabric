@@ -11,7 +11,7 @@
 # holds <app>-<target>.tar.gz and its .sha256 file, as dist writes them to
 # target/distrib. The expected version is the one in Cargo.toml.
 #
-# Needs only a POSIX shell, tar, git and a sha256 tool: no Rust toolchain.
+# Needs only a POSIX shell, tar, git, curl and a sha256 tool: no Rust toolchain.
 set -eu
 
 if [ "$#" -ne 3 ]; then
@@ -38,11 +38,12 @@ step() {
 
 work=$(mktemp -d)
 node_pid=
+dash_pid=
 cleanup() {
-  if [ -n "$node_pid" ]; then
-    kill "$node_pid" 2>/dev/null || true
-    wait "$node_pid" 2>/dev/null || true
-  fi
+  for pid in $dash_pid $node_pid; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
   rm -rf "$work"
 }
 trap cleanup EXIT INT TERM
@@ -59,6 +60,12 @@ fi
 tar -xzf "$work/$archive" -C "$work"
 bin=$work/$app-$target/$app
 [ -x "$bin" ] || fail "the archive has no executable $app-$target/$app"
+dashboard=$work/$app-$target/fabric-dashboard
+set -- "$bin"
+if [ "$app" = fabric ]; then
+  [ -x "$dashboard" ] || fail "the archive has no executable $app-$target/fabric-dashboard"
+  set -- "$bin" "$dashboard"
+fi
 
 if [ "$(uname -s)" = Darwin ]; then
   # A file fetched by curl, as Homebrew fetches a formula's archive, carries
@@ -66,7 +73,7 @@ if [ "$(uname -s)" = Darwin ]; then
   # needs no extra step. A browser download is quarantined; README.md says
   # to clear the attribute with the command below.
   step "macOS: no quarantine on a file fetched without a browser"
-  for f in "$work/$archive" "$bin"; do
+  for f in "$work/$archive" "$@"; do
     if xattr -p com.apple.quarantine "$f" >/dev/null 2>&1; then
       fail "$f is quarantined"
     fi
@@ -77,19 +84,25 @@ if [ "$(uname -s)" = Darwin ]; then
   case $target in
   aarch64-apple-darwin)
     step "macOS: ad hoc signature verifies"
-    codesign --verify "$bin" || fail "the binary's ad hoc signature does not verify"
+    for f in "$@"; do
+      codesign --verify "$f" || fail "the ad hoc signature of $f does not verify"
+    done
     ;;
   esac
   # Only the attribute is checked: launching a quarantined copy would put
   # up a Gatekeeper dialog on a headless runner. The CLI checks below run
   # this same binary after the attribute is gone.
-  step "macOS: the README command clears a browser's quarantine"
-  xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;" "$bin"
-  xattr -p com.apple.quarantine "$bin" >/dev/null || fail "quarantine was not set"
-  xattr -d com.apple.quarantine "$bin"
-  if xattr -p com.apple.quarantine "$bin" >/dev/null 2>&1; then
-    fail "xattr -d left the quarantine attribute"
-  fi
+  step "macOS: the documented command clears a browser's quarantine"
+  for f in "$@"; do
+    xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;" "$f"
+    xattr -p com.apple.quarantine "$f" >/dev/null || fail "quarantine was not set"
+  done
+  xattr -dr com.apple.quarantine "$work/$app-$target"
+  for f in "$@"; do
+    if xattr -p com.apple.quarantine "$f" >/dev/null 2>&1; then
+      fail "xattr -dr left the quarantine attribute on $f"
+    fi
+  done
 fi
 
 # Runs the binary, keeping stdout, stderr and the exit code apart.
@@ -197,6 +210,23 @@ fabric-sync)
   expect_exit 0 "doctor --json"
   [ ! -s "$work/err" ] || fail "doctor --json wrote to stderr on success"
   grep -q '^{' "$work/out" || fail "doctor --json did not print a JSON document"
+
+  step "dashboard: starts from the archive and serves its page"
+  (cd "$work" && exec "$bin" dashboard) >"$work/dash.out" 2>"$work/dash.err" &
+  dash_pid=$!
+  tries=0
+  # It prints its private link once it listens.
+  until [ -s "$work/dash.out" ]; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 300 ] || ! kill -0 "$dash_pid" 2>/dev/null; then
+      cat "$work/dash.err" >&2
+      fail "the dashboard did not start"
+    fi
+    sleep 0.1
+  done
+  url=$(head -n 1 "$work/dash.out")
+  curl -qfsS --noproxy '*' --max-time 10 "${url%%#*}" >"$work/page" || fail "the dashboard did not answer"
+  grep -q '<title>Fabric</title>' "$work/page" || fail "the dashboard served $(cat "$work/page")"
   ;;
 esac
 

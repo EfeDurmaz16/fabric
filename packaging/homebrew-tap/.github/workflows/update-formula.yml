@@ -143,4 +143,8 @@ jobs:
               echo "brew install left $real quarantined"
               exit 1
             fi
+            # `fabric dashboard` starts the server installed beside it.
+            if [ "${pair#*=}" = fabric ]; then
+              test -x "$(dirname "$real")/fabric-dashboard"
+            fi
           done

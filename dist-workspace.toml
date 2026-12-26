@@ -18,7 +18,7 @@ ci = "github"
 # plus that patch.
 allow-dirty = ["ci"]
 # No crate ships unless it says so: crates/fabric opts in with its one
-# `fabric` binary and crates/fabric-sync with its one `fabric-sync` binary,
+# `fabric` binary and the dashboard beside it, and crates/fabric-sync with its one `fabric-sync` binary,
 # each in its own archives and its own formula (their Cargo.toml). The test
 # doubles stay out.
 dist = false
@@ -27,6 +27,8 @@ dist = false
 # snapshots, and the time budget is measured on gnu. The build runs on
 # ubuntu-22.04, so the binary needs glibc 2.35 or newer.
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
+# Builds the dashboard before the archives, on each target's own runner.
+github-build-setup = "../release-build-setup.yml"
 unix-archive = ".tar.gz"
 checksum = "sha256"
 # Each shipped crate names its formula in its own [package.metadata.dist],

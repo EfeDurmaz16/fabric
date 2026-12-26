@@ -9,14 +9,17 @@ publish.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
-# A crate cargo-dist ships (dist-workspace.toml), with the one binary users
-# install; the fixtures stay out of the archive. The formula is fabric-node,
+# A crate cargo-dist ships (dist-workspace.toml), with the one binary of this
+# workspace users install; the fixtures stay out of the archive. The dashboard
+# is its own Cargo workspace, so scripts/build-dashboard.sh builds it before
+# dist runs and dist includes the result, with the licenses of its fonts. The formula is fabric-node,
 # not fabric: homebrew-core has a fabric (the Python SSH tool, binary fab),
 # and two formulae with one name share Cellar/fabric, so a user with it
 # installed could not install this one. The binary is still fabric.
 [package.metadata.dist]
 dist = true
 formula = "fabric-node"
+include = ["../../dashboard/target/release/fabric-dashboard", "../../dashboard/licenses"]
 
 [package.metadata.dist.binaries]
 aarch64-apple-darwin = ["fabric"]
