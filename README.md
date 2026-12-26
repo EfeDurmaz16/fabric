@@ -63,8 +63,9 @@ fabric accept "$BATCH" --all
 ```
 
 The last command previews the combined patch in a clean checkout. Review
-it before using the printed command to apply it. If edits conflict,
-[select individual results](docs/fleet-console.md#apply-a-selection).
+it before using the printed command to apply it. When two jobs changed the
+same lines, an agent merges them first, and you approve
+[its result](docs/fleet-console.md#when-jobs-conflict) like any other.
 
 The [two agent walkthrough](docs/evidence/two-codex/README.md) shows what the results look like. No cloud worker account is required.
 

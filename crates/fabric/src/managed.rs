@@ -23,6 +23,7 @@ pub(crate) mod follow;
 pub(crate) mod permission;
 pub(crate) mod planner;
 pub(crate) mod ps;
+mod resolve;
 mod scope;
 pub(crate) mod source;
 

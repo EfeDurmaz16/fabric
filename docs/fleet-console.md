@@ -214,10 +214,7 @@ fabric accept "$BATCH" --job "$JOB"
 Repeat `--job` for each additional result. A selection must have verified
 outputs. For edits to the same UTF-8 text file, Fabric uses Git to combine
 independent changes in batch order against the verified original. Inspect
-the complete patch. A clean merge can still break the program. Conflicts,
-duplicate edits, concurrent additions or deletions, binary overlaps and
-incompatible modes stop the preview. Choose one job for those paths.
-Start with
+the complete patch. A clean merge can still break the program. Start with
 a clean checkout including untracked files. Verify the destination and the
 changes. A matching source in another checkout can also be previewed.
 
@@ -231,6 +228,26 @@ Use the digest from the selection preview and repeat the same selection.
 The approval binds the destination, HEAD and patch. No commit or staging
 occurs. Check new files with git status because git diff omits untracked
 files. Avoid concurrent edits during application.
+
+## When jobs conflict
+
+If two jobs changed the same lines, `fabric accept` starts one more job. Its
+agent gets a private copy with the original file, what each job wrote and
+each goal, and writes one result. This uses your model quota like any job.
+You see the merged patch and approve it with its digest. Nothing reaches your
+checkout before that.
+
+* The preview names the merged files and any file that is only what one job
+  wrote. Read those first.
+* The same outputs find the same merge. Repeating the command, or applying
+  the digest, does not start another agent.
+* A merge that fails or leaves a file unmerged gets one more try. After that
+  Fabric stops and asks you to choose with `--job`.
+* Binary files, and jobs [limited to named files](#limit-each-job-to-named-files),
+  are never sent to an agent. Choose one job for those paths.
+
+Pass `--no-merge` to refuse a conflict without starting an agent. The
+dashboard always does this, so start the merge in the terminal and reload.
 
 ## Check the edits together
 
@@ -258,6 +275,17 @@ Replace the repeated `--job` options with `--all` in all three steps to
 review a complete batch. In JSON, use `digest` from the previous step,
 not the independent `patch_digest`. Incomplete jobs, empty changes or
 incompatible changes stop a complete selection.
+
+To check whatever the jobs and their merge produced, leave the digest out:
+
+```sh
+fabric accept "$BATCH" --all --verify
+```
+
+The script then runs on results you have not read yet. If the combination
+fails it, an agent repairs the combination and the script runs once more on
+the repair, at most twice. You still apply the result with its digest. With a
+digest, Fabric checks that exact patch and never changes it.
 
 A failed check leaves the checkout untouched. A passing check returns a
 separate digest for application. If the script, selection or base changes,

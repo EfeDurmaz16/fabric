@@ -1002,10 +1002,11 @@ Options:
       --follow                         Wait for all jobs and report progress. Interrupting leaves them running
       --from-plan <DIGEST>             Select goals in a saved preview without calling the planner again
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
-      --harness <HARNESS>              Harness to launch for every goal. Defaults to the agent fabric init chose, or codex
+      --harness <HARNESS>              Agent for the goals. Name two, as in claude,codex, to give them the goals in turn. Defaults to the agent fabric init chose, or codex
       --herdr <CONFIG>                 Run one or two goals through a trusted `FABRIC_HERDR_DRIVER` script (experimental)
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
       --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal
+      --no-restart                     Leave a job alone when its machine is lost. By default it starts again on another one
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
       --plan                           Check routes and declared costs offline without starting jobs
       --policy <POLICY>                Choose auto-cost, auto-balance or auto-performance for approved overflow
@@ -1088,10 +1089,11 @@ Arguments:
   <BATCH>  Batch ID from fabric run
 
 Options:
-      --all              Include every job. Each must have a verified, nonempty edit
-      --apply <DIGEST>   Apply only the exact digest from a previous preview
-      --job <JOB>        Verified job to include. Repeat to combine compatible edits
-      --verify <DIGEST>  Run the owner's Git-local fabric-verify script on the previewed changes. Only verify trusted code. The disposable copy is not a sandbox
+      --all                Include every job. Each must have a verified, nonempty edit
+      --apply <DIGEST>     Apply only the exact digest from a previous preview
+      --job <JOB>          Verified job to include. Repeat to combine compatible edits
+      --no-merge           Start no agent when two jobs changed the same lines. Choose with --job
+      --verify [<DIGEST>]  Run the owner's Git-local fabric-verify script on the previewed changes. Without a digest, check whatever the jobs and their merge produced, and let an agent repair a combination that fails. Only verify trusted code. The disposable copy is not a sandbox
 
 Global Options: See `fabric --help`
 
