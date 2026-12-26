@@ -65,7 +65,7 @@ A harness job that is lost before its first acknowledged checkpoint had nothing 
 
 - Only a job with a snapshot source can be created with it (`RecoveryUnsupported` otherwise).
 - At most 3 restarts from the source. Then the job is blocked and a person decides.
-- When no other machine is eligible the recover stays pending and asks again every 10 s, instead of parking. A cancel ends it.
+- The grant is taken only when a probe finds another machine that can run the job now. Until then the attempt stays `unknown`, the authority asks again on its ticks, and a machine that returns goes on with its job. If the replacement disappears between that probe and the placement, the recover stays pending and asks again every 10 s, instead of parking. A cancel ends it.
 - The lost machine's later reports carry an old generation and are refused, as before. Its process may have run a command with an effect outside the workspace, and the restart can run that command again. The workspace is private, so for a job that only edits files the repeat is harmless.
 - `fabric run --goal` asks for it, because those jobs edit a private copy. `--no-restart` turns it off. A batch with a Capsule route keeps `block`, since a restart there could spend money. Manifests and the client API keep the default, `block`.
 - The runner is sent `block` in place of the new value, so a runner of an older release still reads the launch. A client or journal reader of an older release does not know `restart_from_source`.

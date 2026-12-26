@@ -44,7 +44,7 @@ use fabric_core::managed::{
     RecoveryPolicy, ResourceRef, TaskClass, TaskId, TaskReceipt, Transition, continue_start,
 };
 
-use crate::authority::{Authority, AuthorityError, PendingEffect};
+use crate::authority::{Authority, AuthorityError, PendingEffect, Replaceable};
 use crate::capsule_pool::Pool;
 use crate::launch::{Link, NodeLink, PlanError, plan, token_of};
 use crate::node::Node;
@@ -950,18 +950,7 @@ async fn place_failover(
     else {
         return Ok(PlacementProgress::Settled);
     };
-    let mut ask = PlacementAsk {
-        task,
-        kind: PlacementKind::Failover,
-        required_layout: None,
-        current: Some(CurrentPlacement {
-            node: lost,
-            healthy: false,
-        }),
-        snapshot: Some(from),
-        capsule_lease: None,
-        prewarmed_replacement: None,
-    };
+    let mut ask = failover_ask(task, lost, from);
     // The original approval includes the steady pool. After a burst wait for
     // durable release before probing it. With no Capsule lease or spare in
     // this ask, placement excludes every pool identity, including warm ones.
@@ -1043,6 +1032,53 @@ async fn place_failover(
         "failover placed"
     );
     Ok(PlacementProgress::Settled)
+}
+
+fn failover_ask(task: TaskId, lost: NodeId, from: SnapshotId) -> PlacementAsk {
+    PlacementAsk {
+        task,
+        kind: PlacementKind::Failover,
+        required_layout: None,
+        current: Some(CurrentPlacement {
+            node: lost,
+            healthy: false,
+        }),
+        snapshot: Some(from),
+        capsule_lease: None,
+        prewarmed_replacement: None,
+    }
+}
+
+/// Which of `waiting` a machine other than the lost one could take now. It
+/// grants nothing: the restart that follows is placed on its own.
+pub(crate) async fn replaceable(node: Arc<Node>, waiting: Vec<Replaceable>) -> HashSet<AttemptId> {
+    let link = NodeLink(Arc::clone(&node));
+    replaceable_over(&node.authority, &link, waiting).await
+}
+
+async fn replaceable_over(
+    authority: &Authority,
+    link: &dyn Link,
+    waiting: Vec<Replaceable>,
+) -> HashSet<AttemptId> {
+    let mut ready = HashSet::new();
+    for lost in waiting {
+        let state = match authority.job(lost.job).await {
+            Ok(Some(state)) => state,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(job = %lost.job, %error, "could not look for another machine");
+                continue;
+            }
+        };
+        let mut job = state.job.clone();
+        job.intent.harness = state.task_harness(lost.task).clone();
+        let ask = failover_ask(lost.task, lost.lost, lost.from);
+        if link.place(&job, &ask).await.chosen.is_some() {
+            ready.insert(lost.attempt);
+        }
+    }
+    ready
 }
 
 /// The committed choice may differ from the first ranked probe.
@@ -3026,6 +3062,9 @@ mod crash_tests {
 
 #[cfg(test)]
 mod overflow_tests;
+
+#[cfg(test)]
+mod restart_tests;
 
 #[cfg(test)]
 mod concurrency_tests;

@@ -42,7 +42,7 @@ fn two_machines() -> Fallible<Pair> {
                 r#"#!/bin/sh
 if [ "$1" = exec ] || [ "$1" = -p ]; then
     for arg do last=$arg; done
-    printf '%s by {name}\n' "$last" > "$last.txt"
+    printf '%s by {name} on %s\n' "$last" "${{HOME##*/home-}}" > "$last.txt"
     while [ ! -f "$HOME/release" ]; do sleep 0.1; done
 fi
 exec fixture-{name} "$@"
@@ -202,7 +202,9 @@ fn a_batch_uses_both_machines_and_survives_the_loss_of_one() -> Fallible {
     .enumerate()
     {
         let changes = diff["alternatives"][i]["changes"].to_string();
-        assert!(changes.contains(by), "goal {i}: {changes}");
+        // Each machine signs its edit, so the late one would show here.
+        let by = format!("{by} on owner");
+        assert!(changes.contains(&by), "goal {i}: {changes}");
     }
     // Sending the same command again finds the same batch.
     assert_eq!(pair.run(&goals)?, admission);

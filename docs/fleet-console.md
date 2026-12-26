@@ -237,10 +237,11 @@ each goal, and writes one result. This uses your model quota like any job.
 You see the merged patch and approve it with its digest. Nothing reaches your
 checkout before that.
 
-* The preview names the merged files and any file that is only what one job
-  wrote. Read those first.
+* The preview names the merged files, any file that is only what one job
+  wrote, and any edit that is gone. Read those first.
 * The same outputs find the same merge. Repeating the command, or applying
   the digest, does not start another agent.
+* It runs with the first job's agent, and with the model you gave the batch.
 * A merge that fails or leaves a file unmerged gets one more try. After that
   Fabric stops and asks you to choose with `--job`.
 * Binary files, and jobs [limited to named files](#limit-each-job-to-named-files),

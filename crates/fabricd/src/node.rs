@@ -335,7 +335,16 @@ impl Node {
         tokio::spawn(Arc::clone(&self).recover());
         // The authority's clock (ADR 0028): a tick every heartbeat
         // interval; nothing runs while no managed job exists.
-        tokio::spawn(self.authority.clone().run_ticker());
+        let node = Arc::downgrade(&self);
+        tokio::spawn(self.authority.clone().run_ticker(move |waiting| {
+            let node = node.upgrade();
+            async move {
+                match node {
+                    Some(node) => crate::dispatch::replaceable(node, waiting).await,
+                    None => std::collections::HashSet::new(),
+                }
+            }
+        }));
         tokio::spawn(crate::dispatch::run(Arc::clone(&self)));
         loop {
             tokio::select! {

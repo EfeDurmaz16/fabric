@@ -33,7 +33,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use fabric_core::id::{JobId, NodeId};
+use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::launch::{Heartbeat, HeartbeatAnswer};
 use fabric_core::managed::{
     AttemptId, AttemptStatus, CheckpointAck, Command, CommandKind, CoveredPath, DomainError,
@@ -218,7 +218,7 @@ enum Call {
     Heartbeat(NodeId, Heartbeat, Reply<HeartbeatAnswer>),
     /// One tick of the authority's clock: overdue attempts become
     /// unavailable, and the recovery policy runs for each.
-    Tick(u64, Reply<Vec<Overdue>>),
+    Tick(u64, Option<Gate>, Reply<Ticked>),
     RecoverAfterProof(LossEvidence, LossProof, Reply<bool>),
     Job(JobId, Reply<Option<ManagedState>>),
     List(Reply<Vec<ManagedState>>),
@@ -916,11 +916,26 @@ impl Authority {
     /// `unknown`, and the job's recovery policy runs for each attempt that
     /// has been unavailable for `UNAVAILABLE_AFTER_MS`. Returns what became
     /// unavailable on this tick.
+    #[cfg(test)]
     pub(crate) async fn tick(&self, now: u64) -> Result<Vec<Overdue>, AuthorityError> {
         if self.idle() {
             return Ok(Vec::new());
         }
-        self.call(|reply| Call::Tick(now, reply)).await
+        let ticked = self.call(|reply| Call::Tick(now, None, reply)).await?;
+        Ok(ticked.overdue)
+    }
+
+    /// `tick`, but a job that would restart from its source keeps its lost
+    /// attempt until `ready` names it, and is returned as waiting.
+    pub(crate) async fn tick_gated(
+        &self,
+        now: u64,
+        ready: HashSet<AttemptId>,
+    ) -> Result<Ticked, AuthorityError> {
+        if self.idle() {
+            return Ok(Ticked::default());
+        }
+        self.call(|reply| Call::Tick(now, Some(ready), reply)).await
     }
 
     /// The owner-configured actuator verified that this exact VM is gone.
@@ -994,14 +1009,31 @@ impl Authority {
 
     /// Ticks every `HEARTBEAT_INTERVAL_MS` until the authority is gone.
     /// Nothing runs while no thread does: no journal, no attempts.
-    pub(crate) async fn run_ticker(self) {
+    ///
+    /// `replaceable` answers which lost attempts another machine can take
+    /// now. It asks other machines, so it runs beside the clock and its
+    /// answer counts at the next tick.
+    pub(crate) async fn run_ticker<F>(
+        self,
+        replaceable: impl Fn(Vec<Replaceable>) -> F + Send + 'static,
+    ) where
+        F: Future<Output = HashSet<AttemptId>> + Send + 'static,
+    {
+        let mut asking: Option<tokio::task::JoinHandle<HashSet<AttemptId>>> = None;
         let mut interval =
             tokio::time::interval(std::time::Duration::from_millis(HEARTBEAT_INTERVAL_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            match self.tick(mono_ms()).await {
-                Ok(overdue) => {
+            let ready = match asking.take_if(|asking| asking.is_finished()) {
+                Some(asked) => asked.await.unwrap_or_default(),
+                None => HashSet::new(),
+            };
+            match self.tick_gated(mono_ms(), ready).await {
+                Ok(Ticked { overdue, waiting }) => {
+                    if asking.is_none() && !waiting.is_empty() {
+                        asking = Some(tokio::spawn(replaceable(waiting)));
+                    }
                     for o in overdue {
                         tracing::warn!(job = %o.job, attempt = %o.attempt, "an attempt's resource is unavailable: no heartbeat");
                     }
@@ -1408,9 +1440,16 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
-            Call::Tick(now, reply) => {
+            Call::Tick(now, gate, reply) => {
                 let mut wrote = false;
-                let answer = tick(place, &mut holder, &mut presence, now, &mut wrote);
+                let answer = tick(
+                    place,
+                    &mut holder,
+                    &mut presence,
+                    now,
+                    gate.as_ref(),
+                    &mut wrote,
+                );
                 if wrote {
                     bump();
                 }
@@ -1712,15 +1751,16 @@ fn tick(
     holder: &mut Holder,
     presence: &mut Presence,
     now: u64,
+    gate: Option<&Gate>,
     wrote: &mut bool,
-) -> Result<Vec<Overdue>, AuthorityError> {
+) -> Result<Ticked, AuthorityError> {
     let journal = match holder {
         Holder::Open(journal) => journal,
-        Holder::Absent => return Ok(Vec::new()),
+        Holder::Absent => return Ok(Ticked::default()),
         Holder::Stopped(reason) => return Err(AuthorityError::Unavailable(reason.clone())),
     };
     let wall = now_ms();
-    let mut out = Vec::new();
+    let mut out = Ticked::default();
     for o in presence.overdue(now) {
         let unavailable = Observation::ResourceUnavailable {
             attempt: o.attempt,
@@ -1734,16 +1774,46 @@ fn tick(
             Ok(t) => {
                 *wrote |= !t.events.is_empty();
                 presence.mark_unavailable(o.attempt, now);
-                out.push(o);
+                out.overdue.push(o);
             }
             Err(CommitError::Domain(_)) => presence.forget(o.attempt),
             Err(e) => return Err(e.into()),
         }
     }
     for o in presence.unavailable(now) {
-        recover(place, journal, presence, &o, now, wall, wrote)?;
+        out.waiting.extend(recover(
+            place,
+            journal,
+            presence,
+            &o,
+            (now, wall),
+            gate,
+            wrote,
+        )?);
     }
     Ok(out)
+}
+
+/// The lost attempts another machine can take now.
+type Gate = HashSet<AttemptId>;
+
+/// What one tick found.
+#[derive(Debug, Default)]
+pub(crate) struct Ticked {
+    overdue: Vec<Overdue>,
+    /// Lost attempts that restart once another machine can take them.
+    pub(crate) waiting: Vec<Replaceable>,
+}
+
+/// A lost attempt whose job restarts from `from` when a machine other than
+/// `lost` can run it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Replaceable {
+    pub(crate) job: JobId,
+    pub(crate) attempt: AttemptId,
+    pub(crate) task: TaskId,
+    pub(crate) lost: NodeId,
+    pub(crate) from: SnapshotId,
 }
 
 /// The key of the authority's own `Recover` for an attempt, derived from
@@ -1817,8 +1887,8 @@ fn recover_after_proof(
             generation,
             last_heartbeat_ms: None,
         },
-        now,
-        wall,
+        (now, wall),
+        None,
         &mut false,
     )?;
     Ok(true)
@@ -1831,34 +1901,37 @@ fn recover_after_proof(
 /// reason it did not restart, recorded once per silence and reason. The
 /// `Recover` takes the grant; its failover is placed by the dispatch with
 /// the M5 placement, the unavailable node excluded, and granted like a
-/// continue (`dispatch::place_failover`). `now` is the monotonic clock, `wall` the time the records carry.
+/// continue (`dispatch::place_failover`). Under `RestartFromSource` a
+/// closed `gate` keeps the grant and returns what would be replaced: with no
+/// other machine to take the job, the silent one may still come back and
+/// finish it. `now` is the monotonic clock, `wall` the time the records carry.
 fn recover(
     place: &Place,
     journal: &mut Journal,
     presence: &mut Presence,
     o: &Overdue,
-    now: u64,
-    wall: u64,
+    (now, wall): (u64, u64),
+    gate: Option<&Gate>,
     wrote: &mut bool,
-) -> Result<(), AuthorityError> {
+) -> Result<Option<Replaceable>, AuthorityError> {
     let Some(state) = journal.job(o.job)? else {
         presence.forget(o.attempt);
-        return Ok(());
+        return Ok(None);
     };
     let Some(attempt) = state.attempt(o.attempt) else {
         presence.forget(o.attempt);
-        return Ok(());
+        return Ok(None);
     };
     if attempt.status != AttemptStatus::Unknown {
         presence.forget(o.attempt);
-        return Ok(());
+        return Ok(None);
     }
     if state.job.policy.recovery == RecoveryPolicy::Block {
-        return Ok(());
+        return Ok(None);
     }
     let Some(task) = state.task(attempt.task) else {
         presence.forget(o.attempt);
-        return Ok(());
+        return Ok(None);
     };
     let outcome = OutcomePolicy::of_task(task);
     let blockers: Vec<OperationId> = journal
@@ -1867,6 +1940,19 @@ fn recover(
         .map(Blocker::operation)
         .collect();
     let decided = recovery_decision(&state, o.attempt, outcome, &blockers);
+    if let (Ok(Command::Recover { from, .. }), Some(gate)) = (&decided, gate)
+        && state.job.policy.recovery == RecoveryPolicy::RestartFromSource
+        && !gate.contains(&o.attempt)
+    {
+        let ResourceRef::Node { node: lost } = attempt.resource;
+        return Ok(Some(Replaceable {
+            job: o.job,
+            attempt: o.attempt,
+            task: attempt.task,
+            lost,
+            from: *from,
+        }));
+    }
     let reason = match decided {
         Ok(command) => {
             let envelope = Envelope {
@@ -1898,7 +1984,7 @@ fn recover(
                     tracing::info!(job = %o.job, attempt = %o.attempt, operation = %accepted.operation, "recovered an unavailable attempt");
                     presence.forget(o.attempt);
                     note(place, presence, o.job, &accepted.events, now);
-                    return Ok(());
+                    return Ok(None);
                 }
                 StoredResult::Rejected(DomainError::ReplacementBlocked { operation }) => {
                     RecoveryBlock::ReplacementBlocked {
@@ -1918,7 +2004,7 @@ fn recover(
                         *wrote = true;
                     }
                     presence.forget(o.attempt);
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -1928,7 +2014,7 @@ fn recover(
         blocked(place, journal, o, reason, wall)?;
         *wrote = true;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Records why the policy did not recover `o`, with its span.
