@@ -65,6 +65,19 @@ it before using the printed command to apply it. When two jobs changed the
 same lines, an agent merges them first, and you approve
 [its result](docs/fleet-console.md#when-jobs-conflict) like any other.
 
+## Add your second machine
+
+In releases after 0.5.0, run this on the first machine and run the line it
+prints on the second one. Both need Fabric and the same network or VPN.
+
+```sh
+fabric invite
+```
+
+Jobs then spread over both machines. Add `--harness claude,codex` to use both
+agents. If a machine goes away, its jobs
+[start again on another one](docs/start/first-fleet.md#use-both-agents-and-more-than-one-machine).
+
 The [two agent walkthrough](docs/evidence/two-codex/README.md) shows what the results look like. No cloud worker account is required.
 
 The [fleet bundle](docs/fleet-install.md) adds Capsule to the CLI and dashboard. [Choose the files each agent receives](docs/fleet-console.md#limit-each-job-to-named-files), allow one extra worker if needed and test both changes before applying them.
