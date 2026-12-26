@@ -497,6 +497,9 @@ fn e2e_every_answer_keeps_its_streams_in_words_and_as_json() -> Fallible {
     asked.read(a, &["node", "ping", &b.id], "node")?;
     asked.change(a, &["node", "add", &b.id, &b.addr()], &b.id)?;
     asked.changed(a, &["node", "add", &b.id, &b.addr()], "node", "added")?;
+    asked.change(a, &["node", "rm", &b.id], &b.id)?;
+    asked.changed(a, &["node", "rm", &b.id], "node", "removed")?;
+    a.ok(&["node", "add", &b.id, &b.addr()])?;
     assert!(!asked.words(a, &["doctor"])?.is_empty());
     asked.json(a, &["doctor"])?;
 
