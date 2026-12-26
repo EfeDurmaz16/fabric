@@ -29,7 +29,7 @@ Start it from the Mac's desktop session: a Terminal window there, or a launchd u
 
 ## Pair
 
-Each Mac prints its id with `fabric node id`.
+The short way is `fabric invite` on the Mac that listens, and the line it prints on the Mac that dials. By hand, each Mac prints its id with `fabric node id`.
 
 ```sh
 # on the Mac that dials: the other's id and an address it reaches today

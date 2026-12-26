@@ -34,7 +34,19 @@ Trust is the peer book, one line per peer:
 fab1...  192.168.1.20:7777,100.101.102.103:7777  1760000000000
 ```
 
-Pairing v0 is out of band. Each node prints its id with `fabric node id`. On
+The short way is a one-time invite ([ADR 0033](adr/0033-pair-with-a-one-time-invite.md)).
+`fabric invite` on one machine prints `fabric join <CODE>` to run on the
+other. The code holds the first node's id, its addresses and a secret that
+works once, for at most 10 minutes. The joining node proves its own id in the
+TLS handshake, checks the other's against the code, and sends the secret under
+the ALPN `fabric-join/1`. Both then write their books. While no invite is
+open, that ALPN is refused.
+
+A node that listens on 127.0.0.1 opens a second listener on 0.0.0.0 at its
+first invite, on port 7777 if it is free, and later starts use that address.
+Nothing running is interrupted.
+
+By hand, each node prints its id with `fabric node id`. On
 the side that can dial, pair the other with its id and an address it reaches
 today: `fabric node add fab1<air-id> <air-address>:7777`. On the side that
 cannot dial, such as a node behind a NAT, pair with the id alone:
@@ -53,10 +65,6 @@ The addresses are the ones pasted at pairing; a connection updates only the
 last-seen time, never the list. Every save writes the book with mode 0600,
 and a book that a group or other users can write pairs no one until it is
 `chmod 600` again.
-
-A short pairing code, where one side shows a few words and the other types
-them to fetch and confirm the id over the connection, is a follow-up. It
-needs a key exchange that this phase does not have.
 
 ## Versions
 

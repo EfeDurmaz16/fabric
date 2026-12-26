@@ -1,0 +1,69 @@
+# ADR 0033: Pair two nodes with a one-time invite
+
+Status: proposed, 2026-12-27
+
+## Context
+
+Pairing asks the user to copy a node id in each direction and an address in one ([ADR 0013](0013-network-protocol-as-built.md), `docs/net.md`). A node that `fabric init` starts listens on 127.0.0.1, so no other machine reaches it until the user stops it and starts it another way. Adding a second machine should take one command on each.
+
+Pairing gives the other machine the right to run work here, so the exchange has to prove who is on both ends before either side writes its peer book.
+
+## Decision
+
+### The code
+
+`fabric invite` prints `fabric join <CODE>`. A code is `fabjoin1` and base32 of a postcard body: the inviting node's id (32 bytes), a secret (16 bytes from the operating system's random source), up to 8 addresses, and the first 4 bytes of the BLAKE3 hash of all that. The hash only finds typing mistakes before anything is dialed. The digit is the version of the body.
+
+The inviting node keeps the BLAKE3 hash of the secret in memory, with the time it opened and the count of wrong secrets. It writes neither the secret nor the hash to disk or to its log, so a restart closes the invite. One invite is open at a time; a new one closes the one before. It ends after 10 minutes at most, by the monotonic clock or by the wall clock, whichever says so first, because the monotonic one can stop while a machine sleeps. Five wrong secrets end it too.
+
+### The exchange
+
+It runs on the TCP wire, under TLS 1.3 with an ALPN of its own, `fabric-join/1`:
+
+1. The joining node dials the addresses of the code in order, 5 seconds each. It accepts only a server whose certificate and handshake signature are those of the node id in the code, the same check an ordinary dial makes.
+2. The inviting node reads the client's first handshake message before it picks a TLS configuration. Only if the message offers `fabric-join/1` and an invite is open does it pick the one that lets an unknown node finish the handshake. That one still demands the client's certificate and signature, and speaks nothing but `fabric-join/1`. In every other case the ordinary configuration answers, which refuses a stranger as before.
+3. The joining node sends one message of at most 4 KiB: the secret, and the addresses it can be dialed at, none if it listens on loopback only.
+4. The inviting node compares hashes in constant time and closes the invite in the same step, under one lock. Then it writes the peer that the handshake proved, not one the message names, to its book.
+5. It answers `Paired` or `Refused` and closes the connection. `Refused` gives no reason. The joining node pairs the inviting one only after `Paired`.
+
+The connection never becomes a session, so a stranger cannot send a request of the node protocol. The exchange runs inside the existing bounds on handshakes: 32 at once, 4 per source, 10 seconds each.
+
+An invite spent and then not written to the book, because of a crash or a full disk, pairs nobody. If the answer is lost, the inviting node may have paired a peer that does not know it; the joining node says so and asks for a new code, and joining again repairs it.
+
+`PROTOCOL_VERSION` and the ALPN `fabric/1` do not change, because no message of a session does. A node without this ADR refuses `fabric-join/1` in the handshake, and pairs by hand as before.
+
+### Opening to the network
+
+`fabric init` still listens on 127.0.0.1. The first `fabric invite` opens a second listener on 0.0.0.0, on the port of `--addr` if given, else 7777, else a free port, while the first one stays open. No process restarts, so jobs and open connections go on. From then on the node dials from the new listener and reports its address.
+
+The CLI writes that address to `serve.json` before it prints the code. The next `fabric init` listens there, so the address the other machine saved still works. A node that already listens on an address others reach keeps it. A node that its user put on a fixed loopback port is refused, unless `--addr` names a way in, such as a tunnel.
+
+The code holds this machine's IPv4 addresses: private ones first, then 100.64.0.0/10, which overlays such as Tailscale use, then others. It leaves out loopback, link-local, and container or virtual machine bridges. `--addr` replaces the list. No outside service is asked.
+
+### The client API
+
+Two ops are added, `node_invite` and `node_join`, with the refusal reasons `invite_refused` and `no_invite_address`. They are additive under [ADR 0018](0018-client-api.md). `node_invite` can open a port, and its caller has to keep the address for the next start.
+
+## Alternatives considered
+
+1. **A short code of a few words.** It has little entropy, so it needs a password-authenticated key exchange, which is new cryptography here. The code is pasted, so length costs little. Rejected.
+2. **A new message in the session protocol.** An unknown node would have to get a session first, and a bug in any later check would hand it the whole protocol. It would also raise `PROTOCOL_VERSION`. Rejected; a separate ALPN keeps an unknown node out of `Session`.
+3. **Ask the user on the inviting machine to confirm the peer.** It is stronger against a leaked code, and it needs someone at both machines. Left open below.
+4. **Restart the node on a new address.** It interrupts running jobs. Rejected.
+5. **Learn the address by connecting a UDP socket.** It needs no dependency, but gives the one address of the default route, which under a full VPN is not the local network's. `getifaddrs` through `nix` lists all of them. `nix` is already in the tree; its `net` feature adds one small crate, `memoffset`.
+
+The tests are `crates/fabric-net/src/invite.rs`, `crates/fabric-net/tests/join.rs` and `crates/fabric/tests/e2e/invite.rs`.
+
+## Consequences
+
+- After the first invite the node's port stays open on every network it is on, also after a restart, and on the internet if the machine has a public address and no firewall. Only paired peers get past the handshake.
+- Whoever sees a code first can use it, for up to 10 minutes. It is in the shell history of the joining machine, and in its process list while the command runs; `fabric join` without an argument reads it from the terminal or standard input instead.
+- Someone on the network can close an open invite with five wrong secrets, or hold handshake slots for a time. Neither pairs anyone.
+- A joining node that listens on loopback can be reached only over the connection it opens. If that ends, it opens again when the joining node restarts or runs a command that needs the peer.
+- `fabric invite` works with `fabric serve --wire quic` too, but the exchange itself needs TCP to be open.
+
+## Open questions
+
+- Should the inviting machine show who joined, or ask before it pairs?
+- Should a joined node dial its peers again by itself after a connection ends?
+- Should there be a command to close the port again?

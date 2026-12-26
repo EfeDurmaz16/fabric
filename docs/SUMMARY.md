@@ -111,6 +111,7 @@
   - [ADR 0030: Residuals and `fabric gc`](adr/0030-residuals-and-gc.md)
   - [ADR 0031: Operation spans, inspect and the audit export](adr/0031-observability-spans-inspect-and-audit-export.md)
   - [ADR 0032: Compress SSH push metadata against the shared head](adr/0032-incremental-ssh-metadata.md)
+  - [ADR 0033: Pair two nodes with a one-time invite](adr/0033-pair-with-a-one-time-invite.md)
 <!-- adr:end -->
 
 # Project

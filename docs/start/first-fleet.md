@@ -105,7 +105,24 @@ if that machine returns, and moves as soon as another can run it. End it with
 
 ## Optional second machine
 
-Use a trusted network. Start a [reachable worker](../guides/two-macs.md)
+Install Fabric and an agent on the other machine. On the first machine run
+
+```sh
+fabric invite
+```
+
+and run the `fabric join` line it prints on the other machine, within 10
+minutes. This starts a node there if none runs, pairs the two, and says
+whether an agent is ready. The code works once. Treat it as a password: it
+lets its holder run work on your machine.
+
+The first invite opens a port on this machine, 7777 if it is free, and keeps
+it open after a restart. Only paired machines get past it. Both machines have
+to be on the same network or the same VPN, such as Tailscale. If the other
+machine cannot reach the first one, allow the port in the firewall, or name an
+address that works with `fabric invite --addr HOST:PORT`.
+
+To pair by hand instead, start a [reachable worker](../guides/two-macs.md)
 with a working harness. Exchange `fabric node id` values through a trusted
 channel. On the worker run `fabric node add "$AUTHORITY_ID"`. On the
 submitting node, use the verified worker ID and its TCP address.
