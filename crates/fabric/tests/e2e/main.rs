@@ -41,6 +41,7 @@ mod direct_fleet;
 mod enrollment;
 mod facade;
 mod fixed_burst;
+mod fleet_restart;
 mod footprint;
 mod gc;
 mod gemini;

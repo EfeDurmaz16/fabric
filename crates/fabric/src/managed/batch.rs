@@ -47,9 +47,12 @@ pub(crate) struct Direct {
     /// Select only these regular files from disk instead of Git HEAD.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"], value_name = "FILE")]
     include: Vec<PathBuf>,
-    /// Harness to launch for every goal. Defaults to the agent fabric init chose, or codex.
+    /// Agent for the goals. Name two, as in claude,codex, to give them the goals in turn. Defaults to the agent fabric init chose, or codex.
+    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"], value_delimiter = ',')]
+    harness: Vec<String>,
+    /// Leave a job alone when its machine is lost. By default it starts again on another one.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
-    harness: Option<String>,
+    no_restart: bool,
     /// Codex model for planning and all jobs except a fixed --capsule-last goal.
     #[arg(long, requires = "goal_source", value_name = "NAME", value_parser = ModelName::parse)]
     pub(super) model: Option<ModelName>,
@@ -238,6 +241,9 @@ struct Index {
     base: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scoped: Option<ScopedIndex>,
+    // Absent in a batch made before restarts, which must replay as it was sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restart: bool,
     // An earlier goal can still be pending while a later, restricted goal runs.
     jobs: Vec<Option<String>>,
 }
@@ -368,6 +374,15 @@ fn read(batch: &str) -> Result<Index> {
         job.parse::<JobId>()?;
     }
     Ok(index)
+}
+
+pub(super) fn exists(batch: &str) -> Result<bool> {
+    Ok(directory()?.join(batch).try_exists()?)
+}
+
+/// Whether every job of the batch was admitted.
+pub(super) fn complete(batch: &str) -> Result<bool> {
+    Ok(exists(batch)? && read(batch)?.jobs.iter().all(Option::is_some))
 }
 
 pub(crate) fn batch_jobs(batch: &str) -> Result<Vec<String>> {
@@ -568,16 +583,22 @@ pub(crate) async fn direct(
         (1..=1000).contains(&args.goals.len()) && args.goals.iter().all(|g| !g.trim().is_empty()),
         "expected 1 to 1000 nonempty goals"
     );
-    let chosen = match (&args.harness, &args.model) {
-        (Some(harness), _) => harness.clone(),
+    let chosen = match (args.harness.as_slice(), &args.model) {
         // Only Codex takes a model here.
-        (None, Some(_)) => "codex".to_owned(),
-        (None, None) => crate::setup::agent(crate::state_dir(&crate::home()?)?.root()),
+        ([], Some(_)) => "codex".to_owned(),
+        ([], None) => crate::setup::agent(crate::state_dir(&crate::home()?)?.root()),
+        (named, _) => named.join(","),
     };
     let harness = chosen.as_str();
-    let kind = harness_arg(harness).map_err(anyhow::Error::msg)?;
+    let kinds = harness
+        .split(',')
+        .map(|name| harness_arg(name).map_err(anyhow::Error::msg))
+        .collect::<Result<Vec<_>>>()?;
     ensure!(
-        args.model.is_none() || kind == fabric_core::harness::HarnessKind::Codex,
+        args.model.is_none()
+            || kinds
+                .iter()
+                .all(|kind| *kind == fabric_core::harness::HarnessKind::Codex),
         "--model requires the codex harness"
     );
     let key = args
@@ -611,6 +632,11 @@ pub(crate) async fn direct(
         None,
         scope.as_ref(),
     )?;
+    let fingerprint = if args.no_restart {
+        ChunkId::of(&serde_json::to_vec(&("direct-no-restart-v1", fingerprint))?).to_string()
+    } else {
+        fingerprint
+    };
     let batch = key.map_or_else(
         || fingerprint.clone(),
         |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
@@ -622,7 +648,7 @@ pub(crate) async fn direct(
         client,
         staged,
         args.goals,
-        kind,
+        &kinds,
         BatchIdentity {
             batch,
             fingerprint,
@@ -630,6 +656,7 @@ pub(crate) async fn direct(
             capsule: None,
             automatic: None,
             scope,
+            restart: !args.no_restart,
         },
         run,
         follow,
@@ -671,8 +698,10 @@ pub(super) async fn approved(
         client,
         staged,
         goals,
-        fabric_core::harness::HarnessKind::Codex,
+        &[fabric_core::harness::HarnessKind::Codex],
         BatchIdentity {
+            // A plan with a paid route says itself what may restart.
+            restart: capsule.is_none() && automatic.is_none(),
             fingerprint: batch.clone(),
             batch,
             model,
@@ -693,6 +722,8 @@ struct BatchIdentity {
     capsule: Option<(NodeId, ModelName)>,
     automatic: Option<Automatic>,
     scope: Option<Scope>,
+    /// Whether a job starts again elsewhere when its machine is lost.
+    restart: bool,
 }
 
 impl BatchIdentity {
@@ -720,7 +751,9 @@ impl BatchIdentity {
             acceptance.push(auto.marker());
             capsule_policy(None)
         } else {
-            fixed.and_then(|(primary, _)| capsule_policy(Some(*primary)))
+            fixed
+                .and_then(|(primary, _)| capsule_policy(Some(*primary)))
+                .or_else(|| self.restart.then(restart_policy).flatten())
         };
         Ok(Request::ManagedSubmit {
             operation_key: OperationKey::parse(&format!("direct-fleet-v1:{}:{index}", self.batch))?,
@@ -737,6 +770,16 @@ fn capsule_policy(pin: Option<NodeId>) -> Option<ManagedPolicy> {
     PolicyArgs {
         pin,
         recovery: Some(RecoveryName::RestartFromAcknowledged),
+        ..Default::default()
+    }
+    .policy()
+}
+
+// A goal edits files in its own copy, so running it twice changes nothing
+// outside Fabric that the first run did not. `--no-restart` is for the rest.
+fn restart_policy() -> Option<ManagedPolicy> {
+    PolicyArgs {
+        recovery: Some(RecoveryName::RestartFromSource),
         ..Default::default()
     }
     .policy()
@@ -759,6 +802,7 @@ async fn new_index(
     staged: &source::Staged,
     fingerprint: &str,
     scope: Option<Scope>,
+    restart: bool,
 ) -> Result<Index> {
     // Keep the common base on the authority. Import all projections before
     // admitting the first job so a failed copy cannot start a partial batch.
@@ -781,19 +825,67 @@ async fn new_index(
         fingerprint: fingerprint.to_owned(),
         base: base.to_string(),
         scoped,
+        restart,
         jobs: Vec::new(),
     })
+}
+
+/// Submits the one job that merges the outputs of another batch. `batch` is
+/// derived from those outputs, so asking twice finds the same job.
+pub(super) async fn submit_merge(
+    client: &Client,
+    staged: source::Staged,
+    goal: String,
+    kind: fabric_core::harness::HarnessKind,
+    batch: String,
+    run: &contract::Run,
+) -> Result<()> {
+    let identity = BatchIdentity {
+        fingerprint: batch.clone(),
+        batch,
+        model: None,
+        capsule: None,
+        automatic: None,
+        scope: None,
+        restart: true,
+    };
+    admit(client, staged, vec![goal], &[kind], identity, run).await?;
+    Ok(())
 }
 
 async fn submit_staged(
     client: &Client,
     staged: source::Staged,
     goals: Vec<String>,
-    kind: fabric_core::harness::HarnessKind,
-    mut identity: BatchIdentity,
+    kinds: &[fabric_core::harness::HarnessKind],
+    identity: BatchIdentity,
     run: &contract::Run,
     follow: bool,
 ) -> Result<ExitCode> {
+    let batch = &identity.batch.clone();
+    let index = admit(client, staged, goals, kinds, identity, run).await?;
+    let base = index.base.clone();
+    let jobs = index.acknowledged();
+    if follow {
+        return super::follow::follow_batch(client, &jobs, run, batch).await;
+    }
+    if run.modes.json {
+        contract::print_document(run.modes, &json!({"batch":batch,"base":base,"jobs":jobs}))?;
+    } else {
+        Notes::Stdout.print(&jobs)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Imports the source, then submits every goal the index does not hold yet.
+async fn admit(
+    client: &Client,
+    staged: source::Staged,
+    goals: Vec<String>,
+    kinds: &[fabric_core::harness::HarnessKind],
+    mut identity: BatchIdentity,
+    run: &contract::Run,
+) -> Result<Index> {
     let batch = &identity.batch;
     let dir = directory()?;
     if !dir.is_dir() {
@@ -828,12 +920,14 @@ async fn submit_staged(
             &staged,
             &identity.fingerprint,
             identity.scope.take(),
+            identity.restart,
         )
         .await?;
         persist(&path, &index)?;
         index
     };
     drop(staged);
+    identity.restart = index.restart;
     let snapshot = index.base.parse::<SnapshotId>()?;
     let label = display_id(&dir, batch, run.modes);
     run.notes().print(&[format!("Batch {label}")])?;
@@ -850,7 +944,7 @@ async fn submit_staged(
     let mut positions = Vec::with_capacity(count);
     for (i, goal) in ordered {
         let base = index.scoped.as_ref().map_or(snapshot, |s| s.bases[i]);
-        requests.push(identity.request(i, count, goal, kind.clone(), base)?);
+        requests.push(identity.request(i, count, goal, kinds[i % kinds.len()].clone(), base)?);
         positions.push(i);
     }
     let mut offset = 0;
@@ -880,17 +974,7 @@ async fn submit_staged(
         }
     }
     drop(lock);
-    let base = index.base.clone();
-    let jobs = index.acknowledged();
-    if follow {
-        return super::follow::follow_batch(client, &jobs, run, batch).await;
-    }
-    if run.modes.json {
-        contract::print_document(run.modes, &json!({"batch":batch,"base":base,"jobs":jobs}))?;
-    } else {
-        Notes::Stdout.print(&jobs)?;
-    }
-    Ok(ExitCode::SUCCESS)
+    Ok(index)
 }
 
 #[cfg(test)]

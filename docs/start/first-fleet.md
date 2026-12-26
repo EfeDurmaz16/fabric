@@ -82,12 +82,25 @@ Every job must contribute a verified change. The preview can combine
 separate edits to one text file using their common source.
 Use repeated `--job` for a subset. See [combined checks](../fleet-console.md#check-the-edits-together)
 and the [ten task example](https://github.com/EfeDurmaz16/fabric/tree/main/examples/capsule-fleet).
-[Compare edits](../fleet-diff.md) before accepting anything. Conflicts stop the preview. A successful exit alone cannot supply a diff.
+[Compare edits](../fleet-diff.md) before accepting anything. When two jobs changed the same lines, [an agent merges them](../fleet-console.md#when-jobs-conflict) before the preview. A successful exit alone cannot supply a diff.
 
 Repeating the same command with identical selected files, harness, model selection
 and ordered goals recovers the same job IDs. For a fresh run add a new
 `--operation-key`. Reusing an explicit key with different inputs fails.
 Keep the submitting node's state directory to retain the batch index.
+
+## Use both agents, and more than one machine
+
+`--harness claude,codex` gives the goals to Claude Code and Codex in turn. Jobs
+go to the machine with the fewest running jobs first, so a batch spreads over
+your paired machines.
+
+If a machine stops answering for about 20 seconds, its unfinished jobs start
+again from the same files on another machine. If the first one comes back, its
+result is refused. A job restarts at most three times. A command it ran outside
+its private copy can run twice, so pass `--no-restart` when that matters.
+With no other machine available, the job waits for one. End it with
+`fabric managed cancel <JOB>`.
 
 ## Optional second machine
 
