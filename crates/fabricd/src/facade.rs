@@ -1109,6 +1109,9 @@ fn rank_wire(reason: &RankReason) -> RankWire {
     }
 }
 
+        RankReason::Running { jobs } => {
+            RankWire::Detailed(object(json!({ "running": jobs.to_string() })))
+        }
 fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
     let detailed = |value: Value| ExclusionWire::Detailed(object(value));
     match reason {

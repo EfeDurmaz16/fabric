@@ -389,10 +389,22 @@ fn add_runner_usage(
     occupied: &mut HashMap<NodeId, u64>,
 ) -> Result<(), CommitError> {
     // Supersession fences writes. It cannot prove the old process stopped.
+    count_resources(
+        tx,
+        "SELECT resource, count(*) FROM runner_claims GROUP BY resource",
+        occupied,
+    )
+}
+
+/// Adds the rows of `sql`, a resource and its count, to the nodes asked for.
+fn count_resources(
+    tx: &Connection,
+    sql: &str,
+    occupied: &mut HashMap<NodeId, u64>,
+) -> Result<(), CommitError> {
     // Group stored bytes, then decode. Older journal formats can encode
     // the same runner with a different prefix.
-    let mut stmt =
-        tx.prepare_cached("SELECT resource, count(*) FROM runner_claims GROUP BY resource")?;
+    let mut stmt = tx.prepare_cached(sql)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let bytes: Vec<u8> = row.get(0)?;
@@ -1133,6 +1145,24 @@ impl Journal {
             .into_iter()
             .map(|(n, count)| (n, (count, limits[&n])))
             .collect())
+    }
+
+    /// How many jobs hold a live grant on each of `nodes`, a limit or not. A
+    /// ranking hint like `routing_slots`. Unlike a claim, a superseded grant
+    /// does not count: a machine that came back would look busy forever.
+    #[doc(hidden)]
+    pub fn running_jobs(
+        &self,
+        nodes: Vec<NodeId>,
+    ) -> Result<fabric_core::managed::place::Running, CommitError> {
+        let mut used: HashMap<_, _> = nodes.into_iter().map(|n| (n, 0)).collect();
+        count_resources(
+            &self.conn,
+            "SELECT resource, count(*) FROM attempts
+             WHERE status IN ('granted','running','unknown') GROUP BY resource",
+            &mut used,
+        )?;
+        Ok(used.into_iter().collect())
     }
 
     /// Check an idle alternative and every heartbeat saturation hint in one

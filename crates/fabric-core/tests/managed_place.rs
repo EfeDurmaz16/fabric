@@ -832,3 +832,37 @@ fn routing_reuses_slots_with_headroom_and_prefers_lower_fraction() {
     slots.insert(node(2), (2, 2_u16.try_into().unwrap()));
     assert_eq!(choose(&slots, None).chosen, Some(node(1)));
 }
+
+/// Without an operator's routing the node that runs fewer jobs wins before
+/// warmth and load, so a batch does not pile up on the machine that has the
+/// project. A healthy current placement still stays, and routing keeps its
+/// own order.
+#[test]
+fn a_busy_node_yields_to_an_idle_one_however_warm_it_is() {
+    use fabric_core::managed::place::{Routing, Running, place_with_running};
+    use std::collections::BTreeMap;
+    let job = job(PlacementPolicy::DEFAULT);
+    let warm = probe(advert(1, 0, 1 << 40, WARM));
+    let cold = probe(advert(2, 9_000, 1 << 40, COLD));
+    let mut request = input(&job, None, vec![warm, cold]);
+    let none = BTreeMap::new();
+    let priced = Routing::default();
+    let choose = |request: &PlacementInput<'_>, routing, running: &Running| {
+        place_with_running(request, None, &none, routing, &BTreeMap::new(), running)
+    };
+    let busy = Running::from([(node(1), 1), (node(2), 0)]);
+    assert_eq!(
+        choose(&request, None, &Running::new()).chosen,
+        Some(node(1))
+    );
+    let spread = choose(&request, None, &busy);
+    assert_eq!(spread.chosen, Some(node(2)));
+    let level = Running::from([(node(1), 1), (node(2), 1)]);
+    assert_eq!(choose(&request, None, &level).chosen, Some(node(1)));
+    assert_eq!(choose(&request, Some(&priced), &busy).chosen, Some(node(1)));
+    request.current = Some(CurrentPlacement {
+        node: node(1),
+        healthy: true,
+    });
+    assert_eq!(choose(&request, None, &busy).chosen, Some(node(1)));
+}

@@ -969,6 +969,18 @@ impl Authority {
         .await
     }
 
+    /// How many jobs hold a live grant on each of `nodes`.
+    pub(crate) async fn running_jobs(
+        &self,
+        nodes: Vec<NodeId>,
+    ) -> Result<fabric_core::managed::place::Running, AuthorityError> {
+        self.read_journal(move |journal| match journal {
+            Some(journal) => Ok(journal.running_jobs(nodes)?),
+            None => Ok(fabric_core::managed::place::Running::default()),
+        })
+        .await
+    }
+
     pub(crate) async fn runner_model_fenced(
         &self,
         attempt: AttemptId,

@@ -282,6 +282,11 @@ pub enum RankReason {
         /// Outstanding grants and slot limit, when a limit is configured.
         slots: Option<(u64, u16)>,
     },
+    /// Jobs that already hold a grant there. An idle node has no such reason.
+    Running {
+        /// How many.
+        jobs: u64,
+    },
 }
 
 /// A candidate's verdict.

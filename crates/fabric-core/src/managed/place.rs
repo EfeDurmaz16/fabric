@@ -21,7 +21,8 @@ use crate::id::NodeId;
 /// Decides a placement from fresh probes: every exclusion of every node is
 /// listed, and a failover excludes the node of the attempt it replaces
 /// (`current`, not healthy) whatever that node answers; the eligible nodes are ranked by the current healthy placement,
-/// then the bundle chain, then the workspace, then the lowest 1-minute
+/// then the fewest running jobs when the authority sampled them, then the
+/// bundle chain, then the workspace, then the lowest 1-minute
 /// load, then the node identity; the first wins. With no eligible node
 /// `chosen` is `None` and the job is parked.
 #[must_use]
@@ -192,6 +193,24 @@ pub fn place_with_routing(
     routing: Option<&Routing>,
     usage: &SlotUsage,
 ) -> PlacementDecision {
+    place_with_running(input, locality, rates, routing, usage, &BTreeMap::new())
+}
+
+/// The jobs that hold a grant on each node, sampled by the authority.
+pub type Running = BTreeMap<NodeId, u64>;
+
+/// Rank live candidates and spread work: without an operator's routing, the
+/// node that runs fewer jobs wins before warmth, load and identity. A node
+/// that is not in `running` counts as idle.
+#[must_use]
+pub fn place_with_running(
+    input: &PlacementInput<'_>,
+    locality: Option<Locality>,
+    rates: &BTreeMap<NodeId, NonZeroU32>,
+    routing: Option<&Routing>,
+    usage: &SlotUsage,
+    running: &Running,
+) -> PlacementDecision {
     let mut eligible: Vec<(Key, Candidate)> = Vec::new();
     let mut excluded: Vec<Candidate> = Vec::new();
     for probe in unique_probes(&input.candidates) {
@@ -218,7 +237,11 @@ pub fn place_with_routing(
                     model.estimate(advert)
                 });
                 let route = profile.map(|profile| (profile, usage.get(&probe.node).copied()));
-                let key = Key::of(input.current, probe.node, advert, cost, route);
+                let jobs = match routing {
+                    Some(_) => 0,
+                    None => running.get(&probe.node).copied().unwrap_or(0),
+                };
+                let key = Key::of(input.current, probe.node, advert, cost, route, jobs);
                 eligible.push((
                     key,
                     Candidate {
@@ -375,6 +398,7 @@ struct Key {
     // Reserve the higher bucket for occupied runners so an idle one can win.
     delay: (bool, u64),
     route: Option<RouteKey>,
+    running: u64,
     no_bundle_chain: bool,
     no_workspace: bool,
     load_1m_milli: u32,
@@ -392,6 +416,7 @@ impl Key {
         advert: &NodeAdvert,
         cost: Option<Estimate>,
         route: Option<Route>,
+        running: u64,
     ) -> Key {
         let current_healthy = current.is_some_and(|c| c.healthy && c.node == node);
         Key {
@@ -405,6 +430,7 @@ impl Key {
                 ),
             ),
             route: route.map(RouteKey::of),
+            running,
             no_bundle_chain: !advert.warmth.bundle_chain,
             no_workspace: !advert.warmth.workspace,
             load_1m_milli: advert.capacity.load_1m_milli,
@@ -414,7 +440,7 @@ impl Key {
 
     /// The rank reasons, in the order of weight.
     fn reasons(self, cost: Option<Estimate>, route: Option<Route>) -> Vec<RankReason> {
-        let mut out = Vec::with_capacity(5 + usize::from(cost.is_some()));
+        let mut out = Vec::with_capacity(6 + usize::from(cost.is_some()));
         if !self.not_current_healthy {
             out.push(RankReason::CurrentHealthy);
         }
@@ -436,6 +462,9 @@ impl Key {
                 scarce: r.scarce,
                 slots: slots.map(|(used, limit)| (used, limit.get())),
             });
+        }
+        if self.running > 0 {
+            out.push(RankReason::Running { jobs: self.running });
         }
         if !self.no_bundle_chain {
             out.push(RankReason::BundleChain);
