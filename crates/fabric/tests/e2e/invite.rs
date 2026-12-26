@@ -109,6 +109,16 @@ fn a_second_machine_joins_with_one_command_and_stays_paired() -> Fallible {
     assert_eq!(again["listen"], format!("0.0.0.0:{port}"), "{again}");
     guest.ok(&["init", "--json"])?;
     said(&guest, &["node", "ping", &host_id])?;
+
+    // Only the host goes away. The guest finds it again on its own, and the
+    // host, which has no address for the guest, can use it again.
+    host.reboot()?;
+    host.ok(&["init", "--json"])?;
+    let began = Instant::now();
+    while let Err(e) = said(&host, &["node", "ping", &guest_id]) {
+        assert!(began.elapsed() < Duration::from_secs(40), "{e}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
     Ok(())
 }
 
@@ -151,6 +161,42 @@ fn a_wrong_expired_or_used_code_pairs_nobody() -> Fallible {
     first.ok(&["join", &once, "--json"])?;
     refused(&once)?;
     assert_eq!(peers(&host)?.len(), 1);
+
+    // Unpaired, the first machine is cut off and stays out, though it keeps
+    // trying. A new invite lets it back in.
+    let (id, host_id) = (peers(&host)?.remove(0), peers(&first)?.remove(0));
+    said(&host, &["node", "rm", &id])?;
+    assert!(peers(&host)?.is_empty());
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(6) {
+        let listed = first.ok(&["node", "ls", "--json"])?;
+        assert_eq!(listed["peers"][0]["node"], host_id, "{listed}");
+        assert!(said(&host, &["node", "ping", &id]).is_err());
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(said(&first, &["node", "ping", &host_id]).is_err());
+    let again = string(&invite(&host, port)?, "code")?;
+    first.ok(&["join", &again, "--json"])?;
+    said(&host, &["node", "ping", &id])?;
+    Ok(())
+}
+
+/// The machines that joined saved the port, so the node does not move by
+/// itself when another program took it.
+#[test]
+fn a_taken_port_is_named_when_the_node_starts_again() -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_claude()?;
+    let host = User::on(&env, "host");
+    host.ok(&["init", "--json"])?;
+    let port = free_port()?;
+    invite(&host, port)?;
+    host.reboot()?;
+    let other = std::net::TcpListener::bind(("0.0.0.0", port))?;
+    let said = host.refused(&["init"])?;
+    assert!(said.contains(&format!("uses port {port}")), "{said}");
+    drop(other);
+    host.ok(&["init", "--json"])?;
     Ok(())
 }
 

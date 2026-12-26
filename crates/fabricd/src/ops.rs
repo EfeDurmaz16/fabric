@@ -19,8 +19,8 @@ use fabric_client::api::{
     DoctorReport, Event, Fact, HarnessSession, JobCreated, JobList, JobLog, JobStatus, JobSummary,
     Lease, LedgerEvent, LogRecord, NodeIdentity, Paired, Peer, PeerList, Pong, Process, Reason,
     Refusal, Registered, Reply, Request, RestoredClasses, RunPlan, SessionRecorded,
-    SnapshotSession, SnapshotState, Standing, StealWarning, Step, Suspended, Verdict, VerdictCount,
-    View, Wire, Workspace, WorkspaceState,
+    SnapshotSession, SnapshotState, Standing, StealWarning, Step, Suspended, Unpaired, Verdict,
+    VerdictCount, View, Wire, Workspace, WorkspaceState,
 };
 use fabric_core::env::{EnvSpec, OVERRIDE_FILE};
 use fabric_core::harness::HarnessKind;
@@ -142,6 +142,7 @@ impl Node {
                 Reply::NodeInvite(self.node_invite(addr.as_deref(), ttl_ms)?)
             }
             Request::NodeJoin { code } => Reply::NodeJoin(self.node_join(&code).await?),
+            Request::NodeRemove { node } => Reply::NodeRemove(self.node_remove(node).await?),
             Request::JobNew {
                 repo,
                 goal,
@@ -321,6 +322,7 @@ impl Node {
                 | Request::NodePing { .. }
                 | Request::NodeInvite { .. }
                 | Request::NodeJoin { .. }
+                | Request::NodeRemove { .. }
                 | Request::Doctor { .. }
         );
         if reads && !self.is_recovered() {
@@ -352,6 +354,22 @@ impl Node {
             .await
             .map_err(|e| NodeError::Task(e.to_string()))??;
         Ok(Paired { node, addr: shown })
+    }
+
+    /// Takes `node` out of the peer book first, so it cannot come back while
+    /// its connections close.
+    async fn node_remove(&self, node: NodeId) -> Result<Unpaired, NodeError> {
+        let peers = Arc::clone(&self.peers);
+        let removed = tokio::task::spawn_blocking(move || {
+            let mut removed = false;
+            peers.update(|book| removed = book.unpair(node))?;
+            Ok::<_, NodeError>(removed)
+        })
+        .await
+        .map_err(|e| NodeError::Task(e.to_string()))??;
+        self.close_sessions(node);
+        self.keep_joined(node, false)?;
+        Ok(Unpaired { node, removed })
     }
 
     fn node_list(&self) -> PeerList {

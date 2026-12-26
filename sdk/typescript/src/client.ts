@@ -95,6 +95,7 @@ import {
   type SessionRecorded,
   type Suspended,
   type SystemPath,
+  type Unpaired,
   type Welcome,
 } from "./schema.ts";
 
@@ -268,6 +269,11 @@ export class FabricClient {
   /** Pairs the node with the one whose invite gave `code`. */
   nodeJoin(code: string, options?: CallOptions): Promise<Paired> {
     return this.call({ op: "node_join", code }, options);
+  }
+
+  /** Unpairs a node and ends its connection. */
+  nodeRemove(node: NodeId, options?: CallOptions): Promise<Unpaired> {
+    return this.call({ op: "node_remove", node }, options);
   }
 
   /**

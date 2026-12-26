@@ -3,7 +3,7 @@
 //! check that lets a stranger pair, is `fabric_net::invite`.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use fabric_client::api::{Invited, JoinCode, Paired};
@@ -11,12 +11,45 @@ use fabric_net::invite::{InviteCode, JoinError, MAX_TTL};
 use fabric_net::peers::{HostPort, MAX_ADDRS, Peers};
 
 use crate::error::NodeError;
-use crate::node::Node;
+use crate::node::{Node, lock};
 use crate::ops::host_port;
 
 /// Interfaces that lead to containers or virtual machines on this machine,
 /// where no other machine is.
 const LOCAL_ONLY: [&str; 6] = ["docker", "br-", "veth", "virbr", "bridge", "vmnet"];
+
+/// How often a joined node looks whether it still has its connections, and
+/// how far apart its attempts get while the other machine does not answer.
+const REJOIN_MIN: Duration = Duration::from_secs(2);
+const REJOIN_MAX: Duration = Duration::from_secs(30);
+
+/// Opens the connection to each machine this node joined again when it
+/// ends. That machine has no address for this one, so nobody else can: a
+/// laptop that slept would stay away until its user ran a command.
+pub(crate) async fn stay_joined(node: Weak<Node>) {
+    let mut wait = REJOIN_MIN;
+    loop {
+        let Some(node) = node.upgrade() else { return };
+        let joined = lock(&node.joined).clone();
+        let mut missing = false;
+        for peer in joined {
+            if node.open_session(peer).is_some() || !node.peers.snapshot().is_paired(peer) {
+                continue;
+            }
+            if let Err(error) = node.session(peer).await {
+                tracing::debug!(%peer, %error, "a joined machine does not answer");
+                missing = true;
+            }
+        }
+        drop(node);
+        wait = if missing {
+            (wait * 2).min(REJOIN_MAX)
+        } else {
+            REJOIN_MIN
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
 
 impl Node {
     pub(crate) fn node_invite(
@@ -79,7 +112,7 @@ impl Node {
             .await
             .map_err(|e| match e {
                 JoinError::Refused => NodeError::InviteRefused(
-                    "the other machine did not accept this code; a code works once and for at most 10 minutes. Run fabric invite there again and use the new code",
+                    "the other machine did not accept this code; a code works once and for at most 10 minutes. Run fabric invite there again and use the new code. If you did not use this one, look at fabric node ls there: another machine may have",
                 ),
                 JoinError::Unreachable(e) => NodeError::Unreachable {
                     peer: node,
@@ -108,6 +141,9 @@ impl Node {
         tokio::task::spawn_blocking(move || peers.update(|book| book.pair_at(node, &addrs)))
             .await
             .map_err(|e| NodeError::Task(e.to_string()))??;
+        if ours.is_empty() {
+            self.keep_joined(node, true)?;
+        }
         Ok(Paired {
             node,
             addr: Some(reached.to_string()),

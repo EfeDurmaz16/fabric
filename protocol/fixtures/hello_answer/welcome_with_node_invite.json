@@ -56,6 +56,7 @@
     "managed_recover",
     "node_invite",
     "node_join",
+    "node_remove",
     "harness_started.planned",
     "harness_started.version",
     "managed_submit.policy.platform",

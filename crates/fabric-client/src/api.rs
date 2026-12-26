@@ -201,11 +201,13 @@ pub enum Op {
     NodeInvite,
     /// [`Request::NodeJoin`].
     NodeJoin,
+    /// [`Request::NodeRemove`].
+    NodeRemove,
 }
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 52] = [
+    pub const ALL: [Op; 53] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -258,6 +260,7 @@ impl Op {
         Op::ManagedRecover,
         Op::NodeInvite,
         Op::NodeJoin,
+        Op::NodeRemove,
     ];
 
     /// The op's name on the wire: the request's `op` and the reply's `kind`.
@@ -316,6 +319,7 @@ impl Op {
             Op::ManagedRecover => "managed_recover",
             Op::NodeInvite => "node_invite",
             Op::NodeJoin => "node_join",
+            Op::NodeRemove => "node_remove",
         }
     }
 }
@@ -794,6 +798,13 @@ pub enum Request {
     NodeJoin {
         /// The code that node's invite gave.
         code: JoinCode,
+    },
+    /// Unpairs a node and ends its connection. It can run nothing here from
+    /// then on.
+    NodeRemove {
+        /// The node to unpair.
+        #[serde(with = "text")]
+        node: NodeId,
     },
     /// Makes a job from a repository, rooted at `~/fabric/jobs/<id>/work`.
     JobNew {
@@ -1563,6 +1574,7 @@ impl Request {
             | Request::NodePing { .. }
             | Request::NodeInvite { .. }
             | Request::NodeJoin { .. }
+            | Request::NodeRemove { .. }
             | Request::JobNew { .. }
             | Request::JobList
             | Request::JobStatus { .. }
@@ -1618,6 +1630,7 @@ impl Request {
             Request::NodePing { .. } => Op::NodePing,
             Request::NodeInvite { .. } => Op::NodeInvite,
             Request::NodeJoin { .. } => Op::NodeJoin,
+            Request::NodeRemove { .. } => Op::NodeRemove,
             Request::JobNew { .. } => Op::JobNew,
             Request::JobList => Op::JobList,
             Request::JobStatus { .. } => Op::JobStatus,
@@ -1994,6 +2007,8 @@ pub enum Reply {
     NodeInvite(Invited),
     /// For [`Request::NodeJoin`].
     NodeJoin(Paired),
+    /// For [`Request::NodeRemove`].
+    NodeRemove(Unpaired),
     /// For [`Request::JobNew`].
     JobNew(JobCreated),
     /// For [`Request::JobList`].
@@ -2117,6 +2132,7 @@ impl Reply {
             Reply::NodePing(_) => Op::NodePing,
             Reply::NodeInvite(_) => Op::NodeInvite,
             Reply::NodeJoin(_) => Op::NodeJoin,
+            Reply::NodeRemove(_) => Op::NodeRemove,
             Reply::JobNew(_) => Op::JobNew,
             Reply::JobList(_) => Op::JobList,
             Reply::JobStatus(_) => Op::JobStatus,
@@ -3769,6 +3785,16 @@ impl fmt::Debug for JoinCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("JoinCode(<redacted>)")
     }
+}
+
+/// A node this one no longer trusts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unpaired {
+    /// The node.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// Whether it was paired before.
+    pub removed: bool,
 }
 
 /// An open invite.

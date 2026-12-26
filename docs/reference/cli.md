@@ -183,6 +183,7 @@ Read this node's identity and pair it with other nodes
 Commands:
   id    Print this node's id and address
   add   Pair a node; give its address when this node can dial it
+  rm    Unpair a node and end its connection. It can run nothing here from then on
   ls    List the paired nodes
   ping  Ping a paired node over its session, dialing it when none is open
 
@@ -228,6 +229,24 @@ Examples:
     fabric node add <NODE>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-node-add
+```
+
+#### `fabric node rm`
+
+```text
+Usage: fabric node rm <NODE>
+Unpair a node and end its connection. It can run nothing here from then on
+
+Arguments:
+  <NODE>  The node
+
+Global Options: See `fabric --help`
+
+Examples:
+  Stop trusting a machine
+    fabric node rm <NODE>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-node-rm
 ```
 
 #### `fabric node ls`

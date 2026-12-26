@@ -62,6 +62,10 @@ pub(crate) async fn invite(
         notes.push(format!(
             "This node listens on {listen} only. The address you named has to lead there."
         ));
+    } else if let Some(named) = args.addr.filter(|named| named.port() != listen.port()) {
+        notes.push(format!(
+            "This node listens on {listen}. The address you named, {named}, has to lead there."
+        ));
     }
     // Before the code is shown: a machine that pairs keeps this address, so
     // the next start has to use it again.

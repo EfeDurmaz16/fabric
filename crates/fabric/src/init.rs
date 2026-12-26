@@ -1,6 +1,7 @@
 //! Start a fresh loopback node or inspect the one already running.
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -110,12 +111,25 @@ fn start_args(state: &StateDir, resume: bool) -> Result<Vec<String>> {
     Ok(saved.args())
 }
 
+/// The port the node was told to use, when another program holds it.
+fn taken_port(args: &[String]) -> Option<u16> {
+    let at = args.iter().position(|arg| arg == "--listen")?;
+    let listen: SocketAddr = args.get(at + 1)?.parse().ok()?;
+    let error = std::net::TcpListener::bind(listen).err()?;
+    (error.kind() == ErrorKind::AddrInUse).then_some(listen.port())
+}
+
 async fn ready(client: &Client, child: &mut Child, args: &[String]) -> Result<NodeIdentity> {
     loop {
         if let Ok(identity) = client.node_id(|_| {}).await {
             return Ok(identity);
         }
         if let Some(status) = child.try_wait()? {
+            if let Some(port) = taken_port(args) {
+                bail!(
+                    "Another program on this machine uses port {port}, where this node listens for its paired machines. Stop that program and run this again. To move the node, start it with fabric serve --listen 0.0.0.0:PORT, then run fabric invite and join again from each machine."
+                );
+            }
             bail!(
                 "Local node exited ({status}). Run fabric {} to see why.",
                 args.join(" ")

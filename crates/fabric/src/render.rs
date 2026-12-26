@@ -54,6 +54,8 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
         }],
         Reply::NodeInvite(invited) => vec![format!("fabric join {}", invited.code.as_str())],
         Reply::NodeJoin(paired) => vec![format!("paired with {}", paired.node)],
+        Reply::NodeRemove(gone) if gone.removed => vec![format!("removed {}", gone.node)],
+        Reply::NodeRemove(gone) => vec![format!("{} was not paired", gone.node)],
         Reply::NodeList(list) if list.peers.is_empty() && list.left_out == 0 => {
             vec![
                 "no paired nodes; run `fabric invite` here and the line it prints on the other machine".to_owned(),
@@ -1039,6 +1041,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         }
         Reply::NodeId(identity) => id(identity.node.to_string(), lines.split_off(1)),
         Reply::NodeAdd(paired) | Reply::NodeJoin(paired) => id(paired.node.to_string(), lines),
+        Reply::NodeRemove(gone) => id(gone.node.to_string(), lines),
         Reply::JobNew(created) => id(created.job.to_string(), lines.split_off(1)),
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
@@ -1133,6 +1136,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::NodeId(_) | Reply::NodePing(_) => json!({ "node": fields }),
         Reply::NodeInvite(_) => json!({ "invite": fields }),
         Reply::NodeJoin(_) => json!({ "node": fields, "outcome": "joined" }),
+        Reply::NodeRemove(_) => json!({ "node": fields, "outcome": "removed" }),
         Reply::NodeAdd(_) => json!({ "node": fields, "outcome": "added" }),
         Reply::JobNew(_) => json!({ "job": fields, "outcome": "created" }),
         Reply::JobStatus(_) | Reply::ManagedStatus(_) | Reply::ManagedInspect(_) => {

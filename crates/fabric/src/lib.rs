@@ -230,6 +230,11 @@ enum NodeCommand {
         /// Where it listens, `host:port`; leave it out for a node behind a NAT that dials in.
         addr: Option<String>,
     },
+    /// Unpair a node and end its connection. It can run nothing here from then on.
+    Rm {
+        /// The node.
+        node: NodeId,
+    },
     /// List the paired nodes.
     Ls,
     /// Ping a paired node over its session, dialing it when none is open.
@@ -791,6 +796,7 @@ fn node_request(command: NodeCommand) -> Request {
     match command {
         NodeCommand::Id => Request::NodeId,
         NodeCommand::Add { node, addr } => Request::NodeAdd { node, addr },
+        NodeCommand::Rm { node } => Request::NodeRemove { node },
         NodeCommand::Ls => Request::NodeList,
         NodeCommand::Ping { node } => Request::NodePing { node },
     }

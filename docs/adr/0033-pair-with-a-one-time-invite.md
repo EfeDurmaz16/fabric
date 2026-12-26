@@ -42,7 +42,11 @@ The code holds this machine's IPv4 addresses: private ones first, then 100.64.0.
 
 ### The client API
 
-Two ops are added, `node_invite` and `node_join`, with the refusal reasons `invite_refused` and `no_invite_address`. They are additive under [ADR 0018](0018-client-api.md). `node_invite` can open a port, and its caller has to keep the address for the next start.
+Three ops are added, `node_invite`, `node_join` and `node_remove`, with the refusal reasons `invite_refused` and `no_invite_address`. They are additive under [ADR 0018](0018-client-api.md). `node_invite` can open a port, and its caller has to keep the address for the next start.
+
+### Undoing it
+
+`fabric node rm NODE` takes a node out of the peer book and then ends its connections. It is for a machine that is gone, and for a code that somebody else used first: the joining machine is then told that its code was refused, and to look at `fabric node ls` on the other one.
 
 ## Alternatives considered
 
@@ -59,11 +63,11 @@ The tests are `crates/fabric-net/src/invite.rs`, `crates/fabric-net/tests/join.r
 - After the first invite the node's port stays open on every network it is on, also after a restart, and on the internet if the machine has a public address and no firewall. Only paired peers get past the handshake.
 - Whoever sees a code first can use it, for up to 10 minutes. It is in the shell history of the joining machine, and in its process list while the command runs; `fabric join` without an argument reads it from the terminal or standard input instead.
 - Someone on the network can close an open invite with five wrong secrets, or hold handshake slots for a time. Neither pairs anyone.
-- A joining node that listens on loopback can be reached only over the connection it opens. If that ends, it opens again when the joining node restarts or runs a command that needs the peer.
+- A joining node that listens on loopback can be reached only over the connection it opens. It writes the inviting node to `<state>/joined` and opens the connection again by itself when it ends, after a restart of either side or a sleep, at most 30 seconds apart. While both are up, the inviting machine can use it.
 - `fabric invite` works with `fabric serve --wire quic` too, but the exchange itself needs TCP to be open.
 
 ## Open questions
 
 - Should the inviting machine show who joined, or ask before it pairs?
-- Should a joined node dial its peers again by itself after a connection ends?
-- Should there be a command to close the port again?
+- Should there be a command to close the port again? Today it takes a stop and `fabric serve --listen 127.0.0.1:0`, which `fabric init` keeps from then on.
+- After an invite, a node whose port another program took does not start. `fabric init` names the port and does not move to another one by itself, because the paired machines saved that address.

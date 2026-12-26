@@ -188,6 +188,7 @@ export {
   Outcome,
   PathDir,
   type Paired,
+  type Unpaired,
   Peer,
   type PeerList,
   type Invited,

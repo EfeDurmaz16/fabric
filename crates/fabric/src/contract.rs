@@ -289,6 +289,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "node rm",
+        &[("Stop trusting a machine", "fabric node rm <NODE>")],
+    ),
+    (
         "node ls",
         &[("List the paired nodes as JSON", "fabric node ls --json")],
     ),

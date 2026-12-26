@@ -74,6 +74,7 @@ export const OPS = [
   "managed_recover",
   "node_invite",
   "node_join",
+  "node_remove",
 ] as const;
 
 /** The name of a request, which is also the kind of its reply. */
@@ -1514,6 +1515,7 @@ export const Request = z.discriminatedUnion("op", [
   }),
   z.object({ op: z.literal("node_invite"), addr: optional(UnicodeText), ttl_ms: optional(count) }),
   z.object({ op: z.literal("node_join"), code: UnicodeText }),
+  z.object({ op: z.literal("node_remove"), node: NodeId }),
 ]);
 export type Request = z.infer<typeof Request>;
 export type RequestOf<K extends Op> = Extract<Request, { op: K }>;
@@ -1809,6 +1811,7 @@ export const Reply = z.discriminatedUnion("kind", [
     ttl_ms: count,
   }),
   z.object({ kind: z.literal("node_join"), node: NodeId, addr: optional(UnicodeText) }),
+  z.object({ kind: z.literal("node_remove"), node: NodeId, removed: z.boolean() }),
 ]);
 export type Reply = z.infer<typeof Reply>;
 export type ReplyTo<K extends Op> = Extract<Reply, { kind: K }>;
@@ -1818,6 +1821,7 @@ export type Paired = ReplyTo<"node_add" | "node_join">;
 export type PeerList = ReplyTo<"node_list">;
 export type Pong = ReplyTo<"node_ping">;
 export type Invited = ReplyTo<"node_invite">;
+export type Unpaired = ReplyTo<"node_remove">;
 export type JobCreated = ReplyTo<"job_new">;
 export type JobList = ReplyTo<"job_list">;
 export type JobStatus = ReplyTo<"job_status">;

@@ -134,6 +134,8 @@ pub struct Node {
     /// The environment the last local client sent, which the node uses
     /// for work no client asks for (ADR 0018, The client's environment).
     client_env: Mutex<Option<ClientEnv>>,
+    /// The peers only this node can open a connection to (`invite`).
+    pub(crate) joined: Mutex<BTreeSet<NodeId>>,
     /// The managed authority, the one writer of the managed journal (ADR 0020).
     pub(crate) authority: crate::authority::Authority,
     /// Optional placement calibration, read once at startup.
@@ -231,7 +233,6 @@ impl Node {
             .transpose()?;
 
         let version = VersionText::new(env!("CARGO_PKG_VERSION"))?;
-        let client_env = saved_client_env(&cfg.state);
         // One stat on the start path. The authority's thread starts only
         // for an existing journal, which it opens and recovers on its own,
         // or with the first managed command; it makes no journal.
@@ -259,6 +260,8 @@ impl Node {
         );
         let node = Arc::new(Self {
             id: identity.node_id(),
+            client_env: Mutex::new(saved_client_env(&cfg.state)),
+            joined: Mutex::new(saved_joined(&cfg.state)),
             cfg,
             version,
             peers,
@@ -283,7 +286,6 @@ impl Node {
             recovered: tokio::sync::watch::Sender::new(false),
             catching_up: Mutex::new(BTreeMap::new()),
             waiting_catch_up: Mutex::new(BTreeSet::new()),
-            client_env: Mutex::new(client_env),
             authority,
             locality: policy.locality,
             prefetch,
@@ -444,6 +446,7 @@ impl Node {
             }
         }));
         tokio::spawn(crate::dispatch::run(Arc::clone(&self)));
+        tokio::spawn(crate::invite::stay_joined(Arc::downgrade(&self)));
         loop {
             tokio::select! {
                 accepted = self.endpoint.accept() => match accepted {
@@ -612,6 +615,33 @@ impl Node {
         lock(&self.sessions).get(&peer).cloned()
     }
 
+    /// Ends every connection with `peer`.
+    pub(crate) fn close_sessions(&self, peer: NodeId) {
+        let open: Vec<_> = [Side::Dialed, Side::Accepted]
+            .iter()
+            .filter_map(|&side| lock(&self.opened).get(&(peer, side)).cloned())
+            .collect();
+        for session in open {
+            session.close();
+        }
+    }
+
+    /// Keeps, or stops keeping, a connection to `peer` open from here.
+    pub(crate) fn keep_joined(&self, peer: NodeId, keep: bool) -> Result<(), NodeError> {
+        let mut joined = lock(&self.joined);
+        let mut next = joined.clone();
+        let changed = if keep {
+            next.insert(peer)
+        } else {
+            next.remove(&peer)
+        };
+        if changed {
+            crate::local::write(&self.cfg.state.joined(), &next)?;
+            *joined = next;
+        }
+        Ok(())
+    }
+
     /// Drops the kept session with `peer` after a call on it failed at the
     /// transport, and keeps the session the other side opened, if any.
     pub(crate) fn forget(&self, peer: NodeId, session: &Arc<Session>) {
@@ -731,6 +761,15 @@ impl Node {
         let mut done = self.recovered.subscribe();
         let _ = done.wait_for(|done| *done).await;
     }
+}
+
+fn saved_joined(state: &StateDir) -> BTreeSet<NodeId> {
+    crate::local::read(&state.joined())
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "the list of joined machines does not read");
+            None
+        })
+        .unwrap_or_default()
 }
 
 fn saved_client_env(state: &StateDir) -> Option<ClientEnv> {

@@ -2374,6 +2374,9 @@ reply/node_list_cut.json /peers/0/connected
 reply/node_list_cut.json /peers/0/node
 reply/node_list_empty.json /kind
 reply/node_list_empty.json /peers
+reply/node_remove.json /kind
+reply/node_remove.json /node
+reply/node_remove.json /removed
 reply/node_ping.json /clock_skew_ms
 reply/node_ping.json /kind
 reply/node_ping.json /node
@@ -2790,5 +2793,7 @@ request/node_invite_at_an_address.json /op
 request/node_join.json /code
 request/node_join.json /op
 request/node_list.json /op
+request/node_remove.json /node
+request/node_remove.json /op
 request/node_ping.json /node
 request/node_ping.json /op

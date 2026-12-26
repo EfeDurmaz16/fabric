@@ -114,7 +114,8 @@ fabric invite
 and run the `fabric join` line it prints on the other machine, within 10
 minutes. This starts a node there if none runs, pairs the two, and says
 whether an agent is ready. The code works once. Treat it as a password: it
-lets its holder run work on your machine.
+lets its holder run work on your machine. `fabric node ls` shows who is paired,
+and `fabric node rm NODE` ends it.
 
 The first invite opens a port on this machine, 7777 if it is free, and keeps
 it open after a restart. Only paired machines get past it. Both machines have

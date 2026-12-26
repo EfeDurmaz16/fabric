@@ -25,7 +25,7 @@ use crate::api::{
     ManagedJob, ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired,
     PeerList, PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered,
     Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Suspended,
-    SystemPath, Welcome,
+    SystemPath, Unpaired, Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -292,6 +292,18 @@ impl Client {
         match self.call(&Request::NodeJoin { code }, on_event).await? {
             Reply::NodeJoin(reply) => Ok(reply),
             other => Err(unexpected(Op::NodeJoin, &other)),
+        }
+    }
+
+    /// Unpairs `node` and ends its connection.
+    pub async fn node_remove(
+        &self,
+        node: NodeId,
+        on_event: impl FnMut(Event),
+    ) -> Result<Unpaired, ClientError> {
+        match self.call(&Request::NodeRemove { node }, on_event).await? {
+            Reply::NodeRemove(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeRemove, &other)),
         }
     }
 
