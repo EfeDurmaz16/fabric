@@ -95,7 +95,7 @@ Keep the submitting node's state directory to retain the batch index.
 go to the machine with the fewest running jobs first, so a batch spreads over
 your paired machines.
 
-If a machine stops answering for about 20 seconds and another one can take
+If a machine stops answering for about 30 seconds and another one can take
 over, its unfinished jobs start again there from the same files. If the first one comes back, its
 result is refused. A job restarts at most three times. A command it ran outside
 its private copy can run twice, so pass `--no-restart` when that matters.

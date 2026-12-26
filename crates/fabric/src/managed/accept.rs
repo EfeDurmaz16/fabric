@@ -961,8 +961,13 @@ fn report(
         if let Some(merged) = &merged {
             writeln!(
                 out,
-                "An agent merged these jobs in job {}. Read the result before you apply it.",
-                merged.job
+                "An agent merged these jobs in job {}.{}",
+                merged.job,
+                if applied {
+                    ""
+                } else {
+                    " Read the result before you apply it."
+                }
             )?;
             for (file, task) in &merged.one_sided {
                 writeln!(
