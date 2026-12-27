@@ -1890,6 +1890,36 @@ impl Failure {
     }
 }
 
+/// Asks on the terminal. Anything but one of `words` is a no.
+pub(crate) fn confirm(question: &str, words: &[&str]) -> anyhow::Result<bool> {
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{question} ")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(words.contains(&answer.trim()))
+}
+
+/// Asks `question` where a person can answer. Elsewhere it refuses with
+/// `refusal` and what the yes is for, and `--yes` is the way on.
+pub(crate) fn consent(
+    run: &Run,
+    question: &str,
+    refusal: &str,
+    data: impl FnOnce() -> Value,
+) -> anyhow::Result<bool> {
+    if run.modes.interactive {
+        return confirm(question, &["y", "Y", "yes", "Yes", "YES"]);
+    }
+    let mut refused = Refused::local(
+        RefusalKind::NeedsForce,
+        "confirmation_required",
+        refusal.to_owned(),
+    );
+    refused.data = Some(data());
+    Err(refused.into())
+}
+
 /// The commands a node's sentence names in backticks, `fabric ...` ones only.
 fn named_commands(message: &str) -> Vec<String> {
     message
