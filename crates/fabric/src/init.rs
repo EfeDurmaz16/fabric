@@ -308,7 +308,6 @@ pub(crate) async fn local_node(
 /// The wanted agents that are ready on the running node, or why none is.
 pub(crate) async fn ready_agents(
     client: &Client,
-    state: &StateDir,
     wanted: Option<&str>,
     started: bool,
 ) -> Result<Result<Vec<&'static str>, (&'static str, String)>> {
@@ -327,12 +326,8 @@ pub(crate) async fn ready_agents(
         && !started
         && let Some(found) = shell_finds(wanted)
     {
-        let stop = Serve::read(state.root()).ok().flatten().map_or_else(
-            || "Stop the node".to_owned(),
-            |saved| format!("Stop the node with kill {}", saved.pid),
-        );
         *fix = format!(
-            "This shell finds {}, but the node started without that directory. {stop}, then run fabric init again. Jobs running on it now will be interrupted.",
+            "This shell finds {}, but the node started without that directory. Run fabric stop, then fabric init.",
             found.display()
         );
     }
@@ -383,7 +378,7 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
         || "Using running node".to_owned(),
         |pid| format!("Started node (PID {pid})"),
     );
-    let ready = match ready_agents(&client, &state, wanted, pid.is_some()).await? {
+    let ready = match ready_agents(&client, wanted, pid.is_some()).await? {
         Ok(ready) => ready,
         Err((reason, fix)) => {
             let mut refusal = Refused::local(

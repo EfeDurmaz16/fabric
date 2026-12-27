@@ -60,5 +60,7 @@ mod seed;
 mod service;
 pub mod sources;
 mod stamp;
+mod stop;
+pub use stop::{Left, clean_up_after_stop};
 pub mod tool_env;
 mod transfer;

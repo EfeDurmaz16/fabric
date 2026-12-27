@@ -203,11 +203,13 @@ pub enum Op {
     NodeJoin,
     /// [`Request::NodeRemove`].
     NodeRemove,
+    /// [`Request::NodeStop`].
+    NodeStop,
 }
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 53] = [
+    pub const ALL: [Op; 54] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -261,6 +263,7 @@ impl Op {
         Op::NodeInvite,
         Op::NodeJoin,
         Op::NodeRemove,
+        Op::NodeStop,
     ];
 
     /// The op's name on the wire: the request's `op` and the reply's `kind`.
@@ -320,6 +323,7 @@ impl Op {
             Op::NodeInvite => "node_invite",
             Op::NodeJoin => "node_join",
             Op::NodeRemove => "node_remove",
+            Op::NodeStop => "node_stop",
         }
     }
 }
@@ -805,6 +809,14 @@ pub enum Request {
         /// The node to unpair.
         #[serde(with = "text")]
         node: NodeId,
+    },
+    /// Ends the node's own process once this is answered, so a client never
+    /// has to signal a pid that may belong to another program by now.
+    NodeStop {
+        /// Stop though jobs run here; without it that is refused as
+        /// [`Reason::JobsRunning`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// Makes a job from a repository, rooted at `~/fabric/jobs/<id>/work`.
     JobNew {
@@ -1575,6 +1587,7 @@ impl Request {
             | Request::NodeInvite { .. }
             | Request::NodeJoin { .. }
             | Request::NodeRemove { .. }
+            | Request::NodeStop { .. }
             | Request::JobNew { .. }
             | Request::JobList
             | Request::JobStatus { .. }
@@ -1631,6 +1644,7 @@ impl Request {
             Request::NodeInvite { .. } => Op::NodeInvite,
             Request::NodeJoin { .. } => Op::NodeJoin,
             Request::NodeRemove { .. } => Op::NodeRemove,
+            Request::NodeStop { .. } => Op::NodeStop,
             Request::JobNew { .. } => Op::JobNew,
             Request::JobList => Op::JobList,
             Request::JobStatus { .. } => Op::JobStatus,
@@ -2009,6 +2023,8 @@ pub enum Reply {
     NodeJoin(Paired),
     /// For [`Request::NodeRemove`].
     NodeRemove(Unpaired),
+    /// For [`Request::NodeStop`].
+    NodeStop(Stopping),
     /// For [`Request::JobNew`].
     JobNew(JobCreated),
     /// For [`Request::JobList`].
@@ -2133,6 +2149,7 @@ impl Reply {
             Reply::NodeInvite(_) => Op::NodeInvite,
             Reply::NodeJoin(_) => Op::NodeJoin,
             Reply::NodeRemove(_) => Op::NodeRemove,
+            Reply::NodeStop(_) => Op::NodeStop,
             Reply::JobNew(_) => Op::JobNew,
             Reply::JobList(_) => Op::JobList,
             Reply::JobStatus(_) => Op::JobStatus,
@@ -3795,6 +3812,16 @@ pub struct Unpaired {
     pub node: NodeId,
     /// Whether it was paired before.
     pub removed: bool,
+}
+
+/// A node that stops now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopping {
+    /// The node.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// How many jobs ran here when it was told to stop.
+    pub jobs: u64,
 }
 
 /// An open invite.
@@ -5506,6 +5533,11 @@ pub enum Reason {
     InviteRefused,
     /// This node has no address another machine could join at.
     NoInviteAddress,
+    /// Jobs run on this node, which a stop would cut off.
+    JobsRunning {
+        /// How many.
+        jobs: u64,
+    },
     /// A peer answered with something the protocol does not allow here.
     Peer {
         /// The peer.
@@ -5703,6 +5735,7 @@ impl Reason {
             Reason::Unreachable { .. } | Reason::UnknownPeer { .. } => RefusalKind::Unreachable,
             Reason::Preflight { .. }
             | Reason::CarryRefused { .. }
+            | Reason::JobsRunning { .. }
             | Reason::StealNeedsForce { .. } => RefusalKind::NeedsForce,
             Reason::HarnessRunning { .. }
             | Reason::HarnessGone { .. }

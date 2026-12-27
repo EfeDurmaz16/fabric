@@ -14,6 +14,7 @@ Move a development job between your machines and harnesses
 
 Set up a node:
   init             Prepare a private local fleet and check the harness
+  stop             Stop this machine's node. It asks first when jobs run here
   invite           Let another machine join this one: print a code that works once, for 10 minutes
   join             Join the machine that made a code with fabric invite, starting this machine's node if needed
   connect          Check or pair a trusted worker by its verified identity
@@ -85,6 +86,24 @@ Examples:
     fabric init --check
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-init
+```
+
+### `fabric stop`
+
+```text
+Usage: fabric stop [OPTIONS]
+Stop this machine's node. It asks first when jobs run here
+
+Options:
+      --force  Stop even if jobs run here. Their agents are ended
+
+Global Options: See `fabric --help`
+
+Examples:
+  Stop this machine's node
+    fabric stop
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-stop
 ```
 
 ### `fabric invite`

@@ -75,6 +75,7 @@ export const OPS = [
   "node_invite",
   "node_join",
   "node_remove",
+  "node_stop",
 ] as const;
 
 /** The name of a request, which is also the kind of its reply. */
@@ -463,6 +464,7 @@ const reasonOptions = [
   z.object({ code: z.literal("bad_address"), text: UnicodeText }),
   z.object({ code: z.literal("invite_refused") }),
   z.object({ code: z.literal("no_invite_address") }),
+  z.object({ code: z.literal("jobs_running"), jobs: count }),
   z.object({ code: z.literal("peer"), peer: NodeId }),
   z.object({ code: z.literal("fetch"), snapshot: SnapshotId, peer: NodeId }),
   z.object({ code: z.literal("peer_ahead"), job: JobId, peer: NodeId, epoch: Epoch }),
@@ -537,6 +539,7 @@ export const REASON_KIND: Readonly<Record<KnownReason["code"], RefusalKind>> = {
   preflight: "needs_force",
   carry_refused: "needs_force",
   steal_needs_force: "needs_force",
+  jobs_running: "needs_force",
   harness_running: "job_state",
   harness_gone: "job_state",
   harness_not_recorded: "job_state",
@@ -1516,6 +1519,7 @@ export const Request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("node_invite"), addr: optional(UnicodeText), ttl_ms: optional(count) }),
   z.object({ op: z.literal("node_join"), code: UnicodeText }),
   z.object({ op: z.literal("node_remove"), node: NodeId }),
+  z.object({ op: z.literal("node_stop"), force: optional(z.boolean()) }),
 ]);
 export type Request = z.infer<typeof Request>;
 export type RequestOf<K extends Op> = Extract<Request, { op: K }>;
@@ -1812,6 +1816,7 @@ export const Reply = z.discriminatedUnion("kind", [
   }),
   z.object({ kind: z.literal("node_join"), node: NodeId, addr: optional(UnicodeText) }),
   z.object({ kind: z.literal("node_remove"), node: NodeId, removed: z.boolean() }),
+  z.object({ kind: z.literal("node_stop"), node: NodeId, jobs: count }),
 ]);
 export type Reply = z.infer<typeof Reply>;
 export type ReplyTo<K extends Op> = Extract<Reply, { kind: K }>;
@@ -1822,6 +1827,7 @@ export type PeerList = ReplyTo<"node_list">;
 export type Pong = ReplyTo<"node_ping">;
 export type Invited = ReplyTo<"node_invite">;
 export type Unpaired = ReplyTo<"node_remove">;
+export type Stopping = ReplyTo<"node_stop">;
 export type JobCreated = ReplyTo<"job_new">;
 export type JobList = ReplyTo<"job_list">;
 export type JobStatus = ReplyTo<"job_status">;

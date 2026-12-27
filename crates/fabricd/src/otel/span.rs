@@ -169,6 +169,7 @@ impl SpanOp {
     pub(crate) const NODE_INVITE: SpanOp = SpanOp("node.invite");
     pub(crate) const NODE_JOIN: SpanOp = SpanOp("node.join");
     pub(crate) const NODE_REMOVE: SpanOp = SpanOp("node.remove");
+    pub(crate) const NODE_STOP: SpanOp = SpanOp("node.stop");
     pub(crate) const JOB_NEW: SpanOp = SpanOp("job.new");
     pub(crate) const JOB_RUN: SpanOp = SpanOp("job.run");
     pub(crate) const JOB_RESUME: SpanOp = SpanOp("job.resume");

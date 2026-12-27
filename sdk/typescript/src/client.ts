@@ -95,6 +95,7 @@ import {
   type SessionRecorded,
   type Suspended,
   type SystemPath,
+  type Stopping,
   type Unpaired,
   type Welcome,
 } from "./schema.ts";
@@ -274,6 +275,11 @@ export class FabricClient {
   /** Unpairs a node and ends its connection. */
   nodeRemove(node: NodeId, options?: CallOptions): Promise<Unpaired> {
     return this.call({ op: "node_remove", node }, options);
+  }
+
+  /** Ends the node's process after it answers. Refused while jobs run there, unless `force`. */
+  nodeStop(options: CallOptions & { readonly force?: boolean } = {}): Promise<Stopping> {
+    return this.call({ op: "node_stop", force: options.force }, options);
   }
 
   /**

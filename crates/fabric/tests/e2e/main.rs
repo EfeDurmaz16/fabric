@@ -63,6 +63,7 @@ mod relay;
 mod resolve;
 mod review_approval;
 mod secrets;
+mod stop;
 mod streams;
 mod sync_bench;
 mod terminal;

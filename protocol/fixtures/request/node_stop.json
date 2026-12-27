@@ -1,0 +1,4 @@
+{
+  "op": "node_stop",
+  "force": true
+}

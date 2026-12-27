@@ -686,6 +686,11 @@ fn asks_no_node(path: &[String]) -> bool {
     matches!(path, [group, _] if group == "psf")
 }
 
+/// The command that ends the node, which passes when none runs.
+fn wants_no_node(path: &[String]) -> bool {
+    path == ["stop"]
+}
+
 fn sample_fails_locally(path: &[String]) -> bool {
     path == ["checkpoint-fork"]
         || path == ["accept"]
@@ -779,8 +784,9 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             assert_eq!(doc["reason"], "failed", "{name}: {doc}");
             continue;
         }
-        // These commands can start without a daemon.
-        if path == ["serve"] || path == ["gateway"] || path == ["dashboard"] {
+        // These commands can start, or are done, without a daemon.
+        if path == ["serve"] || path == ["gateway"] || path == ["dashboard"] || wants_no_node(&path)
+        {
             continue;
         }
         if misses_input(&path) {
@@ -862,7 +868,7 @@ fn no_color_removes_every_escape_sequence() {
             .unwrap();
         // Only an error is colored; `fabric help` does not fail, and a
         // command that asks no node succeeds on its sample.
-        if !does_no_work(&path) && !asks_no_node(&path) {
+        if !does_no_work(&path) && !asks_no_node(&path) && !wants_no_node(&path) {
             assert!(escapes(&forced), "{name}: FORCE_COLOR shows no color");
         }
         let off = sandbox

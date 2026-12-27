@@ -163,7 +163,7 @@ pub(crate) async fn join(
             ),
         )
     })?;
-    let agents = init::ready_agents(client, state, None, pid.is_some()).await?;
+    let agents = init::ready_agents(client, None, pid.is_some()).await?;
     let mut info = json!({
         "node": joined.node.to_string(), "addr": joined.addr, "local": local.node.to_string(),
         "started": pid.is_some(), "pid": pid, "connected": true, "ready": agents.is_ok(),

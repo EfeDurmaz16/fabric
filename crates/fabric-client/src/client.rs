@@ -24,8 +24,8 @@ use crate::api::{
     Inspection, Invited, JobCreated, JobList, JobLog, JobScopeWire, JobStatus, JoinCode, Lease,
     ManagedJob, ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired,
     PeerList, PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered,
-    Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Suspended,
-    SystemPath, Unpaired, Welcome,
+    Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Stopping,
+    Suspended, SystemPath, Unpaired, Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -304,6 +304,18 @@ impl Client {
         match self.call(&Request::NodeRemove { node }, on_event).await? {
             Reply::NodeRemove(reply) => Ok(reply),
             other => Err(unexpected(Op::NodeRemove, &other)),
+        }
+    }
+
+    /// Tells the node to end its process. The answer comes before it does.
+    pub async fn node_stop(
+        &self,
+        force: bool,
+        on_event: impl FnMut(Event),
+    ) -> Result<Stopping, ClientError> {
+        match self.call(&Request::NodeStop { force }, on_event).await? {
+            Reply::NodeStop(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeStop, &other)),
         }
     }
 

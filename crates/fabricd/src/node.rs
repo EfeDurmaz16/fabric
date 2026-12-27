@@ -152,6 +152,7 @@ pub struct Node {
     pub(crate) verifier: crate::recovery::Verifier,
     /// The span exporter, off unless `NodeConfig::otlp` names an endpoint.
     pub(crate) trace: crate::otel::Tracer,
+    pub(crate) stop: crate::stop::Stop,
     _lock: File,
 }
 
@@ -232,7 +233,6 @@ impl Node {
             .map(|_| crate::model_gate::bind(root))
             .transpose()?;
 
-        let version = VersionText::new(env!("CARGO_PKG_VERSION"))?;
         // One stat on the start path. The authority's thread starts only
         // for an existing journal, which it opens and recovers on its own,
         // or with the first managed command; it makes no journal.
@@ -263,7 +263,7 @@ impl Node {
             client_env: Mutex::new(saved_client_env(&cfg.state)),
             joined: Mutex::new(saved_joined(&cfg.state)),
             cfg,
-            version,
+            version: VersionText::new(env!("CARGO_PKG_VERSION"))?,
             peers,
             store,
             #[cfg(test)]
@@ -295,6 +295,7 @@ impl Node {
             runner,
             verifier: crate::recovery::Verifier::default(),
             trace,
+            stop: crate::stop::Stop::default(),
             _lock: lock_file,
         });
         node.verifier.bind(Arc::downgrade(&node));
@@ -404,7 +405,7 @@ impl Node {
         ));
         // What a crashed runner left running is stopped before anything new
         // is launched (the launch path, failure mode 5).
-        let records = self.cfg.state.root().join("runs").join("records");
+        let records = crate::stop::records(self.cfg.state.root());
         match crate::executor::Executor::recover(
             &records,
             fabric_core::managed::DrainBudget::default(),
@@ -850,7 +851,7 @@ pub(crate) fn is_transport(err: &RpcError) -> bool {
 /// lock is refused once `wait` has passed, so one process still serves the
 /// directory (issue #28, gate finding F14). A start with no other daemon
 /// takes the lock at the first try and never sleeps.
-fn take_lock(
+pub(crate) fn take_lock(
     root: &std::path::Path,
     path: &std::path::Path,
     wait: Duration,

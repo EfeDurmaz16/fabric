@@ -63,7 +63,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up a node",
         &[
-            "init", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo",
+            "init", "stop", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo",
         ],
     ),
     (
@@ -288,6 +288,7 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             ),
         ],
     ),
+    ("stop", &[("Stop this machine's node", "fabric stop")]),
     (
         "node rm",
         &[("Stop trusting a machine", "fabric node rm <NODE>")],
