@@ -56,7 +56,8 @@ the side that can dial, pair the other with its id and an address it reaches
 today: `fabric node add fab1<air-id> <air-address>:7777`. On the side that
 cannot dial, such as a node behind a NAT, pair with the id alone:
 `fabric node add fab1<pro-id>`; that peer reaches it over the connection it
-opens. `fabric node ls` lists the book. An address takes an IP address or a
+opens. `fabric node ls` lists the book, and says when a peer runs another
+Fabric than this machine. An address takes an IP address or a
 name; a name is resolved at dial time, and its first 4 distinct addresses are
 dialed. A node that is not in the book is refused inside the TLS
 handshake and never reaches application code, listening or not.

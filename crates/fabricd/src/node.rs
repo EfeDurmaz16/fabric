@@ -80,6 +80,14 @@ pub struct NodeConfig {
     pub otlp: Option<crate::otel::OtlpEndpoint>,
 }
 
+/// What a peer said of itself in its last hello.
+#[derive(Debug, Clone)]
+pub(crate) struct Greeted {
+    pub(crate) version: VersionText,
+    /// Whether it speaks this node's protocol.
+    pub(crate) understood: bool,
+}
+
 /// A running node.
 pub struct Node {
     pub(crate) cfg: NodeConfig,
@@ -122,6 +130,8 @@ pub struct Node {
     client_env: Mutex<Option<ClientEnv>>,
     /// The peers only this node can open a connection to (`invite`).
     pub(crate) joined: Mutex<BTreeSet<NodeId>>,
+    /// The Fabric each peer ran when it last said hello.
+    pub(crate) greeted: Mutex<HashMap<NodeId, Greeted>>,
     /// The managed authority, the one writer of the managed journal (ADR 0020).
     pub(crate) authority: crate::authority::Authority,
     /// Optional placement calibration, read once at startup.
@@ -231,6 +241,7 @@ impl Node {
             id: identity.node_id(),
             client_env: Mutex::new(saved_client_env(&cfg.state)),
             joined: Mutex::new(saved_joined(&cfg.state)),
+            greeted: Mutex::default(),
             cfg,
             version: VersionText::new(env!("CARGO_PKG_VERSION"))?,
             peers,
@@ -414,7 +425,24 @@ impl Node {
             Ok(session) => {
                 self.register(Arc::new(session), Side::Accepted);
             }
-            Err(e) => tracing::info!(error = %e, "an incoming session failed its hello"),
+            Err(e) => {
+                self.note_incompatible(&e);
+                tracing::info!(error = %e, "an incoming session failed its hello");
+            }
+        }
+    }
+
+    /// Keeps what a peer runs when `error` says the two cannot work together,
+    /// so that a list of the machines can tell why one is not connected.
+    fn note_incompatible(&self, error: &RpcError) {
+        if let RpcError::ProtocolVersion { peer, version, .. } = error {
+            lock(&self.greeted).insert(
+                *peer,
+                Greeted {
+                    version: version.clone(),
+                    understood: false,
+                },
+            );
         }
     }
 
@@ -429,6 +457,13 @@ impl Node {
     /// other at once keep one session each way and neither closes both.
     fn register(self: &Arc<Self>, session: Arc<Session>, side: Side) {
         let peer = session.peer();
+        lock(&self.greeted).insert(
+            peer,
+            Greeted {
+                version: session.remote().fabric_version.clone(),
+                understood: true,
+            },
+        );
         let displaced = lock(&self.opened).insert((peer, side), Arc::clone(&session));
         if lock(&self.sessions)
             .insert(peer, Arc::clone(&session))
@@ -576,7 +611,10 @@ impl Node {
             HELLO_DEADLINE,
         )
         .await
-        .map_err(|e| unreachable(e.to_string()))?;
+        .map_err(|e| {
+            self.note_incompatible(&e);
+            unreachable(e.to_string())
+        })?;
         let session = Arc::new(session);
         let peers = Arc::clone(&self.peers);
         let now = crate::clock::now_ms();
@@ -1133,6 +1171,29 @@ mod tests {
         second.ping(deadline).await.unwrap();
         let pinged = first.ping(deadline).await;
         assert!(pinged.is_err(), "the first session still serves");
+    }
+
+    /// A machine left on another version was only "not connected", with the
+    /// reason in the log of the node.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_list_of_machines_says_which_fabric_each_one_runs() {
+        let (_dir_a, a) = crate::ops::tests::node();
+        let (_dir_b, b) = crate::ops::tests::node();
+        crate::ops::tests::paired(&a, &b).await;
+        assert_eq!(a.node_list().peers[0].version, None);
+        a.session(b.id).await.unwrap();
+        let listed = a.node_list().peers.remove(0);
+        assert_eq!(listed.version.as_deref(), Some(b.version.as_str()));
+        assert!(!listed.incompatible);
+        a.note_incompatible(&RpcError::ProtocolVersion {
+            peer: b.id,
+            version: VersionText::truncated("9.0.0"),
+            ours: 5,
+            theirs: 6,
+        });
+        let listed = a.node_list().peers.remove(0);
+        assert_eq!(listed.version.as_deref(), Some("9.0.0"));
+        assert!(listed.incompatible);
     }
 
     /// Two nodes that dial each other at once hold a session each way, and

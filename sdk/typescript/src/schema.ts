@@ -801,6 +801,9 @@ export const Peer = z.object({
   /** What people call it: a label, never an identity. */
   name: optional(UnicodeText),
   joined_ms: optional(count),
+  version: optional(UnicodeText),
+  /** Whether that version and this node's cannot work together. */
+  incompatible: optional(z.boolean()),
 });
 export type Peer = z.infer<typeof Peer>;
 

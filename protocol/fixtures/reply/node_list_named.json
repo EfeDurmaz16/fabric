@@ -6,7 +6,9 @@
       "addrs": [],
       "connected": true,
       "name": "laptop",
-      "joined_ms": 1766800000000
+      "joined_ms": 1766800000000,
+      "version": "0.5.0",
+      "incompatible": true
     }
   ]
 }

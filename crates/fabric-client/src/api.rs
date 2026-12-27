@@ -3899,6 +3899,12 @@ pub struct Peer {
     /// When it and this node paired with a join code, in Unix milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined_ms: Option<u64>,
+    /// The Fabric it ran when it last connected since this node started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Whether that Fabric and this node's cannot work together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incompatible: bool,
 }
 
 /// A peer's answer to a ping.

@@ -63,7 +63,7 @@ Opening again in the same process uses the port it had. While QUIC connections m
 
 ### The client API
 
-Four ops are added, `node_invite`, `node_join`, `node_remove` and `node_close`, with the refusal reasons `invite_refused` and `no_invite_address`. The answers of `node_id`, `node_add`, `node_join` and `node_list` gain an optional `name`, and `node_list` an optional `joined_ms`. They are additive under [ADR 0018](0018-client-api.md). `node_invite` can open a port, and its caller has to keep the address for the next start.
+Four ops are added, `node_invite`, `node_join`, `node_remove` and `node_close`, with the refusal reasons `invite_refused` and `no_invite_address`. The answers of `node_id`, `node_add`, `node_join` and `node_list` gain an optional `name`, and `node_list` an optional `joined_ms`, `version` and `incompatible`. They are additive under [ADR 0018](0018-client-api.md). `node_invite` can open a port, and its caller has to keep the address for the next start.
 
 ### Undoing it
 

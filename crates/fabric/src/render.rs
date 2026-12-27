@@ -94,7 +94,21 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                     .map(|ms| format!(", joined {}", crate::names::ago(ms)))
                     .unwrap_or_default();
                 let node = crate::names::label(peer.name.as_deref(), peer.node);
-                format!("{node} {addrs} ({state}{joined})")
+                let version = peer
+                    .version
+                    .as_deref()
+                    .filter(|version| peer.incompatible || *version != env!("CARGO_PKG_VERSION"))
+                    .map(|version| {
+                        let here = env!("CARGO_PKG_VERSION");
+                        let cannot = if peer.incompatible {
+                            "; the two cannot work together, so install the same version on both"
+                        } else {
+                            ""
+                        };
+                        format!(", runs Fabric {version} and this machine {here}{cannot}")
+                    })
+                    .unwrap_or_default();
+                format!("{node} {addrs} ({state}{joined}{version})")
             }))
             .collect(),
         Reply::NodePing(pong) => vec![format!(

@@ -392,7 +392,7 @@ impl Node {
         kept.map(|one| one.name.to_string())
     }
 
-    fn node_list(&self) -> PeerList {
+    pub(crate) fn node_list(&self) -> PeerList {
         self.node_list_within(LIST_BUDGET)
     }
 
@@ -410,9 +410,16 @@ impl Node {
             .into_iter()
             .map(|one| (one.node, one))
             .collect();
+        let greeted = crate::node::lock(&self.greeted).clone();
         let peers = book
             .iter()
             .map(|entry| Peer {
+                version: greeted
+                    .get(&entry.node())
+                    .map(|one| one.version.as_str().to_owned()),
+                incompatible: greeted
+                    .get(&entry.node())
+                    .is_some_and(|one| !one.understood),
                 name: names.get(&entry.node()).map(|one| one.name.to_string()),
                 joined_ms: names.get(&entry.node()).and_then(|one| one.joined_ms),
                 node: entry.node(),
