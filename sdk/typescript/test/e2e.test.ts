@@ -144,6 +144,7 @@ function installCodex(home: string): void {
   writeFileSync(join(home, "codex"), `#!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo "codex-cli 0.155.1"; exit; fi
+if [ "$1" = login ]; then exit; fi
 test "$1" = exec
 if [ "$2" = --sandbox ]; then
   cat >/dev/null
