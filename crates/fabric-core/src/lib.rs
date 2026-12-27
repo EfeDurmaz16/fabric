@@ -94,6 +94,7 @@ pub mod path;
 pub mod secret;
 pub mod session;
 pub mod snapshot;
+pub mod time;
 pub mod version;
 
 /// A boxed, `Send` future: the return type of every trait the core

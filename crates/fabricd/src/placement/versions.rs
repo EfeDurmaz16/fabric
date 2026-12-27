@@ -1,5 +1,7 @@
 //! Two bounded positive version hints. Only initial, unpinned local placement
-//! uses them. No credential, login, secret resolution or grant is ever reused.
+//! uses them. Nothing else is reused here: no credential, secret resolution
+//! or grant. Whether an agent is signed in is not a version, and
+//! `readiness.rs` keeps a "yes" to it for a short time of its own.
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -74,8 +76,19 @@ impl Entry {
     }
 }
 
+/// What an advert lists, and how fresh its versions must be.
+#[derive(Clone, Copy)]
+pub(super) enum Listing<'a> {
+    /// The asked harness, whose version may be a recent hint.
+    Hinted(&'a HarnessKind),
+    /// The asked harness, measured now: a placement reads no other one.
+    Asked(&'a HarnessKind),
+    /// Every harness, measured now.
+    All,
+}
+
 #[derive(Default)]
-pub(crate) struct Versions {
+pub(super) struct Versions {
     codex: Mutex<Option<Entry>>,
     claude: Mutex<Option<Entry>>,
 }
@@ -85,36 +98,31 @@ impl Versions {
         &self,
         home: &Path,
         env: &ToolEnv,
-        local: Option<&HarnessKind>,
+        listing: Listing<'_>,
     ) -> Vec<(HarnessKind, VersionText)> {
-        let (kind, slot, program, label, tool) = match local {
-            Some(HarnessKind::Codex) => (
+        let (kind, slot, program, label, tool) = match listing {
+            Listing::Asked(HarnessKind::ClaudeCode) => {
+                return measured(home, env, &[CLAUDE]).await;
+            }
+            Listing::Asked(HarnessKind::Codex) => return measured(home, env, &[CODEX]).await,
+            Listing::All => return measured(home, env, &[CLAUDE, CODEX]).await,
+            Listing::Hinted(HarnessKind::Codex) => (
                 HarnessKind::Codex,
                 &self.codex,
                 "codex",
                 name::CODEX,
                 Tool::Codex,
             ),
-            Some(HarnessKind::ClaudeCode) => (
+            Listing::Hinted(HarnessKind::ClaudeCode) => (
                 HarnessKind::ClaudeCode,
                 &self.claude,
                 "claude",
                 name::CLAUDE,
                 Tool::Claude,
             ),
-            // The caller checks the requested ACP program on PATH every time.
-            Some(HarnessKind::Acp { .. }) => return Vec::new(),
-            _ => {
-                let probes = Probes::NONE.with(Tool::Claude).with(Tool::Codex);
-                let facts = NodeFacts::measure(home, env, probes).await;
-                return [
-                    (HarnessKind::ClaudeCode, name::CLAUDE),
-                    (HarnessKind::Codex, name::CODEX),
-                ]
-                .into_iter()
-                .filter_map(|(kind, key)| facts.get(key).map(|v| (kind, advertised_version(v))))
-                .collect();
-            }
+            // The caller checks a requested ACP program on PATH every time,
+            // and no other harness is advertised.
+            Listing::Hinted(_) | Listing::Asked(_) => return Vec::new(),
         };
         let measure = async || {
             let facts = NodeFacts::measure(home, env, Probes::NONE.with(tool)).await;
@@ -126,6 +134,29 @@ impl Versions {
             .map(|v| (kind.clone(), v))
             .collect()
     }
+}
+
+type Listed = (HarnessKind, Tool, &'static str);
+const CLAUDE: Listed = (HarnessKind::ClaudeCode, Tool::Claude, name::CLAUDE);
+const CODEX: Listed = (HarnessKind::Codex, Tool::Codex, name::CODEX);
+
+async fn measured(
+    home: &Path,
+    env: &ToolEnv,
+    listed: &[Listed],
+) -> Vec<(HarnessKind, VersionText)> {
+    let probes = listed
+        .iter()
+        .fold(Probes::NONE, |probes, (_, tool, _)| probes.with(*tool));
+    let facts = NodeFacts::measure(home, env, probes).await;
+    listed
+        .iter()
+        .filter_map(|(kind, _, key)| {
+            facts
+                .get(key)
+                .map(|v| (kind.clone(), advertised_version(v)))
+        })
+        .collect()
 }
 
 async fn probe(
@@ -269,12 +300,17 @@ mod tests {
             fs::write(&value, format!("{expected}\n")).unwrap();
             fs::rename(&value, dir.path().join("codex.value")).unwrap();
             let got = cache
-                .inventory(dir.path(), &base, Some(&HarnessKind::Codex))
+                .inventory(dir.path(), &base, Listing::Hinted(&HarnessKind::Codex))
                 .await;
             assert_eq!(got[0].1.as_str(), expected);
             assert!(cache.codex.lock().await.is_none());
         }
         fs::remove_file(&path).unwrap();
-        assert!(cache.inventory(dir.path(), &base, None).await.is_empty());
+        assert!(
+            cache
+                .inventory(dir.path(), &base, Listing::All)
+                .await
+                .is_empty()
+        );
     }
 }

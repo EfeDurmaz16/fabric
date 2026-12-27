@@ -17,7 +17,7 @@ pub struct User {
 }
 
 impl User {
-    fn new() -> Fallible<Self> {
+    pub fn new() -> Fallible<Self> {
         Ok(Self::on(&Env::new()?, "user"))
     }
 
@@ -30,9 +30,15 @@ impl User {
     }
 
     pub fn fabric(&self, args: &[&str]) -> Fallible<(bool, String)> {
+        self.fabric_with(args, &[])
+    }
+
+    /// Runs `fabric` with more in its environment, which a node it starts keeps.
+    pub fn fabric_with(&self, args: &[&str], vars: &[(&str, &str)]) -> Fallible<(bool, String)> {
         let mut command = self.env.command(self.env.fabric(), &self.state);
         command
             .args(args)
+            .envs(vars.iter().copied())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let output = finish(command.spawn()?, Duration::from_mins(1))?;

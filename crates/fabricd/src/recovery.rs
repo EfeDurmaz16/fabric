@@ -233,10 +233,15 @@ impl Verifier {
         let _ = self.node.set(node);
     }
 
+    /// The bound node, while it runs.
+    pub(crate) fn node(&self) -> Option<Arc<Node>> {
+        self.node.get().and_then(Weak::upgrade)
+    }
+
     /// Starts a verification of every capture of `job` that is `due` and
     /// not being verified now. Returns at once.
     pub(crate) fn check(&self, job: JobId) {
-        let Some(node) = self.node.get().and_then(Weak::upgrade) else {
+        let Some(node) = self.node() else {
             return;
         };
         tokio::spawn(async move {

@@ -44,14 +44,20 @@ open, that ALPN is refused.
 
 A node that listens on 127.0.0.1 opens a second listener on 0.0.0.0 at its
 first invite, on port 7777 if it is free, and later starts use that address.
-Nothing running is interrupted.
+Nothing running is interrupted. `fabric invite --close` closes that listener,
+also for later starts. Live connections go on until they end.
+
+In the join, each node also sends the name of its computer. Names are labels,
+kept in `names` beside the book: nothing trusts one, and a command that takes a
+node takes a name instead of an id.
 
 By hand, each node prints its id with `fabric node id`. On
 the side that can dial, pair the other with its id and an address it reaches
 today: `fabric node add fab1<air-id> <air-address>:7777`. On the side that
 cannot dial, such as a node behind a NAT, pair with the id alone:
 `fabric node add fab1<pro-id>`; that peer reaches it over the connection it
-opens. `fabric node ls` lists the book. An address takes an IP address or a
+opens. `fabric node ls` lists the book, and says when a peer runs another
+Fabric than this machine. An address takes an IP address or a
 name; a name is resolved at dial time, and its first 4 distinct addresses are
 dialed. A node that is not in the book is refused inside the TLS
 handshake and never reaches application code, listening or not.

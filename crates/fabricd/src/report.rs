@@ -21,7 +21,7 @@ use fabric_core::managed::launch::{
     AgentActivity, GrantToken, Heartbeat, HeartbeatAnswer, MAX_HEARTBEAT_ATTEMPTS, Report,
     ReportAnswer, ReportRefusal,
 };
-use fabric_core::managed::{DomainError, Observation, OperationId};
+use fabric_core::managed::{DomainError, ExitOutcome, Observation, OperationId};
 use fabric_journal::CommitError;
 
 use crate::authority::{Authority, AuthorityError};
@@ -155,6 +155,25 @@ impl Node {
             _ if output.is_some() => Some("snapshot"),
             _ => None,
         };
+        if matches!(
+            report.observation,
+            Observation::Exited {
+                outcome: ExitOutcome::Failed { .. },
+                ..
+            }
+        ) && let Some(node) = self.verifier.node()
+        {
+            let link = crate::launch::NodeLink(node);
+            let left = crate::dispatch::leave_limited(
+                &self.authority,
+                &link,
+                token,
+                from.unwrap_or(self.id),
+            );
+            if let Err(error) = left.await {
+                tracing::warn!(%job, attempt = %token.attempt, %error, "a job stays where its agent met a usage limit");
+            }
+        }
         let answer = accept(&self.authority, from, report).await;
         if let (Some(kind), ReportAnswer::Refused { reason }) = (completion, &answer) {
             tracing::info!(%job, attempt = %token.attempt, kind, ?reason, "completion report refused");

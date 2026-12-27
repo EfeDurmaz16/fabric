@@ -61,6 +61,7 @@ impl Node {
 #[tokio::test]
 async fn the_right_code_pairs_the_node_that_presents_it() -> TestResult {
     let (host, guest) = (Node::new()?, Node::new()?);
+    host.peers.names().name_self(host.id(), "desk.local")?;
     let code = host.invite(MAX_TTL)?;
     // An address where nothing listens comes first and is passed over.
     let unused = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -71,8 +72,12 @@ async fn the_right_code_pairs_the_node_that_presents_it() -> TestResult {
     assert_eq!(read.node(), host.id());
 
     let ours = vec![guest.addr()?, "guest.example:7777".parse()?];
-    let reached = guest.endpoint.join(&code, &ours).await?;
-    assert_eq!(reached, host.addr()?);
+    let reached = guest.endpoint.join(&code, &ours, "guest").await?;
+    assert_eq!(reached.addr, host.addr()?);
+    assert_eq!(reached.name, "desk");
+    let names = host.peers.names().all();
+    let kept = names.iter().find(|one| one.node == guest.id());
+    assert_eq!(kept.ok_or("no name")?.name.as_str(), "guest");
     let book = host.peers.snapshot();
     assert_eq!(book.get(guest.id()).ok_or("not paired")?.addrs(), ours);
     assert_eq!(book.iter().count(), 1);
@@ -90,7 +95,7 @@ async fn the_right_code_pairs_the_node_that_presents_it() -> TestResult {
 
     let mut detour = InviteCode::parse(&text)?;
     assert!(matches!(
-        guest.endpoint.join(&detour, &[]).await,
+        guest.endpoint.join(&detour, &[], "guest").await,
         Err(JoinError::Refused)
     ));
     detour = InviteCode::new(
@@ -98,7 +103,10 @@ async fn the_right_code_pairs_the_node_that_presents_it() -> TestResult {
         host.peers.invite(MAX_TTL)?,
         vec![closed, host.addr()?],
     );
-    assert_eq!(guest.endpoint.join(&detour, &[]).await?, host.addr()?);
+    assert_eq!(
+        guest.endpoint.join(&detour, &[], "guest").await?.addr,
+        host.addr()?
+    );
     Ok(())
 }
 
@@ -109,18 +117,18 @@ async fn a_wrong_spent_or_expired_secret_pairs_nobody() -> TestResult {
 
     // No invite was ever open.
     let guess = host.code(Secret::generate()?)?;
-    assert!(refused(second.endpoint.join(&guess, &[]).await));
+    assert!(refused(second.endpoint.join(&guess, &[], "guest").await));
 
     let expired = host.invite(Duration::from_millis(1))?;
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(refused(second.endpoint.join(&expired, &[]).await));
+    assert!(refused(second.endpoint.join(&expired, &[], "guest").await));
 
     let code = host.invite(MAX_TTL)?;
-    assert!(refused(second.endpoint.join(&guess, &[]).await));
+    assert!(refused(second.endpoint.join(&guess, &[], "guest").await));
     assert!(host.pairs_nobody());
 
-    first.endpoint.join(&code, &[]).await?;
-    assert!(refused(second.endpoint.join(&code, &[]).await));
+    first.endpoint.join(&code, &[], "guest").await?;
+    assert!(refused(second.endpoint.join(&code, &[], "guest").await));
     let book = host.peers.snapshot();
     assert!(book.is_paired(first.id()));
     assert!(!book.is_paired(second.id()));
@@ -133,9 +141,9 @@ async fn of_two_nodes_with_one_code_one_is_paired() -> TestResult {
     let guests = [Node::new()?, Node::new()?, Node::new()?];
     let code = host.invite(MAX_TTL)?;
     let (a, b, c) = tokio::join!(
-        guests[0].endpoint.join(&code, &[]),
-        guests[1].endpoint.join(&code, &[]),
-        guests[2].endpoint.join(&code, &[]),
+        guests[0].endpoint.join(&code, &[], "guest"),
+        guests[1].endpoint.join(&code, &[], "guest"),
+        guests[2].endpoint.join(&code, &[], "guest"),
     );
     assert_eq!([a, b, c].iter().filter(|joined| joined.is_ok()).count(), 1);
     assert_eq!(host.peers.snapshot().iter().count(), 1);
@@ -168,11 +176,14 @@ async fn an_impostor_at_the_address_does_not_get_the_secret() -> TestResult {
     let _open = impostor.peers.invite(MAX_TTL)?;
     let lured = InviteCode::new(host.id(), secret.clone(), vec![impostor.addr()?]);
     assert!(matches!(
-        guest.endpoint.join(&lured, &[]).await,
+        guest.endpoint.join(&lured, &[], "guest").await,
         Err(JoinError::Unreachable(_))
     ));
     assert!(impostor.pairs_nobody());
     // The secret was not spent, so it still works where it belongs.
-    guest.endpoint.join(&host.code(secret)?, &[]).await?;
+    guest
+        .endpoint
+        .join(&host.code(secret)?, &[], "guest")
+        .await?;
     Ok(())
 }

@@ -441,6 +441,11 @@ hello_answer/welcome_with_node_invite.json /capabilities
 hello_answer/welcome_with_node_invite.json /node
 hello_answer/welcome_with_node_invite.json /node_version
 hello_answer/welcome_with_node_invite.json /type
+hello_answer/welcome_with_node_stop.json /api
+hello_answer/welcome_with_node_stop.json /capabilities
+hello_answer/welcome_with_node_stop.json /node
+hello_answer/welcome_with_node_stop.json /node_version
+hello_answer/welcome_with_node_stop.json /type
 hello_answer/welcome_with_placement_and_facade.json /api
 hello_answer/welcome_with_placement_and_facade.json /capabilities
 hello_answer/welcome_with_placement_and_facade.json /node
@@ -619,6 +624,11 @@ refusal/invite_refused.json /kind
 refusal/invite_refused.json /message
 refusal/invite_refused.json /reason
 refusal/invite_refused.json /reason/code
+refusal/jobs_running.json /kind
+refusal/jobs_running.json /message
+refusal/jobs_running.json /reason
+refusal/jobs_running.json /reason/code
+refusal/jobs_running.json /reason/jobs
 refusal/managed_job.json /kind
 refusal/managed_job.json /message
 refusal/managed_job.json /reason
@@ -2346,9 +2356,15 @@ reply/node_add.json /kind
 reply/node_add.json /node
 reply/node_add_without_address.json /kind
 reply/node_add_without_address.json /node
+reply/node_close.json /closed
+reply/node_close.json /kind
+reply/node_close.json /listen
 reply/node_id.json /kind
 reply/node_id.json /listen
 reply/node_id.json /node
+reply/node_id_named.json /kind
+reply/node_id_named.json /listen
+reply/node_id_named.json /node
 reply/node_id_scoped.json /kind
 reply/node_id_scoped.json /listen
 reply/node_id_scoped.json /node
@@ -2359,6 +2375,8 @@ reply/node_invite.json /listen
 reply/node_invite.json /ttl_ms
 reply/node_join.json /kind
 reply/node_join.json /node
+reply/node_join_named.json /kind
+reply/node_join_named.json /node
 reply/node_list.json /kind
 reply/node_list.json /peers
 reply/node_list.json /peers/0/addrs
@@ -2374,6 +2392,11 @@ reply/node_list_cut.json /peers/0/connected
 reply/node_list_cut.json /peers/0/node
 reply/node_list_empty.json /kind
 reply/node_list_empty.json /peers
+reply/node_list_named.json /kind
+reply/node_list_named.json /peers
+reply/node_list_named.json /peers/0/addrs
+reply/node_list_named.json /peers/0/connected
+reply/node_list_named.json /peers/0/node
 reply/node_remove.json /kind
 reply/node_remove.json /node
 reply/node_remove.json /removed
@@ -2387,6 +2410,9 @@ reply/node_ping_tcp.json /kind
 reply/node_ping_tcp.json /node
 reply/node_ping_tcp.json /rtt_ms
 reply/node_ping_tcp.json /wire
+reply/node_stop.json /jobs
+reply/node_stop.json /kind
+reply/node_stop.json /node
 request/audit_export.json /op
 request/audit_export_window.json /op
 request/doctor.json /env/path
@@ -2787,6 +2813,7 @@ request/node_add.json /node
 request/node_add.json /op
 request/node_add_without_address.json /node
 request/node_add_without_address.json /op
+request/node_close.json /op
 request/node_id.json /op
 request/node_invite.json /op
 request/node_invite_at_an_address.json /op
@@ -2797,3 +2824,4 @@ request/node_remove.json /node
 request/node_remove.json /op
 request/node_ping.json /node
 request/node_ping.json /op
+request/node_stop.json /op

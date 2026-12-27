@@ -197,6 +197,7 @@ impl Node {
             snapshot: source.initial_checkpoint,
             capsule_lease: None,
             prewarmed_replacement: None,
+            tried: Vec::new(),
         };
         if self.place_job(&job, &ask).await.chosen != Some(to) {
             return Err(refuse("target did not pass planned handoff probes"));
