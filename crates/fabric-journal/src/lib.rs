@@ -656,6 +656,45 @@ fn foreign_keys_hold(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+/// Copies the journal to `<name>.v<version>` before a migration changes it.
+/// An earlier release does not open what a later one migrated, so without
+/// this copy nothing could go back. A copy that is there already is kept.
+fn keep_as_it_was(conn: &Connection, path: &Path, version: u32) -> Result<(), OpenError> {
+    let copy = beside(path, &format!(".v{version}"));
+    if copy.exists() {
+        return Ok(());
+    }
+    let tmp = beside(path, &format!(".v{version}.tmp"));
+    remove_if_present(&tmp)?;
+    let Some(text) = tmp.to_str() else {
+        return Err(io_error(&tmp)(io::Error::other("the path is not UTF-8")));
+    };
+    conn.execute("VACUUM INTO ?1", [text])?;
+    fs::File::open(&tmp)
+        .and_then(|file| file.sync_all())
+        .map_err(io_error(&tmp))?;
+    fs::rename(&tmp, &copy).map_err(io_error(&copy))?;
+    if let Some(parent) = path.parent() {
+        fsync_dir(parent).map_err(io_error(parent))?;
+    }
+    Ok(())
+}
+
+/// `path` with `suffix` after its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Removes a database and what `SQLite` keeps next to it.
+fn clear(path: &Path) -> Result<(), OpenError> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        remove_if_present(&beside(path, suffix))?;
+    }
+    Ok(())
+}
+
 fn remove_if_present(path: &Path) -> Result<(), OpenError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -674,14 +713,8 @@ impl Journal {
         if path.exists() {
             return Err(OpenError::Exists(path.to_owned()));
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let mut name = tmp.clone().into_os_string();
-            name.push(suffix);
-            remove_if_present(Path::new(&name))?;
-        }
+        let tmp = beside(path, ".tmp");
+        clear(&tmp)?;
         {
             let mut conn = connect(&tmp)?;
             // A migration rebuilds tables with foreign keys off; see `open`.
@@ -775,6 +808,9 @@ impl Journal {
             if draft.is_some() {
                 return Err(OpenError::DraftSchema { version: 3 });
             }
+        }
+        if version < SCHEMA_VERSION {
+            keep_as_it_was(&conn, path, version)?;
         }
         for from in version..SCHEMA_VERSION {
             let Some(step) = usize::try_from(from)

@@ -417,10 +417,9 @@ CREATE TABLE runner_model_requests (
 CREATE INDEX runner_unsettled_models ON runner_model_requests (attempt_id) WHERE settled = 0;
 ";
 
-/// What names the list of jobs when its manager changes, and the attempts
-/// the last manager left running (ADR 0037).
+/// The attempts the last manager left running, and the placement kind of
+/// what replaces them (ADR 0037).
 const V10: &str = "
-INSERT INTO meta (key, value) VALUES ('lineage', lower(hex(randomblob(16))));
 CREATE TABLE handed_over (
   attempt_id BLOB PRIMARY KEY REFERENCES attempts(attempt_id)
 ) STRICT;

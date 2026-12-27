@@ -923,6 +923,16 @@ fn every_version_fixture_opens_migrates_and_verifies() {
         let (jobs, operations) = pinned(version);
         assert_eq!(report.jobs, jobs, "v{version}");
         assert_eq!(report.operations, operations, "v{version}");
+
+        let copy = dir.path().join(format!("{FILE_NAME}.v{version}"));
+        assert_eq!(copy.exists(), version < SCHEMA_VERSION, "v{version}");
+        if copy.exists() {
+            let copy = rusqlite::Connection::open(&copy).unwrap();
+            let kept: u32 = copy
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept, version, "the copy is from before the migration");
+        }
     }
 }
 

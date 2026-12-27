@@ -78,10 +78,15 @@ pub(crate) fn succession(conn: &Connection) -> Result<Succession, CommitError> {
     if let Some(found) = stored(conn, SUCCESSION)? {
         return Ok(found);
     }
-    let nonce = get(conn, "lineage")?
-        .and_then(|text| unhex(&text))
-        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-        .ok_or_else(|| corrupt("the journal has no lineage"))?;
+    // What names the list is in every journal since the first schema. Were
+    // it made by a migration, an old copy put back and migrated again would
+    // be another list, and the terms the other machines know would not
+    // stop its machine from managing the jobs a second time.
+    let made = get(conn, "created_at_ms")?
+        .and_then(|text| text.parse::<u64>().ok())
+        .ok_or_else(|| corrupt("the journal does not say when it was made"))?;
+    let mut nonce = [0; 16];
+    nonce[..8].copy_from_slice(&made.to_le_bytes());
     Ok(Succession::founded(Journal::read_owner(conn)?, nonce))
 }
 
@@ -230,6 +235,27 @@ mod tests {
         Term::new(n).unwrap()
     }
 
+    /// A copy from before the hand-over, put back on the machine that was
+    /// replaced, is still the same list, so what the other machines know of
+    /// it holds.
+    #[test]
+    fn a_copy_of_an_earlier_schema_put_back_is_the_same_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let v9 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v9.sqlite");
+        let open = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::copy(&v9, &path).unwrap();
+            Journal::open(&path).unwrap()
+        };
+        let mut first = open("first.sqlite");
+        let desk = first.appoint(DESK, unsigned).unwrap();
+        first.retire(&desk).unwrap();
+
+        let again = open("again.sqlite").succession().unwrap();
+        assert_eq!(again.lineage(), desk.lineage());
+        assert!(again.standing() < desk.standing());
+    }
+
     #[test]
     fn each_backup_gets_a_term_of_its_own() {
         let mut f = Fixture::new();
@@ -300,7 +326,7 @@ mod tests {
 
         let other = f.dir.path().join("other").join(FILE_NAME);
         std::fs::create_dir(other.parent().unwrap()).unwrap();
-        let mut other = Journal::create(&other, NODE, 1).unwrap();
+        let mut other = Journal::create(&other, NODE, 2).unwrap();
         assert!(other.retire(&shelf).is_err());
         assert!(other.take_over(SHELF, &shelf).is_err());
     }
