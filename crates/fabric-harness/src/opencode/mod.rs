@@ -381,6 +381,7 @@ impl OpenCode {
             .current_dir(cwd)
             .env_clear()
             .envs(crate::markers::child_env(&env))
+            .env(fabric_core::env::IN_JOB_ENV, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

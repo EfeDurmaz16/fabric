@@ -96,6 +96,7 @@ mod model;
 pub mod package;
 pub mod place;
 pub mod placement;
+pub mod readiness;
 mod review_candidate;
 pub mod review_diff;
 pub mod secret_ref;

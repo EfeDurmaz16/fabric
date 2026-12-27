@@ -102,6 +102,7 @@ fn input<'a>(
                     kind: HarnessKind::Codex,
                     version: version.clone(),
                 }],
+                unready: Vec::new(),
                 layout: layout.clone(),
                 capacity: Capacity {
                     load_1m_milli: load * 1000,

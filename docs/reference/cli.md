@@ -14,6 +14,7 @@ Move a development job between your machines and harnesses
 
 Set up a node:
   init             Prepare a private local fleet and check the harness
+  stop             Stop this machine's node. It asks first when jobs run here
   invite           Let another machine join this one: print a code that works once, for 10 minutes
   join             Join the machine that made a code with fabric invite, starting this machine's node if needed
   connect          Check or pair a trusted worker by its verified identity
@@ -45,10 +46,14 @@ Managed jobs:
   inspect          Read a managed job's whole state, or one attempt's, from its authority
   audit            Export the authority's journal for an audit, as JSON lines
 
+Use Fabric from a coding agent:
+  skills           Tell coding agents about Fabric: write or remove a skill they read
+
 Global Options:
   -d, --debug            Print diagnostic detail on stderr
   -h, --help             Print help
       --json             Print the result as one JSON document on stdout, and a failure as one JSON line on stderr
+      --llms             List the commands for a coding agent; after a command, print its arguments as a JSON Schema
       --no-color         Disable color
       --non-interactive  Never prompt; fail with the input or approval needed instead
   -v, --version          Print the version
@@ -74,11 +79,12 @@ Usage: fabric init [OPTIONS]
 Prepare a private local fleet and check the harness
 
 Options:
-      --check               Check an existing daemon without starting one
-      --harness <HARNESS>   Set up this agent and use it for new jobs. Without it, init finds the installed ones [possible values: codex, claude]
-      --image-output <DIR>  Write a new Docker build context. No image is built or published
-      --image-spec <FILE>   Validate a pinned Linux worker image spec without starting a node
-      --resume              Start a stopped node even when it has unfinished jobs, which can use your model account
+      --at-login [<on|off>]  Also start the node each time you log in, or stop doing that with `off`
+      --check                Check an existing daemon without starting one
+      --harness <HARNESS>    Set up this agent and use it for new jobs. Without it, init finds the installed ones [possible values: codex, claude]
+      --image-output <DIR>   Write a new Docker build context. No image is built or published
+      --image-spec <FILE>    Validate a pinned Linux worker image spec without starting a node
+      --resume               Start a stopped node even when it has unfinished jobs, which can use your model account
 
 Global Options: See `fabric --help`
 
@@ -89,6 +95,24 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-init
 ```
 
+### `fabric stop`
+
+```text
+Usage: fabric stop [OPTIONS]
+Stop this machine's node. It asks first when jobs run here
+
+Options:
+      --force  Stop even if jobs run here. Their agents are ended
+
+Global Options: See `fabric --help`
+
+Examples:
+  Stop this machine's node
+    fabric stop
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-stop
+```
+
 ### `fabric invite`
 
 ```text
@@ -97,6 +121,7 @@ Let another machine join this one: print a code that works once, for 10 minutes
 
 Options:
       --addr <HOST:PORT>  Where the other machine reaches this one. Without it, the code holds this machine's own network addresses
+      --close             Stop listening for other machines, also after a restart, and close the open invite. Connections that are open stay
       --ttl-ms <MS>       Close the invite sooner than after 10 minutes, in milliseconds [default: 600000]
 
 Global Options: See `fabric --help`
@@ -107,6 +132,9 @@ Examples:
 
   Name the address the other machine uses
     fabric invite --addr <HOST:PORT>
+
+  Stop listening for other machines
+    fabric invite --close
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-invite
 ```
@@ -183,11 +211,12 @@ Usage: fabric node <COMMAND>
 Read this node's identity and pair it with other nodes
 
 Commands:
-  id    Print this node's id and address
-  add   Pair a node; give its address when this node can dial it
-  rm    Unpair a node and end its connection. It can run nothing here from then on
-  ls    List the paired nodes
-  ping  Ping a paired node over its session, dialing it when none is open
+  id      Print this node's id and address
+  add     Pair a node; give its address when this node can dial it
+  rm      Unpair a node and end its connection. It can run nothing here from then on
+  ls      List the paired nodes, the one that joined last first
+  rename  Name a machine, this one included. Machines that know it keep the name they have
+  ping    Ping a paired node over its session, dialing it when none is open
 
 Global Options: See `fabric --help`
 
@@ -240,7 +269,7 @@ Usage: fabric node rm <NODE>
 Unpair a node and end its connection. It can run nothing here from then on
 
 Arguments:
-  <NODE>  The node
+  <NODE>  The node: its name, its id, or the start of its id
 
 Global Options: See `fabric --help`
 
@@ -255,7 +284,7 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 
 ```text
 Usage: fabric node ls
-List the paired nodes
+List the paired nodes, the one that joined last first
 
 
 
@@ -268,6 +297,25 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-node-ls
 ```
 
+#### `fabric node rename`
+
+```text
+Usage: fabric node rename <NODE> <NAME>
+Name a machine, this one included. Machines that know it keep the name they have
+
+Arguments:
+  <NODE>  The node: its name, its id, or the start of its id
+  <NAME>  Its name here: up to 40 letters, digits, dots, dashes and underscores
+
+Global Options: See `fabric --help`
+
+Examples:
+  Name a machine
+    fabric node rename <NODE> <NAME>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-node-rename
+```
+
 #### `fabric node ping`
 
 ```text
@@ -275,7 +323,7 @@ Usage: fabric node ping <NODE>
 Ping a paired node over its session, dialing it when none is open
 
 Arguments:
-  <NODE>  The node
+  <NODE>  The node: its name, its id, or the start of its id
 
 Global Options: See `fabric --help`
 
@@ -1116,7 +1164,7 @@ Options:
       --herdr <CONFIG>                 Run one or two goals through a trusted `FABRIC_HERDR_DRIVER` script (experimental)
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
       --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal
-      --no-restart                     Leave a job alone when its machine is lost. By default it starts again on another one
+      --no-restart                     Leave a job alone when its machine is lost or out of quota. By default it starts again on another one
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
       --plan                           Check routes and declared costs offline without starting jobs
       --policy <POLICY>                Choose auto-cost, auto-balance or auto-performance for approved overflow
@@ -2170,6 +2218,59 @@ Examples:
     fabric audit export --json
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-audit-export
+```
+
+### `fabric skills`
+
+```text
+Usage: fabric skills <COMMAND>
+Tell coding agents about Fabric: write or remove a skill they read
+
+Commands:
+  add  Write the Fabric skill where Claude Code, Codex and Cursor read skills
+  rm   Remove the Fabric skill. A file you wrote or edited stays [alias: remove]
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-skills
+```
+
+#### `fabric skills add`
+
+```text
+Usage: fabric skills add [OPTIONS]
+Write the Fabric skill where Claude Code, Codex and Cursor read skills
+
+Options:
+      --plan  Print the skill and where it would go. Nothing is written
+
+Global Options: See `fabric --help`
+
+Examples:
+  Read the skill before adding it
+    fabric skills add --plan
+
+  Add it for this user
+    fabric skills add
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-skills-add
+```
+
+#### `fabric skills rm`
+
+```text
+Usage: fabric skills rm
+Remove the Fabric skill. A file you wrote or edited stays
+
+
+
+Global Options: See `fabric --help`
+
+Examples:
+  Remove what Fabric wrote
+    fabric skills rm
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-skills-rm
 ```
 
 ### `fabric help`

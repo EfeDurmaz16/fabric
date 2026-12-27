@@ -34,6 +34,11 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "uninstall.rs: uninstall_takes_only_what_the_installer_put_there",
     ),
     (
+        "node rename",
+        "names.rs: a_machine_is_shown_and_named_by_its_name",
+    ),
+    ("stop", "stop.rs: stop_ends_this_node_and_can_be_repeated"),
+    (
         "invite",
         "invite.rs: a_reachable_node_keeps_its_address_and_a_code_can_come_on_stdin",
     ),
@@ -71,6 +76,14 @@ const ELSEWHERE: &[(&str, &str)] = &[
     ),
     ("ps", "direct_fleet.rs: reconnect to submitted attempts"),
     ("accept", "accept.rs: preview and apply verified outputs"),
+    (
+        "skills add",
+        "tests/skills.rs: add_writes_where_the_agents_read_and_rm_takes_it_back",
+    ),
+    (
+        "skills rm",
+        "tests/skills.rs: add_writes_where_the_agents_read_and_rm_takes_it_back",
+    ),
     ("dashboard", "dashboard.rs: launch only the trusted sibling"),
     (
         "demo herdr",

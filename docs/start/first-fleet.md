@@ -103,6 +103,14 @@ With no other machine available, the job stays with the lost one: it goes on
 if that machine returns, and moves as soon as another can run it. End it with
 `fabric managed cancel <JOB>`.
 
+A machine where the agent is signed out, or where its account met a usage
+limit, gets no new jobs for that agent. `fabric ps` says so. Sign in on that
+machine and the next job sees it. A limit ends at the reset time Claude Code
+gave, or 15 minutes later when no usable time was given, as with Codex. A job
+that meets a limit starts again on another machine under the same rules,
+never twice on one machine and never with another agent. With no other
+machine left, it fails and names the agent and the machine.
+
 ## Optional second machine
 
 Install Fabric and an agent on the other machine. On the first machine run
@@ -115,13 +123,22 @@ and run the `fabric join` line it prints on the other machine, within 10
 minutes. This starts a node there if none runs, pairs the two, and says
 whether an agent is ready. The code works once. Treat it as a password: it
 lets its holder run work on your machine. `fabric node ls` shows who is paired,
-and `fabric node rm NODE` ends it.
+the machine that joined last first, and `fabric node rm NODE` ends it.
+
+Each machine is called what its computer is called, and a command that takes a
+node takes that name: `fabric node ping mac-mini`. If two have the same name,
+Fabric asks for an id. `fabric node rename NODE NAME` changes a name on this
+machine only.
 
 The first invite opens a port on this machine, 7777 if it is free, and keeps
-it open after a restart. Only paired machines get past it. Both machines have
-to be on the same network or the same VPN, such as Tailscale. If the other
-machine cannot reach the first one, allow the port in the firewall, or name an
-address that works with `fabric invite --addr HOST:PORT`.
+it open after a restart. Only paired machines get past it. `fabric invite
+--close` closes it for good: jobs and open connections go on, but a machine
+that joined this one cannot connect again until the next `fabric invite`.
+
+Both machines have to be on the same network or the same VPN, such as
+Tailscale. If the other machine cannot reach the first one, allow the port in
+the firewall, or name an address that works with
+`fabric invite --addr HOST:PORT`.
 
 To pair by hand instead, start a [reachable worker](../guides/two-macs.md)
 with a working harness. Exchange `fabric node id` values through a trusted

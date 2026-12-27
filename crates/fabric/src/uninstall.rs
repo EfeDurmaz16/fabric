@@ -18,7 +18,7 @@ use fabricd::paths::StateDir;
 use serde_json::json;
 
 use crate::install::{self, Installed, Origin, PROGRAMS};
-use crate::{Notes, Refused, contract, update};
+use crate::{Notes, Refused, contract, login, skills, update};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
@@ -40,6 +40,10 @@ struct Plan {
     /// Startup files with the line that are links by now: whoever manages
     /// them has to change them.
     linked: Vec<PathBuf>,
+    /// The file that starts the node at login.
+    login: Option<PathBuf>,
+    /// What `fabric skills add` wrote.
+    skills: Vec<PathBuf>,
     state: Option<PathBuf>,
 }
 
@@ -52,10 +56,7 @@ async fn refuse_at_work(client: &Client, state: &StateDir) -> Result<()> {
     if install::node_runs(client).await? {
         return Err(refused(
             "node_running",
-            format!(
-                "This machine's Fabric node still runs, and stopping it interrupts its jobs. Nothing was removed. When they are done, {}, then run fabric uninstall again.",
-                install::how_to_stop(state)
-            ),
+            "This machine's Fabric node still runs, and stopping it interrupts its jobs. Nothing was removed. When they are done, run fabric stop, then fabric uninstall again.".into(),
         ));
     }
     let agents = fabricd::agents_at_work(state)
@@ -145,6 +146,18 @@ impl Plan {
         );
         for file in &self.startup {
             lines.push(format!("  the PATH line in {}", file.display()));
+        }
+        if let Some(entry) = &self.login {
+            lines.push(format!(
+                "  {}, which starts the node when you log in",
+                entry.display()
+            ));
+        }
+        for skill in &self.skills {
+            lines.push(format!(
+                "  {}, which tells coding agents about Fabric",
+                skill.display()
+            ));
         }
         if let Some(root) = &self.state {
             lines.push(format!(
@@ -260,6 +273,8 @@ pub(crate) async fn run(args: &Args, run: &contract::Run) -> Result<ExitCode> {
         programs,
         startup,
         linked,
+        login: login::entry(state.root()),
+        skills: skills::written(&home),
         state: if args.delete_state {
             deletable(&home, &state)?
         } else {
@@ -296,8 +311,13 @@ pub(crate) async fn run(args: &Args, run: &contract::Run) -> Result<ExitCode> {
     for file in &plan.startup {
         install::remove_path_line(file)?;
     }
-    // Start at login: when Fabric writes a service file for it, remove that
-    // here, before the state that says where the file is.
+    // Before the state, which says where the file is.
+    if plan.login.is_some() {
+        login::turn(&home, &state, login::Toggle::Off)?;
+    }
+    for skill in &plan.skills {
+        skills::remove_file(skill)?;
+    }
     if let Some(root) = &plan.state {
         fs::remove_dir_all(root).with_context(|| format!("delete {}", root.display()))?;
     }
@@ -316,6 +336,8 @@ pub(crate) async fn run(args: &Args, run: &contract::Run) -> Result<ExitCode> {
                 "outcome": "removed",
                 "programs": plan.programs,
                 "startup_files": plan.startup,
+                "login_entry": plan.login,
+                "skills": plan.skills,
                 "state_deleted": plan.state.is_some(),
                 "left_startup_files": plan.linked,
             }),

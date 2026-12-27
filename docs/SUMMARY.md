@@ -12,6 +12,7 @@
 - [Compare outputs](fleet-diff.md)
 - [Plan, run and accept](fleet-console.md)
 - [Route jobs](fleet-routing.md)
+- [Use Fabric from a coding agent](agents.md)
 - [First move](start/first-move.md)
 - [What moves and what does not](start/what-moves.md)
 
@@ -112,6 +113,7 @@
   - [ADR 0031: Operation spans, inspect and the audit export](adr/0031-observability-spans-inspect-and-audit-export.md)
   - [ADR 0032: Compress SSH push metadata against the shared head](adr/0032-incremental-ssh-metadata.md)
   - [ADR 0033: Pair two nodes with a one-time invite](adr/0033-pair-with-a-one-time-invite.md)
+  - [ADR 0034: What an agent may do with the fabric command](adr/0034-what-an-agent-may-do-with-fabric.md)
 <!-- adr:end -->
 
 # Project

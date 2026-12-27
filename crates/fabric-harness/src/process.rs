@@ -78,7 +78,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fabric_core::env::EnvVarName;
+use fabric_core::env::{EnvVarName, IN_JOB_ENV};
 use fabric_core::version::version_token;
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
@@ -483,6 +483,7 @@ pub(crate) fn spawn_held(
         .current_dir(cwd)
         .env_clear()
         .envs(markers::child_env(env))
+        .env(IN_JOB_ENV, "1")
         .process_group(0)
         .kill_on_drop(false);
     let mut line = None;
@@ -1446,6 +1447,33 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             false
+        }
+
+        /// Every adapter launches through `spawn_held`, which clears the
+        /// environment: the agent still finds the mark of a Fabric job, even
+        /// when the caller's environment blanks it.
+        #[tokio::test]
+        async fn a_harness_runs_with_the_mark_of_a_fabric_job() {
+            let dir = tempfile::tempdir().unwrap();
+            let args = [
+                "-c".to_owned(),
+                "printf '%s' \"$FABRIC_IN_JOB\" > mark".to_owned(),
+            ];
+            let env = [(EnvVarName::parse("FABRIC_IN_JOB").unwrap(), String::new())];
+            let spawned = spawn_held(
+                Trampoline::standard(),
+                Path::new("/bin/sh"),
+                &args,
+                dir.path(),
+                &env,
+                Wiring::Piped,
+            )
+            .unwrap();
+            let mut running = crate::harness::Running::new(None, spawned);
+            running.release().unwrap();
+            assert!(ends(&mut running).await.success());
+            let mark = std::fs::read_to_string(dir.path().join("mark")).unwrap();
+            assert_eq!(mark, "1");
         }
 
         /// Item 1 of the A/B lab: `spawn` returns as soon as the trampoline

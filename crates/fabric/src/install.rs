@@ -9,11 +9,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use fabric_client::api::RefusalKind;
 use fabric_client::{Client, ClientError};
-use fabricd::paths::StateDir;
 use serde_json::json;
 
 use crate::Refused;
-use crate::setup::Serve;
 
 /// The two programs a release holds, in the order they are replaced: the
 /// version of `fabric` is what tells an update whether it is needed, so it
@@ -226,14 +224,6 @@ pub(crate) async fn node_runs(client: &Client) -> Result<bool> {
         Err(error @ ClientError::Untrusted { .. }) => Err(error.into()),
         _ => Ok(true),
     }
-}
-
-/// How the user stops the running node.
-pub(crate) fn how_to_stop(state: &StateDir) -> String {
-    Serve::read(state.root()).ok().flatten().map_or_else(
-        || "stop its fabric serve process".to_owned(),
-        |saved| format!("stop it with kill {}", saved.pid),
-    )
 }
 
 /// The startup files that hold a line `install.sh` added.

@@ -24,6 +24,7 @@ pub mod identity;
 mod idle;
 pub mod invite;
 mod mux;
+pub mod names;
 pub mod peers;
 mod pipe;
 pub mod quic;

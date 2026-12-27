@@ -42,7 +42,7 @@ const CONNECTION_TIME: Duration = Duration::from_secs(50);
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// The only authority that receives facade calls through this listener.
-    #[arg(long)]
+    #[arg(long, value_parser = crate::names::node_arg)]
     authority: NodeId,
     /// TLS listener address. Set a non-loopback address to accept remote clients.
     #[arg(long, default_value = "127.0.0.1:8443")]

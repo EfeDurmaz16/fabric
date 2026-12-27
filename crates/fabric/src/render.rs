@@ -20,6 +20,7 @@ use fabric_client::api::{
 };
 use fabric_client::sentences::{NO_SESSION, carry_lines, named, row};
 use fabric_core::id::JobId;
+use fabric_core::time::iso_utc;
 use serde_json::{Value, json};
 
 /// The lines an event prints: none for a kind this CLI does not know, and
@@ -43,7 +44,10 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
     match reply {
         Reply::NodeId(identity) => vec![
             identity.node.to_string(),
-            format!("listening on {}", identity.listen),
+            match &identity.name {
+                Some(name) => format!("{name}, listening on {}", identity.listen),
+                None => format!("listening on {}", identity.listen),
+            },
         ],
         Reply::NodeAdd(paired) => vec![match &paired.addr {
             Some(addr) => format!("paired {} at {addr}", paired.node),
@@ -53,9 +57,14 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             ),
         }],
         Reply::NodeInvite(invited) => vec![format!("fabric join {}", invited.code.as_str())],
-        Reply::NodeJoin(paired) => vec![format!("paired with {}", paired.node)],
+        Reply::NodeJoin(paired) => vec![format!(
+            "paired with {}",
+            crate::names::label(paired.name.as_deref(), paired.node)
+        )],
         Reply::NodeRemove(gone) if gone.removed => vec![format!("removed {}", gone.node)],
         Reply::NodeRemove(gone) => vec![format!("{} was not paired", gone.node)],
+        Reply::NodeClose(closed) => vec![format!("listening on {}", closed.listen)],
+        Reply::NodeStop(stopping) => vec![format!("stopping {}", stopping.node)],
         Reply::NodeList(list) if list.peers.is_empty() && list.left_out == 0 => {
             vec![
                 "no paired nodes; run `fabric invite` here and the line it prints on the other machine".to_owned(),
@@ -70,21 +79,36 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                 )
             })
             .into_iter()
-            .chain(list.peers.iter().map(|peer| {
-                format!(
-                    "{} {} ({})",
-                    peer.node,
-                    if peer.addrs.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        peer.addrs.join(",")
-                    },
-                    if peer.connected {
-                        "connected"
-                    } else {
-                        "not connected"
-                    }
-                )
+            .chain(crate::names::newest_first(&list.peers).map(|peer| {
+                let addrs = match peer.addrs.as_slice() {
+                    [] => "-".to_owned(),
+                    addrs => addrs.join(","),
+                };
+                let state = if peer.connected {
+                    "connected"
+                } else {
+                    "not connected"
+                };
+                let joined = peer
+                    .joined_ms
+                    .map(|ms| format!(", joined {}", crate::names::ago(ms)))
+                    .unwrap_or_default();
+                let node = crate::names::label(peer.name.as_deref(), peer.node);
+                let version = peer
+                    .version
+                    .as_deref()
+                    .filter(|version| peer.incompatible || *version != env!("CARGO_PKG_VERSION"))
+                    .map(|version| {
+                        let here = env!("CARGO_PKG_VERSION");
+                        let cannot = if peer.incompatible {
+                            "; the two cannot work together, so run fabric update on the older one"
+                        } else {
+                            ""
+                        };
+                        format!(", runs Fabric {version} and this machine {here}{cannot}")
+                    })
+                    .unwrap_or_default();
+                format!("{node} {addrs} ({state}{joined}{version})")
             }))
             .collect(),
         Reply::NodePing(pong) => vec![format!(
@@ -702,7 +726,13 @@ fn candidate_line(candidate: &fabric_client::api::CandidateWire) -> String {
                 .iter()
                 .map(|r| match r {
                     ExclusionWire::Named(name) => name.clone(),
-                    ExclusionWire::Detailed(map) => serde_json::to_string(map).unwrap_or_default(),
+                    ExclusionWire::Detailed(map) => match map
+                        .get("harness_limited")
+                        .and_then(|limit| limit["until_ms"].as_u64())
+                    {
+                        Some(until) => format!("harness_limited until {}", iso_utc(until)),
+                        None => serde_json::to_string(map).unwrap_or_default(),
+                    },
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -1042,6 +1072,8 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         Reply::NodeId(identity) => id(identity.node.to_string(), lines.split_off(1)),
         Reply::NodeAdd(paired) | Reply::NodeJoin(paired) => id(paired.node.to_string(), lines),
         Reply::NodeRemove(gone) => id(gone.node.to_string(), lines),
+        Reply::NodeClose(closed) => id(closed.listen.to_string(), lines),
+        Reply::NodeStop(stopping) => id(stopping.node.to_string(), lines),
         Reply::JobNew(created) => id(created.job.to_string(), lines.split_off(1)),
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
@@ -1137,6 +1169,8 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::NodeInvite(_) => json!({ "invite": fields }),
         Reply::NodeJoin(_) => json!({ "node": fields, "outcome": "joined" }),
         Reply::NodeRemove(_) => json!({ "node": fields, "outcome": "removed" }),
+        Reply::NodeClose(_) => json!({ "node": fields, "outcome": "closed" }),
+        Reply::NodeStop(_) => json!({ "node": fields, "outcome": "stopping" }),
         Reply::NodeAdd(_) => json!({ "node": fields, "outcome": "added" }),
         Reply::JobNew(_) => json!({ "job": fields, "outcome": "created" }),
         Reply::JobStatus(_) | Reply::ManagedStatus(_) | Reply::ManagedInspect(_) => {
@@ -1220,38 +1254,13 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
     }
 }
 
-/// Milliseconds since the Unix epoch as an ISO 8601 time in UTC, such as
-/// `2026-11-08T09:30:00.250Z`.
-pub(crate) fn iso_utc(ms: u64) -> String {
-    let secs = ms / 1000;
-    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX);
-    let rest = secs % 86_400;
-    // Howard Hinnant's days-to-civil, for the proleptic Gregorian calendar.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60,
-        ms % 1000
-    )
-}
-
 #[cfg(test)]
 mod contract_tests {
     use fabric_client::api::{JobCreated, JobList, Reply};
     use fabric_core::harness::HarnessKind;
     use fabric_core::id::{Epoch, JobId};
 
-    use super::{answer, document, iso_utc};
+    use super::{answer, document};
 
     fn created() -> (JobId, Reply) {
         let job: JobId = "01JABCDEFGHJKMNPQRSTVWXYZ0".parse().unwrap();
@@ -1355,12 +1364,5 @@ mod contract_tests {
         }
         let doc = document(&incomplete, None);
         assert!(doc.get("outcome").is_none(), "{doc}");
-    }
-
-    #[test]
-    fn a_ledger_time_prints_as_iso_8601_in_utc() {
-        assert_eq!(iso_utc(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(iso_utc(1_794_151_814_167), "2026-11-08T15:30:14.167Z");
-        assert_eq!(iso_utc(951_782_400_000), "2000-02-29T00:00:00.000Z");
     }
 }

@@ -26,7 +26,7 @@ use super::{
     scope::{self, Scope},
     source, submit_ready,
 };
-use crate::{Notes, contract, harness_arg};
+use crate::{Notes, contract, harness_arg, next};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Direct {
@@ -50,7 +50,7 @@ pub(crate) struct Direct {
     /// Agent for the goals. Name two, as in claude,codex, to give them the goals in turn. Defaults to the agent fabric init chose, or codex.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"], value_delimiter = ',')]
     harness: Vec<String>,
-    /// Leave a job alone when its machine is lost. By default it starts again on another one.
+    /// Leave a job alone when its machine is lost or out of quota. By default it starts again on another one.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     no_restart: bool,
     /// Codex model for planning and all jobs except a fixed --capsule-last goal.
@@ -145,12 +145,12 @@ enum Primary {
 }
 
 impl std::str::FromStr for Primary {
-    type Err = <NodeId as std::str::FromStr>::Err;
+    type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pool" => Ok(Self::Pool),
-            _ => value.parse().map(Self::Pinned),
+            _ => crate::names::node_arg(value).map(Self::Pinned),
         }
     }
 }
@@ -355,6 +355,14 @@ fn display_id<'a>(dir: &Path, batch: &'a str, modes: contract::Modes) -> &'a str
     }
 }
 
+/// The batch ID as a person needs to type it here: the short one where it is enough.
+pub(super) fn shown(batch: &str, modes: contract::Modes) -> String {
+    directory().map_or_else(
+        |_| batch.to_owned(),
+        |dir| display_id(&dir, batch, modes).to_owned(),
+    )
+}
+
 pub(super) fn resolve_id(batch: &str) -> Result<String> {
     if batch.len() == 64 {
         // The existing index reader validates canonical full IDs.
@@ -556,7 +564,7 @@ async fn manual_plan(
         doc["model"] = json!(model.as_str());
     }
     if run.modes.json {
-        contract::print_document(run.modes, &doc)?;
+        next::print_document(run, doc, Some(&next::submit(run)))?;
     } else {
         Notes::Stdout.print(&[
             format!(
@@ -578,6 +586,7 @@ async fn manual_plan(
                 Notes::Stdout.print(&[format!("  {name:?}")])?;
             }
         }
+        next::note(run, &next::submit(run))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -887,9 +896,11 @@ async fn submit_staged(
         return super::follow::follow_batch(client, &jobs, run, batch).await;
     }
     if run.modes.json {
-        contract::print_document(run.modes, &json!({"batch":batch,"base":base,"jobs":jobs}))?;
+        let doc = json!({"batch":batch,"base":base,"jobs":jobs});
+        next::print_document(run, doc, Some(&next::watch(batch)))?;
     } else {
         Notes::Stdout.print(&jobs)?;
+        next::note(run, &next::watch(&shown(batch, run.modes)))?;
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -99,11 +99,18 @@ pub trait Trust: Send + Sync + fmt::Debug {
         false
     }
 
-    /// Pairs `node`, which listens at `addrs`, if `secret` is the open
-    /// invite's, and returns whether it did; it may block on file IO.
-    fn redeem(&self, node: NodeId, secret: &Secret, addrs: &[HostPort]) -> bool {
-        let _ = (node, secret, addrs);
-        false
+    /// Pairs `node`, which listens at `addrs` and calls itself `name`, if
+    /// `secret` is the open invite's, and returns this node's own name if it
+    /// did; it may block on file IO.
+    fn redeem(
+        &self,
+        node: NodeId,
+        secret: &Secret,
+        addrs: &[HostPort],
+        name: &str,
+    ) -> Option<String> {
+        let _ = (node, secret, addrs, name);
+        None
     }
 }
 

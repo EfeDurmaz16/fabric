@@ -54,6 +54,7 @@ use fabric_harness::{
     TurnReport,
 };
 use fabric_net::endpoint::DialOrder;
+use fabric_net::names::NodeName;
 use fabricd::harnesses::{HarnessConfig, HarnessEnv, acp_adapter, parse_harness};
 use fabricd::node::{Node, NodeConfig, Standby};
 use fabricd::otel::OtlpEndpoint;
@@ -76,13 +77,20 @@ mod demo;
 mod doctor;
 mod gateway;
 mod gc;
+mod guard;
 mod init;
 mod install;
 mod invite;
+mod llms;
+mod login;
 mod managed;
+mod names;
+mod next;
 mod psf;
 mod render;
 mod setup;
+mod skills;
+mod stop;
 mod terminal;
 mod uninstall;
 mod update;
@@ -107,6 +115,8 @@ enum Command {
     Update(update::Args),
     /// Remove this Fabric from the machine. It keeps your jobs and this machine's identity.
     Uninstall(uninstall::Args),
+    /// Stop this machine's node. It asks first when jobs run here.
+    Stop(stop::Args),
     /// Let another machine join this one: print a code that works once, for 10 minutes.
     Invite(invite::InviteArgs),
     /// Join the machine that made a code with fabric invite, starting this machine's node if needed.
@@ -179,12 +189,15 @@ enum Command {
         #[arg(long, conflicts_with = "peer", value_name = "NAME", value_parser = fabric_harness::ModelName::parse)]
         model: Option<fabric_harness::ModelName>,
         /// The node to compare with.
-        #[arg(long, value_name = "NODE")]
+        #[arg(long, value_name = "NODE", value_parser = names::node_arg)]
         peer: Option<NodeId>,
         /// The job a move would carry; only with --peer.
         #[arg(long, requires = "peer", value_name = "JOB")]
         job: Option<JobId>,
     },
+    /// Tell coding agents about Fabric: write or remove a skill they read.
+    #[command(subcommand)]
+    Skills(skills::Command),
     /// Report what crashed or ended work left on this node; remove it with --yes.
     Gc(gc::GcArgs),
     /// Continue a local Codex thread in a Vercel Sandbox (experimental).
@@ -199,7 +212,7 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:7777";
 #[derive(Debug, Args)]
 struct ServeArgs {
     /// Wait for this active local authority to release its state lock, then serve its journal.
-    #[arg(long, value_name = "NODE")]
+    #[arg(long, value_name = "NODE", value_parser = names::node_arg)]
     standby_for: Option<NodeId>,
     /// Where both transports listen.
     #[arg(long, default_value = DEFAULT_LISTEN, value_name = "ADDR")]
@@ -213,6 +226,9 @@ struct ServeArgs {
     /// exported.
     #[arg(long, value_name = "URL")]
     otlp_endpoint: Option<OtlpEndpoint>,
+    /// What the entry of fabric init --at-login runs: the saved settings, and no start that could run unfinished jobs.
+    #[arg(long, hide = true, conflicts_with_all = ["standby_for", "listen", "wire", "otlp_endpoint"])]
+    at_login: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -233,20 +249,31 @@ enum NodeCommand {
     /// Pair a node; give its address when this node can dial it.
     Add {
         /// The node's id, as `fabric node id` prints it there.
+        #[arg(value_parser = names::node_arg)]
         node: NodeId,
         /// Where it listens, `host:port`; leave it out for a node behind a NAT that dials in.
         addr: Option<String>,
     },
     /// Unpair a node and end its connection. It can run nothing here from then on.
     Rm {
-        /// The node.
+        /// The node: its name, its id, or the start of its id.
+        #[arg(value_parser = names::node_arg)]
         node: NodeId,
     },
-    /// List the paired nodes.
+    /// List the paired nodes, the one that joined last first.
     Ls,
+    /// Name a machine, this one included. Machines that know it keep the name they have.
+    Rename {
+        /// The node: its name, its id, or the start of its id.
+        #[arg(value_parser = names::node_arg)]
+        node: NodeId,
+        /// Its name here: up to 40 letters, digits, dots, dashes and underscores.
+        name: NodeName,
+    },
     /// Ping a paired node over its session, dialing it when none is open.
     Ping {
-        /// The node.
+        /// The node: its name, its id, or the start of its id.
+        #[arg(value_parser = names::node_arg)]
         node: NodeId,
     },
 }
@@ -290,7 +317,7 @@ enum JobCommand {
         /// The job.
         job: JobId,
         /// The node that holds the job, when this node has never seen it.
-        #[arg(long, value_name = "NODE")]
+        #[arg(long, value_name = "NODE", value_parser = names::node_arg)]
         on: Option<NodeId>,
         /// Continue under another harness: claude, codex, opencode, pi, gemini, cursor or acp:<program>.
         #[arg(long, value_parser = harness_arg, value_name = "HARNESS")]
@@ -313,7 +340,7 @@ enum JobCommand {
         /// The job.
         job: JobId,
         /// The node to move it to.
-        #[arg(long, value_name = "NODE")]
+        #[arg(long, value_name = "NODE", value_parser = names::node_arg)]
         to: NodeId,
         /// Waive the preflight refusals that can be waived.
         #[arg(long)]
@@ -585,6 +612,7 @@ fn answer(run: &contract::Run, reply: &Reply, job: Option<JobId>) -> Result<()> 
         Reply::JobStatus(status) => render::first_unreadable(status).map(str::to_owned),
         _ => None,
     };
+    let next = next::after(reply, job);
     if run.modes.json {
         let doc = render::document(reply, job);
         if let Some(error) = unreadable {
@@ -592,11 +620,14 @@ fn answer(run: &contract::Run, reply: &Reply, job: Option<JobId>) -> Result<()> 
             refused.data = Some(doc);
             return Err(refused.into());
         }
-        return contract::print_document(run.modes, &doc);
+        return next::print_document(run, doc, next.as_ref());
     }
     let answer = render::answer(reply, job);
     write_lines(&mut std::io::stdout().lock(), &answer.result)?;
     run.notes().print(&answer.notes)?;
+    if let Some(next) = &next {
+        next::note(run, next)?;
+    }
     match unreadable {
         Some(error) => Err(Refused::local(RefusalKind::Failed, "unreadable_record", error).into()),
         None => Ok(()),
@@ -739,6 +770,7 @@ fn fleet_plan(path: &Path, run: &contract::Run) -> Result<ExitCode> {
 }
 
 async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
+    guard::check(&cli.command, run)?;
     if run.modes.json
         && let Command::Job(JobCommand::Run { .. } | JobCommand::Resume { .. }) = &cli.command
     {
@@ -799,21 +831,22 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     }
 }
 
-fn node_request(command: NodeCommand) -> Request {
-    match command {
+/// The request of a node command; a rename needs none.
+fn node_request(command: NodeCommand) -> std::result::Result<Request, (NodeId, NodeName)> {
+    Ok(match command {
+        NodeCommand::Rename { node, name } => return Err((node, name)),
         NodeCommand::Id => Request::NodeId,
         NodeCommand::Add { node, addr } => Request::NodeAdd { node, addr },
         NodeCommand::Rm { node } => Request::NodeRemove { node },
         NodeCommand::Ls => Request::NodeList,
         NodeCommand::Ping { node } => Request::NodePing { node },
-    }
+    })
 }
 
-/// Refuses `--json` for a command that has no JSON answer.
-fn without_json(run: &contract::Run, command: &str) -> Result<()> {
+/// Refuses `--json` for a command whose standard output is another program's.
+fn no_json(run: &contract::Run) -> Result<()> {
     if run.modes.json {
-        let message = format!("Can't use --json with fabric {command}.");
-        return Err(contract::Usage(message).into());
+        return Err(contract::Usage(format!("Can't use --json with {}.", run.path())).into());
     }
     Ok(())
 }
@@ -843,6 +876,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Init(args) => Box::pin(init::run(args, run)).await,
         Command::Update(args) => Box::pin(update::run(&args, run)).await,
         Command::Uninstall(args) => Box::pin(uninstall::run(&args, run)).await,
+        Command::Stop(args) => stop::run(&client, &state, &args, run).await,
         Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
         Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
         Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,
@@ -850,47 +884,30 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Workspace(command) => workspace::run(&state, &command, run),
         // Keep the server state machines off the stack of ordinary CLI calls.
         // Only the selected server command pays for its pinned allocation.
+        Command::Serve(ServeArgs { at_login: true, .. }) => {
+            Box::pin(login::serve(&client, state, home, run)).await
+        }
         Command::Serve(args) => Box::pin(serve(state, home, args, run)).await,
         Command::Gateway(args) => gateway::serve(client, args).await,
         Command::CodexRunner(args) => {
-            without_json(run, "codex-runner")?;
+            no_json(run)?;
             Box::pin(codex_runner::run(args, &home)).await
         }
         Command::CodexHandoff(args) => {
-            without_json(run, "codex-handoff")?;
+            no_json(run)?;
             codex_handoff::run(args).await
         }
         Command::Node(command) => {
-            let reply = ask(&client, &node_request(command), run.notes()).await?;
+            let request = match node_request(command) {
+                Ok(request) => request,
+                Err((node, name)) => return names::rename(&state, node, &name, run),
+            };
+            let reply = ask(&client, &request, run.notes()).await?;
             answer(run, &reply, None)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor { peer, job, model } => {
-            let request = Request::Doctor {
-                peer,
-                job,
-                env: Some(ClientEnv::current()?),
-            };
-            let mut reply = ask(&client, &request, run.notes()).await?;
-            doctor::add_hints(&mut reply, &home, model.as_ref());
-            // The node reports; a row or a path that would stop a move
-            // still fails the command, as a preflight does. In words the
-            // rows print first; under `--json` they are the failure's data.
-            if let Reply::Doctor {
-                report: DoctorReport::Compared { rows, carry, .. },
-            } = &reply
-                && let Some(message) = render::refused_move(rows, carry.as_ref())
-            {
-                let mut refused = Refused::local(RefusalKind::NeedsForce, "preflight", message);
-                if run.modes.json {
-                    refused.data = Some(render::document(&reply, None));
-                } else {
-                    answer(run, &reply, None)?;
-                }
-                return Err(refused.into());
-            }
-            answer(run, &reply, None)?;
-            Ok(ExitCode::SUCCESS)
+            diagnose(&client, &home, (peer, job), model.as_ref(), run).await
         }
         Command::Job(command) => job(&client, &state, &home, command, run).await,
         Command::Managed(managed::ManagedCommand::Branch(args)) => {
@@ -910,10 +927,46 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Psf(command) => psf::run(command, run),
+        Command::Skills(command) => skills::run(&home, &command, run),
         Command::Gc(args) => gc::run(&client, args, run).await,
         Command::Inspect(args) => audit::inspect(&client, args, run).await,
         Command::Audit(command) => audit::audit(&client, command, run).await,
     }
+}
+
+/// `fabric doctor`: this machine, or what a move to a peer would meet.
+async fn diagnose(
+    client: &Client,
+    home: &Path,
+    (peer, job): (Option<NodeId>, Option<JobId>),
+    model: Option<&fabric_harness::ModelName>,
+    run: &contract::Run,
+) -> Result<ExitCode> {
+    let request = Request::Doctor {
+        peer,
+        job,
+        env: Some(ClientEnv::current()?),
+    };
+    let mut reply = ask(client, &request, run.notes()).await?;
+    doctor::add_hints(&mut reply, home, model);
+    // The node reports; a row or a path that would stop a move
+    // still fails the command, as a preflight does. In words the
+    // rows print first; under `--json` they are the failure's data.
+    if let Reply::Doctor {
+        report: DoctorReport::Compared { rows, carry, .. },
+    } = &reply
+        && let Some(message) = render::refused_move(rows, carry.as_ref())
+    {
+        let mut refused = Refused::local(RefusalKind::NeedsForce, "preflight", message);
+        if run.modes.json {
+            refused.data = Some(render::document(&reply, None));
+        } else {
+            answer(run, &reply, None)?;
+        }
+        return Err(refused.into());
+    }
+    answer(run, &reply, None)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn serve(
@@ -964,6 +1017,7 @@ async fn serve(
             "fabric init may not start this node the same way again: {error:#}"
         )])?;
     }
+    login::forget_notice(&root);
     // The node runs until stopped, so its identity is context, on
     // standard error; under `--json` it is the one document.
     let listen = node.local_addr()?;
@@ -983,6 +1037,7 @@ async fn serve(
         ended = node.clone().run() => ended?,
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
+        () = node.stop_requested() => {}
     }
     node.stopping().await;
     Ok(ExitCode::SUCCESS)

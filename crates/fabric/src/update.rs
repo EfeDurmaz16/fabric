@@ -408,10 +408,9 @@ pub(crate) async fn run(args: &Args, run: &contract::Run) -> Result<ExitCode> {
             "Checked its SHA-256. With the GitHub CLI (gh) installed, fabric update also checks who built it.".to_owned()
         });
         if node {
-            lines.push(format!(
-                "This machine's node still runs the version it started with, and its jobs go on. When they are done, {}, then run fabric init.",
-                install::how_to_stop(&state)
-            ));
+            lines.push(
+                "This machine's node still runs the version it started with, and its jobs go on. When they are done, run fabric stop, then fabric init.".to_owned(),
+            );
         }
     } else {
         info["updated"] = false.into();

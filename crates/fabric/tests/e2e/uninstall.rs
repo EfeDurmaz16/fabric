@@ -30,6 +30,11 @@ fn uninstall_takes_only_what_the_installer_put_there() -> Fallible {
     fs::write(home.join("dotfiles"), LINE)?;
     std::os::unix::fs::symlink("dotfiles", home.join(".bashrc"))?;
 
+    machine.ok(&["skills", "add"])?;
+    let skill = |of: &str| home.join(of).join("skills/fabric/SKILL.md");
+    let edited = skill(".agents");
+    fs::write(&edited, "mine")?;
+
     let before = fs::read(&zshrc)?;
     let asked = machine.refused(&["uninstall", "--non-interactive"])?;
     for part in [
@@ -51,6 +56,8 @@ fn uninstall_takes_only_what_the_installer_put_there() -> Fallible {
     assert_eq!(done["state_deleted"], false, "{done}");
     assert!(!machine.bin.join("fabric").exists());
     assert!(!machine.receipt.exists());
+    assert!(!skill(".claude").exists());
+    assert_eq!(fs::read_to_string(&edited)?, "mine");
     assert_eq!(fs::read_to_string(&zshrc)?, mine);
     assert_eq!(fs::metadata(&zshrc)?.permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::read_to_string(home.join("dotfiles"))?, LINE);
@@ -134,8 +141,7 @@ fn uninstall_waits_for_the_node_and_for_an_agent_it_left() -> Fallible {
     let (mut cli, agent) = node.run_lingering(&job)?;
 
     let said = machine.refused(&["uninstall", "--yes", "--delete-state"])?;
-    let pid = node.daemon_pid().ok_or("no node")?;
-    assert!(said.contains(&format!("kill {pid},")), "{said}");
+    assert!(said.contains("run fabric stop,"), "{said}");
     node.kill()?;
     let said = machine.refused(&["uninstall", "--yes", "--delete-state"])?;
     assert!(said.contains(&format!("kill {agent},")), "{said}");

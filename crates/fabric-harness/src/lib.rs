@@ -49,6 +49,7 @@ pub(crate) mod place;
 pub(crate) mod process;
 pub(crate) mod redact;
 pub(crate) mod stage;
+pub mod usage_limit;
 mod version;
 
 #[cfg(feature = "acp")]

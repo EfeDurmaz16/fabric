@@ -208,8 +208,11 @@ pub(crate) async fn serve(node: Arc<Node>, mut stream: UnixStream) {
 /// Runs `request`, writing each event the moment the client takes it, then the final answer.
 async fn run(node: Arc<Node>, request: Request, stream: UnixStream) {
     let (live, made) = events(frame::encode::<Answer>);
-    let command = async move { node.handle(request, Out::streaming(live)).await };
+    let serving = Arc::clone(&node);
+    let command = async move { serving.handle(request, Out::streaming(live)).await };
     relay(command, made, stream).await;
+    // After the answer, so the client that asked for a stop reads it.
+    node.stop_if_asked();
 }
 
 /// Runs `command` as its own task and writes the events it sends on
@@ -327,6 +330,7 @@ fn lossy(reason: Reason) -> Reason {
         | Reason::BadAddress { .. }
         | Reason::InviteRefused
         | Reason::NoInviteAddress
+        | Reason::JobsRunning { .. }
         | Reason::Peer { .. }
         | Reason::Fetch { .. }
         | Reason::PeerAhead { .. }

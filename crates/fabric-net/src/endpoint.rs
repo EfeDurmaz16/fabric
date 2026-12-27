@@ -130,6 +130,15 @@ pub struct Endpoint {
     order: DialOrder,
 }
 
+/// An inviting node that paired this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joined {
+    /// The address of the code that led to it.
+    pub addr: HostPort,
+    /// What it calls itself, as it sent it.
+    pub name: String,
+}
+
 impl Endpoint {
     /// Binds both transports at `addr`; with port 0 QUIC picks the port and TCP follows.
     ///
@@ -281,11 +290,17 @@ impl Endpoint {
     /// Presents `code` to the node that made it, at the first of its
     /// addresses where that node answers, and returns that address.
     ///
-    /// `ours` is where this node can be dialed, for the other to keep. The
+    /// `ours` is where this node can be dialed and `name` what it calls
+    /// itself, for the other to keep. The
     /// caller pairs the inviting node once this returns `Ok`. The secret is
     /// sent at most once: after it left, no other address is tried.
-    pub async fn join(&self, code: &InviteCode, ours: &[HostPort]) -> Result<HostPort, JoinError> {
-        let request = code.request(ours).map_err(JoinError::NoAnswer)?;
+    pub async fn join(
+        &self,
+        code: &InviteCode,
+        ours: &[HostPort],
+        name: &str,
+    ) -> Result<Joined, JoinError> {
+        let request = code.request(ours, name).map_err(JoinError::NoAnswer)?;
         let mut last = JoinError::Unreachable(TransportError::NoAddress(code.node()));
         for host in code.addrs() {
             let resolved = match resolve(host).await {
@@ -297,7 +312,12 @@ impl Endpoint {
             };
             for addr in resolved {
                 match self.tcp.join(code.node(), addr, &request).await {
-                    Ok(()) => return Ok(host.clone()),
+                    Ok(name) => {
+                        return Ok(Joined {
+                            addr: host.clone(),
+                            name,
+                        });
+                    }
                     Err(JoinTry::Next(err)) => {
                         tracing::debug!(%addr, error = %err, "join failed at an address");
                         last = unless_refused(last, err);
@@ -307,6 +327,40 @@ impl Endpoint {
             }
         }
         Err(last)
+    }
+
+    /// Refuses new connections from now on. Live ones go on, and so do
+    /// dials from here; `accept` ends once it handed out what was ready.
+    pub fn stop_accepting(&self) {
+        self.quic.stop_accepting();
+        self.tcp.stop_accepting();
+    }
+
+    /// Whether a connection still holds this endpoint's UDP socket. TCP
+    /// connections do not keep its port from being bound again.
+    #[must_use]
+    pub fn has_connections(&self) -> bool {
+        self.quic.has_connections()
+    }
+
+    /// An endpoint that accepts again where this one did, after
+    /// `stop_accepting`. It shares the UDP socket, so connections that
+    /// still use it are left alone.
+    pub fn reopen(
+        &self,
+        identity: &NodeIdentity,
+        trust: &Arc<dyn Trust>,
+    ) -> Result<Self, TransportError> {
+        let addr = self.local_addr()?;
+        // First, as it can fail.
+        let tcp = TcpTlsTransport::bind(identity, Arc::clone(trust), addr)?;
+        Ok(Self {
+            node: identity.node_id(),
+            quic: self.quic.reopen(identity, Arc::clone(trust))?,
+            tcp,
+            quic_timeout: self.quic_timeout,
+            order: self.order,
+        })
     }
 
     /// Waits for the next connection from a paired peer on either transport.

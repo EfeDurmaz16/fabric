@@ -3,7 +3,8 @@
 //! the decision the pure `place` function makes from the probes.
 //!
 //! Invariant: only local initial placement may reuse a version hint for
-//! the same freshly checked executable. All other facts are measured now;
+//! the same freshly checked executable, and a sign-in is reused only as
+//! `readiness.rs` says. All other facts are measured now;
 //! a short-lived index may defer unlikely peers on unpinned initial
 //! placements but never supplies facts to a decision. A silent peer stays
 //! in the peer book. A secret is checked on the node that would run the
@@ -11,10 +12,12 @@
 //! that cannot resolve one is excluded before anything launches.
 
 mod capacity;
+pub(crate) mod readiness;
 mod versions;
 
 pub(crate) use capacity::CapacityIndex;
-pub(crate) use versions::Versions;
+pub(crate) use readiness::Readiness;
+use versions::Listing;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,6 +33,7 @@ use fabric_core::managed::placement::{
     Candidate, Capacity, CurrentPlacement, Exclusion, HarnessInventory, MAX_CANDIDATES,
     PROBE_BOUND_MS, PathLayout, PlacementInput, PlacementKind, Probe, Verdict, Warmth,
 };
+use fabric_core::managed::readiness::HarnessState;
 use fabric_core::managed::{
     ManagedJob, NodeAdvert, OperationId, PlacementDecision, SecretName, SecretRef, SecretScope,
     SourceBinding, TaskId,
@@ -74,6 +78,9 @@ pub(crate) struct PlacementAsk {
     pub(crate) capsule_lease: Option<(NodeId, OperationId)>,
     /// A separately managed, paired spare admitted only for this failover.
     pub(crate) prewarmed_replacement: Option<NodeId>,
+    /// The nodes where a turn of this task already met a usage limit. A
+    /// failover never asks one again, so a job runs at most once on each.
+    pub(crate) tried: Vec<NodeId>,
 }
 
 struct RouteEstimate<'a> {
@@ -104,6 +111,7 @@ impl PlacementAsk {
             snapshot,
             capsule_lease: None,
             prewarmed_replacement: None,
+            tried: Vec::new(),
         })
     }
 
@@ -153,11 +161,12 @@ enum ProbePeers {
 
 type PendingProbe = (NodeId, BoxFuture<'static, Option<AdvertWire>>);
 
-/// An identity excluded by policy never contributes an advert or a timeout.
+/// A node excluded before it is asked, by a pin or because the job already
+/// met a usage limit there, never contributes an advert or a timeout.
 struct Round {
     probes: Vec<Probe>,
     decided_at_ms: u64,
-    pin_exclusions: Vec<Candidate>,
+    excluded: Vec<Candidate>,
 }
 
 /// The secrets of `names` this node cannot resolve now, asked of the
@@ -231,17 +240,44 @@ impl Node {
     /// answers a peer's `Advertise` and what it enters as a candidate
     /// for its own placements.
     pub(crate) async fn own_advert(&self, ask: &Advertise) -> AdvertWire {
-        self.measure_advert(ask, false).await
+        self.measure_advert(ask, Listing::Asked(&ask.harness)).await
     }
 
-    /// Keep peer adverts, native continuation and recovery on fresh full probes.
-    async fn measure_advert(&self, ask: &Advertise, initial_local: bool) -> AdvertWire {
+    /// This node's advert with every harness it has installed, for what it
+    /// can restore: whether an agent can run a turn is a placement's
+    /// question, asked before the job came here.
+    pub(crate) async fn installed_advert(&self, ask: &Advertise) -> AdvertWire {
+        self.measure_advert(ask, Listing::All).await
+    }
+
+    /// The asked agent's sign-in check runs beside its version, so it adds
+    /// no wait. Only a local initial placement may use a version hint.
+    async fn measure_advert(&self, ask: &Advertise, listing: Listing<'_>) -> AdvertWire {
         let env = self.node_env();
-        let inventory = self.placement_versions.inventory(
-            &self.cfg.home,
-            &env,
-            initial_local.then_some(&ask.harness),
-        );
+        let initial_local = matches!(listing, Listing::Hinted(_));
+        let judged = !matches!(listing, Listing::All)
+            && !readiness::own_account(ask.secrets.iter().map(SecretNameText::as_str));
+        let inventory = async {
+            let (mut inventory, unready) = tokio::join!(
+                self.readiness
+                    .versions
+                    .inventory(&self.cfg.home, &env, listing),
+                async {
+                    if !judged {
+                        return None;
+                    }
+                    self.readiness
+                        .unready(&ask.harness, &self.cfg.home, &env)
+                        .await
+                }
+            );
+            if let Some(unready) = unready {
+                for (_, version) in inventory.iter_mut().filter(|(k, _)| *k == ask.harness) {
+                    *version = VersionText::truncated(&unready.to_string());
+                }
+            }
+            inventory
+        };
         let (mut harnesses, early_load) = if initial_local {
             let (inventory, load) = tokio::join!(inventory, load_1m_milli());
             (inventory, Some(load))
@@ -325,12 +361,21 @@ impl Node {
         peers.truncate(MAX_CANDIDATES.saturating_sub(1));
         // Apply the hard pin after lease filtering and the candidate bound.
         // A pin cannot add a peer, bypass the bound or grant access to a pool.
-        let mut pin_exclusions = Vec::new();
+        let mut excluded = Vec::new();
         let mut should_probe = |node| {
+            if placement.tried.contains(&node) {
+                excluded.push(Candidate {
+                    node,
+                    verdict: Verdict::Excluded {
+                        reasons: vec![Exclusion::Unavailable],
+                    },
+                });
+                return false;
+            }
             if let Some(pinned) = pin
                 && pinned != node
             {
-                pin_exclusions.push(Candidate {
+                excluded.push(Candidate {
                     node,
                     verdict: Verdict::Excluded {
                         reasons: vec![Exclusion::Pin { pinned }],
@@ -351,7 +396,14 @@ impl Node {
             let own_ask = ask.clone();
             asks.push((
                 self.id,
-                Box::pin(async move { Some(own.measure_advert(&own_ask, indexed).await) }),
+                Box::pin(async move {
+                    let listing = if indexed {
+                        Listing::Hinted(&own_ask.harness)
+                    } else {
+                        Listing::Asked(&own_ask.harness)
+                    };
+                    Some(own.measure_advert(&own_ask, listing).await)
+                }),
             ));
         }
         for peer in peers {
@@ -369,7 +421,7 @@ impl Node {
         Round {
             probes,
             decided_at_ms,
-            pin_exclusions,
+            excluded,
         }
     }
 
@@ -509,8 +561,8 @@ impl Node {
         let round = self.placement_probes(job, ask, peers).await;
         let weights = self.weights(locality, &round, batch).await;
         let mut decision = ask.decide(job, round.probes, round.decided_at_ms, weights);
-        if !round.pin_exclusions.is_empty() {
-            decision.candidates.extend(round.pin_exclusions);
+        if !round.excluded.is_empty() {
+            decision.candidates.extend(round.excluded);
             if decision.chosen.is_none() {
                 // All excluded: retain the original authority-first peer order.
                 decision
@@ -565,7 +617,7 @@ impl Node {
             return Round {
                 probes: Vec::new(),
                 decided_at_ms: now_ms(),
-                pin_exclusions: Vec::new(),
+                excluded: Vec::new(),
             };
         };
         let advertise = Advertise {
@@ -743,29 +795,29 @@ fn advertised_version(output: &str) -> VersionText {
     )
 }
 
-/// The advert in the core's form; a harness whose version does not parse
-/// is left out, as if not installed, so no node is admitted on a version
-/// nobody can compare.
+/// The advert in the core's form; a harness whose text is neither a
+/// version nor a state this release knows is left out, as if not
+/// installed, so no node is admitted on a version nobody can compare.
 pub(crate) fn advert_from_wire(wire: &AdvertWire) -> NodeAdvert {
+    let (mut harnesses, mut unready) = (Vec::new(), Vec::new());
+    for (kind, text) in wire.harnesses.as_slice() {
+        let kind = kind.clone();
+        match HarnessState::parse(text.as_str()) {
+            Some(HarnessState::Ready(version)) => {
+                harnesses.push(HarnessInventory { kind, version });
+            }
+            Some(HarnessState::Unready(state)) => unready.push((kind, state)),
+            None => {}
+        }
+    }
     NodeAdvert {
         node: wire.node,
         platform: Platform {
             os: wire.os.as_str().to_owned(),
             arch: wire.arch.as_str().to_owned(),
         },
-        harnesses: wire
-            .harnesses
-            .as_slice()
-            .iter()
-            .filter_map(|(kind, version)| {
-                HarnessVersion::parse(version.as_str())
-                    .ok()
-                    .map(|version| HarnessInventory {
-                        kind: kind.clone(),
-                        version,
-                    })
-            })
-            .collect(),
+        harnesses,
+        unready,
         layout: PathLayout {
             home: wire.home.clone(),
             root: wire.root.clone(),
@@ -793,6 +845,8 @@ mod tests {
 
     use super::*;
     use crate::ops::tests::node;
+    use crate::tool_env::ToolEnv;
+    use fabric_core::managed::readiness::Unready;
 
     fn job_on(node: &Node, pin: Option<NodeId>) -> ManagedJob {
         let _ = node;
@@ -830,6 +884,7 @@ mod tests {
             snapshot: None,
             capsule_lease: None,
             prewarmed_replacement: None,
+            tried: Vec::new(),
         }
     }
 
@@ -889,6 +944,75 @@ mod tests {
         let again = node.own_advert(&advertise).await;
         assert!(again.secrets_unresolved.as_slice().is_empty());
         assert!(again.measured_at_ms >= advert.measured_at_ms);
+    }
+
+    /// A signed-out agent travels as text a node before this release reads
+    /// as not installed. An advert starts at most two processes, what it
+    /// started when it asked both agents their version, and one while a
+    /// sign-in is kept.
+    #[tokio::test]
+    async fn an_advert_says_who_is_signed_out_and_starts_no_more_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for tool in ["codex", "claude"] {
+            let log = root.display();
+            crate::fake_tool::write(
+                &bin.join(tool),
+                &format!(
+                    "#!/bin/sh\n{}echo \"{tool} $1\" >> '{log}/runs'\n\
+                     if [ \"$1\" = --version ]; then echo 'codex-cli 0.155.1'; exit 0; fi\n\
+                     [ ! -f '{log}/signed-out' ]\n",
+                    crate::fake_tool::WARM_GUARD
+                ),
+            );
+        }
+        let path = std::env::join_paths([bin, "/bin".into(), "/usr/bin".into()]).unwrap();
+        let env = ToolEnv::from_vars(|name| (name == "PATH").then(|| path.clone()));
+        let node = crate::ops::tests::node_at(&root.join("home"), &root.join("state"), env);
+        let runs = || {
+            let text = std::fs::read_to_string(root.join("runs")).unwrap_or_default();
+            let _ = std::fs::remove_file(root.join("runs"));
+            let mut runs: Vec<_> = text.lines().map(str::to_owned).collect();
+            runs.sort();
+            runs
+        };
+        let advertise = Advertise {
+            job: JobId::from_bytes([1; 16]),
+            harness: HarnessKind::Codex,
+            root: AbsPath::parse("/elsewhere").unwrap(),
+            snapshot: None,
+            secrets: Vec::new(),
+        };
+        std::fs::write(root.join("signed-out"), "").unwrap();
+        let wire = node.own_advert(&advertise).await;
+        assert_eq!(runs(), ["codex --version", "codex login"]);
+        let advert = advert_from_wire(&wire);
+        assert!(advert.harnesses.is_empty());
+        assert_eq!(advert.unready, [(HarnessKind::Codex, Unready::SignedOut)]);
+        assert!(HarnessVersion::parse(wire.harnesses.as_slice()[0].1.as_str()).is_err());
+
+        std::fs::remove_file(root.join("signed-out")).unwrap();
+        for started in [
+            &["codex --version", "codex login"][..],
+            &["codex --version"],
+        ] {
+            let advert = advert_from_wire(&node.own_advert(&advertise).await);
+            assert_eq!(advert.harnesses.len(), 1);
+            assert_eq!(advert.unready, []);
+            assert_eq!(runs(), started);
+        }
+        // A job with an account of its own asks nothing of this node's.
+        let own = Advertise {
+            secrets: vec![SecretNameText::truncated("OPENAI_API_KEY")],
+            ..advertise
+        };
+        std::fs::write(root.join("signed-out"), "").unwrap();
+        node.readiness.turn_ended(&HarnessKind::Codex, false).await;
+        let advert = advert_from_wire(&node.own_advert(&own).await);
+        assert_eq!(advert.harnesses.len(), 1);
+        assert_eq!(runs(), ["codex --version"]);
     }
 
     /// A probe round over this node alone: the node is its own candidate,
@@ -962,7 +1086,7 @@ mod tests {
             let round = node
                 .placement_probes(&job, &request, ProbePeers::DialIfNeeded)
                 .await;
-            assert!(round.pin_exclusions.is_empty());
+            assert!(round.excluded.is_empty());
             assert!(round.probes.iter().any(|p| p.node == unrelated));
         }
     }

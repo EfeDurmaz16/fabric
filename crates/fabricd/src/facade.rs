@@ -1127,6 +1127,13 @@ fn exclusion_wire(reason: &Exclusion) -> ExclusionWire {
         Exclusion::HarnessMissing { kind } => {
             detailed(json!({ "harness_missing": { "harness": harness_json(kind) } }))
         }
+        Exclusion::HarnessSignedOut { kind } => {
+            detailed(json!({ "harness_signed_out": { "harness": harness_json(kind) } }))
+        }
+        Exclusion::HarnessLimited { kind, until_ms } => detailed(json!({ "harness_limited": {
+            "harness": harness_json(kind),
+            "until_ms": until_ms,
+        } })),
         Exclusion::HarnessVersion { kind, need, have } => detailed(json!({ "harness_version": {
             "harness": harness_json(kind),
             "need": need.to_string(),
@@ -1664,6 +1671,29 @@ mod tests {
         assert_eq!(
             serde_json::to_value(exclusion).unwrap(),
             json!({ "runner_capacity": { "limit": 1, "occupied": "2" } }),
+        );
+    }
+
+    #[test]
+    fn an_unready_harness_is_an_open_wire_exclusion_detail() {
+        use fabric_core::harness::HarnessKind;
+
+        let wire = |exclusion| serde_json::to_value(exclusion_wire(&exclusion)).unwrap();
+        assert_eq!(
+            wire(Exclusion::HarnessSignedOut {
+                kind: HarnessKind::Codex
+            }),
+            json!({ "harness_signed_out": { "harness": harness_json(&HarnessKind::Codex) } }),
+        );
+        assert_eq!(
+            wire(Exclusion::HarnessLimited {
+                kind: HarnessKind::Codex,
+                until_ms: NOW,
+            }),
+            json!({ "harness_limited": {
+                "harness": harness_json(&HarnessKind::Codex),
+                "until_ms": NOW,
+            } }),
         );
     }
 

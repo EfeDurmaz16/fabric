@@ -144,6 +144,7 @@ fn request_idle_yield(authority: &Node, args: &[&str], generation: u64) -> Falli
             "--idle-ms",
             "15000",
         ])
+        .env_remove("FABRIC_IN_JOB")
         .env("FABRIC_HOME", authority.state())
         .env("PATH", std::env::join_paths(path)?)
         .output()?;

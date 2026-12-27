@@ -35,6 +35,7 @@ use fabric_core::id::{NodeId, ParseIdError};
 use crate::checkpoint;
 use crate::durable::{sync_parent, temp_sibling};
 use crate::invite::{Invites, NoRandomness, Secret};
+use crate::names::Names;
 use crate::tls::Trust;
 
 /// The most addresses kept per peer; the newest address is first.
@@ -483,7 +484,7 @@ impl fmt::Display for PeerBook {
 /// A book that a group or other users can write is refused, since any of
 /// them could add a node to the trust list. The mode is checked on the
 /// handle the bytes are read from, so it is the mode of the file read.
-fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -511,10 +512,10 @@ fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
 /// The lock lives on a sibling because a save renames a new file over the
 /// book, so a lock on the book file itself would not cover the next writer.
 /// It is an `flock`, which two descriptors exclude even within one process.
-struct LockFile(File);
+pub(crate) struct LockFile(File);
 
 impl LockFile {
-    fn exclusive(path: &Path) -> io::Result<Self> {
+    pub(crate) fn exclusive(path: &Path) -> io::Result<Self> {
         let mut name = path
             .file_name()
             .map_or_else(Default::default, std::ffi::OsStr::to_os_string);
@@ -563,6 +564,7 @@ pub struct Peers {
     cache: Mutex<Cached>,
     swapping: Mutex<()>,
     invites: Invites,
+    names: Names,
 }
 
 impl Peers {
@@ -574,7 +576,9 @@ impl Peers {
             source,
         })?;
         let book = PeerBook::parse_bytes(&path, &bytes)?;
+        let names = Names::of(path.parent().unwrap_or(Path::new(".")));
         Ok(Arc::new(Self {
+            names,
             path,
             cache: Mutex::new(Cached {
                 book: Arc::new(book),
@@ -585,10 +589,28 @@ impl Peers {
         }))
     }
 
+    /// The names of the machines, kept beside the book.
+    #[must_use]
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    /// This node's own name, or nothing when it has none yet.
+    #[must_use]
+    pub fn own_name(&self) -> String {
+        let own = self.names.all().into_iter().find(|one| one.own);
+        own.map_or_else(String::new, |one| one.name.to_string())
+    }
+
     /// Opens an invite for `ttl` and returns its secret, which pairs one
     /// node. It is kept in memory only, and closes the invite before it.
     pub fn invite(&self, ttl: Duration) -> Result<Secret, NoRandomness> {
         self.invites.open(ttl)
+    }
+
+    /// Closes the open invite, if any: its secret pairs nobody any more.
+    pub fn close_invite(&self) {
+        self.invites.close();
     }
 
     /// Returns a copy of the book as the file holds it now.
@@ -690,21 +712,31 @@ impl Trust for Peers {
         self.invites.is_open()
     }
 
-    fn redeem(&self, node: NodeId, secret: &Secret, addrs: &[HostPort]) -> bool {
+    fn redeem(
+        &self,
+        node: NodeId,
+        secret: &Secret,
+        addrs: &[HostPort],
+        name: &str,
+    ) -> Option<String> {
         // Spent first: a crash or a failed write pairs no one, and the
         // user makes a new code.
         if !self.invites.spend(secret) {
             tracing::info!(peer = %node, "refused a node whose join code is not the open invite's");
-            return false;
+            return None;
         }
         match self.update(|book| book.pair_at(node, addrs)) {
             Ok(()) => {
+                // Paired with or without a name.
+                if let Err(err) = self.names.joined(node, name) {
+                    tracing::warn!(peer = %node, error = %err, "the name of a node that joined was not kept");
+                }
                 tracing::info!(peer = %node, "paired a node that joined with this node's invite");
-                true
+                Some(self.own_name())
             }
             Err(err) => {
                 tracing::error!(peer = %node, error = %err, "a node joined and could not be paired");
-                false
+                None
             }
         }
     }
