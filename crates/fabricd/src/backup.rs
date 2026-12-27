@@ -466,6 +466,16 @@ impl Node {
             if kept.from() != peer || only_here {
                 return Ok(BackupAnswer::CannotKeep(CannotKeep::KeepsFor(kept.from())));
             }
+            // An ask may arrive twice, and late.
+            if kept.by == by {
+                return Ok(BackupAnswer::Keeps);
+            }
+            if kept.by.lineage() == by.lineage() && kept.by.standing() > by.standing() {
+                return Err(refused(
+                    Reason::BadRequest,
+                    "this machine was chosen again since",
+                ));
+            }
         }
         let unfinished = self.own_unfinished().await?;
         if unfinished > 0 {
@@ -706,12 +716,20 @@ impl Node {
                 Err(answer) => return Ok(answer),
             }
         }
+        // The journal decides, before anybody hears of it: the choice may
+        // have ended a moment ago.
+        self.authority.hand_over(by.clone()).await?;
+        let now = self
+            .authority
+            .read_journal(|journal| Ok(journal.map(Journal::succession).transpose()?))
+            .await?;
+        if now.as_ref() != Some(by) {
+            return Ok(BackupAnswer::NotTheBackup);
+        }
         self.runner
             .hear(by)
             .await
             .map_err(|e| NodeError::Task(e.to_string()))?;
-        // `hear` tells the authority as well, and only logs when that fails.
-        self.authority.hand_over(by.clone()).await?;
         Ok(match self.take_copy(peer, by.lineage()).await? {
             Ok((copy, bytes)) => {
                 lock(&self.backup.served).last = Some(Given {

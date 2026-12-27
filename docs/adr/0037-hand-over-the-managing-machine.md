@@ -31,9 +31,9 @@ Each list has a name, its *lineage*: a digest of the machine that made it and of
 
 The highest succession wins on every machine, by term and then by manager. A machine that saw a higher one refuses launches, instructions and answers from a manager below it, stops the runs that manager gave it, and keeps that across a restart. A node that was replaced writes nothing to its journal any more.
 
-Choosing a backup signs the next step in advance. So the laptop does not have to be there when desk takes over. It also means that desk can hold that signature after another backup was chosen, or none, while desk was away. So with each such change the laptop first goes on under a new term of its own, above every one it signed for. A desk that did not hear of it can still take over while it reaches nobody. As soon as it meets any machine that did hear, it stops, and the laptop stays the manager.
+Choosing a backup signs the next step in advance. So the laptop does not have to be there when desk takes over. It also means that desk can hold that signature after another backup was chosen, or none, while desk was away. So with each such change the laptop first goes on under a new term of its own, above every one it signed for. A desk that did not hear of it can still take over while it reaches nobody. As soon as it meets any machine that did hear, it stops, and the laptop stays the manager. Jobs given on desk in between do not go on. If the owner chose or ended a backup on desk in between, desk may hold the higher term, and then the laptop is the one that stops.
 
-A machine tells what it knows about hand-overs at the start of every session, and to every machine it is connected to when it learns something new. So the laptop hears that it was replaced from the first machine it reaches, whichever that is. A laptop that starts with a backup chosen asks it first, for up to 20 seconds, before it sends anything out.
+A machine tells what it knows about hand-overs at the start of every session, and to every machine it is connected to when it learns something new. So the laptop hears that it was replaced from the first machine it reaches that heard of it, whichever that is. A laptop that starts with a backup chosen asks it first, for up to 20 seconds, before it sends anything out.
 
 Until then the laptop can run agents for jobs that desk gave out again. No machine that heard of the takeover takes its results. This costs usage and no work.
 
@@ -53,12 +53,12 @@ The journal holds goals, results, the digests of facade tokens and the names of 
 
 `fabric takeover` first finds out whether the laptop answers. A connection can be dead for a while before it says so, so only a new one settles that.
 
-- **It answers.** Desk takes its newest copy, the laptop stops managing on disk, and desk takes the copy of that moment. An answer from before the stop that arrives late does not replace it. Nothing is lost. If desk stops in between, the same command goes on.
+- **It answers.** Desk takes its newest copy, the laptop stops managing on disk, and desk takes the copy of that moment. An answer from before the stop that arrives late does not replace it. No job is lost. A result that desk could not fetch stays on the laptop, and the command says so. If desk stops in between, nobody manages the jobs until the same command goes on.
 - **It does not.** Desk goes on with what it has, after it said how old that is.
 
 It shows what restarts and which machines do not answer, and asks. Without a terminal and without `--yes` it is refused with exit code 84 and the plan in `data`. The answer to the question is for the plan shown: when a laptop that answered is gone a moment later, the takeover is refused and not done as the other kind.
 
-The copy is checked against its digests and then as a journal. It is made to name desk as the manager under another file name, synced, and renamed over desk's own journal, which is kept as `journal.sqlite.<time>`. A stop before the rename changed nothing. A stop after it is finished at the next start.
+The copy is checked against its digests and then as a journal. It is made to name desk as the manager under another file name, synced, and renamed over desk's own journal, which is kept as `journal.sqlite.<time>`. A stop before the rename leaves desk's journal as it was, and the command can be given again. A stop after it is finished at the next start.
 
 Attempts that were live in the copy are marked. Their end says nothing about the machines they ran on. Each job starts again under a new attempt from its last checkpoint or its first files, and its generation makes the old attempt's results stale. New ids are random, so none of the copy is used twice.
 

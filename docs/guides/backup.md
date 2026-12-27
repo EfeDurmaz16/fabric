@@ -46,7 +46,7 @@ A job that starts again gets the files it started from, or its last checkpoint. 
 
 ## When the other machine comes back
 
-It hears of the takeover from the first of your machines it reaches, stops its own runs of those jobs and takes no new ones. Until then it can work on jobs that desk gave out again. That costs model usage. Its results are not used.
+It hears of the takeover from the first of your machines it reaches that knows of it, stops its own runs of those jobs and takes no new ones. Until then it can work on jobs that desk gave out again. That costs model usage. Its results are not used.
 
 To give it the jobs back:
 

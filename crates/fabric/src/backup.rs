@@ -262,6 +262,16 @@ pub(crate) fn takeover_lines(takeover: &Takeover) -> Vec<String> {
                 "The list of finished jobs this machine had before is in {path}."
             ));
         }
+        if takeover.files_missing > 0 && takeover.how == TakeoverKind::Planned {
+            lines.push(format!(
+                "{} still only on {name}.",
+                count(
+                    takeover.files_missing.into(),
+                    "saved result or starting point is",
+                    "saved results or starting points are"
+                )
+            ));
+        }
         lines.push(format!(
             "It has no backup yet. When {name} is back, run fabric backup with its name here."
         ));

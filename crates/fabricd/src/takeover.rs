@@ -222,9 +222,6 @@ impl Node {
         if go.is_none() {
             return self.plan(kind, &away).await;
         }
-        // The list this machine had goes aside, and with it the word that
-        // another machine may take it over.
-        self.end_backup().await?;
         if kind == TakeoverKind::Planned {
             self.fetch_files(&kept.by, None).await?;
             self.end_last_manager(&kept).await.map_err(|error| {
@@ -234,11 +231,16 @@ impl Node {
                 refused(Reason::Peer { peer: from }, message)
             })?;
         }
-        let plan = Takeover {
-            done: true,
-            ..self.plan(kind, &away).await?
+        let done = async {
+            let plan = self.plan(kind, &away).await?;
+            let set_aside = self.promote().await?;
+            Ok(Takeover {
+                done: true,
+                set_aside: set_aside.map(|path| path.display().to_string()),
+                ..plan
+            })
         };
-        let set_aside = self.promote().await.map_err(|error| match kind {
+        done.await.map_err(|error| match kind {
             // For the time in between nobody manages the jobs.
             TakeoverKind::Planned => refused(
                 Reason::BadRequest,
@@ -247,10 +249,6 @@ impl Node {
                 ),
             ),
             TakeoverKind::Lost => error,
-        })?;
-        Ok(Takeover {
-            set_aside: set_aside.map(|path| path.display().to_string()),
-            ..plan
         })
     }
 
@@ -439,6 +437,9 @@ impl Node {
 
     /// Makes the newest copy this machine's own list.
     async fn promote(self: &Arc<Self>) -> Result<Option<PathBuf>, NodeError> {
+        // The list this machine had goes aside, and with it the word that
+        // another machine may take it over.
+        self.end_backup().await?;
         let _changing = self.backup.changing.lock().await;
         let gone = || NodeError::Task("the copy is no longer here".into());
         let kept = self.backup.kept().ok_or_else(gone)?;
