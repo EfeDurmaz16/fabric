@@ -38,7 +38,8 @@ impl Sandbox {
 
     fn invocation(&self, args: &[&str], json: bool) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fabric"));
-        cmd.env("HOME", self.0.path())
+        cmd.env_remove("FABRIC_IN_JOB")
+            .env("HOME", self.0.path())
             .env("FABRIC_HOME", self.0.path().join("state"))
             .current_dir(self.0.path())
             .args(json.then_some("--json"))
