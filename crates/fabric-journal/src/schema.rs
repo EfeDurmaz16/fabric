@@ -10,7 +10,7 @@
 pub const APPLICATION_ID: i32 = 0x4642_524A;
 
 /// The schema version this crate writes and reads.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// The pragmas every connection runs before anything else.
 pub(crate) const CONNECTION_PRAGMAS: &str = "
@@ -417,6 +417,15 @@ CREATE TABLE runner_model_requests (
 CREATE INDEX runner_unsettled_models ON runner_model_requests (attempt_id) WHERE settled = 0;
 ";
 
+/// What names the list of jobs when its manager changes, and the attempts
+/// the last manager left running (ADR 0037).
+const V10: &str = "
+INSERT INTO meta (key, value) VALUES ('lineage', lower(hex(randomblob(16))));
+CREATE TABLE handed_over (
+  attempt_id BLOB PRIMARY KEY REFERENCES attempts(attempt_id)
+) STRICT;
+";
+
 /// A query that prepares only on the version 2 table ADR 0022 completed:
 /// a draft version 2 journal, made by an unreleased build, lacks these.
 pub(crate) const V2_COMPLETE: &str = "SELECT profile, effect_class, purpose, cleans, target_key,
@@ -430,7 +439,7 @@ pub(crate) const V3_COMPLETE: &str = "SELECT program FROM tasks LIMIT 0";
 /// `MIGRATIONS[n - 1]` takes a journal from version `n` to `n + 1`; a new
 /// journal is `V1` and then every migration. Each new version adds one
 /// here and a fixture under `tests/fixtures/v<n>.sqlite`.
-pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6, V7, V8, V9];
+pub(crate) const MIGRATIONS: &[&str] = &[V2, V3, V4, V5, V6, V7, V8, V9, V10];
 
 #[cfg(test)]
 mod tests {

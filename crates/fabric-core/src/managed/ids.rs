@@ -161,6 +161,10 @@ counter!(
     "The fencing generation of a managed job's canonical execution domain."
 );
 counter!(
+    Term,
+    "One machine's time as the manager of a list of jobs; each hand-over raises it (ADR 0037)."
+);
+counter!(
     EventSeq,
     "The order of an event among all the events of one journal."
 );

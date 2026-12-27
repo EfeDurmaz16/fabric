@@ -16,7 +16,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use fabric_core::id::NodeId;
-use rcgen::{KeyPair, PKCS_ED25519};
+use fabric_core::managed::succession::Signature;
+use rcgen::{KeyPair, PKCS_ED25519, SigningKey};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
 use crate::checkpoint;
@@ -54,6 +55,17 @@ pub enum IdentityError {
     /// The key's public half is not the 32 bytes of an ed25519 key.
     #[error("the key is not ed25519")]
     NotEd25519,
+    /// The key did not sign.
+    #[error("the key did not sign: {0}")]
+    Sign(#[source] rcgen::Error),
+}
+
+/// Whether `signature` is `node`'s over `message`.
+#[must_use]
+pub fn signed(node: NodeId, message: &[u8], signature: &Signature) -> bool {
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, node.to_bytes())
+        .verify(message, signature.as_bytes())
+        .is_ok()
 }
 
 /// This node's ed25519 keypair and the id derived from it.
@@ -71,6 +83,15 @@ impl fmt::Debug for NodeIdentity {
 }
 
 impl NodeIdentity {
+    /// Signs `message`. The caller puts what the message is for at its
+    /// start, since the same key signs the node's TLS handshakes.
+    pub fn sign(&self, message: &[u8]) -> Result<Signature, IdentityError> {
+        let bytes = self.key.sign(message).map_err(IdentityError::Sign)?;
+        <[u8; 64]>::try_from(bytes.as_slice())
+            .map(Signature::from_bytes)
+            .map_err(|_| IdentityError::NotEd25519)
+    }
+
     /// Makes a new keypair from the system random source.
     pub fn generate() -> Result<Self, IdentityError> {
         let key = KeyPair::generate_for(&PKCS_ED25519).map_err(IdentityError::Generate)?;
@@ -214,6 +235,18 @@ mod tests {
                 .all(|entry| entry.unwrap().file_name() == "node.key"),
             "no temporary file is left behind"
         );
+    }
+
+    #[test]
+    fn a_signature_is_of_one_node_and_one_message() {
+        let (one, two) = (
+            NodeIdentity::generate().unwrap(),
+            NodeIdentity::generate().unwrap(),
+        );
+        let signature = one.sign(b"the jobs").unwrap();
+        assert!(signed(one.node_id(), b"the jobs", &signature));
+        assert!(!signed(one.node_id(), b"other jobs", &signature));
+        assert!(!signed(two.node_id(), b"the jobs", &signature));
     }
 
     #[test]

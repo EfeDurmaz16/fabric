@@ -24,6 +24,7 @@ use super::lifecycle::TaskClass;
 use super::model::{AttemptStatus, Intent, JobPolicy, Observation, SourceBinding};
 use super::package::{AllowedFidelity, PACKAGE_MAX_BYTES, WorkPackage};
 use super::secret_ref::SecretName;
+use super::succession::Succession;
 use crate::env::EnvVarName;
 use crate::harness::HarnessKind;
 use crate::id::{ChunkId, JobId, NodeId, SnapshotId};
@@ -324,6 +325,9 @@ pub struct LaunchRequest {
     /// The work package of a planned handoff, built by the authority from
     /// the journal; `Some` exactly when `continuation` is.
     pub package: Option<WorkPackage>,
+    /// Which list the job is on and who manages that list now. A node that
+    /// knows of a later manager refuses the launch (ADR 0037).
+    pub managed_by: Succession,
 }
 
 impl GrantToken {
@@ -506,6 +510,20 @@ pub enum LaunchRefusal {
     /// Another attempt has reserved the remaining capacity. Retry this grant.
     #[error("runner capacity temporarily occupied")]
     AtCapacity,
+    /// Another machine manages the job now (ADR 0037). The succession that
+    /// says so is signed by the sender or by who came after it.
+    #[error("{} manages these jobs now", .by.manager())]
+    Retired {
+        /// The latest succession the node knows for the job's list.
+        by: Box<Succession>,
+    },
+    /// The succession in the launch does not hold, or names another
+    /// machine than the sender.
+    #[error("the sender does not manage this job: {reason}")]
+    NotTheManager {
+        /// Why.
+        reason: String,
+    },
 }
 
 /// What the authority asks of a running attempt.

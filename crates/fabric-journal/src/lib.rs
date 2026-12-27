@@ -23,6 +23,7 @@ mod checkpoint_consumer;
 mod crashpoint;
 mod facade;
 mod history;
+mod management;
 mod model_gate;
 mod project;
 mod provider;
@@ -177,6 +178,9 @@ pub enum CommitError {
         /// What is wrong.
         reason: String,
     },
+    /// A hand-over of the jobs does not fit this journal.
+    #[error("the hand-over was not recorded: {0}")]
+    Succession(&'static str),
     /// A checkpoint consumer was submitted without a prior reservation.
     #[error("no checkpoint consumer plan was reserved under {key}")]
     ConsumerUnreserved {
