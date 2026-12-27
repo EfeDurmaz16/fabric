@@ -207,11 +207,13 @@ pub enum Op {
     NodeStop,
     /// [`Request::NodeClose`].
     NodeClose,
+    /// [`Request::NodeTunnel`].
+    NodeTunnel,
 }
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 55] = [
+    pub const ALL: [Op; 56] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -267,6 +269,7 @@ impl Op {
         Op::NodeRemove,
         Op::NodeStop,
         Op::NodeClose,
+        Op::NodeTunnel,
     ];
 
     /// The op's name on the wire: the request's `op` and the reply's `kind`.
@@ -328,6 +331,7 @@ impl Op {
             Op::NodeRemove => "node_remove",
             Op::NodeStop => "node_stop",
             Op::NodeClose => "node_close",
+            Op::NodeTunnel => "node_tunnel",
         }
     }
 }
@@ -823,6 +827,16 @@ pub enum Request {
     /// and every listener other machines reach. Live connections go on until
     /// they end. The caller keeps the change for the next start.
     NodeClose,
+    /// Opens an SSH connection from this node to another machine and leads a
+    /// port of this machine's loopback through it (ADR 0035), or finds the
+    /// one there is. It answers once the connection is up. A join over that
+    /// port keeps the connection for that peer; without one it ends.
+    NodeTunnel {
+        /// The machine, as the user names it to `ssh`.
+        destination: String,
+        /// The port the other node listens on, on its loopback.
+        remote_port: u16,
+    },
     /// Ends the node's own process once this is answered, so a client never
     /// has to signal a pid that may belong to another program by now.
     NodeStop {
@@ -1607,6 +1621,7 @@ impl Request {
             | Request::NodeRemove { .. }
             | Request::NodeStop { .. }
             | Request::NodeClose
+            | Request::NodeTunnel { .. }
             | Request::JobNew { .. }
             | Request::JobList
             | Request::JobStatus { .. }
@@ -1665,6 +1680,7 @@ impl Request {
             Request::NodeRemove { .. } => Op::NodeRemove,
             Request::NodeStop { .. } => Op::NodeStop,
             Request::NodeClose => Op::NodeClose,
+            Request::NodeTunnel { .. } => Op::NodeTunnel,
             Request::JobNew { .. } => Op::JobNew,
             Request::JobList => Op::JobList,
             Request::JobStatus { .. } => Op::JobStatus,
@@ -2047,6 +2063,8 @@ pub enum Reply {
     NodeStop(Stopping),
     /// For [`Request::NodeClose`].
     NodeClose(Closed),
+    /// For [`Request::NodeTunnel`].
+    NodeTunnel(Tunneled),
     /// For [`Request::JobNew`].
     JobNew(JobCreated),
     /// For [`Request::JobList`].
@@ -2173,6 +2191,7 @@ impl Reply {
             Reply::NodeRemove(_) => Op::NodeRemove,
             Reply::NodeStop(_) => Op::NodeStop,
             Reply::NodeClose(_) => Op::NodeClose,
+            Reply::NodeTunnel(_) => Op::NodeTunnel,
             Reply::JobNew(_) => Op::JobNew,
             Reply::JobList(_) => Op::JobList,
             Reply::JobStatus(_) => Op::JobStatus,
@@ -3843,6 +3862,16 @@ pub struct Unpaired {
     pub node: NodeId,
     /// Whether it was paired before.
     pub removed: bool,
+    /// Where the SSH connection to it led, which ended with the pairing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<String>,
+}
+
+/// An SSH connection that leads to another machine's node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tunneled {
+    /// Its end on this machine, `host:port`: where the other node answers.
+    pub addr: String,
 }
 
 /// A node that stops now.
@@ -3892,6 +3921,16 @@ pub struct PeerList {
     pub left_out: u64,
 }
 
+/// The SSH connection this node reaches a peer through (ADR 0035).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTunnel {
+    /// The machine, as the user named it to `ssh`.
+    pub destination: String,
+    /// Why the connection is not up; absent while it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down: Option<String>,
+}
+
 /// One paired peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
@@ -3915,6 +3954,10 @@ pub struct Peer {
     /// Whether that Fabric and this node's cannot work together.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incompatible: bool,
+    /// The SSH connection it is reached through; absent for a peer dialed
+    /// directly, or from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<PeerTunnel>,
 }
 
 /// A peer's answer to a ping.
@@ -5586,6 +5629,11 @@ pub enum Reason {
     InviteRefused,
     /// This node has no address another machine could join at.
     NoInviteAddress,
+    /// The system's `ssh` did not open a connection to a machine.
+    SshFailed {
+        /// The machine, as the user named it.
+        destination: String,
+    },
     /// Jobs run on this node, which a stop would cut off.
     JobsRunning {
         /// How many.
@@ -5785,7 +5833,9 @@ impl Reason {
             | Reason::EpochAhead { .. }
             | Reason::WrongJob { .. } => RefusalKind::NotOwner,
             Reason::Departing { .. } | Reason::Forked { .. } => RefusalKind::Frozen,
-            Reason::Unreachable { .. } | Reason::UnknownPeer { .. } => RefusalKind::Unreachable,
+            Reason::Unreachable { .. } | Reason::UnknownPeer { .. } | Reason::SshFailed { .. } => {
+                RefusalKind::Unreachable
+            }
             Reason::Preflight { .. }
             | Reason::CarryRefused { .. }
             | Reason::JobsRunning { .. }

@@ -214,10 +214,7 @@ impl Endpoint {
                 });
             }
             DialOrder::TcpOnly => {
-                return Ok(Dialed {
-                    connection: self.tcp.connect(peer, addr).await?,
-                    quic_failure: None,
-                });
+                return self.dial_tcp(peer, addr).await;
             }
         }
         let quic_failure = if self.local_addr()?.ip().is_loopback() && !addr.ip().is_loopback() {
@@ -242,6 +239,15 @@ impl Endpoint {
         Ok(Dialed {
             connection,
             quic_failure: Some(quic_failure),
+        })
+    }
+
+    /// Dials `peer` at `addr` over TCP with TLS, whatever the dial order:
+    /// for the end of a tunnel that carries TCP only.
+    pub async fn dial_tcp(&self, peer: NodeId, addr: SocketAddr) -> Result<Dialed, TransportError> {
+        Ok(Dialed {
+            connection: self.tcp.connect(peer, addr).await?,
+            quic_failure: None,
         })
     }
 

@@ -430,6 +430,13 @@ impl PeerBook {
         }
     }
 
+    /// Forgets one address of `node`, which stays paired.
+    pub fn forget_addr(&mut self, node: NodeId, addr: &HostPort) {
+        if let Some(entry) = self.peers.get_mut(&node) {
+            entry.addrs.retain(|known| known != addr);
+        }
+    }
+
     /// Forgets `node`; returns whether it was paired.
     pub fn unpair(&mut self, node: NodeId) -> bool {
         self.peers.remove(&node).is_some()

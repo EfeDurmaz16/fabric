@@ -25,7 +25,7 @@ use crate::api::{
     ManagedJob, ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired,
     PeerList, PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered,
     Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Stopping,
-    Suspended, SystemPath, Unpaired, Welcome,
+    Suspended, SystemPath, Tunneled, Unpaired, Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -321,6 +321,24 @@ impl Client {
         match self.call(&Request::NodeClose, on_event).await? {
             Reply::NodeClose(reply) => Ok(reply),
             other => Err(unexpected(Op::NodeClose, &other)),
+        }
+    }
+
+    /// Opens an SSH connection to the loopback port `remote_port` on
+    /// `destination`, for [`Client::node_join`] to pair over.
+    pub async fn node_tunnel(
+        &self,
+        destination: String,
+        remote_port: u16,
+        on_event: impl FnMut(Event),
+    ) -> Result<Tunneled, ClientError> {
+        let request = Request::NodeTunnel {
+            destination,
+            remote_port,
+        };
+        match self.call(&request, on_event).await? {
+            Reply::NodeTunnel(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeTunnel, &other)),
         }
     }
 

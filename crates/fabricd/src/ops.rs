@@ -139,7 +139,10 @@ impl Node {
                 Reply::NodeAdd(self.node_add(node, addr.as_deref()).await?)
             }
             Request::NodeList => Reply::NodeList(self.node_list()),
-            Request::NodePing { node } => Reply::NodePing(self.node_ping(node).await?),
+            Request::NodePing { node } => {
+                self.await_tunnel(node).await;
+                Reply::NodePing(self.node_ping(node).await?)
+            }
             Request::NodeInvite {
                 addr,
                 ttl_ms,
@@ -148,6 +151,10 @@ impl Node {
             Request::NodeJoin { code } => Reply::NodeJoin(self.node_join(&code).await?),
             Request::NodeRemove { node } => Reply::NodeRemove(self.node_remove(node).await?),
             Request::NodeClose => Reply::NodeClose(self.node_close()?),
+            Request::NodeTunnel {
+                destination,
+                remote_port,
+            } => Reply::NodeTunnel(self.node_tunnel(&destination, remote_port).await?),
             Request::NodeStop { force } => Reply::NodeStop(self.node_stop(force).await?),
             Request::JobNew {
                 repo,
@@ -331,6 +338,7 @@ impl Node {
                 | Request::NodeRemove { .. }
                 | Request::NodeStop { .. }
                 | Request::NodeClose
+                | Request::NodeTunnel { .. }
                 | Request::Doctor { .. }
         );
         if reads && !self.is_recovered() {
@@ -383,8 +391,13 @@ impl Node {
         .await
         .map_err(|e| NodeError::Task(e.to_string()))??;
         self.close_sessions(node);
+        let tunnel = self.end_tunnel(node).await;
         self.keep_joined(node, false)?;
-        Ok(Unpaired { node, removed })
+        Ok(Unpaired {
+            node,
+            removed,
+            tunnel: tunnel?,
+        })
     }
 
     /// What people call `node`, if it has a name here.
@@ -427,6 +440,7 @@ impl Node {
                 node: entry.node(),
                 addrs: entry.addrs().iter().map(ToString::to_string).collect(),
                 connected: self.open_session(entry.node()).is_some(),
+                tunnel: self.tunnel_state(entry.node()),
             })
             .collect();
         let (left_out, peers) = latest_within(peers, budget);

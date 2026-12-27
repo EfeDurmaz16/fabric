@@ -1,0 +1,26 @@
+{
+  "kind": "node_list",
+  "peers": [
+    {
+      "node": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba",
+      "addrs": [
+        "127.0.0.1:52100"
+      ],
+      "connected": true,
+      "tunnel": {
+        "destination": "me@box.example"
+      }
+    },
+    {
+      "node": "fab1ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambq",
+      "addrs": [
+        "127.0.0.1:52101"
+      ],
+      "connected": false,
+      "tunnel": {
+        "destination": "box",
+        "down": "Permission denied (publickey)"
+      }
+    }
+  ]
+}

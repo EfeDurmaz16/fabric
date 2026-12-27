@@ -330,6 +330,7 @@ fn lossy(reason: Reason) -> Reason {
         | Reason::BadAddress { .. }
         | Reason::InviteRefused
         | Reason::NoInviteAddress
+        | Reason::SshFailed { .. }
         | Reason::JobsRunning { .. }
         | Reason::Peer { .. }
         | Reason::Fetch { .. }

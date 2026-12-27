@@ -1,0 +1,5 @@
+{
+  "op": "node_tunnel",
+  "destination": "me@box.example",
+  "remote_port": 52011
+}

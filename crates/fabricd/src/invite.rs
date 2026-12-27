@@ -33,6 +33,10 @@ pub(crate) async fn stay_joined(node: Weak<Node>) {
         let joined = lock(&node.joined).clone();
         let mut missing = false;
         for peer in joined {
+            // Its tunnel wakes this loop once it is up.
+            if node.tunnel_to(peer).is_some_and(|one| one.up().is_err()) {
+                continue;
+            }
             if node.open_session(peer).is_some() || !node.peers.snapshot().is_paired(peer) {
                 continue;
             }
@@ -41,13 +45,14 @@ pub(crate) async fn stay_joined(node: Weak<Node>) {
                 missing = true;
             }
         }
+        let rejoin = Arc::clone(&node.rejoin);
         drop(node);
         wait = if missing {
             (wait * 2).min(REJOIN_MAX)
         } else {
             REJOIN_MIN
         };
-        tokio::time::sleep(wait).await;
+        let _ = tokio::time::timeout(wait, rejoin.notified()).await;
     }
 }
 
@@ -110,8 +115,10 @@ impl Node {
                 "this code was made on this machine; run fabric join on the other one",
             ));
         }
+        let tunnel = self.tunnel_at(code.addrs());
         let listen = self.local_addr()?;
-        let ours = if listen.ip().is_loopback() {
+        // Behind a tunnel, the other machine never dials this one.
+        let ours = if listen.ip().is_loopback() || tunnel.is_some() {
             Vec::new()
         } else {
             addresses(listen)
@@ -158,6 +165,9 @@ impl Node {
         })
         .await
         .map_err(|e| NodeError::Task(e.to_string()))??;
+        if let Some(tunnel) = &tunnel {
+            self.adopt_tunnel(tunnel, node).await?;
+        }
         if ours.is_empty() {
             self.keep_joined(node, true)?;
         }

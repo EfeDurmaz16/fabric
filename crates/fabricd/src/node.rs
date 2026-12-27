@@ -130,6 +130,10 @@ pub struct Node {
     client_env: Mutex<Option<ClientEnv>>,
     /// The peers only this node can open a connection to (`invite`).
     pub(crate) joined: Mutex<BTreeSet<NodeId>>,
+    /// Woken when a way to one of them opened.
+    pub(crate) rejoin: Arc<tokio::sync::Notify>,
+    /// The peers behind an SSH connection of this node's.
+    pub(crate) tunnels: crate::tunnel::Tunnels,
     /// The Fabric each peer ran when it last said hello.
     pub(crate) greeted: Mutex<HashMap<NodeId, Greeted>>,
     /// The managed authority, the one writer of the managed journal (ADR 0020).
@@ -215,12 +219,7 @@ impl Node {
         // One stat on the start path. The authority's thread starts only
         // for an existing journal, which it opens and recovers on its own,
         // or with the first managed command; it makes no journal.
-        let trace = cfg
-            .otlp
-            .clone()
-            .map_or_else(crate::otel::Tracer::off, |endpoint| {
-                crate::otel::Tracer::start(endpoint, identity.node_id())
-            });
+        let trace = tracer(&cfg, identity.node_id());
         let mut authority = crate::authority::Authority::start_traced(
             &cfg.state,
             identity.node_id(),
@@ -241,6 +240,8 @@ impl Node {
             id: identity.node_id(),
             client_env: Mutex::new(saved_client_env(&cfg.state)),
             joined: Mutex::new(saved_joined(&cfg.state)),
+            rejoin: Arc::default(),
+            tunnels: crate::tunnel::Tunnels::default(),
             greeted: Mutex::default(),
             cfg,
             version: VersionText::new(env!("CARGO_PKG_VERSION"))?,
@@ -301,10 +302,11 @@ impl Node {
     }
 
     /// Called by `fabric serve` once it was told to stop, while it still
-    /// holds the node and so the state directory. It does nothing outside
-    /// the end-to-end test, which can arm the `while_stopping` fault point
-    /// here to make the stop slow.
+    /// holds the node and so the state directory. It ends what the node
+    /// started for itself. The end-to-end test can arm the `while_stopping`
+    /// fault point here to make the stop slow.
     pub async fn stopping(&self) {
+        self.stop_tunnels().await;
         self.trace.flush(crate::otel::FLUSH_DEADLINE).await;
         crate::faults::hit(crate::faults::Point::WhileStopping).await;
     }
@@ -362,6 +364,7 @@ impl Node {
             }
         }));
         tokio::spawn(crate::dispatch::run(Arc::clone(&self)));
+        self.start_tunnels().await;
         tokio::spawn(crate::invite::stay_joined(Arc::downgrade(&self)));
         tokio::spawn(accept_on(self.endpoint(), Arc::downgrade(&self)));
         loop {
@@ -596,11 +599,15 @@ impl Node {
             .filter(|addrs| !addrs.is_empty())
             .ok_or(NodeError::UnknownPeer(peer))?;
         let unreachable = |reason: String| NodeError::Unreachable { peer, reason };
-        let dialed = self
-            .endpoint()
-            .dial_any(peer, &addrs)
-            .await
-            .map_err(|e| unreachable(e.to_string()))?;
+        let dialed = match self.tunnel_to(peer) {
+            Some(tunnel) => self.dial_through(peer, &tunnel, addrs).await,
+            None => self
+                .endpoint()
+                .dial_any(peer, &addrs)
+                .await
+                .map_err(|e| e.to_string()),
+        }
+        .map_err(unreachable)?;
         if let Some(quic) = dialed.quic_failure() {
             tracing::info!(%peer, reason = %quic, "QUIC failed; the session runs on TCP with TLS");
         }
@@ -624,6 +631,33 @@ impl Node {
             tokio::task::spawn_blocking(move || peers.update(|book| book.seen(peer, now))).await;
         self.register(Arc::clone(&session), Side::Dialed);
         Ok(session)
+    }
+
+    /// Dials `peer` through its tunnel, which carries TCP only, and then at
+    /// its other addresses, if it was also paired without one.
+    async fn dial_through(
+        &self,
+        peer: NodeId,
+        tunnel: &crate::tunnel::Tunnel,
+        mut addrs: Vec<fabric_net::peers::HostPort>,
+    ) -> Result<fabric_net::endpoint::Dialed, String> {
+        let endpoint = self.endpoint();
+        let failed = match tunnel.up() {
+            Ok(at) => {
+                addrs.retain(|addr| *addr != at.into());
+                match endpoint.dial_tcp(peer, at).await {
+                    Ok(dialed) => return Ok(dialed),
+                    Err(e) => format!(
+                        "the SSH connection is up, but this node does not answer behind it ({e}). Its Fabric may be stopped; run fabric add again"
+                    ),
+                }
+            }
+            Err(reason) => format!("no SSH connection: {reason}"),
+        };
+        if addrs.is_empty() {
+            return Err(failed);
+        }
+        endpoint.dial_any(peer, &addrs).await.map_err(|_| failed)
     }
 
     /// The job's lock, if this node knows the job.
@@ -700,6 +734,14 @@ impl Node {
         let mut done = self.recovered.subscribe();
         let _ = done.wait_for(|done| *done).await;
     }
+}
+
+/// The exporter of this node's traces, if the user asked for one.
+fn tracer(cfg: &NodeConfig, node: NodeId) -> crate::otel::Tracer {
+    let endpoint = cfg.otlp.clone();
+    endpoint.map_or_else(crate::otel::Tracer::off, |endpoint| {
+        crate::otel::Tracer::start(endpoint, node)
+    })
 }
 
 fn saved_joined(state: &StateDir) -> BTreeSet<NodeId> {
@@ -858,7 +900,7 @@ fn open_store(dir: &std::path::Path) -> Result<Store, NodeError> {
 /// where the adapters keep departure records and the Claude config lock
 /// under `~/.fabric`, which is the state directory unless `FABRIC_HOME`
 /// names another.
-const STATE_ENTRIES: [&str; 21] = [
+const STATE_ENTRIES: [&str; 22] = [
     crate::model_gate::SOCKET_NAME,
     "agent",
     "at-login.json",
@@ -880,6 +922,7 @@ const STATE_ENTRIES: [&str; 21] = [
     "peers.lock",
     "serve.json",
     "store",
+    "tunnels",
 ];
 
 /// Names this node after its computer. A node without a name still runs.

@@ -96,6 +96,7 @@ import {
   type Suspended,
   type SystemPath,
   type Closed,
+  type Tunneled,
   type Stopping,
   type Unpaired,
   type Welcome,
@@ -288,6 +289,15 @@ export class FabricClient {
    */
   nodeClose(options?: CallOptions): Promise<Closed> {
     return this.call({ op: "node_close" }, options);
+  }
+
+  /**
+   * Opens an SSH connection from the node to the loopback port `remotePort`
+   * on `destination`, a machine as the user names it to `ssh`. Pair with an
+   * invite made there with `tunnel` at the reply's `addr`.
+   */
+  nodeTunnel(destination: string, remotePort: number, options?: CallOptions): Promise<Tunneled> {
+    return this.call({ op: "node_tunnel", destination, remote_port: remotePort }, options);
   }
 
   /** Ends the node's process after it answers. Refused while jobs run there, unless `force`. */
