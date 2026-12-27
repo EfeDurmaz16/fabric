@@ -1151,7 +1151,9 @@ Arguments:
   [MANIFEST]  Version 1 TOML manifest, or an objective with --agents
 
 Options:
+      --again                          Also take issues that an earlier batch already has a job for
       --agents <N>                     Preview N goals for Git HEAD using local Codex (may incur model costs)
+      --any-author                     Also take issues whose author has no role in the repository. Their text becomes an agent's prompt
       --approve <DIGEST>               Submit an unchanged preview from this project without replanning
       --capsule-auto [<NODE>]          Allow one paid start. Omit NODE to use the sole configured overflow primary
       --capsule-last <NODE>            Assign the last of at least two planned goals to a paid Capsule primary
@@ -1163,6 +1165,7 @@ Options:
       --harness <HARNESS>              Agent for the goals. Name two, as in claude,codex, to give them the goals in turn. Defaults to the agent fabric init chose, or codex
       --herdr <CONFIG>                 Run one or two goals through a trusted `FABRIC_HERDR_DRIVER` script (experimental)
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
+      --issues <LABEL>                 Take the open GitHub issues with this label as the goals, one job each. Asks before it starts them
       --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal
       --no-restart                     Leave a job alone when its machine is lost or out of quota. By default it starts again on another one
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
@@ -1170,6 +1173,7 @@ Options:
       --policy <POLICY>                Choose auto-cost, auto-balance or auto-performance for approved overflow
       --replay-safe                    Confirm selected goals can restart from an acknowledged checkpoint
       --repo <REPO>                    Project root. Defaults to the current directory
+      --yes                            Start the jobs for the issues without asking
 
 Global Options: See `fabric --help`
 
@@ -1182,6 +1186,9 @@ Examples:
 
   Choose a Codex model
     fabric run --goal <TEXT> --model <MODEL>
+
+  Show the GitHub issues with a label as jobs
+    fabric run --issues <LABEL> --plan
 
   Check routes offline
     fabric run <MANIFEST> --plan

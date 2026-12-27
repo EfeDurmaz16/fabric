@@ -604,6 +604,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "Choose a Codex model",
                 "fabric run --goal <TEXT> --model <MODEL>",
             ),
+            (
+                "Show the GitHub issues with a label as jobs",
+                "fabric run --issues <LABEL> --plan",
+            ),
             ("Check routes offline", "fabric run <MANIFEST> --plan"),
             (
                 "Submit every goal from a fleet manifest",
@@ -1920,13 +1924,14 @@ pub(crate) fn consent(
     Err(refused.into())
 }
 
-/// The commands a node's sentence names in backticks, `fabric ...` ones only.
+/// The commands a sentence names in backticks: `fabric ...` ones, and the
+/// sign-in of the GitHub CLI.
 fn named_commands(message: &str) -> Vec<String> {
     message
         .split('`')
         .skip(1)
         .step_by(2)
-        .filter(|quoted| quoted.starts_with("fabric "))
+        .filter(|quoted| quoted.starts_with("fabric ") || *quoted == "gh auth login")
         .map(str::to_owned)
         .collect()
 }
@@ -2123,10 +2128,10 @@ impl Run {
                 label: "Approve and run again".to_owned(),
                 argv: self.again_with("--yes"),
                 when: Some(
-                    if self.path() == "fabric uninstall" {
-                        "Only after a human approves: removes the files the message names"
-                    } else {
-                        "Only after a human approves: runs the setup steps this node has not run for the job"
+                    match self.path().as_str() {
+                        "fabric uninstall" => "Only after a human approves: removes the files the message names",
+                        "fabric run" => "Only after a human approves: starts one agent run for each issue listed",
+                        _ => "Only after a human approves: runs the setup steps this node has not run for the job",
                     }
                     .to_owned(),
                 ),
