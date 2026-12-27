@@ -1,5 +1,6 @@
 mod actions;
 mod fleet;
+mod machines;
 
 use axum::{
     Json,
@@ -108,7 +109,14 @@ impl Gate {
     fn allows_write(&self, headers: &HeaderMap, path: &str) -> bool {
         matches!(
             path,
-            "/api/run" | "/api/plan" | "/api/accept" | "/api/preview" | "/api/verify"
+            "/api/run"
+                | "/api/plan"
+                | "/api/accept"
+                | "/api/preview"
+                | "/api/verify"
+                | "/api/invite"
+                | "/api/remove"
+                | "/api/cancel"
         ) && self.permits(headers, path)
             && headers.contains_key(header::ORIGIN)
             && headers.get("x-fabric-action").is_some_and(|v| v == "1")
@@ -179,6 +187,7 @@ fn asset(name: &str) -> Response {
     ([(header::CONTENT_TYPE, mime)], content).into_response()
 }
 
+#[derive(Clone)]
 struct Project {
     root: PathBuf,
     binary: PathBuf,
@@ -243,7 +252,10 @@ async fn write_action(
         )
             .into_response();
     };
-    let (status, result) = actions::execute(&action, &project.root, &project.binary, &body).await;
+    let (status, result) = match machines::parse(&action, &body) {
+        Some(control) => machines::execute(project, control).await,
+        None => actions::execute(&action, &project.root, &project.binary, &body).await,
+    };
     (status, Json(result)).into_response()
 }
 
@@ -306,6 +318,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(|Path(name): Path<String>| async move { asset(&name) }),
         )
         .route("/api/fleet", get(fleet::snapshot))
+        .route("/api/machines", get(machines::list))
+        .route("/api/machines/{node}", get(machines::detail))
         .route("/api/batches/{batch}/diff", get(batch_diff))
         .route("/api/{action}", post(write_action).with_state(project))
         .layer(DefaultBodyLimit::max(16 * 1024))

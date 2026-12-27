@@ -107,15 +107,8 @@ impl Capsule {
     }
 
     fn new(primary: String, model: String) -> Option<Self> {
-        let encoded = primary.strip_prefix("fab1")?;
-        // Canonical unpadded base32 of a 32-byte Fabric node ID.
-        (encoded.len() == 52
-            && encoded.ends_with(['a', 'q'])
-            && encoded
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
-            && model_name(&model))
-        .then_some(Self { primary, model })
+        (crate::machines::node_id(&primary) && model_name(&model))
+            .then_some(Self { primary, model })
     }
 
     pub(crate) fn info(&self) -> Value {
@@ -123,7 +116,7 @@ impl Capsule {
     }
 }
 
-fn job_id(name: &str) -> bool {
+pub(crate) fn job_id(name: &str) -> bool {
     name.len() == 26
         && name.as_bytes()[0] <= b'7'
         && name

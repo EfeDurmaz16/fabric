@@ -73,10 +73,21 @@ fn project_activity(value: &Value) -> Option<Value> {
     Some(activity)
 }
 
-async fn command(args: &[&str]) -> Option<Value> {
-    let _permit = READERS.try_acquire().ok()?;
+pub(crate) async fn command(args: &[&str]) -> Option<Value> {
+    read(args, &READERS, Duration::from_secs(10)).await
+}
+
+/// For a command that asks tools on another machine. It has its own places,
+/// so the job list never waits for it.
+pub(crate) async fn slow_command(args: &[&str]) -> Option<Value> {
+    static SLOW: Semaphore = Semaphore::const_new(2);
+    read(args, &SLOW, Duration::from_secs(30)).await
+}
+
+async fn read(args: &[&str], places: &'static Semaphore, limit: Duration) -> Option<Value> {
     let exe = env::var_os("FABRIC_BIN").unwrap_or_else(|| OsString::from("fabric"));
-    timeout(Duration::from_secs(10), async {
+    timeout(limit, async {
+        let _permit = places.acquire().await.ok()?;
         let mut child = Command::new(exe)
             .args(args)
             .arg("--json")
@@ -132,6 +143,31 @@ fn read_batches(home: PathBuf) -> HashMap<String, String> {
         }
     }
     groups
+}
+
+/// The first line of each goal, to name a job by. The rest of a goal, like
+/// everything else the listing holds, stays here.
+fn titles(listing: &Value) -> HashMap<String, String> {
+    let jobs = listing["jobs"].as_array().into_iter().flatten();
+    jobs.filter_map(|job| {
+        let line = job["goal"].as_str()?.lines().find(|l| !l.trim().is_empty())?;
+        // Invisible and direction characters could make one job look like another.
+        let title: String = line
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(*c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff))
+            .take(160)
+            .collect();
+        Some((job["job"].as_str()?.to_owned(), title))
+    })
+    .collect()
+}
+
+fn name_jobs(fleet: &mut Value, titles: &HashMap<String, String>) {
+    for row in fleet["outcomes"].as_array_mut().into_iter().flatten() {
+        let title = row["job"].as_str().and_then(|job| titles.get(job));
+        row["title"] = json!(title);
+    }
 }
 
 fn project(ps: &Value, groups: &HashMap<String, String>) -> Option<Value> {
@@ -219,10 +255,15 @@ fn project_batch(ps: &Value, batch: &str) -> Option<Value> {
 async fn read_status(batch: Option<&str>) -> Value {
     // Ask for the exact batch even after it leaves the authority's list
     // window. A failed lookup must never fall back to unrelated jobs.
+    // A job without a name is still shown, so a failed listing is no error.
+    let listing = async { command(&["managed", "ls"]).await.unwrap_or_default() };
     if let Some(batch) = batch {
-        if let Some(ps) = command(&["ps", batch]).await
-            && let Some(fleet) = project_batch(&ps, batch)
+        let args = ["ps", batch];
+        let (ps, listing) = tokio::join!(command(&args), listing);
+        if let Some(ps) = ps
+            && let Some(mut fleet) = project_batch(&ps, batch)
         {
+            name_jobs(&mut fleet, &titles(&listing));
             return json!({"fleet":fleet,"error":null});
         }
         return json!({"fleet":{"jobs":[],"outcomes":[],"left_out":0},"error":"Cannot read this batch. Check its ID and the Fabric home used by this dashboard."});
@@ -230,12 +271,14 @@ async fn read_status(batch: Option<&str>) -> Value {
     let home = env::var_os("FABRIC_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".fabric")));
-    if let Some(ps) = command(&["ps"]).await {
+    let (ps, listing) = tokio::join!(command(&["ps"]), listing);
+    if let Some(ps) = ps {
         let groups =
             tokio::task::spawn_blocking(move || home.map(read_batches).unwrap_or_default())
                 .await
                 .unwrap_or_default();
-        if let Some(fleet) = project(&ps, &groups) {
+        if let Some(mut fleet) = project(&ps, &groups) {
+            name_jobs(&mut fleet, &titles(&listing));
             return json!({"fleet":fleet,"error":null});
         }
     }
@@ -370,6 +413,20 @@ mod tests {
         ps["outcomes"][0]["activity"]["state"] = json!("private");
         let fleet = project(&ps, &HashMap::new()).unwrap();
         assert!(fleet["outcomes"][0].get("activity").is_none());
+    }
+
+    #[test]
+    fn a_job_is_named_by_the_first_line_of_its_goal() {
+        let listing = json!({"jobs":[
+            {"job":"J","goal":"\n Fix \u{202e}login\u{7}\nprivate","tasks":["private"]},
+            {"job":"K","goal":"x".repeat(500)},
+        ]});
+        let mut fleet = json!({"outcomes":[{"job":"J"},{"job":"K"},{"job":"L"}]});
+        name_jobs(&mut fleet, &titles(&listing));
+        assert_eq!(fleet["outcomes"][0]["title"], "Fix login");
+        assert_eq!(fleet["outcomes"][1]["title"].as_str().unwrap().len(), 160);
+        assert!(fleet["outcomes"][2]["title"].is_null());
+        assert!(!fleet.to_string().contains("private"));
     }
 
     #[test]
