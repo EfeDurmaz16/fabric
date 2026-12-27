@@ -6,7 +6,6 @@
 //! the job history, goes only under `--delete-state`. The workspaces of
 //! jobs in `~/fabric/jobs` are the user's work and always stay.
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -239,16 +238,6 @@ fn other_programs(bin: &Path) -> Vec<String> {
     names
 }
 
-/// Asks on the terminal. Anything but one of `words` is a no.
-pub(crate) fn confirm(question: &str, words: &[&str]) -> Result<bool> {
-    let mut stderr = std::io::stderr();
-    write!(stderr, "{question} ")?;
-    stderr.flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    Ok(words.contains(&answer.trim()))
-}
-
 fn remove(path: &Path) -> Result<()> {
     fs::remove_file(path).with_context(|| format!("remove {}", path.display()))
 }
@@ -291,20 +280,13 @@ pub(crate) async fn run(args: &Args, run: &contract::Run) -> Result<ExitCode> {
     let lines = plan.lines(&home, &state, &installed);
     run.notes().print(&lines)?;
     if !args.yes {
-        if !run.modes.interactive {
-            let mut refusal = Refused::local(
-                RefusalKind::NeedsForce,
-                "confirmation_required",
-                "Nothing was removed. fabric uninstall needs a yes to remove these files.".into(),
-            );
-            refusal.data = Some(json!({ "plan": lines }));
-            return Err(refusal.into());
-        }
-        let agreed = confirm(
+        let agreed = contract::consent(
+            run,
             "Remove these files? [y/N]",
-            &["y", "Y", "yes", "Yes", "YES"],
+            "Nothing was removed. fabric uninstall needs a yes to remove these files.",
+            || json!({ "plan": lines }),
         )? && (plan.state.is_none()
-            || confirm(
+            || contract::confirm(
                 "To delete the identity key and the job history, type delete:",
                 &["delete"],
             )?);

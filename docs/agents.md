@@ -47,7 +47,8 @@ A command that worked names the one that comes next, where there is one, as an e
 | `fabric run` | `fabric ps <BATCH> --watch` |
 | `fabric ps <BATCH> --watch`, `fabric run --follow` | `fabric diff <BATCH>` |
 | `fabric diff <BATCH>` | `fabric accept <BATCH> --all`, or the jobs that changed something |
-| `fabric accept <BATCH> --all` | the same with `--apply <DIGEST>` |
+| `fabric run --issues <LABEL>` | `fabric ps <BATCH> --watch` |
+| `fabric accept <BATCH> --all` | the same with `--apply <DIGEST>`. For a batch of [issues](guides/issues.md), a second entry with `--pr <DIGEST>` |
 
 `fabric job new` names `job run`, and `job suspend` names `job resume`. Where `when` says that the user agrees, an agent should ask first. A command that ends the work, such as an applied patch, names nothing, and inside a job no command does.
 

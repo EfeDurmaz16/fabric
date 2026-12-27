@@ -1,4 +1,5 @@
-//! Apply exactly the reviewed outputs, without staging or committing them.
+//! Apply exactly the reviewed outputs, without staging or committing them,
+//! or hand them to `pull` for one draft pull request.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -16,8 +17,8 @@ use fabric_store::policy::IgnorePolicy;
 use serde_json::json;
 
 use super::resolve::{Merge, Merged, Start, Task};
-use super::{diff, fleet, resolve, source};
-use crate::{Refused, contract, next};
+use super::{batch, diff, fleet, pull, resolve, source};
+use crate::{Notes, Refused, contract, next};
 
 // What the owner lets the check run on: one previewed result, or whatever the
 // jobs and an agent's merge of them turn out to be.
@@ -53,20 +54,36 @@ pub(crate) struct Args {
     /// Without a digest, check whatever the jobs and their merge produced, and
     /// let an agent repair a combination that fails.
     /// Only verify trusted code. The disposable copy is not a sandbox.
-    #[arg(long, value_name = "DIGEST", num_args = 0..=1, default_missing_value = "any", conflicts_with = "apply")]
+    #[arg(long, value_name = "DIGEST", num_args = 0..=1, default_missing_value = "any", conflicts_with_all = ["apply", "pr"])]
     verify: Option<Verify>,
     /// Apply only the exact digest from a previous preview.
-    #[arg(long, value_name = "DIGEST")]
+    #[arg(long, value_name = "DIGEST", conflicts_with = "pr")]
     apply: Option<String>,
+    /// Open one draft pull request with exactly this digest from a previous preview.
+    /// It closes the GitHub issues whose jobs are in the patch. Asks before it pushes.
+    /// For a batch from fabric run --issues. The checkout stays as it is.
+    #[arg(long, value_name = "DIGEST")]
+    pr: Option<String>,
+    /// Push and open the pull request without asking.
+    #[arg(long, requires = "pr")]
+    yes: bool,
     /// Start no agent when two jobs changed the same lines. Choose with --job.
     #[arg(long)]
     no_merge: bool,
 }
 
 impl Args {
+    /// The digest of the one result the user approved.
+    fn approved(&self) -> Option<&String> {
+        self.apply.as_ref().or(self.pr.as_ref())
+    }
+
     // A digest names one exact result, so it never changes that result.
     fn start(&self) -> Start {
-        if self.no_merge || self.apply.is_some() || matches!(self.verify, Some(Verify::Exact(_))) {
+        if self.no_merge
+            || self.approved().is_some()
+            || matches!(self.verify, Some(Verify::Exact(_)))
+        {
             Start::Never
         } else {
             Start::IfMissing
@@ -92,7 +109,7 @@ impl Args {
     }
 }
 
-fn git(root: &Path) -> Result<Command> {
+pub(super) fn git(root: &Path) -> Result<Command> {
     let mut cmd = Command::new("git");
     cmd.current_dir(root)
         .env_clear()
@@ -477,7 +494,7 @@ impl Check {
             .join(format!("verified-{preview}"));
         // Serialize CLI and dashboard callers across invalidation, execution
         // and publication or application. The receipt itself gets replaced.
-        let lock = if args.verify.is_some() || args.apply.is_some() {
+        let lock = if args.verify.is_some() || args.approved().is_some() {
             let lock = fs::File::options()
                 .create(true)
                 .write(true)
@@ -567,13 +584,13 @@ impl Check {
     }
 
     fn digest(&self, args: &Args) -> Result<&str> {
-        if args.apply.is_some() {
+        if args.approved().is_some() {
             ensure!(
                 read_owned(&self.receipt)?.as_deref() == Some(self.passed.as_bytes()),
                 "missing successful verification, verify this selection first"
             );
         }
-        if args.apply.is_some() || args.verify.is_some() {
+        if args.approved().is_some() || args.verify.is_some() {
             Ok(&self.passed)
         } else {
             Ok(&self.preview)
@@ -611,7 +628,7 @@ fn scoped_checkout(
         return Ok(None);
     }
     let full = source::stage(project, &[])?;
-    super::batch::check_scoped_base(batch, &full)?;
+    batch::check_scoped_base(batch, &full)?;
     Ok(Some(full))
 }
 
@@ -835,7 +852,7 @@ async fn gather(
 }
 
 pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) -> Result<ExitCode> {
-    args.batch = super::batch::resolve_id(&args.batch)?;
+    args.batch = batch::resolve_id(&args.batch)?;
     let project = std::env::current_dir()?.canonicalize()?;
     let head = clean_head(&project)?;
     client.node_id(|_| {}).await.map_err(Refused::from_client)?;
@@ -858,6 +875,12 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         requests,
     };
     let script = owner_script(&project)?;
+    // --all refuses such a job. One that --job names has nothing to close.
+    let idle = tasks
+        .iter()
+        .filter(|task| task.changed.is_empty())
+        .map(|task| task.job.clone())
+        .collect::<BTreeSet<_>>();
     // A merge is one more job over the whole source. Jobs that were each
     // allowed to see only some files have not agreed to that.
     let merge = (!selected.sources.scoped() && tasks.len() > 1)
@@ -872,7 +895,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
                 script: script
                     .as_ref()
                     .map(|script| ChunkId::of(script).to_string()),
-                model: super::batch::batch_model(&args.batch)?,
+                model: batch::batch_model(&args.batch)?,
                 selection: ChunkId::of(&serde_json::to_vec(&selected.requests)?).to_string(),
             })
         })
@@ -904,15 +927,115 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         Some(check) => check.digest(&args)?.to_owned(),
         None => proposal.selection.clone(),
     };
-    if let Some(expected) = &args.apply {
+    if let Some(expected) = args.approved() {
         ensure!(
             *expected == digest,
             "stale approval, preview the selected jobs again"
         );
+    }
+    if args.pr.is_some() {
+        return open_pull(
+            &selected,
+            &args,
+            &proposal,
+            &idle,
+            merge.as_ref(),
+            check.as_ref(),
+            run,
+        )
+        .await;
+    }
+    if args.apply.is_some() {
         apply(&project, &proposal.patch, false)?;
     }
     let shown = (project.as_path(), head.as_str());
     report(&args, run, shown, proposal, &digest, check.as_ref())
+}
+
+/// Everything `--apply` checks has passed. What is left is GitHub's part.
+async fn open_pull(
+    selected: &Selected<'_>,
+    args: &Args,
+    proposal: &Proposal,
+    idle: &BTreeSet<String>,
+    merge: Option<&Merge<'_>>,
+    check: Option<&Check>,
+    run: &contract::Run,
+) -> Result<ExitCode> {
+    let issues = batch::batch_issues(selected.batch)?;
+    let mut jobs = Vec::new();
+    let mut closes = Vec::new();
+    let mut dropped = Vec::new();
+    for &(index, _) in &selected.requests {
+        let job = selected.jobs[index].as_str();
+        jobs.push(job);
+        let Some(issue) = issues.get(index).cloned() else {
+            continue;
+        };
+        let gone = idle.contains(job)
+            || merge
+                .zip(proposal.merged.as_ref())
+                .is_some_and(|(merge, merged)| merge.dropped(merged, job));
+        if gone {
+            dropped.push(issue);
+        } else {
+            closes.push(issue);
+        }
+    }
+    let found = pull::prepare(pull::Approved {
+        project: selected.project,
+        head: selected.head,
+        patch: &proposal.patch,
+        files: &proposal.files,
+        batch: selected.batch,
+        jobs,
+        closes,
+        dropped,
+        merged: proposal.merged.is_some(),
+        verified: check.is_some(),
+        command: format!(
+            "{} --pr {}",
+            args.command(),
+            args.pr.as_deref().unwrap_or_default()
+        ),
+        interactive: run.modes.interactive,
+    })?;
+    let mut doc = match found {
+        pull::Found::Open(doc) => {
+            run.notes().print(&[format!(
+                "These jobs already have a pull request ({}). Nothing was pushed.",
+                doc["state"].as_str().unwrap_or_default()
+            )])?;
+            doc
+        }
+        pull::Found::Plan(plan) => {
+            run.notes().print(&plan.lines())?;
+            if !args.yes
+                && !contract::consent(
+                    run,
+                    "Push this branch and open the draft pull request? [y/N]",
+                    "Nothing was pushed. fabric accept --pr needs a yes to this branch and this text.",
+                    || plan.document(),
+                )?
+            {
+                Notes::Stderr.print(&["Nothing was pushed."])?;
+                return Ok(ExitCode::from(1));
+            }
+            // The question can stay open for long.
+            selected
+                .confirm(proposal, check.map(|check| &check.script))
+                .await?;
+            plan.publish()?
+        }
+    };
+    if run.modes.json {
+        doc["batch"] = json!(selected.batch);
+        doc["jobs"] = json!(args.jobs);
+        contract::print_document(run.modes, &doc)?;
+    } else {
+        Notes::Stdout.print(&[doc["pull_request"].as_str().unwrap_or_default()])?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 impl Args {
@@ -950,6 +1073,9 @@ fn report(
         })
     });
     let command = args.command();
+    // Only what --apply would take can go to GitHub.
+    let pull =
+        !applied && (check.is_none() || passed) && !batch::batch_issues(&args.batch)?.is_empty();
     if run.modes.json {
         let text = json_patch(&bytes, applied);
         let option = if check.is_some() && !passed {
@@ -958,16 +1084,19 @@ fn report(
             "--apply"
         };
         let next = (!applied).then(|| next::use_patch(&command, option, digest));
-        next::print_document(
-            run,
-            json!({
-                "batch":args.batch,"jobs":args.jobs,"files":files,"digest":digest,"applied":applied,
-                "head":head,"project":project.file_name().and_then(|s| s.to_str()),
-                "patch":text,"patch_bytes":bytes.len(),"patch_digest":hash,
-                "verification":verification,"merge":merged,
-            }),
-            next.as_ref(),
-        )?;
+        let mut doc = json!({
+            "batch":args.batch,"jobs":args.jobs,"files":files,"digest":digest,"applied":applied,
+            "head":head,"project":project.file_name().and_then(|s| s.to_str()),
+            "patch":text,"patch_bytes":bytes.len(),"patch_digest":hash,
+            "verification":verification,"merge":merged,
+        });
+        if let Some(next) = &next {
+            next::add(&mut doc, next);
+        }
+        if pull {
+            next::add(&mut doc, &next::open_pull_request(&command, digest));
+        }
+        contract::print_document(run.modes, &doc)?;
     } else {
         let mut out = std::io::stdout().lock();
         writeln!(
@@ -979,30 +1108,7 @@ fn report(
             writeln!(out, "  {file:?}")?;
         }
         if let Some(merged) = &merged {
-            writeln!(
-                out,
-                "An agent merged these jobs in job {}.{}",
-                merged.job,
-                if applied {
-                    ""
-                } else {
-                    " Read the result before you apply it."
-                }
-            )?;
-            for (file, task) in &merged.one_sided {
-                writeln!(
-                    out,
-                    "  {file:?} is only what {} wrote. Check that nothing is missing.",
-                    format_args!("job {task}")
-                )?;
-            }
-            for (file, tasks) in &merged.undone {
-                writeln!(
-                    out,
-                    "  {file:?} is back to the original. The edits of job {} are gone.",
-                    tasks.join(" and job ")
-                )?;
-            }
+            write_merge(&mut out, merged, applied)?;
         }
         if applied {
             writeln!(out, "Applied to the working tree. Review with git status.")?;
@@ -1029,9 +1135,43 @@ fn report(
                     "Preview only. To apply, run {command} --apply {digest}"
                 )?,
             }
+            if pull {
+                writeln!(
+                    out,
+                    "To open one draft pull request with it, run {command} --pr {digest}"
+                )?;
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn write_merge(out: &mut impl Write, merged: &Merged, applied: bool) -> Result<()> {
+    writeln!(
+        out,
+        "An agent merged these jobs in job {}.{}",
+        merged.job,
+        if applied {
+            ""
+        } else {
+            " Read the result before you apply it."
+        }
+    )?;
+    for (file, task) in &merged.one_sided {
+        writeln!(
+            out,
+            "  {file:?} is only what {} wrote. Check that nothing is missing.",
+            format_args!("job {task}")
+        )?;
+    }
+    for (file, tasks) in &merged.undone {
+        writeln!(
+            out,
+            "  {file:?} is back to the original. The edits of job {} are gone.",
+            tasks.join(" and job ")
+        )?;
+    }
+    Ok(())
 }
 
 // Never pass an abbreviated patch off as complete to clients.

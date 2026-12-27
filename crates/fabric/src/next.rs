@@ -12,9 +12,15 @@ use serde_json::{Value, json};
 use crate::contract::{self, Next, Run};
 use crate::guard;
 
-/// Adds `next` to the document of a success, in the shape a failure has.
+/// Adds `next` to the document of a success, in the shape a failure has,
+/// after the ones it has already.
 pub(crate) fn add(doc: &mut Value, next: &Next) {
-    if !guard::inside() {
+    if guard::inside() {
+        return;
+    }
+    if let Some(steps) = doc["next"].as_array_mut() {
+        steps.push(next.document());
+    } else {
         doc["next"] = json!([next.document()]);
     }
 }
@@ -84,6 +90,15 @@ pub(crate) fn use_patch(command: &str, option: &str, digest: &str) -> Next {
         "To apply this patch, run",
         &format!("{command} {option} {digest}"),
         Some(when.into()),
+    )
+}
+
+/// Beside `use_patch`, for a batch whose goals came from GitHub issues.
+pub(crate) fn open_pull_request(command: &str, digest: &str) -> Next {
+    Next::text(
+        "To open one draft pull request with it, run",
+        &format!("{command} --pr {digest}"),
+        Some("The user has read this patch and wants it on GitHub.".into()),
     )
 }
 

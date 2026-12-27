@@ -587,7 +587,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ),
     (
         "accept",
-        &[("Preview an edit", "fabric accept <BATCH> --job <JOB>")],
+        &[
+            ("Preview an edit", "fabric accept <BATCH> --job <JOB>"),
+            (
+                "Open one draft pull request for a batch of issues",
+                "fabric accept <BATCH> --all --pr <DIGEST>",
+            ),
+        ],
     ),
     (
         "diff",
@@ -614,6 +620,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             (
                 "Choose a Codex model",
                 "fabric run --goal <TEXT> --model <MODEL>",
+            ),
+            (
+                "Show the GitHub issues with a label as jobs",
+                "fabric run --issues <LABEL> --plan",
             ),
             ("Check routes offline", "fabric run <MANIFEST> --plan"),
             (
@@ -1901,13 +1911,44 @@ impl Failure {
     }
 }
 
-/// The commands a node's sentence names in backticks, `fabric ...` ones only.
+/// Asks on the terminal. Anything but one of `words` is a no.
+pub(crate) fn confirm(question: &str, words: &[&str]) -> anyhow::Result<bool> {
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{question} ")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(words.contains(&answer.trim()))
+}
+
+/// Asks `question` where a person can answer. Elsewhere it refuses with
+/// `refusal` and what the yes is for, and `--yes` is the way on.
+pub(crate) fn consent(
+    run: &Run,
+    question: &str,
+    refusal: &str,
+    data: impl FnOnce() -> Value,
+) -> anyhow::Result<bool> {
+    if run.modes.interactive {
+        return confirm(question, &["y", "Y", "yes", "Yes", "YES"]);
+    }
+    let mut refused = Refused::local(
+        RefusalKind::NeedsForce,
+        "confirmation_required",
+        refusal.to_owned(),
+    );
+    refused.data = Some(data());
+    Err(refused.into())
+}
+
+/// The commands a sentence names in backticks: `fabric ...` ones, and the
+/// sign-in of the GitHub CLI.
 fn named_commands(message: &str) -> Vec<String> {
     message
         .split('`')
         .skip(1)
         .step_by(2)
-        .filter(|quoted| quoted.starts_with("fabric "))
+        .filter(|quoted| quoted.starts_with("fabric ") || *quoted == "gh auth login")
         .map(str::to_owned)
         .collect()
 }
@@ -2107,6 +2148,8 @@ impl Run {
                     match self.path().as_str() {
                         "fabric uninstall" => "Only after a human approves: removes the files the message names",
                         "fabric add" => "Only after a human approves: makes the changes in data.plan on that machine and pairs it",
+                        "fabric run" => "Only after a human approves: starts one agent run for each issue listed",
+                        "fabric accept" => "Only after a human approves: pushes a branch and opens a draft pull request on GitHub",
                         _ => "Only after a human approves: runs the setup steps this node has not run for the job",
                     }
                     .to_owned(),
@@ -2134,7 +2177,11 @@ impl Run {
             rows: Vec::new(),
             next,
             data: refused.data.clone(),
-            retryable: Some(false),
+            // A second run finds what the first one left on GitHub.
+            retryable: Some(matches!(
+                refused.code.as_str(),
+                "push_failed" | "pull_request_failed"
+            )),
             user_action_required: needs,
         }
     }

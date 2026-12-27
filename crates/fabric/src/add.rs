@@ -23,7 +23,7 @@ use tokio::time::timeout;
 
 use crate::contract::Next;
 use crate::install::{self, Origin};
-use crate::{Notes, Refused, contract, init, names, next, setup, uninstall, update};
+use crate::{Notes, Refused, contract, init, names, next, setup, update};
 
 const HERE: &str = env!("CARGO_PKG_VERSION");
 /// How long one short command on the other machine may take.
@@ -641,7 +641,14 @@ async fn add(
     // Found out before the question, since the answer may be that it cannot be done.
     let script = there.fabric.is_empty().then(installer).transpose()?;
     run.notes().print(&lines)?;
-    if !args.yes && !agreed(run, to, &lines)? {
+    if !args.yes
+        && !contract::consent(
+            run,
+            "Do this? [y/N]",
+            &format!("Nothing was changed. fabric add needs a yes before it changes {to}."),
+            || json!({ "plan": lines }),
+        )?
+    {
         Notes::Stderr.print(&["Nothing was changed."])?;
         return Ok(ExitCode::from(1));
     }
@@ -699,20 +706,6 @@ fn node_has_no_key(error: ClientError) -> anyhow::Error {
         Ok(refusal) => refusal.into(),
         Err(other) => other,
     }
-}
-
-/// Asks for a yes, where someone can give it.
-fn agreed(run: &contract::Run, to: &Destination, lines: &[String]) -> Result<bool> {
-    if !run.modes.interactive {
-        let mut refusal = Refused::local(
-            RefusalKind::NeedsForce,
-            "confirmation_required",
-            format!("Nothing was changed. fabric add needs a yes before it changes {to}."),
-        );
-        refusal.data = Some(json!({ "plan": lines }));
-        return Err(refusal.into());
-    }
-    uninstall::confirm("Do this? [y/N]", &["y", "Y", "yes", "Yes", "YES"])
 }
 
 /// Says what the machine is called and which agent can work there.

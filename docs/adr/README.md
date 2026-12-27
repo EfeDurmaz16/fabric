@@ -44,3 +44,4 @@ How to write one is in [CONTRIBUTING, Decisions](../../CONTRIBUTING.md#decisions
 | [0033](0033-pair-with-a-one-time-invite.md) | Pair two nodes with a one-time invite | proposed, 2026-12-27 |
 | [0034](0034-what-an-agent-may-do-with-fabric.md) | What an agent may do with the fabric command | proposed, 2026-12-27 |
 | [0035](0035-add-a-machine-over-ssh.md) | Add a machine over SSH | proposed, 2026-12-27 |
+| [0036](0036-github-issues-to-one-draft-pull-request.md) | GitHub issues to one draft pull request | proposed, 2026-12-27 |

@@ -21,7 +21,8 @@
 //! gc` after a `SIGKILL` mid capture and mid restore, and `streams` holds
 //! every command's answer to the CLI contract's streams and JSON shape
 //! against a live node. `opencode`, `pi`, `gemini` and `cursor` hold one
-//! row per PR 5 adapter (docs/harness-adapters.md).
+//! row per PR 5 adapter (docs/harness-adapters.md). `issues` takes GitHub
+//! issues to one draft pull request with a fake `gh`.
 
 mod ab;
 mod accept;
@@ -50,6 +51,7 @@ mod gemini;
 mod headless;
 mod init;
 mod invite;
+mod issues;
 mod launch;
 mod legacy;
 mod login;

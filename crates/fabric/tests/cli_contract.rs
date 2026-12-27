@@ -256,14 +256,16 @@ goals = ["demo"]
         "repo" | "path" | "PATH" | "dir" | "workspace" | "cert" | "key" => {
             sandbox.path("repo").display().to_string()
         }
-        "goal" | "prompt" | "reason" | "note" | "TEXT" | "label" | "question" => "demo".to_owned(),
+        "goal" | "prompt" | "reason" | "note" | "TEXT" | "label" | "LABEL" | "question" => {
+            "demo".to_owned()
+        }
         "code" | "CODE" => "fabjoin1example".to_owned(),
         "destination" | "USER@HOST" => "me@box.example".to_owned(),
         "addr" | "HOST:PORT" => "127.0.0.1:7777".to_owned(),
         "operation_key" | "KEY" => "retry-1".to_owned(),
         "REVISION" => "3".to_owned(),
         "candidate" | "CANDIDATE" => "ef".repeat(32),
-        "token" | "BEARER" | "batch" | "BATCH" => "ab".repeat(32),
+        "token" | "BEARER" | "batch" | "BATCH" | "DIGEST" => "ab".repeat(32),
         "actor" | "ACTOR" => "e2e".to_owned(),
         "token_id" | "TOKEN_ID" => "01JABCDEFGHJKMNPQRSTVWXYZ1".to_owned(),
         "parent" | "TASK" => "01JABCDEFGHJKMNPQRSTVWXYZ2".to_owned(),

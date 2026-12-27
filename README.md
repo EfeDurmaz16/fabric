@@ -65,6 +65,8 @@ it before using the printed command to apply it. When two jobs changed the
 same lines, an agent merges them first, and you approve
 [its result](docs/fleet-console.md#when-jobs-conflict) like any other.
 
+The goals can also come from [GitHub issues](docs/guides/issues.md), and the result can become one draft pull request.
+
 ## Let your agent use it
 
 In releases after 0.5.0, this tells Claude Code, Codex and Cursor when to use Fabric and how. Add `--plan` to read it first.
