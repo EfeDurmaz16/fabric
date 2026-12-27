@@ -1,0 +1,31 @@
+# Use Fabric from a coding agent
+
+A coding agent such as Claude Code or Codex can run `fabric` like any other command. This page says what Fabric does to help it, and what it refuses.
+
+## Inside a job
+
+An agent that Fabric started is inside a job. If it ran `fabric run` there, a job would start jobs, and each of those could start more. So the node sets `FABRIC_IN_JOB=1` for every process it starts for a job: the agent, a task's program and a setup step. Where it finds that variable, the `fabric` command runs only what reads or leaves a note:
+
+- `ps`, `diff`, `inspect`, `audit export`, `doctor`, `init --check`, `gc` without `--yes`, and `help`
+- `node id`, `node ls` and `node ping`
+- `job status`, `job ls`, `job log` and `job import`
+- `managed status`, `managed ls`, `managed inspect`, `managed placement-plan` and `managed note`
+- `facade inspect`, `facade watch`, `codex-runner status` and the `psf` commands
+- `checkpoint-fork` and every `workspace` command but `accept`, which make copies of their own
+
+Everything else is refused before it does anything, with the reason `inside_job` and exit code 1. That covers starting or continuing a job, `invite`, `join`, `connect` and `node add`, starting or stopping a node, and `accept`. A command added to Fabric later is refused too, until it is listed as one that only reads.
+
+```text
+Error: Can't use fabric run inside a Fabric job. Finish the work in this folder: Fabric collects it, and the person who started the job takes it from there. To see the jobs, run `fabric ps`.
+
+  To continue, run:
+    fabric ps
+```
+
+A worker on another machine or in a cloud sandbox runs its own node, and that node sets the variable for the agents it starts. It needs a Fabric release that has this rule.
+
+### What this does not protect against
+
+This stops accidents. It is not a security boundary. An agent that wants to get around it can: it may clear the variable, or talk to the node's socket without the `fabric` command. The variable also gets lost where a process does not pass its environment on, for example in a container or an SSH session the agent opens itself, or when an agent is configured to give its shell only a few variables. To confine an agent you do not trust, use the agent's own sandbox, or run it on a machine that holds nothing you need to protect.
+
+A test suite that runs `fabric` against a node of its own should clear `FABRIC_IN_JOB` for those commands, as Fabric's own tests do.

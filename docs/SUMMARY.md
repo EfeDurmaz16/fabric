@@ -12,6 +12,7 @@
 - [Compare outputs](fleet-diff.md)
 - [Plan, run and accept](fleet-console.md)
 - [Route jobs](fleet-routing.md)
+- [Use Fabric from a coding agent](agents.md)
 - [First move](start/first-move.md)
 - [What moves and what does not](start/what-moves.md)
 
