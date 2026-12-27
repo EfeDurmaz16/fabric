@@ -51,7 +51,8 @@ fn stop_ends_this_node_and_can_be_repeated() -> Fallible {
     let pid = user.pid().ok_or("no pid saved")?;
     let stopped = user.ok(&["stop", "--json"])?;
     assert_eq!(stopped["stopped"], true, "{stopped}");
-    assert!(!alive(pid), "the node still runs");
+    // The node gives up its home a moment before its process is gone.
+    wait_until("the end of the node's process", || !alive(pid))?;
     assert!(user.refused(&["node", "id"])?.contains("No Fabric node"));
     let (passed, said) = user.fabric(&["stop"])?;
     assert!(passed && said.contains("No node runs"), "{said}");
@@ -105,7 +106,9 @@ fn stop_names_running_jobs_and_ends_them_only_when_told() -> Fallible {
 
     let stopped = user.ok(&["stop", "--force", "--json"])?;
     assert_eq!(stopped["unfinished"], 1, "{stopped}");
-    assert!(!agents.iter().any(|pid| alive(*pid)), "an agent still runs");
+    wait_until("the end of every agent", || {
+        !agents.iter().any(|pid| alive(*pid))
+    })?;
     assert!(user.refused(&["init"])?.contains("1 unfinished job"));
     Ok(())
 }
