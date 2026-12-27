@@ -45,3 +45,4 @@ How to write one is in [CONTRIBUTING, Decisions](../../CONTRIBUTING.md#decisions
 | [0034](0034-what-an-agent-may-do-with-fabric.md) | What an agent may do with the fabric command | proposed, 2026-12-27 |
 | [0035](0035-add-a-machine-over-ssh.md) | Add a machine over SSH | proposed, 2026-12-27 |
 | [0036](0036-github-issues-to-one-draft-pull-request.md) | GitHub issues to one draft pull request | proposed, 2026-12-27 |
+| [0037](0037-hand-over-the-managing-machine.md) | Hand over the machine that manages the jobs | proposed, 2026-12-27 |

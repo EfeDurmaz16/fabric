@@ -120,6 +120,28 @@ reject an idle directory, an unexpected node, a replaced key and a journal
 from another authority. The foreign version 1 journal stays byte-for-byte
 unchanged.
 
+## Another machine takes over
+
+`fabric backup NODE` makes a paired machine keep a copy of this node's
+journal, and `fabric takeover` there makes it the manager
+([ADR 0037](adr/0037-hand-over-the-managing-machine.md),
+[guide](guides/backup.md)). A person decides. There is no automatic failover
+between machines, for the reasons above.
+
+Schema version 10 holds what this needs. `meta` gains `succession`, `backup`
+and `appointed_term`. The list is named by the time the journal was made and
+the machine that made it, which every journal has, so a copy of an earlier
+version that is put back and migrated again is still the same list. The table
+`handed_over` names the attempts that were live when the jobs changed hands.
+
+Before any migration the journal is copied to `journal.sqlite.v<version>`.
+To go back to the release before, put that file in place of
+`journal.sqlite`. Jobs given after the update are not in it.
+
+`Journal::adopt` checks a copy, makes it name the new manager and syncs it
+under another name, keeps the own journal under `journal.sqlite.<time>`, and
+renames. A kill at any point leaves the one or the other, whole.
+
 ## Identity
 
 | Name | Form | Made by | Meaning |

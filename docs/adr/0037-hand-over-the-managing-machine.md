@@ -1,0 +1,95 @@
+# ADR 0037: Hand over the machine that manages the jobs
+
+Status: proposed, 2026-12-27
+
+## Context
+
+The machine a job was given to manages it: it holds the list of jobs in its journal ([ADR 0020](0020-managed-authority-journal.md)), sends each job to a machine and takes the results. If it is off, agents elsewhere finish what they run and keep their results, but nothing new starts. If it is lost, the list is lost.
+
+`fabric backup NODE` keeps a copy of the list on one other machine. `fabric takeover` there makes that machine the manager. A person decides when.
+
+## What can go wrong
+
+The design follows from these.
+
+1. **Two machines manage the same jobs.** A laptop sleeps, desk takes over, the laptop wakes. It does not know. It sends out jobs that desk sent out too, and takes results. This is the one that costs money and loses work.
+2. **The copy is behind.** What came after the last copy is not in it.
+3. **The copy is broken**, or half of an older one and half of a newer one.
+4. **A job runs twice.** Nobody can tell from desk how far an agent on another machine is.
+5. **An attempt's id is used twice.** The copy is a few seconds old. The laptop may have made an attempt with a number that desk makes again.
+6. **Desk stops in the middle** of a takeover, or the laptop does.
+7. **An old version of Fabric is in the list.** It cannot be told that the manager changed, so it goes on working for the old one.
+8. **A paired machine claims the jobs** without being chosen.
+9. **An old copy of the journal is put back** from a disk backup, and that machine believes it manages the jobs.
+10. **The backup cannot reach a machine.** A server added over SSH is reached only from the laptop.
+
+## Decision
+
+### Who manages a list is signed
+
+Each list has a name, its *lineage*: a digest of the machine that made it and of when it was made. A *succession* is the lineage and a chain of steps. Each step gives a term and the next manager, signed by the manager before it. Whoever holds one can check it without asking anybody, and nobody but the manager can name the next one.
+
+The highest succession wins on every machine, by term and then by manager. A machine that saw a higher one refuses launches, instructions and answers from a manager below it, stops the runs that manager gave it, and keeps that across a restart. A node that was replaced writes nothing to its journal any more.
+
+Choosing a backup signs the next step in advance. So the laptop does not have to be there when desk takes over. Each choice gets a new term, so an earlier backup cannot win over a later one.
+
+A machine tells what it knows about hand-overs at the start of every session. So the laptop hears that it was replaced from the first machine it reaches, whichever that is. A laptop that starts with a backup chosen asks it first, for up to 20 seconds, before it sends anything out.
+
+Until then the laptop can run agents for jobs that desk gave out again. No machine that heard of the takeover takes its results. This costs usage and no work.
+
+### The copy
+
+Desk asks and the laptop answers, so a desk that is away costs the laptop nothing. A request waits up to 20 seconds for the list to change. Desk takes at most one copy in 3 seconds, and fewer when a copy takes long to move.
+
+A copy is the whole journal as SQLite serializes it, and the batches of `fabric run`, so that `fabric diff` and `fabric accept` work after a takeover. It is described by the digests of its 64 KiB blocks. Only blocks that desk lacks travel, and each is checked. Desk writes the copy beside the one before, syncs it, and then names it. The snapshots that the jobs start from and their results follow over the usual transfer.
+
+The laptop's own commits are as they were. Without a backup nothing is read, written or sent.
+
+The journal holds goals, results, the digests of facade tokens and the names of secrets, no value of one. No node key and no agent login is copied. Desk is a paired machine and could be given any of these jobs, so this is no new trust. It does learn of all jobs, not only those it ran.
+
+### The takeover
+
+`fabric takeover` first finds out whether the laptop answers. A connection can be dead for a while before it says so, so only a new one settles that.
+
+- **It answers.** Desk takes its newest copy, the laptop stops managing on disk, and desk takes the copy of that moment. Nothing is lost. If desk stops in between, the same command goes on.
+- **It does not.** Desk goes on with what it has, after it said how old that is.
+
+It shows what restarts and which machines do not answer, and asks. Without a terminal and without `--yes` it is refused with exit code 84 and the plan in `data`. The answer to the question is for the plan shown: when a laptop that answered is gone a moment later, the takeover is refused and not done as the other kind.
+
+The copy is checked against its digests and then as a journal. It is made to name desk as the manager under another file name, synced, and renamed over desk's own journal, which is kept as `journal.sqlite.<time>`. A stop before the rename changed nothing. A stop after it is finished at the next start.
+
+Attempts that were live in the copy are marked. Their end says nothing about the machines they ran on. Each job starts again under a new attempt from its last checkpoint or its first files, and its generation makes the old attempt's results stale. New ids are random, so none of the copy is used twice.
+
+The new attempt's agent is told that a run before it was cut off and may have acted outside its folder. This holds for every restart, not only after a takeover.
+
+### What stops a takeover
+
+- A machine in the list answers with a protocol this version does not speak. It cannot be told.
+- Desk has unfinished jobs of its own. It would have to manage two lists.
+- No copy has arrived.
+
+### Going back to an earlier release
+
+Schema version 10 is needed for this. The journal is copied to `journal.sqlite.v9` before the first start changes it.
+
+### The client API
+
+`backup` and `takeover` are new. They are additive under [ADR 0018](0018-client-api.md). Both are refused [inside a Fabric job](0034-what-an-agent-may-do-with-fabric.md).
+
+## Alternatives considered
+
+1. **Automatic failover.** Two machines cannot tell a dead partner from a cut network. It needs a third that is always on. Rejected for now. The signed terms are what it would build on.
+2. **Replicate every commit before it is acknowledged.** Nothing would be lost, and every command would wait for desk, and fail when it is away. Rejected: losing the last few seconds was accepted.
+3. **Send the events and replay them.** Desk would need every reader of the journal's format, and a mistake would show only at a takeover. The bytes of the file are what the laptop itself trusts. Rejected.
+4. **Merge the two lists** when the laptop comes back. Two answers to the same command cannot be merged. Rejected.
+
+## Consequences
+
+- Protocol version 6 does not work with 5, so all machines are updated together. In practice a version 5 machine has no session with either manager.
+- Jobs whose placement is automatic over Capsule workers, and jobs with the recovery policy `block`, wait for a person after a takeover.
+- Provider operations that were in flight are not repeated.
+- A list of more than 512 MiB is not copied. `fabric backup` then shows no new copy, and the log of the backup says why.
+- The backup cannot reach servers that were added over SSH, until they are paired with it. `fabric backup` names them.
+- There is no second backup.
+
+The tests are `crates/fabric/tests/e2e/takeover.rs`: a manager that answers, one that is frozen and woken after the takeover, and a backup that is replaced. Three nodes run on one host. Nothing here was tried on two physical machines yet.
