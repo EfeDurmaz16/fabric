@@ -42,3 +42,4 @@ How to write one is in [CONTRIBUTING, Decisions](../../CONTRIBUTING.md#decisions
 | [0031](0031-observability-spans-inspect-and-audit-export.md) | Operation spans, inspect and the audit export | proposed 2026-11-09 (selections by the implementation agent under Efe's delegation of 2026-11-02; Efe can veto any of them at the pull request). PR 12 of the 2026-11-08 roadmap, Fabric side; the Capsule side is capsule#322. |
 | [0032](0032-incremental-ssh-metadata.md) | Compress SSH push metadata against the shared head | proposed, 2026-12-16 |
 | [0033](0033-pair-with-a-one-time-invite.md) | Pair two nodes with a one-time invite | proposed, 2026-12-27 |
+| [0034](0034-what-an-agent-may-do-with-fabric.md) | What an agent may do with the fabric command | proposed, 2026-12-27 |

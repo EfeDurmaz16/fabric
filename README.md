@@ -65,6 +65,16 @@ it before using the printed command to apply it. When two jobs changed the
 same lines, an agent merges them first, and you approve
 [its result](docs/fleet-console.md#when-jobs-conflict) like any other.
 
+## Let your agent use it
+
+In releases after 0.5.0, this tells Claude Code, Codex and Cursor when to use Fabric and how. Add `--plan` to read it first.
+
+```sh
+fabric skills add
+```
+
+An agent inside a Fabric job [cannot start more jobs by accident](docs/agents.md#inside-a-job).
+
 ## Add your second machine
 
 In releases after 0.5.0, run this on the first machine and run the line it
