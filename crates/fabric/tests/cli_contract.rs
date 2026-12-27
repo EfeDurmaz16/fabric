@@ -87,6 +87,7 @@ impl Sandbox {
             .env_remove("CLICOLOR_FORCE")
             .env_remove("CI")
             .env_remove("FABRIC_LOG")
+            .env_remove("CLAUDE_CONFIG_DIR")
             // These tests may themselves run inside a Fabric job.
             .env_remove("FABRIC_IN_JOB")
             .env("TERM", "xterm-256color");
@@ -781,6 +782,10 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             assert_eq!(doc["reason"], "failed", "{name}: {doc}");
             continue;
         }
+        // These need no node: held in tests/skills.rs.
+        if path[0] == "skills" {
+            continue;
+        }
         // These commands can start without a daemon.
         if path == ["serve"] || path == ["gateway"] || path == ["dashboard"] {
             continue;
@@ -864,7 +869,7 @@ fn no_color_removes_every_escape_sequence() {
             .unwrap();
         // Only an error is colored; `fabric help` does not fail, and a
         // command that asks no node succeeds on its sample.
-        if !does_no_work(&path) && !asks_no_node(&path) {
+        if !does_no_work(&path) && !asks_no_node(&path) && path[0] != "skills" {
             assert!(escapes(&forced), "{name}: FORCE_COLOR shows no color");
         }
         let off = sandbox

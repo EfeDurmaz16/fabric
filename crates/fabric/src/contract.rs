@@ -92,6 +92,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "audit",
         ],
     ),
+    ("Use Fabric from a coding agent", &["skills"]),
 ];
 
 /// The examples each command's help shows, by command path. A placeholder
@@ -726,6 +727,20 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "skills add",
+        &[
+            (
+                "Read the skill before adding it",
+                "fabric skills add --plan",
+            ),
+            ("Add it for this user", "fabric skills add"),
+        ],
+    ),
+    (
+        "skills rm",
+        &[("Remove what Fabric wrote", "fabric skills rm")],
+    ),
+    (
         "help",
         &[("Print the help of a command", "fabric help job move")],
     ),
@@ -821,6 +836,7 @@ fn parsing_command(argv: &[OsString]) -> Command {
         Some("workspace") => group::<crate::workspace::Command>("workspace"),
         Some("facade") => group::<crate::managed::FacadeCommand>("facade"),
         Some("psf") => group::<crate::psf::PsfCommand>("psf"),
+        Some("skills") => group::<crate::skills::Command>("skills"),
         Some("audit") => group::<crate::audit::AuditCommand>("audit"),
         Some("demo") => group::<crate::demo::Demo>("demo").mut_subcommand("demo", |cmd| {
             cmd.subcommand_required(false).arg_required_else_help(false)

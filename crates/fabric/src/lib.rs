@@ -83,6 +83,7 @@ mod managed;
 mod psf;
 mod render;
 mod setup;
+mod skills;
 mod terminal;
 mod workspace;
 
@@ -179,6 +180,9 @@ enum Command {
         #[arg(long, requires = "peer", value_name = "JOB")]
         job: Option<JobId>,
     },
+    /// Tell coding agents about Fabric: write or remove a skill they read.
+    #[command(subcommand)]
+    Skills(skills::Command),
     /// Report what crashed or ended work left on this node; remove it with --yes.
     Gc(gc::GcArgs),
     /// Continue a local Codex thread in a Vercel Sandbox (experimental).
@@ -904,6 +908,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Psf(command) => psf::run(command, run),
+        Command::Skills(command) => skills::run(&home, &command, run),
         Command::Gc(args) => gc::run(&client, args, run).await,
         Command::Inspect(args) => audit::inspect(&client, args, run).await,
         Command::Audit(command) => audit::audit(&client, command, run).await,

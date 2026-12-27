@@ -18,7 +18,7 @@ use fabric_client::api::RefusalKind;
 use fabric_core::env::IN_JOB_ENV;
 
 use crate::managed::{FacadeCommand, ManagedCommand};
-use crate::{Command, JobCommand, NodeCommand, Refused, codex_runner, contract, workspace};
+use crate::{Command, JobCommand, NodeCommand, Refused, codex_runner, contract, skills, workspace};
 
 /// Refuses `command` when this process runs inside a Fabric job and the
 /// command could start work, add a machine, stop the node or apply a patch.
@@ -68,6 +68,7 @@ fn allowed(command: &Command) -> bool {
         Command::Workspace(command) => !matches!(command, workspace::Command::Accept { .. }),
         Command::Init(args) => args.check,
         Command::Gc(args) => !args.yes,
+        Command::Skills(command) => matches!(command, skills::Command::Add { plan: true }),
         _ => false,
     }
 }

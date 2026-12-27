@@ -2,11 +2,31 @@
 
 A coding agent such as Claude Code or Codex can run `fabric` like any other command. This page says what Fabric does to help it, and what it refuses.
 
+## Tell your agents about Fabric
+
+```sh
+fabric skills add --plan
+fabric skills add
+```
+
+`skills add` writes one short skill, a text that says when to use Fabric and with which commands. `--plan` prints it, and where it would go, without writing anything. The skill goes where each agent reads the skills of a user:
+
+| File | Read by |
+|---|---|
+| `~/.claude/skills/fabric/SKILL.md`, or under `CLAUDE_CONFIG_DIR` where that is set | [Claude Code](https://code.claude.com/docs/en/skills) |
+| `~/.agents/skills/fabric/SKILL.md` | [Codex](https://developers.openai.com/codex/skills) and [Cursor](https://cursor.com/docs/context/skills) |
+
+Cursor reads the first directory too, for compatibility, so it may list the skill twice. Both files hold the same text. An agent that already runs may need a restart to see it.
+
+Run it again after you install another Fabric release: it replaces the text of the old one, and does nothing when the text is the same. `fabric skills rm` removes the files.
+
+Fabric never replaces or removes a file it did not write. It knows its own by a digest in the last line, so a skill you edited counts as yours. `add` then changes nothing, names the file and fails with the reason `skill_not_ours`. `rm` leaves it where it is and says so.
+
 ## Inside a job
 
 An agent that Fabric started is inside a job. If it ran `fabric run` there, a job would start jobs, and each of those could start more. So the node sets `FABRIC_IN_JOB=1` for every process it starts for a job: the agent, a task's program and a setup step. Where it finds that variable, the `fabric` command runs only what reads or leaves a note:
 
-- `ps`, `diff`, `inspect`, `audit export`, `doctor`, `init --check`, `gc` without `--yes`, and `help`
+- `ps`, `diff`, `inspect`, `audit export`, `doctor`, `init --check`, `gc` without `--yes`, `skills add --plan`, and `help`
 - `node id`, `node ls` and `node ping`
 - `job status`, `job ls`, `job log` and `job import`
 - `managed status`, `managed ls`, `managed inspect`, `managed placement-plan` and `managed note`
