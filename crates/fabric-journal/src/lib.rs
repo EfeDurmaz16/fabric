@@ -64,6 +64,7 @@ pub use checkpoint_consumer::{
     CheckpointSelection,
 };
 pub use facade::KeyedRequest;
+pub use management::JobFiles;
 pub use provider::{
     AbandonApproval, AbandonRefusal, Acknowledged, Blocker, CleanupRefusal, EffectClass,
     LocatorRecord, MAX_ABANDON_REASON, ProviderAnswer, ProviderDispatch, ProviderError,
@@ -902,7 +903,29 @@ impl Journal {
     /// changes no job. It takes the normal connection: after a crash the
     /// close can checkpoint the WAL, which must be as durable as ever.
     pub fn count_unfinished(path: &Path) -> Result<u64, CommitError> {
-        let conn = connect(path)?;
+        Self::unfinished_in(&connect(path)?)
+    }
+
+    /// `count_unfinished` of this open journal: none once another machine
+    /// manages its jobs.
+    pub fn unfinished(&self) -> Result<u64, CommitError> {
+        Self::unfinished_in(&self.conn)
+    }
+
+    fn unfinished_in(conn: &Connection) -> Result<u64, CommitError> {
+        if management::handed_over(conn)? {
+            return Ok(0);
+        }
+        Self::unfinished_of(conn)
+    }
+
+    /// How many jobs of this list did not finish, whichever machine manages
+    /// them.
+    pub fn unfinished_in_list(&self) -> Result<u64, CommitError> {
+        Self::unfinished_of(&self.conn)
+    }
+
+    fn unfinished_of(conn: &Connection) -> Result<u64, CommitError> {
         // Any job, attempt or command this query does not know as ended counts.
         let count: i64 = conn.query_row(
             "SELECT count(*) FROM jobs j WHERE j.state = 'active' AND (

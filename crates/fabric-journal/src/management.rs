@@ -7,12 +7,20 @@
 //! only rise, so two backups chosen one after the other never hold the same
 //! term.
 
-use fabric_core::id::NodeId;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::succession::{Appointment, Signature, Succession};
-use fabric_core::managed::{AttemptId, Term};
+use fabric_core::managed::{AttemptId, ManagedState, SourceBinding, Term};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::{CommitError, Journal};
+use crate::{
+    CommitError, Journal, OpenError, beside, clear, crashpoint, fsync_dir, io_error,
+    remove_if_present,
+};
 
 const SUCCESSION: &str = "succession";
 const BACKUP: &str = "backup";
@@ -90,6 +98,19 @@ pub(crate) fn succession(conn: &Connection) -> Result<Succession, CommitError> {
     Ok(Succession::founded(Journal::read_owner(conn)?, nonce))
 }
 
+/// Whether another machine manages these jobs now. A journal of an earlier
+/// schema has no word of it.
+pub(crate) fn handed_over(conn: &Connection) -> Result<bool, CommitError> {
+    Ok(match stored(conn, SUCCESSION)? {
+        Some(now) => now.manager() != Journal::read_owner(conn)?,
+        None => false,
+    })
+}
+
+/// The snapshots of each job at the revision they were read at.
+#[derive(Debug, Default)]
+pub struct JobFiles(HashMap<JobId, (i64, Vec<SnapshotId>)>);
+
 /// Refuses a succession of another list, or one that stands below `now`.
 fn not_below(now: &Succession, next: &Succession) -> Result<(), CommitError> {
     if next.lineage() != now.lineage() {
@@ -113,9 +134,10 @@ impl Journal {
         stored(&self.conn, BACKUP)
     }
 
-    /// Chooses `to` as the backup, under a term above every one given out
-    /// before. The choice made before it ends. `sign` signs with the key of
-    /// this journal's machine.
+    /// The succession under which `to` would manage these jobs, with a term
+    /// above every one given out before. `to` is the backup only once
+    /// `set_backup` says so. `sign` signs with the key of this journal's
+    /// machine.
     pub fn appoint<E: From<CommitError>>(
         &mut self,
         to: NodeId,
@@ -140,11 +162,13 @@ impl Journal {
             to,
             signature,
         });
-        self.keep(|tx| {
-            set(tx, APPOINTED, &term.to_string())?;
-            set(tx, BACKUP, &hex(&next.encode()))
-        })?;
+        self.keep(|tx| set(tx, APPOINTED, &term.to_string()))?;
         Ok(next)
+    }
+
+    /// Makes the machine `by` names the backup, in place of the one before.
+    pub fn set_backup(&mut self, by: &Succession) -> Result<(), CommitError> {
+        self.keep(|tx| set(tx, BACKUP, &hex(&by.encode())))
     }
 
     /// Ends the choice of a backup.
@@ -187,6 +211,47 @@ impl Journal {
         })
     }
 
+    /// Makes `copy`, the bytes of the last manager's journal, the journal at
+    /// `path`, which `node` manages under `next`. Nothing has the journal
+    /// at `path` open. One that is there is kept beside it, under the name
+    /// returned. The change is one rename: after a crash the journal is
+    /// the old one or the new one, whole.
+    pub fn adopt(
+        path: &Path,
+        copy: &[u8],
+        node: NodeId,
+        next: &Succession,
+        at_ms: u64,
+    ) -> Result<Option<PathBuf>, OpenError> {
+        let tmp = beside(path, ".tmp");
+        let refused = |e: &dyn std::fmt::Display| io_error(&tmp)(io::Error::other(e.to_string()));
+        clear(&tmp)?;
+        File::create_new(&tmp)
+            .and_then(|mut file| file.write_all(copy).and_then(|()| file.sync_all()))
+            .map_err(io_error(&tmp))?;
+        let mut journal = Journal::open(&tmp)?;
+        journal
+            .verify()
+            .map_err(|e| refused(&e))
+            .and_then(|_| journal.take_over(node, next).map_err(|e| refused(&e)))?;
+        journal.conn.close().map_err(|(_, e)| e)?;
+        settled(&tmp)?;
+        let before = if path.exists() {
+            settled(path)?;
+            let before = beside(path, &format!(".{at_ms}"));
+            fs::hard_link(path, &before).map_err(io_error(&before))?;
+            Some(before)
+        } else {
+            None
+        };
+        crashpoint::reached("adopt.before_rename");
+        fs::rename(&tmp, path).map_err(io_error(path))?;
+        if let Some(parent) = path.parent() {
+            fsync_dir(parent).map_err(io_error(parent))?;
+        }
+        Ok(before)
+    }
+
     /// Whether `attempt` was live when the jobs changed hands, so that its
     /// end says nothing about the machine that ran it.
     pub fn handed_over(&self, attempt: AttemptId) -> Result<bool, CommitError> {
@@ -197,9 +262,53 @@ impl Journal {
     }
 
     /// The whole journal as the bytes of its file, with what is still in
-    /// the write-ahead log.
-    pub fn copy(&mut self) -> Result<Vec<u8>, CommitError> {
-        Ok(self.conn.serialize(rusqlite::MAIN_DB)?.to_vec())
+    /// the write-ahead log. Past `max` bytes it is not read, and the error
+    /// is its length.
+    pub fn copy(&mut self, max: u64) -> Result<Result<Vec<u8>, u64>, CommitError> {
+        let pragma = |name| {
+            self.conn
+                .pragma_query_value(None, name, |row| row.get::<_, i64>(0))
+                .map(i64::unsigned_abs)
+        };
+        let len = pragma("page_count")?.saturating_mul(pragma("page_size")?);
+        if len > max {
+            return Ok(Err(len));
+        }
+        Ok(Ok(self.conn.serialize(rusqlite::MAIN_DB)?.to_vec()))
+    }
+
+    /// The snapshots a machine needs before it can go on with these jobs or
+    /// show their results: what each was given and the newest checkpoint
+    /// its authority holds, the job that changed last first, at most `max`.
+    /// `seen` keeps what does not change between two calls.
+    pub fn files(&self, seen: &mut JobFiles, max: usize) -> Result<Vec<SnapshotId>, CommitError> {
+        let jobs = self
+            .conn
+            .prepare_cached(
+                "SELECT job_id, revision FROM jobs WHERE state <> 'cancelled'
+                 ORDER BY state = 'active' DESC, updated_ms DESC, job_id",
+            )?
+            .query_map([], |row| Ok((row.get::<_, [u8; 16]>(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut found = Vec::new();
+        let mut named = HashSet::new();
+        for (job, revision) in jobs {
+            if found.len() >= max {
+                break;
+            }
+            let job = JobId::from_bytes(job);
+            if seen.0.get(&job).is_none_or(|(at, _)| *at != revision) {
+                let files = self
+                    .job(job)?
+                    .map_or_else(Vec::new, |state| restarts_from(&state));
+                seen.0.insert(job, (revision, files));
+            }
+            if let Some((_, files)) = seen.0.get(&job) {
+                found.extend(files.iter().copied().filter(|file| named.insert(*file)));
+            }
+        }
+        found.truncate(max);
+        Ok(found)
     }
 
     fn keep(
@@ -213,6 +322,33 @@ impl Journal {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Refuses a database whose last changes are still in its write-ahead log:
+/// after a rename the log would belong to another database.
+fn settled(path: &Path) -> Result<(), OpenError> {
+    let log = beside(path, "-wal");
+    match fs::metadata(&log) {
+        Ok(meta) if meta.len() > 0 => Err(io_error(&log)(io::Error::other(
+            "the journal beside it is still in use",
+        ))),
+        _ => remove_if_present(&log),
+    }
+}
+
+fn restarts_from(state: &ManagedState) -> Vec<SnapshotId> {
+    let source = match state.job.source {
+        SourceBinding::Snapshot { snapshot } => Some(snapshot),
+        _ => None,
+    };
+    state
+        .acknowledged()
+        .first()
+        .map(|ack| ack.snapshot)
+        .into_iter()
+        .chain(source)
+        .chain(state.live_attempt().and_then(|a| a.initial_checkpoint))
+        .collect()
 }
 
 #[cfg(test)]
@@ -241,7 +377,7 @@ mod tests {
     #[test]
     fn a_copy_of_an_earlier_schema_put_back_is_the_same_list() {
         let dir = tempfile::tempdir().unwrap();
-        let v9 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v9.sqlite");
+        let v9 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v9.sqlite");
         let open = |name: &str| {
             let path = dir.path().join(name);
             std::fs::copy(&v9, &path).unwrap();
@@ -270,6 +406,8 @@ mod tests {
         assert_eq!(f.journal.backup().unwrap(), None);
         let shelf = f.journal.appoint(SHELF, unsigned).unwrap();
         assert_eq!(shelf.standing(), (term(3), SHELF));
+        assert_eq!(f.journal.backup().unwrap(), None, "it has not agreed yet");
+        f.journal.set_backup(&shelf).unwrap();
         f.reopen();
         assert_eq!(f.journal.backup().unwrap(), Some(shelf));
         assert_eq!(
@@ -289,13 +427,19 @@ mod tests {
         let live = f.journal.job(made.job).unwrap().unwrap().attempts[0].id;
         let next = f.journal.appoint(DESK, unsigned).unwrap();
         // What the write-ahead log still holds is in the copy as well.
-        let path = f.dir.path().join("copy.sqlite");
-        std::fs::write(&path, f.journal.copy().unwrap()).unwrap();
+        let bytes = f.journal.copy(u64::MAX).unwrap().unwrap();
+        assert!(f.journal.copy(1).unwrap().is_err(), "it is longer");
 
-        let mut copy = Journal::open(&path).unwrap();
-        copy.take_over(DESK, &next).unwrap();
+        let desk = f.dir.path().join("desk.sqlite");
+        let own = Journal::create(&desk, DESK, 3).unwrap();
+        own.conn.close().unwrap();
+        let before = Journal::adopt(&desk, &bytes, DESK, &next, 7).unwrap();
+        let before = Journal::open(&before.unwrap()).unwrap();
+        assert!(before.jobs().unwrap().is_empty(), "its own list is kept");
+        let mut copy = Journal::open(&desk).unwrap();
         copy.verify().unwrap();
         assert_eq!(copy.authority().unwrap(), DESK);
+        assert_eq!(copy.unfinished().unwrap(), 1);
         assert_eq!(copy.succession().unwrap(), next);
         assert_eq!(copy.backup().unwrap(), None);
         assert!(copy.handed_over(live).unwrap());
@@ -307,6 +451,11 @@ mod tests {
         f.reopen();
         assert_eq!(f.journal.succession().unwrap().manager(), DESK);
         assert_eq!(f.journal.authority().unwrap(), NODE);
+        assert_eq!(
+            f.journal.unfinished().unwrap(),
+            0,
+            "they are not its jobs now"
+        );
         assert!(f.journal.job(made.job).unwrap().is_some());
 
         // The jobs can come back, under a later term still.

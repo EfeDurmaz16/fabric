@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use fabric_core::id::{NodeId, SnapshotId};
 use fabric_core::managed::placement::{PlacementDecision, PlacementKind};
+use fabric_core::managed::succession::{Signature, Succession};
 use fabric_core::managed::{
     AllowedFidelity, AttemptStatus, CheckpointCut, Command, DomainError, Observation,
     OperationMark, OperationStatus, StoredResult,
@@ -32,6 +33,11 @@ fn crash_child() {
     let path = dir.join(FILE_NAME);
     if mode == "create" {
         Journal::create(&path, NODE, 1).unwrap();
+        panic!("the child did not reach its crash point");
+    }
+    if mode == "adopt" {
+        let (copy, next) = handed_over_copy(&dir);
+        Journal::adopt(&path, &copy, DESK, &next, 7).unwrap();
         panic!("the child did not reach its crash point");
     }
     let mut journal = Journal::open(&path).unwrap();
@@ -229,6 +235,45 @@ fn a_create_killed_before_its_rename_leaves_no_journal_and_create_can_finish() {
     let mut tmp = path.into_os_string();
     tmp.push(".tmp");
     assert!(!Path::new(&tmp).exists());
+}
+
+const DESK: NodeId = NodeId::from_bytes([77; 32]);
+
+/// The list of `NODE` in `dir`, as `DESK` got it, and who takes it over.
+fn handed_over_copy(dir: &Path) -> (Vec<u8>, Succession) {
+    let mut last = Journal::open(&dir.join("last.sqlite")).unwrap();
+    let next = last
+        .appoint(DESK, |_| {
+            Ok::<_, CommitError>(Signature::from_bytes([0; 64]))
+        })
+        .unwrap();
+    (last.copy(u64::MAX).unwrap().unwrap(), next)
+}
+
+#[test]
+fn a_takeover_killed_before_its_rename_left_the_own_list_and_can_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    drop(journal_with_job(dir.path(), false));
+    fs::rename(&path, dir.path().join("last.sqlite")).unwrap();
+    drop(Journal::create(&path, DESK, 2).unwrap());
+    run_child_and_kill(dir.path(), "adopt", "adopt.before_rename");
+    let own = Journal::open(&path).unwrap();
+    assert!(own.jobs().unwrap().is_empty());
+    drop(own);
+    let (copy, next) = handed_over_copy(dir.path());
+    let kept = Journal::adopt(&path, &copy, DESK, &next, 8).unwrap();
+    assert!(
+        Journal::open(&kept.unwrap())
+            .unwrap()
+            .jobs()
+            .unwrap()
+            .is_empty()
+    );
+    let taken = Journal::open(&path).unwrap();
+    taken.verify().unwrap();
+    assert_eq!(taken.jobs().unwrap(), vec![ids(1).job]);
+    assert_eq!(taken.authority().unwrap(), DESK);
 }
 
 #[test]
