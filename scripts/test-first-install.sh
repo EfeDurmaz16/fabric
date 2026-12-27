@@ -94,6 +94,7 @@ test "$(sed -n 1p "$HOME/.zshrc")" = 'alias a=b'
 test "$(wc -l <"$HOME/.zshrc" | tr -d ' ')" = 2
 test "$(marked "$HOME/.zshrc")" = 1
 grep -q "$HOME/.zshrc" "$root/log"
+grep -q 'fabric init' "$root/log"
 test "$(HOME=$HOME PATH=/usr/bin:/bin sh -c '. "$HOME/.zshrc"; command -v fabric')" = "$HOME/.local/bin/fabric"
 
 new_home
@@ -132,3 +133,45 @@ for case in link readonly zdotdir unknown; do
     test "$before" = "$after"
     grep -q 'export PATH="$HOME/.local/bin:$PATH"' "$root/log"
 done
+
+# Piped to sh in a terminal it asks, reading the answer from the terminal
+# and not from the script. In CI it does not ask.
+printf '#!/bin/sh\necho "ran $*"\n' >"$build/fabric"
+new_home
+install_built
+# $1 the answer, "" for none; $2 the value of CI
+in_terminal() {
+    CI=$2 SHELL=/bin/zsh python3 - "$1" "${sum%% *}" >"$root/log" <<'PY'
+import os, pty, select, sys, time
+answer, digest = sys.argv[1:]
+pid, tty = pty.fork()
+if pid == 0:
+    os.execvp("sh", ["sh", "-c", "cat install.sh | sh -s -- --artifact 1 " + digest])
+said, asked, end = b"", False, time.time() + 60
+while time.time() < end:
+    if not select.select([tty], [], [], 1)[0]:
+        continue
+    try:
+        part = os.read(tty, 4096)
+    except OSError:
+        part = b""
+    if not part:
+        break
+    said += part
+    if b"[y/N]" in said and not asked:
+        asked = True
+        os.write(tty, answer.encode() + b"\n")
+else:
+    os.kill(pid, 9)
+    sys.exit("timed out: " + said.decode())
+print(said.decode())
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+}
+in_terminal y ''
+grep -q 'ran init' "$root/log"
+in_terminal n ''
+grep -q '\[y/N\]' "$root/log"
+if grep -q 'ran init' "$root/log"; then exit 1; fi
+in_terminal y 1
+if grep -q '\[y/N\]\|ran init' "$root/log"; then exit 1; fi

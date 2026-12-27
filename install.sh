@@ -83,11 +83,28 @@ add_to_path() {
     printf '%sYour shell does not look in %s, and nothing was changed. Add this line to its startup file:\n  %s\n' "$why" "$bin" "$line"
 }
 
+# Offers the next step. The script itself may be on standard input, so the
+# answer comes from the terminal. $1 is empty to never ask.
+next_step() {
+    if [ -n "$1" ] && [ -z "${CI:-}" ] && [ -t 1 ] && [ -t 2 ] && (: </dev/tty) 2>/dev/null; then
+        printf 'Set up this machine now? fabric init starts its Fabric node and makes no model call. [y/N] '
+        read -r answer </dev/tty || answer=
+        case "$answer" in
+            y | Y | yes | Yes | YES)
+                # It says itself what is missing. Fabric is installed either way.
+                "$bin/fabric" init </dev/tty || :
+                return ;;
+        esac
+    fi
+    printf 'Next, set up this machine: fabric init\n'
+}
+
 install_fabric() {
-    modify_path=1
+    modify_path=1 ask=1
     while :; do
         case "${1:-}" in
             --no-modify-path) modify_path='' ;;
+            --non-interactive) ask='' ;;
             *) break ;;
         esac
         shift
@@ -130,7 +147,7 @@ install_fabric() {
             gh api "repos/EfeDurmaz16/fabric/actions/artifacts/$2/zip" > "$tmp/build.zip"
             verify "$tmp/build.zip" "$3"
             unzip -p "$tmp/build.zip" "$file" > "$tmp/$file" ;;
-        *) fail "Usage: sh install.sh [--no-modify-path] [--artifact ID SHA256]" ;;
+        *) fail "Usage: sh install.sh [--no-modify-path] [--non-interactive] [--artifact ID SHA256]" ;;
     esac
     tar -xOzf "$tmp/$file" "fabric-$target/fabric" > "$tmp/fabric"
     chmod 755 "$tmp/fabric"
@@ -150,6 +167,7 @@ install_fabric() {
         printf 'Other users can write to %s, so fabric dashboard will not start. To fix it: chmod go-w "%s"\n' "$bin" "$bin"
     fi
     add_to_path "$modify_path"
+    next_step "$ask"
 }
 
 install_fabric "$@"
