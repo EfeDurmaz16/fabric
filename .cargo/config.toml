@@ -1,0 +1,6 @@
+[env]
+# SQLite sets aside 20 pages for each open database before it needs one,
+# 96 KiB that a node keeps for each. With 0 it takes them one at a time.
+# libsqlite3-sys 0.38 did so as well, through
+# SQLITE_ENABLE_MEMORY_MANAGEMENT.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_PCACHE_INITSZ=0"
