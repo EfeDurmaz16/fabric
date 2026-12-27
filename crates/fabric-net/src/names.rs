@@ -231,6 +231,9 @@ impl Names {
         if all == before {
             return Ok(());
         }
+        // A start finds this computer's own name again, so a file with nothing
+        // else in it can be lost to a power cut, and need not slow the start.
+        let keep = before.iter().chain(&all).any(|one| !one.own || one.chosen);
         let tmp = temp_sibling(&self.0);
         let written = (|| {
             let mut options = File::options();
@@ -241,14 +244,16 @@ impl Names {
             for one in &all {
                 writeln!(file, "{one}")?;
             }
-            file.sync_all()?;
+            if keep {
+                file.sync_all()?;
+            }
             fs::rename(&tmp, &self.0)
         })();
         if written.is_err() {
             let _ = fs::remove_file(&tmp);
         }
         written?;
-        sync_parent(&self.0)
+        if keep { sync_parent(&self.0) } else { Ok(()) }
     }
 }
 
