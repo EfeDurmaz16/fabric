@@ -147,9 +147,14 @@ shasum -a 256 manifest.sha256
 ## Wires
 
 Both transports listen on one port, and the node holds them as one
-`Endpoint`. A dial tries QUIC for 3 s, then TCP with TLS. A fallback says
-how QUIC failed, and the connection says which wire served it, so a slow
-path is never silent. A forged handshake fails the dial at once. Another
+`Endpoint`. A dial tries QUIC, and starts TCP with TLS beside it after
+500 ms, or at once when QUIC fails. The first wire to finish serves and the
+other is closed. That is QUIC wherever UDP gets through as fast as TCP, also
+when the first packet was lost; a session that TCP serves stays on TCP until
+it ends, and the next dial tries QUIC again.
+A fallback says how QUIC failed, and the connection says which wire served
+it, so a slow path is never silent. A forged handshake on either wire fails
+the dial at once. Another
 node answering at one of the peer's addresses, which a stale address can do,
 only moves the dial on to the next address.
 

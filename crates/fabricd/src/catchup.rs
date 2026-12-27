@@ -23,6 +23,7 @@ use fabric_core::id::{Epoch, JobId, NodeId, RecordHash};
 use fabric_core::lease::FencingToken;
 use fabric_core::ledger::{Ledger, LedgerError, Record};
 use fabric_core::moves::LeaseView;
+use fabric_net::endpoint::QUIC_HEAD_START;
 use fabric_net::wire::{Fenced, Pulled};
 
 use crate::error::NodeError;
@@ -33,6 +34,11 @@ use crate::ops::SHORT_DEADLINE;
 
 /// How long a run waits for each peer to say whether the job changed hands.
 pub const CHECK_DEADLINE: Duration = Duration::from_secs(3);
+
+// Where UDP is dropped, a dial turns to TCP after `QUIC_HEAD_START`; most of
+// the check must be left to ask the peer. When QUIC used all of it, a job
+// that a peer had taken over started here too.
+const _: () = assert!(QUIC_HEAD_START.as_millis() * 3 <= CHECK_DEADLINE.as_millis());
 
 impl Node {
     /// The peers this node can call now: those with an address it can
