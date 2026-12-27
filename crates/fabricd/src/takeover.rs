@@ -218,10 +218,13 @@ impl Node {
                 ),
             ));
         }
-        let plan = self.preview(kind).await?;
+        let away = self.can_take_over(&kept, &name).await?;
         if go.is_none() {
-            return Ok(plan);
+            return self.plan(kind, &away).await;
         }
+        // The list this machine had goes aside, and with it the word that
+        // another machine may take it over.
+        self.end_backup().await?;
         if kind == TakeoverKind::Planned {
             self.fetch_files(&kept.by, None).await?;
             self.end_last_manager(&kept).await.map_err(|error| {
@@ -233,9 +236,18 @@ impl Node {
         }
         let plan = Takeover {
             done: true,
-            ..self.preview(kind).await?
+            ..self.plan(kind, &away).await?
         };
-        let set_aside = self.promote().await?;
+        let set_aside = self.promote().await.map_err(|error| match kind {
+            // For the time in between nobody manages the jobs.
+            TakeoverKind::Planned => refused(
+                Reason::BadRequest,
+                format!(
+                    "{name} does not manage the jobs any more, and this machine does not yet: {error}. Then run `fabric takeover` again"
+                ),
+            ),
+            TakeoverKind::Lost => error,
+        })?;
         Ok(Takeover {
             set_aside: set_aside.map(|path| path.display().to_string()),
             ..plan
@@ -259,7 +271,11 @@ impl Node {
     /// Whether `machine` answers now. A connection can be dead for a while
     /// before it says so, so only a new one settles that it does not.
     async fn answers(self: &Arc<Self>, machine: NodeId) -> bool {
-        if let Some(session) = self.open_session(machine) {
+        // There may be one from each side.
+        for _ in 0..2 {
+            let Some(session) = self.open_session(machine) else {
+                break;
+            };
             if session.ping(OPEN_ANSWERS).await.is_ok() {
                 return true;
             }
@@ -287,7 +303,7 @@ impl Node {
                 None => Ok(Pulled::Ended),
             };
             match pulled {
-                Ok(Pulled::New | Pulled::Same) => return Ok(TakeoverKind::Planned),
+                Ok(Pulled::New(_) | Pulled::Same) => return Ok(TakeoverKind::Planned),
                 Ok(Pulled::Again) | Err(NodeError::Unreachable { .. }) => {}
                 Ok(Pulled::Ended) => {
                     return Err(refused(
@@ -313,8 +329,43 @@ impl Node {
         ))
     }
 
-    /// What a takeover from the copy that is here would do.
-    async fn preview(self: &Arc<Self>, kind: TakeoverKind) -> Result<Takeover, NodeError> {
+    /// Refuses what keeps this machine from managing the list of `kept`,
+    /// which is that of `name`. Returns which of the others do not answer.
+    async fn can_take_over(
+        self: &Arc<Self>,
+        kept: &Kept,
+        name: &str,
+    ) -> Result<Vec<NodeId>, NodeError> {
+        let own = self.own_unfinished().await?;
+        if own > 0 {
+            return Err(refused(
+                Reason::BadRequest,
+                format!(
+                    "this machine has unfinished jobs of its own ({own}), and it can manage one list; finish or cancel them first"
+                ),
+            ));
+        }
+        let peers = self.peers.snapshot();
+        let machines = peers.iter().map(fabric_net::peers::PeerEntry::node);
+        let away = self
+            .cannot_reach(machines.filter(|node| *node != kept.from()))
+            .await;
+        self.all_understood(&away)?;
+        // The others say what they know when they are reached.
+        if self.runner.managers.above(&kept.by).is_some() {
+            return Err(refused(
+                Reason::BadRequest,
+                format!(
+                    "{name} chose another backup or none after this machine, or another machine took over; nothing changed"
+                ),
+            ));
+        }
+        Ok(away)
+    }
+
+    /// What a takeover from the copy that is here does, while the machines
+    /// `away` do not answer.
+    async fn plan(&self, kind: TakeoverKind, away: &[NodeId]) -> Result<Takeover, NodeError> {
         let none = || {
             refused(
                 Reason::BadRequest,
@@ -332,21 +383,6 @@ impl Node {
                 .await
                 .map_err(|e| NodeError::Task(e.to_string()))??
         };
-        let own = self.own_unfinished().await?;
-        if own > 0 {
-            return Err(refused(
-                Reason::BadRequest,
-                format!(
-                    "this machine has unfinished jobs of its own ({own}), and it can manage one list; finish or cancel them first"
-                ),
-            ));
-        }
-        let peers = self.peers.snapshot();
-        let machines = peers.iter().map(fabric_net::peers::PeerEntry::node);
-        let away = self
-            .cannot_reach(machines.filter(|node| *node != kept.from()))
-            .await;
-        self.all_understood(&away)?;
         let running: BTreeSet<NodeId> = looked.restarting.iter().map(|job| job.node).collect();
         Ok(Takeover {
             from: kept.from(),
@@ -357,8 +393,9 @@ impl Node {
             unfinished: looked.unfinished,
             restarting_count: looked.restarting.len() as u64,
             unreachable: away
-                .into_iter()
+                .iter()
                 .filter(|node| running.contains(node))
+                .copied()
                 .collect(),
             restarting: looked.restarting.into_iter().take(NAMED).collect(),
             files_missing: u32::try_from(kept.missing.len()).unwrap_or(u32::MAX),
@@ -372,6 +409,11 @@ impl Node {
             let ask = BackupAsk::HandOver(kept.by.clone());
             let copy = match self.ask(kept.from(), ask, ANSWER).await? {
                 BackupAnswer::Copy(copy) => copy,
+                BackupAnswer::TooLarge { len } => {
+                    return Err(NodeError::Task(format!(
+                        "the list of jobs is {len} bytes long, which is more than can move"
+                    )));
+                }
                 other => {
                     return Err(refused(
                         Reason::Peer { peer: kept.from() },
@@ -379,8 +421,8 @@ impl Node {
                     ));
                 }
             };
-            match self.take_in(&kept.by, copy).await? {
-                Pulled::New | Pulled::Same => {
+            match self.take_in(&kept.by, copy, true).await? {
+                Pulled::New(_) | Pulled::Same => {
                     // The other machine has stopped, so from here on this
                     // one goes on whatever else fails.
                     if let Err(error) = self.fetch_files(&kept.by, None).await {
@@ -449,11 +491,11 @@ impl Node {
     }
 
     /// Keeps on this machine, and tells the others, who manages the jobs.
-    async fn announce(self: &Arc<Self>, now: &Succession) {
+    pub(crate) async fn announce(self: &Arc<Self>, now: &Succession) {
         if let Err(error) = self.runner.hear(now).await {
             tracing::warn!(%error, "this machine did not keep who manages the jobs");
         }
-        self.tell_managers_everywhere();
+        self.tell_the_others();
     }
 
     /// What a start does before it dispatches anything: it finishes a

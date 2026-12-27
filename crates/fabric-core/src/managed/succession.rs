@@ -207,6 +207,44 @@ impl Succession {
         next
     }
 
+    /// This succession with its manager going on under `step`, a later term
+    /// it gives itself. What it signed for others before stands below that.
+    /// A last step of this kind is replaced: only what the manager signed
+    /// since rests on it.
+    #[must_use]
+    pub fn renewed(&self, step: Appointment) -> Succession {
+        let mut steps = self.hand_overs().to_vec();
+        steps.push(step);
+        Succession { steps, ..*self }
+    }
+
+    /// The steps up to the one that made the manager what it is, without
+    /// the later term it may have given itself since.
+    fn hand_overs(&self) -> &[Appointment] {
+        match self.steps.split_last() {
+            Some((last, before)) if last.from == last.to => before,
+            _ => &self.steps,
+        }
+    }
+
+    /// Whether this is `earlier` with nothing but its manager going on
+    /// under a later term.
+    #[must_use]
+    pub fn goes_on_from(&self, earlier: &Succession) -> bool {
+        self.lineage() == earlier.lineage()
+            && self.term() > earlier.term()
+            && self.manager() == earlier.manager()
+            && self.hand_overs() == earlier.hand_overs()
+    }
+
+    /// This succession as it was before its last step.
+    #[must_use]
+    pub fn before(&self) -> Succession {
+        let mut before = self.clone();
+        before.steps.pop();
+        before
+    }
+
     /// Checks every step; `signed` says whether a signature is a node's
     /// over a message. The founder needs no proof: the lineage is a digest
     /// of its key.
@@ -331,6 +369,31 @@ mod tests {
             list.then(step(&list, 1, A, B)).check(signed),
             Err(SuccessionError::TermNotRaised { step: 1 })
         );
+    }
+
+    #[test]
+    fn a_manager_that_goes_on_stands_above_what_it_signed_before() {
+        let list = Succession::founded(A, [7; 16]);
+        let to_b = list.then(step(&list, 2, A, B));
+        let on = list.renewed(step(&list, 3, A, A));
+        assert_eq!(on.check(signed), Ok(()));
+        assert!(on.standing() > to_b.standing());
+        let to_c = on.then(step(&list, 4, A, C));
+        assert_eq!(to_c.check(signed), Ok(()));
+        assert_eq!(to_c.before(), on);
+
+        // It does so again and again, and the chain stays as long.
+        let later = on.renewed(step(&list, 5, A, A));
+        assert_eq!(later.check(signed), Ok(()));
+        assert_eq!(later.steps.len(), on.steps.len());
+        assert!(later.standing() > to_c.standing());
+
+        assert!(on.goes_on_from(&list) && later.goes_on_from(&on));
+        assert!(!on.goes_on_from(&later) && !to_c.goes_on_from(&on));
+        // A came back through B, so what A had before is not the list now.
+        let back = to_b.then(step(&list, 3, B, A));
+        assert!(!back.goes_on_from(&list));
+        assert!(back.renewed(step(&list, 4, A, A)).goes_on_from(&back));
     }
 
     #[test]

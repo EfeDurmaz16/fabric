@@ -59,7 +59,7 @@ fabric takeover        # on laptop
 
 - You decide when to take over. Fabric never does it by itself: from desk, a laptop that is gone looks the same as one with no network.
 - A machine manages one list. While desk has unfinished jobs of its own, it cannot be chosen, and it cannot take over.
-- There is one backup. If you lose both machines, the list is lost.
+- There is one backup. If you lose both machines, the list is lost. After a takeover there is no backup until you choose one on desk.
 - All your machines need the same version of Fabric. A takeover stops when it meets one that this version cannot talk to. Run `fabric update` there, or `fabric node rm` to leave it out.
 - Jobs that wait for a cloud worker made by Capsule, and jobs that do not restart by themselves, wait for you after a takeover.
 - `fabric accept` and `fabric diff` work on desk. `accept` needs your project on desk too.

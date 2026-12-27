@@ -31,15 +31,17 @@ Each list has a name, its *lineage*: a digest of the machine that made it and of
 
 The highest succession wins on every machine, by term and then by manager. A machine that saw a higher one refuses launches, instructions and answers from a manager below it, stops the runs that manager gave it, and keeps that across a restart. A node that was replaced writes nothing to its journal any more.
 
-Choosing a backup signs the next step in advance. So the laptop does not have to be there when desk takes over. Each choice gets a new term, so an earlier backup cannot win over a later one.
+Choosing a backup signs the next step in advance. So the laptop does not have to be there when desk takes over. It also means that desk can hold that signature after another backup was chosen, or none, while desk was away. So with each such change the laptop first goes on under a new term of its own, above every one it signed for. A desk that did not hear of it can still take over while it reaches nobody. As soon as it meets any machine that did hear, it stops, and the laptop stays the manager.
 
-A machine tells what it knows about hand-overs at the start of every session. So the laptop hears that it was replaced from the first machine it reaches, whichever that is. A laptop that starts with a backup chosen asks it first, for up to 20 seconds, before it sends anything out.
+A machine tells what it knows about hand-overs at the start of every session, and to every machine it is connected to when it learns something new. So the laptop hears that it was replaced from the first machine it reaches, whichever that is. A laptop that starts with a backup chosen asks it first, for up to 20 seconds, before it sends anything out.
 
 Until then the laptop can run agents for jobs that desk gave out again. No machine that heard of the takeover takes its results. This costs usage and no work.
 
 ### The copy
 
-Desk asks and the laptop answers, so a desk that is away costs the laptop nothing. A request waits up to 20 seconds for the list to change. Desk takes at most one copy in 3 seconds, and fewer when a copy takes long to move.
+Desk asks and the laptop answers, so a desk that is away costs the laptop nothing. A request waits up to 20 seconds for the list to change. Desk takes at most one copy in 3 seconds, and one a minute when a copy takes long to move.
+
+Desk drops its copy only when it holds the laptop's signed word that another backup, or none, was chosen later. A laptop whose disk lost the list also says that it knows no backup, and then the copy is all that is left.
 
 A copy is the whole journal as SQLite serializes it, and the batches of `fabric run`, so that `fabric diff` and `fabric accept` work after a takeover. It is described by the digests of its 64 KiB blocks. Only blocks that desk lacks travel, and each is checked. Desk writes the copy beside the one before, syncs it, and then names it. The snapshots that the jobs start from and their results follow over the usual transfer.
 
@@ -51,7 +53,7 @@ The journal holds goals, results, the digests of facade tokens and the names of 
 
 `fabric takeover` first finds out whether the laptop answers. A connection can be dead for a while before it says so, so only a new one settles that.
 
-- **It answers.** Desk takes its newest copy, the laptop stops managing on disk, and desk takes the copy of that moment. Nothing is lost. If desk stops in between, the same command goes on.
+- **It answers.** Desk takes its newest copy, the laptop stops managing on disk, and desk takes the copy of that moment. An answer from before the stop that arrives late does not replace it. Nothing is lost. If desk stops in between, the same command goes on.
 - **It does not.** Desk goes on with what it has, after it said how old that is.
 
 It shows what restarts and which machines do not answer, and asks. Without a terminal and without `--yes` it is refused with exit code 84 and the plan in `data`. The answer to the question is for the plan shown: when a laptop that answered is gone a moment later, the takeover is refused and not done as the other kind.
@@ -70,7 +72,7 @@ The new attempt's agent is told that a run before it was cut off and may have ac
 
 ### Going back to an earlier release
 
-Schema version 10 is needed for this. The journal is copied to `journal.sqlite.v9` before the first start changes it.
+Schema version 10 is needed for this. The journal is copied to `journal.sqlite.v9` before the first start changes it. After a step back and another update the copy is a new one.
 
 ### The client API
 
@@ -90,6 +92,6 @@ Schema version 10 is needed for this. The journal is copied to `journal.sqlite.v
 - Provider operations that were in flight are not repeated.
 - A list of more than 512 MiB is not copied. `fabric backup` then shows no new copy, and the log of the backup says why.
 - The backup cannot reach servers that were added over SSH, until they are paired with it. `fabric backup` names them.
-- There is no second backup.
+- There is no second backup, and after a takeover there is none at all until one is chosen. If desk is lost right after the laptop stopped for it, the laptop has the list and may not go on with it: only the manager can name the next one, and that is desk.
 
-The tests are `crates/fabric/tests/e2e/takeover.rs`: a manager that answers, one that is frozen and woken after the takeover, and a backup that is replaced. Three nodes run on one host. Nothing here was tried on two physical machines yet.
+The tests are `crates/fabric/tests/e2e/takeover.rs`: a manager that answers, one that is frozen and woken after the takeover, one that lost its list, and a backup that is replaced or ended. Three nodes run on one host. Nothing here was tried on two physical machines yet.

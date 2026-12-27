@@ -322,3 +322,87 @@ fn a_backup_with_jobs_of_its_own_says_so_and_can_be_replaced() -> Fallible {
     json_of(&fleet.cloud, &["ps", &batch])?;
     Ok(())
 }
+
+/// laptop's disk lost the list. laptop is there and says that it knows no
+/// backup, and what desk keeps is all that is left of the jobs.
+#[test]
+fn a_manager_that_lost_its_list_leaves_the_copy() -> Fallible {
+    let mut fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    let batch = fleet.run(&fleet.laptop, &["one"])?;
+    until(&fleet.laptop, &["ps", &batch], "it runs", |said| {
+        all_jobs(said, "running")
+    })?;
+    fleet.copied(now_ms()?)?;
+    fleet.laptop.kill()?;
+    fs::remove_dir_all(fleet.laptop.state().join("managed"))?;
+    fleet.laptop.start(None)?;
+
+    let said = fleet.laptop.fails(&["backup", &fleet.desk.id])?;
+    assert!(said.contains("keeps a list of jobs"), "{said}");
+    let said = fleet.desk.fails(&["takeover", "--yes"])?;
+    assert!(said.contains("fabric stop"), "{said}");
+    fleet.laptop.kill()?;
+    let taken = json_of(&fleet.desk, &["takeover", "--yes"])?;
+    assert_eq!(taken["takeover"]["how"], "lost", "{taken}");
+    for name in ["desk", "cloud"] {
+        fleet.release(name)?;
+    }
+    until(&fleet.desk, &["ps", &batch], "done on desk", |said| {
+        all_jobs(said, "succeeded")
+    })?;
+    Ok(())
+}
+
+/// desk is away when laptop ends its choice, so it still holds a signature
+/// that lets it take over. laptop has a job of its own running.
+fn ended_while_desk_was_away() -> Fallible<(Fleet, String)> {
+    let mut fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    fleet.copied(0)?;
+    fleet.desk.kill()?;
+    let said = json_of(&fleet.laptop, &["backup", "--off"])?;
+    assert!(said["backup"]["backup"].is_null(), "{said}");
+    let batch = fleet.run(&fleet.laptop, &["still laptop's"])?;
+    until(&fleet.laptop, &["ps", &batch], "its job runs", |said| {
+        all_jobs(said, "running")
+    })?;
+    Ok((fleet, batch))
+}
+
+/// cloud heard of it, and desk asks cloud before it takes over.
+#[test]
+fn a_backup_that_was_ended_hears_so_from_any_machine() -> Fallible {
+    let (mut fleet, _) = ended_while_desk_was_away()?;
+    signal(&fleet.laptop, Signal::STOP)?;
+    fleet.desk.start(None)?;
+    let said = fleet.desk.fails(&["takeover", "--yes"]);
+    signal(&fleet.laptop, Signal::CONT)?;
+    let said = said?;
+    assert!(said.contains("another backup or none"), "{said}");
+    Ok(())
+}
+
+/// desk reaches nobody, so it takes over. When the machines meet again
+/// laptop is the one that manages the jobs, because its word came later.
+#[test]
+fn a_backup_that_was_ended_loses_to_the_manager() -> Fallible {
+    let (mut fleet, batch) = ended_while_desk_was_away()?;
+    signal(&fleet.laptop, Signal::STOP)?;
+    signal(&fleet.cloud, Signal::STOP)?;
+    fleet.desk.start(None)?;
+    let taken = json_of(&fleet.desk, &["takeover", "--yes"]);
+    signal(&fleet.cloud, Signal::CONT)?;
+    signal(&fleet.laptop, Signal::CONT)?;
+    assert_eq!(taken?["takeover"]["how"], "lost");
+    until(&fleet.desk, &["backup"], "desk hears of laptop", |said| {
+        said["backup"]["managed_by"] == json!(fleet.laptop.id)
+    })?;
+    for name in ["laptop", "desk", "cloud"] {
+        fleet.release(name)?;
+    }
+    until(&fleet.laptop, &["ps", &batch], "laptop goes on", |said| {
+        all_jobs(said, "succeeded")
+    })?;
+    Ok(())
+}

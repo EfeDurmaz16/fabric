@@ -552,7 +552,7 @@ impl Runner {
         let heard = self.managers.hear(told)?;
         if heard == Heard::New {
             let (list, now) = (told.lineage(), told.manager());
-            tracing::info!(%list, manager = %now, term = %told.term(), "another machine manages a list of jobs now");
+            tracing::info!(%list, manager = %now, term = %told.term(), "who manages a list of jobs changed");
             for ctl in self.attempts.lock().await.values() {
                 if ctl.list == list && ctl.from.unwrap_or(self.managers.own()) != now {
                     ctl.stale.send_replace(Some(SUPERSEDED));
@@ -1949,9 +1949,8 @@ impl Host for NodeHost {
     fn managed_by(&self, now: Succession) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let Ok(node) = self.node() else { return };
-            if let Err(e) = node.authority.hand_over(now).await {
-                tracing::error!(error = %e, "this node did not stop managing its jobs; it does at the next start");
-            }
+            node.tell_open_sessions();
+            node.stop_managing(now).await;
         })
     }
 

@@ -111,6 +111,24 @@ pub(crate) fn handed_over(conn: &Connection) -> Result<bool, CommitError> {
 #[derive(Debug, Default)]
 pub struct JobFiles(HashMap<JobId, (i64, Vec<SnapshotId>)>);
 
+/// The manager of `now` signs that `to` manages the jobs under the term
+/// after `given`.
+fn step<E: From<CommitError>>(
+    now: &Succession,
+    given: Term,
+    to: NodeId,
+    sign: &impl Fn(&[u8]) -> Result<Signature, E>,
+) -> Result<Appointment, E> {
+    let term = given.next().ok_or(CommitError::Overflow)?;
+    let from = now.manager();
+    Ok(Appointment {
+        term,
+        from,
+        to,
+        signature: sign(&Succession::message(now.lineage(), term, from, to))?,
+    })
+}
+
 /// Refuses a succession of another list, or one that stands below `now`.
 fn not_below(now: &Succession, next: &Succession) -> Result<(), CommitError> {
     if next.lineage() != now.lineage() {
@@ -134,49 +152,90 @@ impl Journal {
         stored(&self.conn, BACKUP)
     }
 
-    /// The succession under which `to` would manage these jobs, with a term
-    /// above every one given out before. `to` is the backup only once
-    /// `set_backup` says so. `sign` signs with the key of this journal's
-    /// machine.
-    pub fn appoint<E: From<CommitError>>(
-        &mut self,
-        to: NodeId,
-        sign: impl FnOnce(&[u8]) -> Result<Signature, E>,
-    ) -> Result<Succession, E> {
-        let now = self.succession()?;
+    /// The highest term given out: the manager's own, or that of a machine
+    /// it signed for.
+    fn given(&self) -> Result<Term, CommitError> {
+        let now = self.succession()?.term();
         let given = get(&self.conn, APPOINTED)?
             .map(|text| {
                 text.parse::<Term>()
                     .map_err(|e| corrupt(format!("{APPOINTED}: {e}")))
             })
             .transpose()?;
-        let term = given
-            .map_or(now.term(), |given| given.max(now.term()))
-            .next()
-            .ok_or(CommitError::Overflow)?;
-        let from = now.manager();
-        let signature = sign(&Succession::message(now.lineage(), term, from, to))?;
-        let next = now.then(Appointment {
-            term,
-            from,
-            to,
-            signature,
-        });
-        self.keep(|tx| set(tx, APPOINTED, &term.to_string()))?;
+        Ok(given.map_or(now, |given| given.max(now)))
+    }
+
+    /// Whether a machine may hold this manager's word that it can take over.
+    pub fn has_appointed(&self) -> Result<bool, CommitError> {
+        Ok(self.given()? > self.succession()?.term())
+    }
+
+    /// The succession under which `to` would manage these jobs, with a term
+    /// above every one given out before. `to` is the backup only once
+    /// `set_backup` says so. `sign` signs with the key of this journal's
+    /// machine.
+    ///
+    /// When another machine was chosen before, the manager goes on under a
+    /// new term of its own first. That machine may be away and still hold
+    /// its appointment, which then stands below this manager.
+    pub fn appoint<E: From<CommitError>>(
+        &mut self,
+        to: NodeId,
+        sign: impl Fn(&[u8]) -> Result<Signature, E>,
+    ) -> Result<Succession, E> {
+        let mut now = self.succession()?;
+        let mut given = self.given()?;
+        if given > now.term() {
+            now = now.renewed(step(&now, given, now.manager(), &sign)?);
+            given = now.term();
+        }
+        let next = now.then(step(&now, given, to, &sign)?);
+        self.keep(|tx| set(tx, APPOINTED, &next.term().to_string()))?;
         Ok(next)
     }
 
     /// Makes the machine `by` names the backup, in place of the one before.
-    pub fn set_backup(&mut self, by: &Succession) -> Result<(), CommitError> {
-        self.keep(|tx| set(tx, BACKUP, &hex(&by.encode())))
+    /// Returns how this machine manages the jobs now, when that changed.
+    pub fn set_backup(&mut self, by: &Succession) -> Result<Option<Succession>, CommitError> {
+        let (now, own) = (self.succession()?, by.before());
+        not_below(&now, &own)?;
+        let changed = (own != now).then_some(own);
+        self.keep(|tx| {
+            if let Some(own) = &changed {
+                set(tx, SUCCESSION, &hex(&own.encode()))?;
+            }
+            set(tx, BACKUP, &hex(&by.encode()))
+        })?;
+        Ok(changed)
     }
 
-    /// Ends the choice of a backup.
-    pub fn no_backup(&mut self) -> Result<(), CommitError> {
+    /// Ends the choice of a backup: this machine goes on under a term above
+    /// the one it gave out. Returns how it manages the jobs now, or `None`
+    /// when no machine holds its word.
+    pub fn no_backup<E: From<CommitError>>(
+        &mut self,
+        sign: impl Fn(&[u8]) -> Result<Signature, E>,
+    ) -> Result<Option<Succession>, E> {
+        if !self.has_appointed()? {
+            return Ok(None);
+        }
+        let now = self.succession()?;
+        let own = now.renewed(step(&now, self.given()?, now.manager(), &sign)?);
         self.keep(|tx| {
+            set(tx, SUCCESSION, &hex(&own.encode()))?;
             tx.execute("DELETE FROM meta WHERE key = ?1", [BACKUP])?;
             Ok(())
-        })
+        })?;
+        Ok(Some(own))
+    }
+
+    /// Records that this machine goes on managing these jobs under `on`, a
+    /// later term it gave itself before this journal was put back.
+    pub fn go_on(&mut self, on: &Succession) -> Result<(), CommitError> {
+        if !on.goes_on_from(&self.succession()?) {
+            return Err(CommitError::Succession("another machine managed the jobs"));
+        }
+        self.keep(|tx| set(tx, SUCCESSION, &hex(&on.encode())))
     }
 
     /// Records that another machine manages these jobs now.
@@ -392,29 +451,66 @@ mod tests {
         assert!(again.standing() < desk.standing());
     }
 
+    /// The manager's own journal, put back from before it ended a backup,
+    /// goes on where the other machines know it to be. One from before
+    /// another machine managed the jobs does not.
     #[test]
-    fn each_backup_gets_a_term_of_its_own() {
+    fn a_journal_put_back_goes_on_under_the_later_term() {
+        let mut f = Fixture::new();
+        let founded = f.journal.succession().unwrap();
+        let desk = f.journal.appoint(DESK, unsigned).unwrap();
+        f.journal.set_backup(&desk).unwrap();
+        let on = f.journal.no_backup(unsigned).unwrap().unwrap();
+
+        let mut old = Fixture::new();
+        assert_eq!(old.journal.succession().unwrap(), founded);
+        old.journal.go_on(&on).unwrap();
+        assert_eq!(old.journal.succession().unwrap(), on);
+
+        let mut old = Fixture::new();
+        let back = desk.then(step(&desk, term(2), NODE, &unsigned).unwrap());
+        assert!(old.journal.go_on(&back).is_err());
+        assert_eq!(old.journal.succession().unwrap(), founded);
+    }
+
+    #[test]
+    fn a_backup_that_was_replaced_or_ended_stands_below_the_manager() {
         let mut f = Fixture::new();
         assert_eq!(
             f.journal.succession().unwrap().standing(),
             (Term::FIRST, NODE)
         );
+        assert_eq!(f.journal.no_backup(unsigned).unwrap(), None);
         assert_eq!(f.journal.backup().unwrap(), None);
         let desk = f.journal.appoint(DESK, unsigned).unwrap();
         assert_eq!(desk.standing(), (term(2), DESK));
-        f.journal.no_backup().unwrap();
-        assert_eq!(f.journal.backup().unwrap(), None);
-        let shelf = f.journal.appoint(SHELF, unsigned).unwrap();
-        assert_eq!(shelf.standing(), (term(3), SHELF));
         assert_eq!(f.journal.backup().unwrap(), None, "it has not agreed yet");
-        f.journal.set_backup(&shelf).unwrap();
-        f.reopen();
-        assert_eq!(f.journal.backup().unwrap(), Some(shelf));
+        assert_eq!(f.journal.set_backup(&desk).unwrap(), None);
+        assert_eq!(f.journal.backup().unwrap().as_ref(), Some(&desk));
+
+        // desk is away and does not hear that shelf is the backup now.
+        let shelf = f.journal.appoint(SHELF, unsigned).unwrap();
+        assert_eq!(shelf.standing(), (term(4), SHELF));
         assert_eq!(
-            f.journal.succession().unwrap().manager(),
-            NODE,
-            "a choice hands nothing over"
+            f.journal.succession().unwrap().term(),
+            Term::FIRST,
+            "until shelf agrees, desk still is"
         );
+        let own = f.journal.set_backup(&shelf).unwrap().unwrap();
+        assert_eq!(own.standing(), (term(3), NODE));
+        assert!(own.standing() > desk.standing());
+        assert!(f.journal.set_backup(&desk).is_err(), "desk agreed too late");
+        f.reopen();
+        assert_eq!(f.journal.backup().unwrap().as_ref(), Some(&shelf));
+        assert_eq!(f.journal.succession().unwrap(), own);
+
+        let own = f.journal.no_backup(unsigned).unwrap().unwrap();
+        assert_eq!(own.standing(), (term(5), NODE));
+        assert_eq!(f.journal.backup().unwrap(), None);
+        assert_eq!(f.journal.no_backup(unsigned).unwrap(), None);
+        assert!(f.journal.retire(&shelf).is_err());
+        f.reopen();
+        assert_eq!(f.journal.succession().unwrap(), own);
     }
 
     #[test]

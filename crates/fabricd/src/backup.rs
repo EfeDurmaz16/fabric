@@ -18,6 +18,7 @@ use fabric_core::managed::backup::{
     BLOCK_LEN, BackupAnswer, BackupAsk, BlockHash, CannotKeep, CopyOf, MAX_BLOCKS_ASKED,
     MAX_COPY_FILES, MAX_COPY_LEN, MAX_MACHINES, hash,
 };
+use fabric_core::managed::succession::Signature;
 use fabric_core::managed::{Lineage, Succession};
 use fabric_journal::{JobFiles, Journal};
 use fabric_net::wire::{Fault, FaultText};
@@ -37,12 +38,17 @@ use crate::transfer::{fetch_snapshot, is_complete};
 /// changes all the time is behind by about this much.
 const REST: Duration = Duration::from_secs(3);
 /// A copy that took long to move is followed by this many times as long
-/// without one, so that a large list does not keep both machines busy.
-const REST_FACTOR: u32 = 20;
+/// without one, so that a large list does not keep both machines busy, but
+/// by no more than `REST_MAX`.
+const REST_FACTOR: u32 = 5;
+const REST_MAX: Duration = Duration::from_mins(1);
 /// How long a request waits for the list to change.
 const WAIT: Duration = Duration::from_secs(20);
 /// What an answer may take beyond that.
 pub(crate) const ANSWER: Duration = Duration::from_secs(20);
+/// How much smaller than the largest copy a list must be before its manager
+/// stops: what it still commits until then has to fit as well.
+const HAND_OVER_ROOM: u64 = 16 * 1024 * 1024;
 /// How long after a failure the backup asks again, at most.
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -58,6 +64,10 @@ pub(crate) struct Kept {
     /// When the other machine last said that the copy is its newest, on
     /// this machine's clock.
     pub current_at_ms: Option<u64>,
+    /// Whether the copy is the last one: the other machine stopped before
+    /// it was taken. An answer from before that may still arrive, and does
+    /// not take its place.
+    pub last: bool,
 }
 
 impl Kept {
@@ -85,9 +95,8 @@ struct SavedCopy {
 /// What this machine gave its own backup.
 #[derive(Debug, Default)]
 struct Served {
-    /// The copy described last, with its bytes while blocks of it may still
-    /// be asked for.
-    last: Option<(BlockHash, u64, Arc<Vec<u8>>)>,
+    /// The copy described last.
+    last: Option<Given>,
     files: JobFiles,
     /// The batches as they were when their directory changed last.
     batches: Option<(Option<SystemTime>, Arc<Vec<u8>>)>,
@@ -95,6 +104,16 @@ struct Served {
     /// The machine asked to be the backup, until its answer is kept. It
     /// asks for the first copy as soon as it agreed.
     asked: Option<NodeId>,
+}
+
+/// A copy that was described to a machine.
+#[derive(Debug)]
+struct Given {
+    to: NodeId,
+    digest: BlockHash,
+    taken_at_ms: u64,
+    /// Its bytes while blocks of it may still be asked for.
+    bytes: Arc<Vec<u8>>,
 }
 
 /// What the backup said when it asked last.
@@ -118,6 +137,9 @@ pub(crate) struct Backup {
     /// Held while the copy on disk changes.
     pub(crate) changing: tokio::sync::Mutex<()>,
     served: Arc<Mutex<Served>>,
+    /// Held while a copy is taken, so that many asks at once take one at a
+    /// time.
+    copying: tokio::sync::Mutex<()>,
     /// The node this is part of, for what an ask makes it connect to.
     node: OnceLock<Weak<Node>>,
 }
@@ -150,6 +172,7 @@ impl Backup {
                 missing: copy.as_ref().map_or_else(Vec::new, |c| c.files.clone()),
                 copy,
                 current_at_ms: None,
+                last: false,
             })
         });
         Ok(Backup {
@@ -158,6 +181,7 @@ impl Backup {
             kept: watch::Sender::new(kept),
             changing: tokio::sync::Mutex::new(()),
             served: Arc::default(),
+            copying: tokio::sync::Mutex::new(()),
             node: OnceLock::new(),
         })
     }
@@ -239,7 +263,8 @@ fn fault(error: &dyn std::fmt::Display) -> Fault {
 /// What a pull found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pulled {
-    New,
+    /// A newer copy, which took this long to move.
+    New(Duration),
     Same,
     /// The copy described changed while its blocks were asked for.
     Again,
@@ -263,10 +288,7 @@ impl Node {
         let by = self
             .authority
             .write_journal(true, move |journal| {
-                journal.appoint(to, |message| {
-                    node.sign(message)
-                        .map_err(|e| AuthorityError::Unavailable(e.to_string()))
-                })
+                journal.appoint(to, |message| node.sign_for_journal(message))
             })
             .await?;
         lock(&self.backup.served).asked = Some(to);
@@ -276,10 +298,16 @@ impl Node {
                 .authority
                 .write_journal(true, move |journal| Ok(journal.set_backup(&by)?))
                 .await;
-            let mut served = lock(&self.backup.served);
-            served.asked = None;
-            served.heard = served.heard.filter(|heard| heard.by == to);
-            return Ok(kept?);
+            {
+                let mut served = lock(&self.backup.served);
+                served.asked = None;
+                served.heard = served.heard.filter(|heard| heard.by == to);
+                served.last = served.last.take().filter(|given| given.to == to);
+            }
+            if let Some(own) = kept? {
+                self.announce(&own).await;
+            }
+            return Ok(());
         }
         lock(&self.backup.served).asked = None;
         let name = self.name_of(to).unwrap_or_else(|| to.to_string());
@@ -290,12 +318,20 @@ impl Node {
                     "{name} has unfinished jobs of its own ({unfinished}), so it cannot be the backup; finish or cancel them there first"
                 ),
             ),
+            Ok(BackupAnswer::CannotKeep(CannotKeep::KeepsFor(other))) if other == self.id => {
+                refused(
+                    Reason::BadRequest,
+                    format!(
+                        "{name} keeps a list of jobs that this machine had before and does not have now. To go on with it, run `fabric stop` here and `fabric takeover` on {name}"
+                    ),
+                )
+            }
             Ok(BackupAnswer::CannotKeep(CannotKeep::KeepsFor(other))) => {
                 let other = self.name_of(other).unwrap_or_else(|| other.to_string());
                 refused(
                     Reason::BadRequest,
                     format!(
-                        "{name} is the backup of {other} already; run `fabric backup --off` there first"
+                        "{name} is the backup of {other} already; run `fabric backup --off` on {other} first, or `fabric takeover` on {name} if {other} is gone"
                     ),
                 )
             }
@@ -308,13 +344,43 @@ impl Node {
     }
 
     /// Ends the choice of a backup. The other machine hears of it when it
-    /// asks next, and drops its copy.
-    pub(crate) async fn end_backup(&self) -> Result<(), NodeError> {
-        lock(&self.backup.served).heard = None;
-        self.authority
-            .write_journal(true, |journal| Ok(journal.no_backup()?))
+    /// asks next, and drops its copy. If it takes over before that, this
+    /// machine stands above it once they meet. With no backup nothing is
+    /// written.
+    pub(crate) async fn end_backup(self: &Arc<Self>) -> Result<(), NodeError> {
+        let chosen = self
+            .authority
+            .read_journal(|journal| {
+                let Some(journal) = journal else {
+                    return Ok(false);
+                };
+                let own = journal.succession()?.manager() == journal.authority()?;
+                Ok(own && journal.has_appointed()?)
+            })
             .await?;
+        if !chosen {
+            return Ok(());
+        }
+        let node = Arc::clone(self);
+        let own = self
+            .authority
+            .write_journal(false, move |journal| {
+                journal.no_backup(|message| node.sign_for_journal(message))
+            })
+            .await?;
+        {
+            let mut served = lock(&self.backup.served);
+            (served.heard, served.last) = (None, None);
+        }
+        if let Some(own) = own {
+            self.announce(&own).await;
+        }
         Ok(())
+    }
+
+    fn sign_for_journal(&self, message: &[u8]) -> Result<Signature, AuthorityError> {
+        self.sign(message)
+            .map_err(|e| AuthorityError::Unavailable(e.to_string()))
     }
 
     /// Asks `peer`, over a new session when the one kept is gone. Every ask
@@ -356,13 +422,18 @@ impl Node {
                 };
                 self.newest(heard, list, have, wait).await
             }
-            BackupAsk::Blocks { copy, at } => Ok(self.blocks(copy, &at)),
+            BackupAsk::Blocks { copy, at } => Ok(self.blocks(peer, copy, &at)),
             BackupAsk::HandOver(by) => self.hand_over(peer, &by).await,
             BackupAsk::Manager(list) => {
                 let mut known = self.runner.managers.known().into_iter();
                 Ok(BackupAnswer::Manager(
                     known.find(|now| now.lineage() == list),
                 ))
+            }
+            // It makes this machine connect, so only the one it is the
+            // backup of may ask.
+            BackupAsk::Reach(_) if self.backup.kept().is_none_or(|kept| kept.from() != peer) => {
+                Ok(BackupAnswer::NotTheBackup)
             }
             BackupAsk::Reach(machines) => {
                 let some = machines.into_iter().take(MAX_MACHINES);
@@ -386,10 +457,15 @@ impl Node {
             ));
         }
         let _changing = self.backup.changing.lock().await;
-        if let Some(kept) = self.backup.kept()
-            && kept.from() != peer
-        {
-            return Ok(BackupAnswer::CannotKeep(CannotKeep::KeepsFor(kept.from())));
+        if let Some(kept) = self.backup.kept() {
+            // The same machine with another list may have lost the one that
+            // is kept here.
+            let only_here = kept.copy.is_some()
+                && kept.by.lineage() != by.lineage()
+                && self.runner.managers.above(&kept.by).is_none();
+            if kept.from() != peer || only_here {
+                return Ok(BackupAnswer::CannotKeep(CannotKeep::KeepsFor(kept.from())));
+            }
         }
         let unfinished = self.own_unfinished().await?;
         if unfinished > 0 {
@@ -406,6 +482,7 @@ impl Node {
             copy,
             missing: before.map_or_else(Vec::new, |kept| kept.missing.clone()),
             current_at_ms: None,
+            last: false,
         })));
         Ok(BackupAnswer::Keeps)
     }
@@ -447,9 +524,12 @@ impl Node {
                     Ok(bytes) => bytes,
                     Err(len) => return Ok(Some(Err(len))),
                 };
-                let mut served = lock(&served);
-                let files = journal.files(&mut served.files, MAX_COPY_FILES)?;
-                Ok(Some(Ok((bytes, files))))
+                // Not under the lock, which others take on the way: the first
+                // time this reads every job.
+                let mut seen = std::mem::take(&mut lock(&served).files);
+                let files = journal.files(&mut seen, MAX_COPY_FILES);
+                lock(&served).files = seen;
+                Ok(Some(Ok((bytes, files?))))
             })
             .await?)
     }
@@ -491,6 +571,27 @@ impl Node {
         packed != Some(batches::changed(&self.backup.batches))
     }
 
+    /// A copy of this machine's list for `peer` as it is now, or why there
+    /// is none.
+    async fn take_copy(
+        &self,
+        peer: NodeId,
+        list: Lineage,
+    ) -> Result<Result<(CopyOf, Arc<Vec<u8>>), BackupAnswer>, NodeError> {
+        let _copying = self.backup.copying.lock().await;
+        let (journal, files) = match self.copy_for(peer, list).await? {
+            None => return Ok(Err(BackupAnswer::NotTheBackup)),
+            Some(Err(len)) => return Ok(Err(BackupAnswer::TooLarge { len })),
+            Some(Ok(found)) => found,
+        };
+        let (copy, bytes) = self.describe(journal, files).await?;
+        Ok(if copy.holds() {
+            Ok((copy, bytes))
+        } else {
+            Err(BackupAnswer::TooLarge { len: copy.len })
+        })
+    }
+
     async fn newest(
         &self,
         heard: Heard,
@@ -505,15 +606,10 @@ impl Node {
         let mut commits = self.authority.commits()?;
         loop {
             commits.borrow_and_update();
-            let (bytes, files) = match self.copy_for(heard.by, list).await? {
-                None => return Ok(BackupAnswer::NotTheBackup),
-                Some(Err(len)) => return Ok(BackupAnswer::TooLarge { len }),
-                Some(Ok(found)) => found,
+            let (copy, bytes) = match self.take_copy(heard.by, list).await? {
+                Ok(found) => found,
+                Err(answer) => return Ok(answer),
             };
-            let (copy, bytes) = self.describe(bytes, files).await?;
-            if !copy.holds() {
-                return Ok(BackupAnswer::TooLarge { len: copy.len });
-            }
             let digest = copy.digest();
             {
                 let mut served = lock(&self.backup.served);
@@ -521,10 +617,11 @@ impl Node {
                 let copied_ms = if have == Some(digest) {
                     Some(now)
                 } else {
-                    let given = served.last.as_ref().filter(|(d, ..)| Some(*d) == have);
+                    let given = served.last.as_ref();
+                    let given = given.filter(|given| Some(given.digest) == have);
                     let before = served.heard.filter(|last| last.by == heard.by);
                     given
-                        .map(|(_, taken, _)| *taken)
+                        .map(|given| given.taken_at_ms)
                         .or(before.and_then(|heard| heard.copied_ms))
                 };
                 served.heard = Some(Heard {
@@ -532,11 +629,15 @@ impl Node {
                     copied_ms,
                     ..heard
                 });
-                if have == Some(digest) {
+                let known = have == Some(digest);
+                served.last = Some(Given {
+                    to: heard.by,
+                    digest,
+                    taken_at_ms: copy.taken_at_ms,
                     // Nobody asks for blocks of what they hold.
-                    served.last = Some((digest, copy.taken_at_ms, Arc::default()));
-                } else {
-                    served.last = Some((digest, copy.taken_at_ms, bytes));
+                    bytes: if known { Arc::default() } else { bytes },
+                });
+                if !known {
                     return Ok(BackupAnswer::Copy(copy));
                 }
             }
@@ -553,9 +654,9 @@ impl Node {
         }
     }
 
-    fn blocks(&self, copy: BlockHash, at: &[u32]) -> BackupAnswer {
+    fn blocks(&self, peer: NodeId, copy: BlockHash, at: &[u32]) -> BackupAnswer {
         let bytes = match &lock(&self.backup.served).last {
-            Some((digest, _, bytes)) if *digest == copy => Arc::clone(bytes),
+            Some(given) if given.to == peer && given.digest == copy => Arc::clone(&given.bytes),
             _ => return BackupAnswer::Gone,
         };
         let all = bytes.chunks(BLOCK_LEN);
@@ -574,17 +675,36 @@ impl Node {
     /// the list as it was at that moment.
     async fn hand_over(&self, peer: NodeId, by: &Succession) -> Result<BackupAnswer, NodeError> {
         let asked = by.clone();
-        let chosen = self
+        let (stopped, chosen) = self
             .authority
             .read_journal(move |journal| {
                 let Some(journal) = journal else {
-                    return Ok(false);
+                    return Ok((false, false));
                 };
-                Ok(journal.succession()? == asked || journal.backup()? == Some(asked))
+                let now = journal.succession()?;
+                // This machine may have signed for its backup again and not
+                // heard that it agreed. Its signature is checked below.
+                let chosen = journal.backup()?.map(|by| by.manager()) == Some(peer)
+                    && asked.lineage() == now.lineage()
+                    && asked.standing() > now.standing();
+                Ok((now == asked, chosen))
             })
             .await?;
-        if !chosen || by.manager() != peer {
+        if !(stopped || chosen) || by.manager() != peer {
             return Ok(BackupAnswer::NotTheBackup);
+        }
+        by.check(fabric_net::identity::signed)
+            .map_err(|e| refused(Reason::BadRequest, e.to_string()))?;
+        // There is no way back from the stop, so what would keep the list
+        // from moving is found before it.
+        if !stopped {
+            match self.take_copy(peer, by.lineage()).await? {
+                Ok((copy, _)) if copy.len > MAX_COPY_LEN - HAND_OVER_ROOM => {
+                    return Ok(BackupAnswer::TooLarge { len: copy.len });
+                }
+                Ok(_) => {}
+                Err(answer) => return Ok(answer),
+            }
         }
         self.runner
             .hear(by)
@@ -592,15 +712,18 @@ impl Node {
             .map_err(|e| NodeError::Task(e.to_string()))?;
         // `hear` tells the authority as well, and only logs when that fails.
         self.authority.hand_over(by.clone()).await?;
-        match self.copy_for(peer, by.lineage()).await? {
-            None => Ok(BackupAnswer::NotTheBackup),
-            Some(Err(len)) => Ok(BackupAnswer::TooLarge { len }),
-            Some(Ok((bytes, files))) => {
-                let (copy, bytes) = self.describe(bytes, files).await?;
-                lock(&self.backup.served).last = Some((copy.digest(), copy.taken_at_ms, bytes));
-                Ok(BackupAnswer::Copy(copy))
+        Ok(match self.take_copy(peer, by.lineage()).await? {
+            Ok((copy, bytes)) => {
+                lock(&self.backup.served).last = Some(Given {
+                    to: peer,
+                    digest: copy.digest(),
+                    taken_at_ms: copy.taken_at_ms,
+                    bytes,
+                });
+                BackupAnswer::Copy(copy)
             }
-        }
+            Err(answer) => answer,
+        })
     }
 
     /// Asks the machine this one is the backup of for its newest copy.
@@ -623,8 +746,24 @@ impl Node {
                     .note(&kept.by, |kept| kept.current_at_ms = Some(now_ms()));
                 Ok(Pulled::Same)
             }
-            BackupAnswer::Copy(copy) => self.take_in(&kept.by, copy).await,
+            BackupAnswer::Copy(copy) => self.take_in(&kept.by, copy, false).await,
             BackupAnswer::NotTheBackup => {
+                // A machine that lost its list says so too, and then this
+                // copy is the only one. It goes only when a later word on
+                // who manages the jobs, signed, stands above it.
+                let list = kept.by.lineage();
+                if let BackupAnswer::Manager(Some(now)) =
+                    self.ask(from, BackupAsk::Manager(list), ANSWER).await?
+                    && let Err(error) = self.runner.hear(&now).await
+                {
+                    tracing::warn!(of = %from, %error, "a hand-over was not taken in");
+                }
+                if self.runner.managers.above(&kept.by).is_none() {
+                    return Err(refused(
+                        Reason::Peer { peer: from },
+                        "it does not know this machine as its backup, and nothing says that this ended",
+                    ));
+                }
                 let _changing = self.backup.changing.lock().await;
                 self.backup.forget(&kept.by)?;
                 tracing::info!(of = %from, "this machine is no longer the backup");
@@ -641,11 +780,13 @@ impl Node {
     }
 
     /// Makes the copy `described` out of the one before it and the blocks
-    /// that changed, and keeps it.
+    /// that changed, and keeps it. `last` says that the other machine
+    /// stopped before it was taken.
     pub(crate) async fn take_in(
         self: &Arc<Self>,
         by: &Succession,
         described: CopyOf,
+        last: bool,
     ) -> Result<Pulled, NodeError> {
         let from = by.manager_before().unwrap_or(by.manager());
         let bad = |reason: &str| {
@@ -658,9 +799,13 @@ impl Node {
             return Err(bad("the counts do not agree"));
         }
         let _changing = self.backup.changing.lock().await;
+        let started = Instant::now();
         let Some(kept) = self.backup.kept().filter(|kept| kept.by == *by) else {
             return Ok(Pulled::Ended);
         };
+        if kept.last && !last {
+            return Ok(Pulled::Same);
+        }
         let before = match &kept.copy {
             Some(copy) => std::fs::read(self.backup.file(copy)).unwrap_or_default(),
             None => Vec::new(),
@@ -735,8 +880,9 @@ impl Node {
                 .collect();
             kept.copy = Some(described);
             kept.current_at_ms = Some(now_ms());
+            kept.last = last;
         });
-        Ok(Pulled::New)
+        Ok(Pulled::New(started.elapsed()))
     }
 
     /// Fetches snapshots the copy names and this machine lacks, until none
@@ -792,7 +938,6 @@ pub(crate) async fn run(node: Weak<Node>) {
         let (Some(now), Some(node)) = (now, node.upgrade()) else {
             return;
         };
-        let started = Instant::now();
         // With files still to fetch it only looks whether the list changed.
         let wait = if now.missing.is_empty() {
             WAIT
@@ -800,24 +945,23 @@ pub(crate) async fn run(node: Weak<Node>) {
             Duration::ZERO
         };
         let pulled = async {
-            let moving = Instant::now();
             let pulled = node.pull_copy(&now, wait).await?;
             let rest = match pulled {
-                Pulled::New => REST.max(moving.elapsed().min(ANSWER) * REST_FACTOR),
+                Pulled::New(took) => (took * REST_FACTOR).clamp(REST, REST_MAX),
                 Pulled::Again => REST,
+                Pulled::Same if !now.missing.is_empty() => REST,
                 Pulled::Same | Pulled::Ended => Duration::ZERO,
             };
-            let until = Instant::now() + REST.max(rest);
-            node.fetch_files(&now.by, Some(until)).await?;
-            Ok::<_, NodeError>((pulled, rest))
+            let next = Instant::now() + rest;
+            node.fetch_files(&now.by, Some(next.max(Instant::now() + REST)))
+                .await?;
+            Ok::<_, NodeError>(next)
         }
         .await;
         match pulled {
-            Ok((pulled, rest)) => {
+            Ok(next) => {
                 retry = Duration::from_secs(1);
-                let stuck = pulled == Pulled::Same && !now.missing.is_empty();
-                let rest = if stuck { REST } else { rest };
-                tokio::time::sleep(rest.saturating_sub(started.elapsed())).await;
+                tokio::time::sleep_until(next.into()).await;
             }
             Err(error) => {
                 tracing::info!(of = %now.from(), %error, "the backup did not get a newer copy");

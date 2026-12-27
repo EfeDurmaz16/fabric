@@ -437,7 +437,7 @@ impl Node {
         };
         let name = self.name_of(*node).unwrap_or_else(|| node.to_string());
         let message = format!(
-            "{name} manages these jobs now; give and accept work there, or run `fabric takeover` here if {name} is gone"
+            "{name} manages these jobs now; give and accept work there. To bring them back, run `fabric backup` on {name} with this machine's name, and then `fabric takeover` here"
         );
         api::Refusal::new(refusal.reason().clone(), message)
     }

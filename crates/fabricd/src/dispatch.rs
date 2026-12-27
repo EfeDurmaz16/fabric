@@ -2028,6 +2028,7 @@ pub(crate) fn current_launch(
     journal: &fabric_journal::Journal,
     job: JobId,
     attempt: AttemptId,
+    own: NodeId,
 ) -> Result<CurrentLaunch, AuthorityError> {
     let Some(state) = journal.job(job)? else {
         return Ok(CurrentLaunch::Blocked(
@@ -2036,7 +2037,12 @@ pub(crate) fn current_launch(
     };
     // Cancellation or a newer generation may have committed while
     // this grant was queued behind another send to its peer.
-    if launchable(&state).map(|a| a.id) != Some(attempt) {
+    let Some(grant) = launchable(&state).filter(|grant| grant.id == attempt) else {
+        return Ok(CurrentLaunch::Obsolete);
+    };
+    // What the last manager had this machine run counts as silent here and
+    // is replaced (`track_live`), so it is not started as well.
+    if grant.resource == (ResourceRef::Node { node: own }) && journal.handed_over(attempt)? {
         return Ok(CurrentLaunch::Obsolete);
     }
     match plan(journal, &state, attempt) {

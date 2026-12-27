@@ -251,7 +251,7 @@ enum Call {
     Derived(DerivedWork),
     /// Another machine manages a list of jobs now, which may be this
     /// journal's (`Authority::hand_over`).
-    HandOver(Succession, Reply<bool>),
+    HandOver(Succession, Reply<Word>),
     /// This machine manages the jobs of a copy it keeps
     /// (`Authority::take_over`).
     TakeOver(Vec<u8>, Succession, Reply<Option<PathBuf>>),
@@ -1281,7 +1281,7 @@ fn open_existing(place: &Place, ids: &watch::Sender<Ids>) -> Holder {
             let mut known = crate::managers::read(&place.managers).map_err(|e| e.to_string())?;
             match known.remove(&list) {
                 Some(now) => learn(place, &mut journal, &now).map_err(|e| e.to_string()),
-                None => Ok(false),
+                None => Ok(()),
             }
         });
     if let Err(e) = learned {
@@ -1368,8 +1368,10 @@ fn serve(
             Call::Read(work) => work(holder.read()),
             Call::HandOver(now, reply) => {
                 let answer = hand_over(place, &mut holder, &now);
-                if matches!(answer, Ok(true)) {
+                if matches!(holder, Holder::HandedOver(..)) {
                     presence = Presence::default();
+                }
+                if !matches!(answer, Ok(Word::Known)) {
                     bump();
                 }
                 let _ = reply.send(answer);
@@ -1531,8 +1533,9 @@ fn serve(
                 let _ = reply.send(answer);
             }
             Call::PlanLaunch(job, attempt, reply) => {
-                let answer = open(&mut holder, job)
-                    .and_then(|journal| crate::dispatch::current_launch(journal, job, attempt));
+                let answer = open(&mut holder, job).and_then(|journal| {
+                    crate::dispatch::current_launch(journal, job, attempt, place.node)
+                });
                 if matches!(&answer, Ok(crate::dispatch::CurrentLaunch::Send(_))) {
                     presence.sending(attempt, mono_ms());
                 }
@@ -1675,18 +1678,40 @@ fn list(holder: &Holder) -> Result<Vec<ManagedState>, AuthorityError> {
     }
 }
 
-/// Writes into the journal that another machine manages its jobs, when `now`
-/// says so of this list and stands above what the journal has.
-fn learn(place: &Place, journal: &mut Journal, now: &Succession) -> Result<bool, CommitError> {
+/// What a succession says to the manager of a journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Word {
+    /// Nothing it did not know, or it is about another list.
+    Known,
+    /// It goes on, under a later term that it gave itself and that this
+    /// journal, put back since, does not have.
+    GoesOn,
+    /// Another machine manages the jobs.
+    Replaced,
+}
+
+fn word(place: &Place, journal: &Journal, now: &Succession) -> Result<Word, CommitError> {
     let known = journal.succession()?;
-    if now.lineage() != known.lineage()
-        || now.standing() <= known.standing()
-        || now.manager() == place.node
-    {
-        return Ok(false);
+    Ok(
+        if now.lineage() != known.lineage() || now.standing() <= known.standing() {
+            Word::Known
+        } else if now.manager() != place.node {
+            Word::Replaced
+        } else if now.goes_on_from(&known) {
+            Word::GoesOn
+        } else {
+            Word::Known
+        },
+    )
+}
+
+/// Writes into the journal what `now` says about who manages its jobs.
+fn learn(place: &Place, journal: &mut Journal, now: &Succession) -> Result<(), CommitError> {
+    match word(place, journal, now)? {
+        Word::Known => Ok(()),
+        Word::GoesOn => journal.go_on(now),
+        Word::Replaced => journal.retire(now),
     }
-    journal.retire(now)?;
-    Ok(true)
 }
 
 /// Makes `copy` the journal of this machine, which manages its jobs under
@@ -1717,25 +1742,37 @@ fn take_over(
     let adopted = Journal::adopt(&place.journal(), copy, place.node, next, now_ms());
     *holder = open_existing(place, ids);
     let before = adopted?;
-    if let Holder::Stopped(reason) = holder {
-        return Err(AuthorityError::Unavailable(reason.clone()));
+    match holder {
+        Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
+        // This node knows of a later manager.
+        Holder::HandedOver(_, by) => Err(AuthorityError::HandedOver(*by)),
+        Holder::Open(_) | Holder::Absent => Ok(before),
     }
-    Ok(before)
 }
 
 /// Ends this machine's part when `now` says that another one manages the
-/// jobs of this journal. Returns whether it ended.
-fn hand_over(place: &Place, holder: &mut Holder, now: &Succession) -> Result<bool, AuthorityError> {
-    let Holder::Open(journal) = holder else {
-        return Ok(false);
+/// jobs of this journal.
+fn hand_over(place: &Place, holder: &mut Holder, now: &Succession) -> Result<Word, AuthorityError> {
+    let (Holder::Open(journal) | Holder::HandedOver(journal, _)) = holder else {
+        return Ok(Word::Known);
     };
-    if !learn(place, journal, now)? {
-        return Ok(false);
+    let word = word(place, journal, now)?;
+    match word {
+        Word::Known => {}
+        Word::GoesOn => journal.go_on(now)?,
+        Word::Replaced => {
+            let kept = journal.retire(now);
+            // Whether or not the disk took it, this machine writes no more.
+            // The next start reads it from what the node keeps of managers.
+            if let Holder::Open(journal) | Holder::HandedOver(journal, _) =
+                std::mem::replace(holder, Holder::Absent)
+            {
+                *holder = Holder::HandedOver(journal, now.manager());
+            }
+            kept?;
+        }
     }
-    if let Holder::Open(journal) = std::mem::replace(holder, Holder::Absent) {
-        *holder = holding(journal)?;
-    }
-    Ok(true)
+    Ok(word)
 }
 
 pub(crate) fn job_states(
