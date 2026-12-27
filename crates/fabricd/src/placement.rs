@@ -78,6 +78,9 @@ pub(crate) struct PlacementAsk {
     pub(crate) capsule_lease: Option<(NodeId, OperationId)>,
     /// A separately managed, paired spare admitted only for this failover.
     pub(crate) prewarmed_replacement: Option<NodeId>,
+    /// The nodes where a turn of this task already met a usage limit. A
+    /// failover never asks one again, so a job runs at most once on each.
+    pub(crate) tried: Vec<NodeId>,
 }
 
 struct RouteEstimate<'a> {
@@ -108,6 +111,7 @@ impl PlacementAsk {
             snapshot,
             capsule_lease: None,
             prewarmed_replacement: None,
+            tried: Vec::new(),
         })
     }
 
@@ -157,11 +161,12 @@ enum ProbePeers {
 
 type PendingProbe = (NodeId, BoxFuture<'static, Option<AdvertWire>>);
 
-/// An identity excluded by policy never contributes an advert or a timeout.
+/// A node excluded before it is asked, by a pin or because the job already
+/// met a usage limit there, never contributes an advert or a timeout.
 struct Round {
     probes: Vec<Probe>,
     decided_at_ms: u64,
-    pin_exclusions: Vec<Candidate>,
+    excluded: Vec<Candidate>,
 }
 
 /// The secrets of `names` this node cannot resolve now, asked of the
@@ -356,12 +361,21 @@ impl Node {
         peers.truncate(MAX_CANDIDATES.saturating_sub(1));
         // Apply the hard pin after lease filtering and the candidate bound.
         // A pin cannot add a peer, bypass the bound or grant access to a pool.
-        let mut pin_exclusions = Vec::new();
+        let mut excluded = Vec::new();
         let mut should_probe = |node| {
+            if placement.tried.contains(&node) {
+                excluded.push(Candidate {
+                    node,
+                    verdict: Verdict::Excluded {
+                        reasons: vec![Exclusion::Unavailable],
+                    },
+                });
+                return false;
+            }
             if let Some(pinned) = pin
                 && pinned != node
             {
-                pin_exclusions.push(Candidate {
+                excluded.push(Candidate {
                     node,
                     verdict: Verdict::Excluded {
                         reasons: vec![Exclusion::Pin { pinned }],
@@ -407,7 +421,7 @@ impl Node {
         Round {
             probes,
             decided_at_ms,
-            pin_exclusions,
+            excluded,
         }
     }
 
@@ -547,8 +561,8 @@ impl Node {
         let round = self.placement_probes(job, ask, peers).await;
         let weights = self.weights(locality, &round, batch).await;
         let mut decision = ask.decide(job, round.probes, round.decided_at_ms, weights);
-        if !round.pin_exclusions.is_empty() {
-            decision.candidates.extend(round.pin_exclusions);
+        if !round.excluded.is_empty() {
+            decision.candidates.extend(round.excluded);
             if decision.chosen.is_none() {
                 // All excluded: retain the original authority-first peer order.
                 decision
@@ -603,7 +617,7 @@ impl Node {
             return Round {
                 probes: Vec::new(),
                 decided_at_ms: now_ms(),
-                pin_exclusions: Vec::new(),
+                excluded: Vec::new(),
             };
         };
         let advertise = Advertise {
@@ -870,6 +884,7 @@ mod tests {
             snapshot: None,
             capsule_lease: None,
             prewarmed_replacement: None,
+            tried: Vec::new(),
         }
     }
 
@@ -1071,7 +1086,7 @@ mod tests {
             let round = node
                 .placement_probes(&job, &request, ProbePeers::DialIfNeeded)
                 .await;
-            assert!(round.pin_exclusions.is_empty());
+            assert!(round.excluded.is_empty());
             assert!(round.probes.iter().any(|p| p.node == unrelated));
         }
     }

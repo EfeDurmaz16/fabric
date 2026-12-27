@@ -1070,7 +1070,7 @@ Options:
       --herdr <CONFIG>                 Run one or two goals through a trusted `FABRIC_HERDR_DRIVER` script (experimental)
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
       --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal
-      --no-restart                     Leave a job alone when its machine is lost. By default it starts again on another one
+      --no-restart                     Leave a job alone when its machine is lost or out of quota. By default it starts again on another one
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
       --plan                           Check routes and declared costs offline without starting jobs
       --policy <POLICY>                Choose auto-cost, auto-balance or auto-performance for approved overflow

@@ -85,3 +85,5 @@ A machine whose agent was signed out, or whose account had no quota left, failed
 - This is the second exception, after the version hint, to "no fact is reused from an earlier placement": a "yes" is reused for 30 s and dropped when a turn fails. A "no" is asked again for each placement, so signing in needs no restart.
 - A usage limit is read from the failure a turn printed, and only from messages Claude Code and Codex are known to print for an account with nothing left. A server throttle and a limit of one model are ordinary failures. A reset time counts only when it names UTC or is a Unix time, and lies within 8 days. Otherwise the node waits 15 minutes. A turn that succeeds ends the wait. The daemon keeps this in memory, so a restart forgets it.
 - A node asks only the wanted agent for its version when a peer asks, where it asked both before. So an advert starts at most as many processes as it did.
+
+What a job does that meets a limit is in ADR 0028.

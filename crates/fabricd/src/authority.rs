@@ -220,6 +220,7 @@ enum Call {
     /// unavailable, and the recovery policy runs for each.
     Tick(u64, Option<Gate>, Reply<Ticked>),
     RecoverAfterProof(LossEvidence, LossProof, Reply<bool>),
+    LeaveLimited(GrantToken, NodeId, Reply<bool>),
     Job(JobId, Reply<Option<ManagedState>>),
     List(Reply<Vec<ManagedState>>),
     Pending(bool, Reply<Vec<PendingEffect>>),
@@ -962,6 +963,18 @@ impl Authority {
         .map(|_| ())
     }
 
+    /// Takes the grant `token` back from `node`, where the agent met a usage
+    /// limit, and starts the job again under its recovery policy; whether it
+    /// did. The caller found another machine first.
+    pub(crate) async fn leave_limited(
+        &self,
+        token: GrantToken,
+        node: NodeId,
+    ) -> Result<bool, AuthorityError> {
+        self.call(|reply| Call::LeaveLimited(token, node, reply))
+            .await
+    }
+
     pub(crate) async fn model_fence(
         &self,
         job: JobId,
@@ -1466,6 +1479,15 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
+            Call::LeaveLimited(token, node, reply) => {
+                let answer = open(&mut holder, token.job)
+                    .and_then(|journal| leave_limited(place, journal, &mut presence, token, node));
+                // As above: the first of its writes may stand alone.
+                if !matches!(answer, Ok(false)) {
+                    bump();
+                }
+                let _ = reply.send(answer);
+            }
             Call::Job(job, reply) => {
                 let _ = reply.send(match &holder {
                     Holder::Absent => Ok(None),
@@ -1892,6 +1914,60 @@ fn recover_after_proof(
         &mut false,
     )?;
     Ok(true)
+}
+
+/// The attempt of `token` is live on `node` and its turn is over at a usage
+/// limit. In one turn of this thread the node is recorded as unavailable to
+/// it and the recovery policy runs, as after a proven loss, so the grant
+/// passes to the restart before any other report is judged. A policy that
+/// declines leaves the attempt `unknown`; the runner's own report then
+/// brings it back and ends it.
+fn leave_limited(
+    place: &Place,
+    journal: &mut Journal,
+    presence: &mut Presence,
+    token: GrantToken,
+    node: NodeId,
+) -> Result<bool, AuthorityError> {
+    let GrantToken {
+        job,
+        attempt,
+        generation,
+    } = token;
+    if fence(journal.job(job)?.as_ref(), &token, Some(node)) != FenceVerdict::Live {
+        return Ok(false);
+    }
+    let (now, wall) = (mono_ms(), now_ms());
+    let unavailable = Observation::ResourceUnavailable {
+        attempt,
+        generation,
+        last_heartbeat_ms: Some(wall),
+        at_ms: wall,
+    };
+    let recorded = journal.observe_authority(job, &unavailable, wall);
+    observed_span(place, job, &unavailable, &recorded);
+    recorded?;
+    presence.track_unavailable(job, attempt, generation, node, now);
+    presence.mark_unavailable(attempt, now);
+    let limited = Overdue {
+        job,
+        attempt,
+        generation,
+        last_heartbeat_ms: Some(wall),
+    };
+    recover(
+        place,
+        journal,
+        presence,
+        &limited,
+        (now, wall),
+        None,
+        &mut false,
+    )?;
+    Ok(journal
+        .job(job)?
+        .and_then(|state| state.attempt(attempt).map(|a| a.status.clone()))
+        .is_some_and(|status| matches!(status, AttemptStatus::Superseded { .. })))
 }
 
 /// Runs the recovery policy for one attempt that has been unavailable for

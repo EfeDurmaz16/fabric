@@ -103,6 +103,14 @@ With no other machine available, the job stays with the lost one: it goes on
 if that machine returns, and moves as soon as another can run it. End it with
 `fabric managed cancel <JOB>`.
 
+A machine where the agent is signed out, or where its account met a usage
+limit, gets no new jobs for that agent. `fabric ps` says so. Sign in on that
+machine and the next job sees it. A limit ends at the reset time Claude Code
+gave, or 15 minutes later when no usable time was given, as with Codex. A job
+that meets a limit starts again on another machine under the same rules,
+never twice on one machine and never with another agent. With no other
+machine left, it fails and names the agent and the machine.
+
 ## Optional second machine
 
 Install Fabric and an agent on the other machine. On the first machine run

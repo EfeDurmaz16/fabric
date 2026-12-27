@@ -207,7 +207,8 @@ pub enum Exclusion {
     },
     /// A failover's own lost node: it runs the attempt the failover
     /// replaces, whose resource went unavailable and which may still run
-    /// there (ADR 0028). Never chosen, however well it answers.
+    /// there (ADR 0028). Never chosen, however well it answers. Also a node
+    /// where a turn of this job already met a usage limit.
     Unavailable,
     /// It passed the placement probes, but the authority has no free grant slot.
     RunnerCapacity {

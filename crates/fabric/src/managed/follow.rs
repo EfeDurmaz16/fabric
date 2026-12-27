@@ -306,12 +306,17 @@ impl Observation {
             _ => bail!("unrecognized primary state for job {id}"),
         };
         // A task receipt can come from a previous attempt. The wire does
-        // not identify its attempt, so never attribute it after a retry.
+        // not identify its attempt, so never attribute it after a retry,
+        // except a usage limit, which names the machine it was met on.
         let diagnostic = (state == "failed").then(|| {
             let mut attempts = job.attempts.iter().filter(|a| a.task == job.primary_task);
+            let receipt = primary.and_then(|t| t.receipt.as_ref());
             let receipt = match (attempts.next(), attempts.next()) {
-                (Some(a), None) if a.status == "failed" => primary.and_then(|t| t.receipt.as_ref()),
-                _ => None,
+                (Some(a), None) if a.status == "failed" => receipt,
+                _ => receipt.filter(|r| {
+                    let limit = r.reason.as_deref().and_then(UsageLimit::parse);
+                    limit.is_some_and(|l| last.and_then(|a| a.assigned_runner) == Some(l.node))
+                }),
             };
             Diagnostic::failed(&job.harness, receipt)
         });
@@ -828,6 +833,26 @@ mod tests {
         data.job.attempts[1].task = data.job.primary_task;
         let row = Observation::read(id, &data)?;
         assert_eq!(row.diagnostic.unwrap().exit_code, None);
+        // After a retry only a limit on the last attempt's machine is its own.
+        data.job.attempts[1].status = "failed".into();
+        for (receipt, expected) in [
+            (
+                json!({"status":"blocked","interrupted":false,"reason":limit}),
+                "agent_limit_reached",
+            ),
+            (
+                json!({"status":"exited","exit":1,"interrupted":false}),
+                "attempt_failed",
+            ),
+        ] {
+            data.job.tasks[0].receipt = Some(serde_json::from_value(receipt)?);
+            data.job.attempts[1].assigned_runner = Some(node);
+            let row = Observation::read(id, &data)?;
+            assert_eq!(row.diagnostic.unwrap().reason, expected);
+            data.job.attempts[1].assigned_runner = None;
+            let row = Observation::read(id, &data)?;
+            assert_eq!(row.diagnostic.unwrap().reason, "attempt_failed");
+        }
         data.job.attempts[1].status = "succeeded".into();
         assert!(Observation::read(id, &data)?.diagnostic.is_none());
         Ok(())

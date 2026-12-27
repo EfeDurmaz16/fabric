@@ -50,7 +50,7 @@ pub(crate) struct Direct {
     /// Agent for the goals. Name two, as in claude,codex, to give them the goals in turn. Defaults to the agent fabric init chose, or codex.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"], value_delimiter = ',')]
     harness: Vec<String>,
-    /// Leave a job alone when its machine is lost. By default it starts again on another one.
+    /// Leave a job alone when its machine is lost or out of quota. By default it starts again on another one.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     no_restart: bool,
     /// Codex model for planning and all jobs except a fixed --capsule-last goal.
