@@ -21,6 +21,8 @@ This page describes the behaviour, not the names: the command vocabulary (`job n
   | `node id` | this node's id |
   | `gc --yes` | one row per residual it removed, as `gc` lists them |
 
+  The commands that set a machine up, `init`, `update` and `uninstall`, print sentences there instead; a script reads their `--json`.
+
 - Everything else goes to standard error: progress (each phase of a move, a suspend, a restore, a setup step), context (`root ...`, `harness ...`, `listening on ...`), the hint of an empty list, a count of rows left out, warnings, prompts and errors.
 - An empty list is success: exit 0, nothing on standard output, a first-use hint on standard error [Tables, details & empty results].
 - `job run` and `job resume` hand standard output to the harness [Streams & other protocols: Child process]. A headless turn prints the harness's answer and a last line naming the session there, as before; `fabric`'s own lines are on standard error.
@@ -105,7 +107,7 @@ Error: No Fabric node is running for this user.
 
 `contract::Modes` is the one place that reads the terminals and the environment:
 
-- Interactive, so a prompt may appear, only when none of `--json`, `--non-interactive` and a nonempty `CI` is set and standard input and standard error are terminals. Otherwise nothing prompts: the one prompt `fabric` has, for setup steps a node has not run for a job, answers no and the command fails with exit 84 and a recovery that adds `--yes`. `--json` turns prompts off and grants no consent [Principles].
+- Interactive, so a prompt may appear, only when none of `--json`, `--non-interactive` and a nonempty `CI` is set and standard input and standard error are terminals. Otherwise nothing prompts: the two prompts `fabric` has, for setup steps a node has not run for a job and for what `fabric uninstall` removes, answer no and the command fails with exit 84 and a recovery that adds `--yes`. `--json` turns prompts off and grants no consent [Principles].
 - Prompts are on standard error and default to No [Ask for a real choice].
 - Rich presentation (the `✗` glyph) only when standard error is a terminal and `TERM` is not `dumb`.
 
@@ -140,7 +142,7 @@ Every command takes these at any depth, before or after the command path:
 | `--no-color` | Disable color |
 | `-d, --debug` | Diagnostic log lines on standard error (`FABRIC_LOG` still wins) |
 
-Options are parsed strictly: an unknown option or an extra positional fails before any work, and no command or option is matched by a prefix [Options & parsing]. Recurring inputs use one name everywhere: `--to` for a target node, `--harness` for a harness, `--force` waives a refusal, `--yes` answers a confirmation, and they are different options [Bind consent to consequences]. A command that removes anything (`gc`) only reports without `--yes`, and `tests/cli_contract.rs` holds every such command to it.
+Options are parsed strictly: an unknown option or an extra positional fails before any work, and no command or option is matched by a prefix [Options & parsing]. Recurring inputs use one name everywhere: `--to` for a target node, `--harness` for a harness, `--force` waives a refusal, `--yes` answers a confirmation, and they are different options [Bind consent to consequences]. Without `--yes`, `gc` only reports, which `tests/cli_contract.rs` holds it to, and `uninstall` lists what it would remove and asks.
 
 ## Times
 

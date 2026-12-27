@@ -36,6 +36,25 @@ gh attestation verify fabric-aarch64-apple-darwin.tar.gz -R EfeDurmaz16/fabric \
 
 The attestation proves where the archive was built. The two crate SBOMs cover `fabric` and `fabric-sync` only, not the dashboard, whose dependencies are in `dashboard/Cargo.lock` and `dashboard/bun.lock`. The fleet ZIP also contains a Linux guest and the pinned Capsule runtime.
 
+## What an update trusts
+
+`fabric update` replaces the files `install.sh` recorded, and only after these checks on the archive of the newest release that is not a prerelease:
+
+1. **HTTPS.** Every request goes through `curl` with `--proto =https`, which covers redirects, and without the user's curl settings.
+2. **SHA-256.** The archive must match the `digest` the GitHub API gives for the asset. GitHub computes it when the file is uploaded. A release without one is refused.
+3. **Provenance, when the GitHub CLI is on the `PATH`.** The command fetches the archive's attestation from the public API and has `gh attestation verify --bundle` check it: this repository, `release.yml` as the signer, the release's own tag as the source and a GitHub-hosted runner. This needs no `gh auth login`. A failed or missing attestation stops the update, and there is no option to skip it.
+4. **The program itself.** The new `fabric` must run here and print the version of its tag, and the archive must hold both programs.
+
+The limits:
+
+- Without the GitHub CLI, the digest and the archive come from the same GitHub account. It proves that the download is what the release holds, not who built it. Someone who can replace the assets of a release passes. The output says which checks ran.
+- With it, someone would have to get a changed workflow or source to run on a tag of this repository. Someone who can push tags can do that.
+- `gh` fetches Sigstore's trust root itself and is trusted to do the check.
+- The first install trusts `install.sh` and the digests pinned in it.
+- The API's answer decides which release is the newest. A wrong answer can hide a newer release. It cannot install an older one, because only a higher version is installed.
+
+Verified on 2026-12-27 with `gh` 2.107.0, without a login: the attestation of 0.5.0 passes for a file it covers with `--source-ref refs/tags/v0.5.0`, and fails for the same file with another tag and for another file. The API gives a `digest` for every asset of 0.5.0. An update from one published release to the next has not run yet, since 0.5.0 has no `fabric update`; tests run it against a release made on the spot. After the first release that has the command is followed by another, run it once for real.
+
 ## How a release is cut
 
 1. Check `version` in `[workspace.package]` in `Cargo.toml`. Bump the workspace version in a PR, refresh `Cargo.lock` and update the versioned examples in `docs/cli-contract.md`, `docs/start/install.md` and this guide. Merge the PR after its checks pass, including the `Release` workflow that builds and tests every archive.
@@ -52,7 +71,7 @@ The attestation proves where the archive was built. The two crate SBOMs cover `f
 5. Point the one line install at the new release. `install.sh` pins the release and its digests, so it can only change after the release exists:
    1. In a PR, set `release` in `install.sh` and the `digest` of every target to the first field of its `fabric-<target>.tar.gz.sha256` asset. The Homebrew samples of the `First run` workflow fail on this PR if the tap already has the new release; the next PR fixes that.
    2. After that PR merges, open a second one that sets the commit in the `install.sh` URL in `README.md` and `docs/start/install.md` to the merge commit, and the version `scripts/time-first-run.py` expects. The `First run` workflow installs from that line on clean runners.
-   3. In the first release after 0.5.0, also give `Linux-aarch64` its digest in the first PR. In the second, remove the "releases after 0.5.0" notes about the dashboard and Linux arm64 from `README.md`, `docs/start/install.md`, `docs/fleet-install.md`, `docs/fleet-console.md` and this guide, and add Linux arm64 to the install line's platforms.
+   3. In the first release after 0.5.0, also give `Linux-aarch64` its digest in the first PR. In the second, remove the "releases after 0.5.0" notes about the dashboard, Linux arm64, the PATH line, `fabric update` and `fabric uninstall` from `README.md`, `docs/start/install.md`, `docs/fleet-install.md`, `docs/fleet-console.md` and this guide, and add Linux arm64 to the install line's platforms.
 
 ## Changing the pipeline
 

@@ -22,6 +22,8 @@ Set up a node:
   doctor           Print this node's facts, or compare them with a paired node's before a move
   gc               Report what crashed or ended work left on this node; remove it with --yes
   demo             See how two local workers place one job without a model or sign-in
+  update           Replace this Fabric with the newest release
+  uninstall        Remove this Fabric from the machine. It keeps your jobs and this machine's identity
 
 Work on jobs:
   job              Make, run, suspend, move and resume jobs
@@ -371,6 +373,50 @@ Examples:
     fabric demo herdr
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-demo-herdr
+```
+
+### `fabric update`
+
+```text
+Usage: fabric update [OPTIONS]
+Replace this Fabric with the newest release
+
+Options:
+      --check  Say whether a newer release exists, and change nothing
+
+Global Options: See `fabric --help`
+
+Examples:
+  Update to the newest release
+    fabric update
+
+  Only look for a newer release
+    fabric update --check
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-update
+```
+
+### `fabric uninstall`
+
+```text
+Usage: fabric uninstall [OPTIONS]
+Remove this Fabric from the machine. It keeps your jobs and this machine's identity
+
+Options:
+      --delete-state  Also delete the Fabric home: this machine's identity key, its paired machines and the job history
+      --keep-path     Leave the line the installer added to your shell's startup file
+      --yes           Remove without asking
+
+Global Options: See `fabric --help`
+
+Examples:
+  Remove Fabric and keep its data
+    fabric uninstall
+
+  Remove the data too
+    fabric uninstall --delete-state
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-uninstall
 ```
 
 ### `fabric job`
