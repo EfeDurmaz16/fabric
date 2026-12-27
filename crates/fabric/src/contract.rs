@@ -1921,7 +1921,7 @@ impl Run {
     }
 
     /// The command path of this run, such as `fabric job move`.
-    fn path(&self) -> String {
+    pub(crate) fn path(&self) -> String {
         let mut path = vec!["fabric".to_owned()];
         let cmd = command();
         let mut at = &cmd;

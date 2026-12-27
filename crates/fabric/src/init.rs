@@ -28,7 +28,7 @@ pub(crate) struct Args {
     resume: bool,
     /// Check an existing daemon without starting one.
     #[arg(long)]
-    check: bool,
+    pub(crate) check: bool,
     /// Validate a pinned Linux worker image spec without starting a node.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["check", "harness", "resume"])]
     image_spec: Option<PathBuf>,

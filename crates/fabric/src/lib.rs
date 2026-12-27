@@ -76,6 +76,7 @@ mod demo;
 mod doctor;
 mod gateway;
 mod gc;
+mod guard;
 mod init;
 mod invite;
 mod managed;
@@ -732,6 +733,7 @@ fn fleet_plan(path: &Path, run: &contract::Run) -> Result<ExitCode> {
 }
 
 async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
+    guard::check(&cli.command, run)?;
     if run.modes.json
         && let Command::Job(JobCommand::Run { .. } | JobCommand::Resume { .. }) = &cli.command
     {

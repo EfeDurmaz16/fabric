@@ -87,6 +87,8 @@ impl Sandbox {
             .env_remove("CLICOLOR_FORCE")
             .env_remove("CI")
             .env_remove("FABRIC_LOG")
+            // These tests may themselves run inside a Fabric job.
+            .env_remove("FABRIC_IN_JOB")
             .env("TERM", "xterm-256color");
         command
     }
@@ -1022,4 +1024,99 @@ fn herdr_requires_a_trusted_driver_and_literal_goals() {
         .output()
         .unwrap();
     assert_eq!(rejected.status.code(), Some(2));
+}
+
+/// The commands that run inside a Fabric job: they read, or leave a note.
+/// Written out here so that widening the list is a change someone reviews.
+const RUNS_IN_A_JOB: &[&str] = &[
+    "help",
+    "doctor",
+    "init",
+    "gc",
+    "ps",
+    "diff",
+    "inspect",
+    "audit export",
+    "checkpoint-fork",
+    "psf inspect",
+    "psf verdicts",
+    "node id",
+    "node ls",
+    "node ping",
+    "job status",
+    "job ls",
+    "job log",
+    "job import",
+    "managed status",
+    "managed ls",
+    "managed inspect",
+    "managed placement-plan",
+    "managed note",
+    "facade inspect",
+    "facade watch",
+    "workspace create",
+    "workspace save",
+    "workspace history",
+    "workspace restore",
+    "workspace fork",
+    "codex-runner status",
+];
+
+/// An agent inside a Fabric job can read, and cannot start jobs, add
+/// machines, stop the node or apply a patch by accident. A command added
+/// later is refused there until it is listed.
+#[test]
+fn inside_a_job_only_the_listed_commands_run() {
+    let sandbox = Sandbox::new();
+    let mut ran = BTreeSet::new();
+    for path in contract::paths().into_iter().filter(|path| is_leaf(path)) {
+        let name = joined(&path);
+        let mut args = runnable(&path, &sandbox);
+        if !runs_a_harness(&path) {
+            add_option(&mut args, "--json");
+        }
+        let output = sandbox
+            .command(&args)
+            .env("FABRIC_IN_JOB", "1")
+            // Whatever is not refused stops here, before it does anything.
+            .env("FABRIC_HOME", "state")
+            .output()
+            .unwrap();
+        if !stderr(&output).contains("inside a Fabric job") {
+            ran.insert(path.join(" "));
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+        if !runs_a_harness(&path) {
+            let doc = error_document(&output, &name);
+            assert_eq!(doc["reason"], "inside_job", "{name}: {doc}");
+            assert_eq!(doc["next"][0]["command"], "fabric ps", "{name}: {doc}");
+            assert_eq!(doc["retryable"], false, "{name}: {doc}");
+        }
+    }
+    let listed: BTreeSet<String> = RUNS_IN_A_JOB.iter().map(|n| (*n).to_owned()).collect();
+    assert_eq!(ran, listed);
+}
+
+/// `init` and `gc` read by default or on request; what changes the machine
+/// is refused inside a job.
+#[test]
+fn inside_a_job_init_only_checks_and_gc_only_reports() {
+    let sandbox = Sandbox::new();
+    for args in [&["init"][..], &["gc", "--yes"]] {
+        let output = sandbox
+            .command(&words(args))
+            .env("FABRIC_IN_JOB", "1")
+            // Were it not refused, it would stop here and start no node.
+            .env("FABRIC_HOME", "state")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("inside a Fabric job"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
 }

@@ -137,7 +137,9 @@ async fn propose(
             cmd.env(name, value);
         }
     }
-    cmd.current_dir(scratch.path())
+    // Not a job, but an agent all the same: it plans jobs and starts none.
+    cmd.env(fabric_core::env::IN_JOB_ENV, "1")
+        .current_dir(scratch.path())
         .args([
             "exec",
             "--sandbox",
