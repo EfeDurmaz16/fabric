@@ -20,6 +20,7 @@ use fabric_core::harness::HarnessKind;
 use fabric_core::id::{ChunkId, Epoch, JobId, MoveId, NodeId, RecordHash, SnapshotId};
 use fabric_core::lease::FencingToken;
 use fabric_core::ledger::MAX_RECORD_LEN;
+use fabric_core::managed::backup::{BackupAnswer, BackupAsk};
 use fabric_core::managed::launch::{
     GrantToken, Heartbeat, HeartbeatAnswer, InstructAnswer, Instruction, LaunchAnswer,
     LaunchRequest, MAX_HEARTBEAT_ATTEMPTS, MAX_TASK_LAUNCHES, Report, ReportAnswer,
@@ -844,6 +845,9 @@ pub enum RequestBody {
     /// Who manages the lists of jobs that changed hands, as the sender
     /// knows it; answered with `Managers` (ADR 0037). Protocol 6.
     Managers(BoundedList<Succession, MAX_MANAGERS>),
+    /// Between the machine that manages a list of jobs and its backup (ADR
+    /// 0037). Protocol 6.
+    Backup(Box<BackupAsk>),
 }
 
 impl RequestBody {
@@ -1080,6 +1084,8 @@ pub enum ResponseBody {
     AgentHeartbeat(HeartbeatAnswer),
     /// The receiver kept what it did not know. Protocol 6.
     Managers,
+    /// The answer to `Backup`. Protocol 6.
+    Backup(Box<BackupAnswer>),
 }
 
 /// The answer to a per-job message.

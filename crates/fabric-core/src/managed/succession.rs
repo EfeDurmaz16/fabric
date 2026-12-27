@@ -161,6 +161,13 @@ impl Succession {
         self.steps.last().map_or(self.founder, |step| step.to)
     }
 
+    /// The machine that manages the jobs, or did, before the last step.
+    /// `None` when there is no step.
+    #[must_use]
+    pub fn manager_before(&self) -> Option<NodeId> {
+        self.steps.last().map(|step| step.from)
+    }
+
     /// The term it manages them under.
     #[must_use]
     pub fn term(&self) -> Term {

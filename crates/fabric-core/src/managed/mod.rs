@@ -84,6 +84,7 @@
 //! ```
 
 mod activity;
+pub mod backup;
 mod canon;
 mod checkpoint_pair;
 pub mod facade;
