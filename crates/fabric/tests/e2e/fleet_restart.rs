@@ -42,6 +42,8 @@ fn two_machines() -> Fallible<Pair> {
                 r#"#!/bin/sh
 if [ "$1" = exec ] || [ "$1" = -p ]; then
     for arg do last=$arg; done
+    # A job that started before is told so after its goal.
+    last=$(printf '%s\n' "$last" | head -n 1)
     printf '%s by {name} on %s\n' "$last" "${{HOME##*/home-}}" > "$last.txt"
     while [ ! -f "$HOME/release" ]; do sleep 0.1; done
 fi

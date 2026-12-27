@@ -1660,6 +1660,7 @@ mod tests {
                     continuation: None,
                     package: None,
                     managed_by: succession(),
+                    ran_before: true,
                 },
             )
     }

@@ -328,6 +328,9 @@ pub struct LaunchRequest {
     /// Which list the job is on and who manages that list now. A node that
     /// knows of a later manager refuses the launch (ADR 0037).
     pub managed_by: Succession,
+    /// Whether an attempt before this one ran the same task. What that one
+    /// did outside its workspace is not undone, and the agent is told so.
+    pub ran_before: bool,
 }
 
 impl GrantToken {

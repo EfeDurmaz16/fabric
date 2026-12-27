@@ -40,8 +40,8 @@ use fabric_core::managed::placement::PathLayout;
 use fabric_core::managed::readiness::UsageLimit;
 use fabric_core::managed::{
     AllowedFidelity, AttemptId, DrainBudget, ExitOutcome, Fidelity, GrantToken, Lineage,
-    NodeAdvert, Observation, OperationId, Program, ReceiptStatus, Succession, TaskClass,
-    TaskReceipt,
+    NodeAdvert, Observation, OperationId, Program, ReceiptStatus, SourceBinding, Succession,
+    TaskClass, TaskReceipt,
 };
 use fabric_core::path::AbsPath;
 use fabric_core::session::SessionId;
@@ -310,6 +310,29 @@ pub(crate) enum TakenEnd {
 /// The verdict on a grant of a machine that no longer manages the job, as
 /// `FenceVerdict::Superseded` is named.
 const SUPERSEDED: &str = "superseded";
+
+/// What an agent hears when an attempt before it ran the same task and
+/// ended without a handoff. Its work in other places, such as a pull
+/// request it opened, is still there.
+fn earlier_run(request: &LaunchRequest) -> String {
+    if !request.ran_before || request.continuation.is_some() {
+        return String::new();
+    }
+    let source = match request.source {
+        SourceBinding::Snapshot { snapshot } => Some(snapshot),
+        _ => None,
+    };
+    let files = if request.initial_checkpoint.is_none() || request.initial_checkpoint == source {
+        "as they were before that run"
+    } else {
+        "from its last checkpoint"
+    };
+    format!(
+        "\n\nThis task was started before and that run was cut off. The files here are {files}. \
+         Commands it ran may have taken effect outside this folder. Before you push, open a pull \
+         request, publish or send anything, check whether it is there already."
+    )
+}
 
 /// Work the attempt's own task does on an instruction.
 #[derive(Debug)]
@@ -889,6 +912,7 @@ impl Runner {
             // Step 4: the harness task, through its adapter.
             let with_package = achieved == Some(Fidelity::NewNativeSessionWithPackage);
             let mut prompt = request.intent.goal.clone();
+            prompt.push_str(&earlier_run(&request));
             if with_package && let Some(package) = &request.package {
                 let path = package_path(&prepared.root, attempt);
                 if let Err(e) = std::fs::write(&path, package.canonical_json()) {
@@ -2585,6 +2609,19 @@ mod tests {
         Bench { dir, runner, host }
     }
 
+    #[test]
+    fn an_agent_hears_of_a_run_before_it_unless_that_one_handed_over() {
+        let (given, later) = (SnapshotId::of(b"given"), SnapshotId::of(b"later"));
+        let mut again = request(1);
+        again.source = SourceBinding::Snapshot { snapshot: given };
+        again.initial_checkpoint = Some(given);
+        assert_eq!(earlier_run(&again), "", "nothing ran before");
+        again.ran_before = true;
+        assert!(earlier_run(&again).contains("as they were before that run"));
+        again.initial_checkpoint = Some(later);
+        assert!(earlier_run(&again).contains("from its last checkpoint"));
+    }
+
     const JOB: JobId = JobId::from_bytes([1; 16]);
     const HERE: NodeId = NodeId::from_bytes([42; 32]);
 
@@ -2619,6 +2656,7 @@ mod tests {
             continuation: None,
             package: None,
             managed_by: Succession::founded(HERE, [0; 16]),
+            ran_before: false,
         }
     }
 

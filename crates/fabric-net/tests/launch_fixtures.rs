@@ -539,6 +539,7 @@ fn launch(m: &Value) -> Fallible<LaunchRequest> {
         package: optional(m, "package", package)?,
         // Not in the cases: they are from before a list could change hands.
         managed_by: Succession::founded(NodeId::from_bytes([1; 32]), [0; 16]),
+        ran_before: false,
     })
 }
 

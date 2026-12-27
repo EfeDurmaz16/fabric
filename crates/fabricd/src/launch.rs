@@ -112,6 +112,12 @@ fn spawn_in_flight(state: &ManagedState, task: TaskId) -> bool {
     })
 }
 
+/// Whether an earlier attempt of the same task was granted.
+fn ran_before(state: &ManagedState, found: &fabric_core::managed::Attempt) -> bool {
+    let mut earlier = state.attempts.iter();
+    earlier.any(|a| a.task == found.task && a.generation < found.generation)
+}
+
 /// The open build and test tasks under `root` that have a program, as
 /// launches, at most `MAX_TASK_LAUNCHES` (the rest wait for a spawn). A
 /// task whose spawn is in flight is left to it.
@@ -253,6 +259,7 @@ pub(crate) fn plan(
         continuation,
         package,
         managed_by: journal.succession()?,
+        ran_before: ran_before(state, found),
     };
     request
         .check()
