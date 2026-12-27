@@ -21,7 +21,7 @@ use super::{
     scope::{self, Scope},
     source,
 };
-use crate::{Notes, contract, doctor, next};
+use crate::{Notes, contract, doctor};
 
 const MAX_BYTES: u64 = 128 * 1024;
 
@@ -276,7 +276,9 @@ fn save(dir: &Path, plan: &Plan, staged: &source::Staged, run: &contract::Run) -
         if let Some(route) = &plan.automatic {
             preview["automatic"] = json!(route);
         }
-        next::print_document(run, preview, Some(&next::approve(&digest)))?;
+        // No `next`: released TypeScript SDKs refuse a plan with a field they
+        // do not know, since a person approves what it holds.
+        contract::print_document(run.modes, &preview)?;
     } else {
         let name = plan.model.as_deref().unwrap_or("runner default");
         Notes::Stdout.print(&[format!(
