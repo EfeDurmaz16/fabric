@@ -53,14 +53,6 @@ pub(crate) fn submit(run: &Run) -> Next {
     )
 }
 
-pub(crate) fn approve(digest: &str) -> Next {
-    Next::text(
-        "To start these jobs, run",
-        &format!("fabric run --approve {digest}"),
-        Some("The user agrees to these goals.".into()),
-    )
-}
-
 pub(crate) fn watch(batch: &str) -> Next {
     Next::text(
         "To follow these jobs, run",

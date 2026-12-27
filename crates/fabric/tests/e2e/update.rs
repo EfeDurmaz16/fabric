@@ -231,10 +231,7 @@ fn update_replaces_both_programs_and_leaves_the_node_alone() -> Fallible {
     let pid = node.daemon_pid().ok_or("no node")?;
     assert!(said.contains(&format!("to {NEW}.")), "{said}");
     assert!(said.contains("release workflow built it"), "{said}");
-    assert!(
-        said.contains(&format!("kill {pid}, then run fabric init")),
-        "{said}"
-    );
+    assert!(said.contains("run fabric stop, then fabric init"), "{said}");
     assert!(alive(i32::try_from(pid)?));
 
     let (after, names) = machine.programs()?;
