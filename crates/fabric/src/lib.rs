@@ -77,12 +77,14 @@ mod doctor;
 mod gateway;
 mod gc;
 mod init;
+mod install;
 mod invite;
 mod managed;
 mod psf;
 mod render;
 mod setup;
 mod terminal;
+mod update;
 mod workspace;
 
 /// Move a development job between your machines and harnesses.
@@ -100,6 +102,8 @@ enum Command {
     Demo(demo::Commands),
     /// Prepare a private local fleet and check the harness.
     Init(init::Args),
+    /// Replace this Fabric with the newest release.
+    Update(update::Args),
     /// Let another machine join this one: print a code that works once, for 10 minutes.
     Invite(invite::InviteArgs),
     /// Join the machine that made a code with fabric invite, starting this machine's node if needed.
@@ -802,6 +806,15 @@ fn node_request(command: NodeCommand) -> Request {
     }
 }
 
+/// Refuses `--json` for a command that has no JSON answer.
+fn without_json(run: &contract::Run, command: &str) -> Result<()> {
+    if run.modes.json {
+        let message = format!("Can't use --json with fabric {command}.");
+        return Err(contract::Usage(message).into());
+    }
+    Ok(())
+}
+
 async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
     let home = home()?;
     let state = state_dir(&home)?;
@@ -825,6 +838,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Diff(args) => Box::pin(managed::diff::run(&client, args, run)).await,
         Command::Ps(args) => Box::pin(managed::ps::run(&client, args, run)).await,
         Command::Init(args) => Box::pin(init::run(args, run)).await,
+        Command::Update(args) => Box::pin(update::run(&args, run)).await,
         Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
         Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
         Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,
@@ -835,21 +849,11 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Serve(args) => Box::pin(serve(state, home, args, run)).await,
         Command::Gateway(args) => gateway::serve(client, args).await,
         Command::CodexRunner(args) => {
-            if run.modes.json {
-                return Err(contract::Usage(
-                    "Can't use --json with fabric codex-runner.".to_owned(),
-                )
-                .into());
-            }
+            without_json(run, "codex-runner")?;
             Box::pin(codex_runner::run(args, &home)).await
         }
         Command::CodexHandoff(args) => {
-            if run.modes.json {
-                return Err(contract::Usage(
-                    "Can't use --json with fabric codex-handoff.".to_owned(),
-                )
-                .into());
-            }
+            without_json(run, "codex-handoff")?;
             codex_handoff::run(args).await
         }
         Command::Node(command) => {

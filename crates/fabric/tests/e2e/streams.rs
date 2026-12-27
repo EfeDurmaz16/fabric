@@ -26,6 +26,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "scripts/zero-fleet-smoke.py: fresh setup and a second check",
     ),
     (
+        "update",
+        "update.rs: update_replaces_both_programs_and_leaves_the_node_alone",
+    ),
+    (
         "invite",
         "invite.rs: a_reachable_node_keeps_its_address_and_a_code_can_come_on_stdin",
     ),

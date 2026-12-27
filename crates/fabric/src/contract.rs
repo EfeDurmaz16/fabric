@@ -63,7 +63,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up a node",
         &[
-            "init", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo",
+            "init", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo", "update",
         ],
     ),
     (
@@ -219,6 +219,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         &[("Try Mac and Linux workers", "fabric demo herdr")],
     ),
     ("init", &[("Check the local worker", "fabric init --check")]),
+    (
+        "update",
+        &[
+            ("Update to the newest release", "fabric update"),
+            ("Only look for a newer release", "fabric update --check"),
+        ],
+    ),
     (
         "invite",
         &[

@@ -686,10 +686,16 @@ fn asks_no_node(path: &[String]) -> bool {
     matches!(path, [group, _] if group == "psf")
 }
 
-fn sample_fails_locally(path: &[String]) -> bool {
-    path == ["checkpoint-fork"]
+/// Why the sample of a command fails before it asks a node.
+fn sample_fails_locally(path: &[String]) -> Option<&'static str> {
+    // The installer did not put the test's binary where it is.
+    if path == ["update"] {
+        return Some("not_updatable");
+    }
+    (path == ["checkpoint-fork"]
         || path == ["accept"]
-        || path.first().is_some_and(|name| name == "workspace")
+        || path.first().is_some_and(|name| name == "workspace"))
+    .then_some("failed")
 }
 
 /// The commands that run a harness; `--json` there is a usage error,
@@ -774,9 +780,9 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
             continue;
         }
 
-        if sample_fails_locally(&path) {
+        if let Some(reason) = sample_fails_locally(&path) {
             let doc = error_document(&sandbox.run(&args), &name);
-            assert_eq!(doc["reason"], "failed", "{name}: {doc}");
+            assert_eq!(doc["reason"], reason, "{name}: {doc}");
             continue;
         }
         // These commands can start without a daemon.
