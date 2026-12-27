@@ -550,6 +550,33 @@ fn a_backup_opens_and_holds_the_same_jobs() {
 }
 
 #[test]
+fn a_repeated_job_load_compiles_no_cached_statement_again() {
+    let mut f = Fixture::new();
+    let (job, _) = running(&mut f);
+    f.reopen();
+    for _ in 0..3 {
+        f.journal.job(job).unwrap().unwrap();
+    }
+    // The texts come from the code that loads a job, so each lookup below
+    // finds the statement the loads ran, with its own counters. A job that
+    // never changed harness does not run the one for portable cuts.
+    let counters: Vec<(i32, i32)> = include_str!("project.rs")
+        .split("prepare_cached(")
+        .skip(1)
+        .map(|call| {
+            let text = call.split('"').nth(1).unwrap();
+            let statement = f.journal.conn.prepare_cached(text).unwrap();
+            (
+                statement.get_status(rusqlite::StatementStatus::Run),
+                statement.get_status(rusqlite::StatementStatus::RePrepare),
+            )
+        })
+        .filter(|(runs, _)| *runs > 0)
+        .collect();
+    assert_eq!(counters, [(3, 0); 6], "(runs, compiled again)");
+}
+
+#[test]
 fn events_page_in_order() {
     let mut f = Fixture::new();
     let job = accepted(&f.submit("create", None, create())).job;

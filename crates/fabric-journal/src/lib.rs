@@ -613,6 +613,13 @@ fn choose_placement(
 fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open(path)?;
     conn.execute_batch(schema::CONNECTION_PRAGMAS)?;
+    // Without this, SQLite may plan a query by its bound values, and then
+    // compiles the cached statement again on each reuse. The price: a query
+    // that needs an index made `WHERE settled = 0` writes the 0, not binds it.
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )?;
     Ok(conn)
 }
 
