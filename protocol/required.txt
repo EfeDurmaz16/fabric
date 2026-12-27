@@ -634,6 +634,11 @@ refusal/jobs_running.json /message
 refusal/jobs_running.json /reason
 refusal/jobs_running.json /reason/code
 refusal/jobs_running.json /reason/jobs
+refusal/managed_elsewhere.json /kind
+refusal/managed_elsewhere.json /message
+refusal/managed_elsewhere.json /reason
+refusal/managed_elsewhere.json /reason/code
+refusal/managed_elsewhere.json /reason/node
 refusal/managed_job.json /kind
 refusal/managed_job.json /message
 refusal/managed_job.json /reason

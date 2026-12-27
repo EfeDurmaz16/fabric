@@ -23,7 +23,7 @@ use fabric_core::managed::launch::{
 use fabric_core::managed::placement::PlacementDecision;
 use fabric_core::managed::{
     AllowedFidelity, AttemptId, CommandKind, EffectRequest, ManagedJob, ManagedState,
-    OperationStatus, RecoveryPolicy, ResourceRef, TaskClass, TaskId, TaskState,
+    OperationStatus, RecoveryPolicy, ResourceRef, Succession, TaskClass, TaskId, TaskState,
 };
 use fabric_journal::Journal;
 use fabric_net::rpc::Service;
@@ -252,6 +252,7 @@ pub(crate) fn plan(
         tasks: task_launches(state, found.task),
         continuation,
         package,
+        managed_by: journal.succession()?,
     };
     request
         .check()
@@ -273,6 +274,11 @@ pub(crate) trait Link: Send + Sync {
         target: NodeId,
         request: LaunchRequest,
     ) -> BoxFuture<'_, Result<LaunchAnswer, NodeError>>;
+    /// A node refused a launch because of `now`: another machine manages
+    /// the jobs. Returns whether this node believes it.
+    fn managed_by<'a>(&'a self, _now: &'a Succession) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
     /// Sends `instruction` for `token` to `target`.
     fn instruct(
         &self,
@@ -332,6 +338,18 @@ impl Link for NodeLink {
                 async move { session.launch(request, LAUNCH_DEADLINE).await }
             })
             .await
+        })
+    }
+
+    fn managed_by<'a>(&'a self, now: &'a Succession) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            match self.0.runner.hear(now).await {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(list = %now.lineage(), %error, "a hand-over was not taken in");
+                    false
+                }
+            }
         })
     }
 

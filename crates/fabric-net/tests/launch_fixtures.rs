@@ -33,7 +33,8 @@ use fabric_core::managed::secret_ref::{
 use fabric_core::managed::source::{CommitId, GitUri};
 use fabric_core::managed::{AttemptId, EventDigest, Generation, TaskId, WorkRevision};
 use fabric_core::managed::{
-    ExitOutcome, Intent, JobPolicy, Observation, RestartPolicy, SourceBinding, TaskState,
+    ExitOutcome, Intent, JobPolicy, Observation, RestartPolicy, SourceBinding, Succession,
+    TaskState,
 };
 use fabric_core::path::{AbsPath, RelPath};
 use fabric_net::wire::{Request, RequestBody, RequestId, WireError};
@@ -536,6 +537,8 @@ fn launch(m: &Value) -> Fallible<LaunchRequest> {
             })
         })?,
         package: optional(m, "package", package)?,
+        // Not in the cases: they are from before a list could change hands.
+        managed_by: Succession::founded(NodeId::from_bytes([1; 32]), [0; 16]),
     })
 }
 

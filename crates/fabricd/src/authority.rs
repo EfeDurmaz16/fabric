@@ -39,8 +39,8 @@ use fabric_core::managed::{
     AttemptId, AttemptStatus, CheckpointAck, Command, CommandKind, CoveredPath, DomainError,
     Envelope, FenceVerdict, GrantToken, HEARTBEAT_INTERVAL_MS, ManagedEvent, ManagedState, NewIds,
     Observation, OperationId, OperationKey, OperationMark, OperationStatus, OutcomePolicy,
-    RecoveryBlock, RecoveryPolicy, ResourceRef, StoredResult, TaskId, Transition, fence,
-    recovery_decision,
+    RecoveryBlock, RecoveryPolicy, ResourceRef, StoredResult, Succession, TaskId, Transition,
+    fence, recovery_decision,
 };
 use fabric_journal::{
     Answer, Blocker, CheckpointConsumerPlan, CheckpointConsumerState, CheckpointSelection,
@@ -108,6 +108,10 @@ pub(crate) enum AuthorityError {
     /// The journal refused or failed the change.
     #[error(transparent)]
     Commit(#[from] CommitError),
+    /// Another machine manages these jobs now; this one only reads them
+    /// (ADR 0037).
+    #[error("{0} manages these jobs now, this machine only keeps the list as it was")]
+    HandedOver(NodeId),
 }
 
 impl AuthorityError {
@@ -239,6 +243,9 @@ enum Call {
     /// A command whose body is derived from the job's state, deduplicated
     /// by the caller's request (`Authority::submit_derived`).
     Derived(DerivedWork),
+    /// Another machine manages a list of jobs now, which may be this
+    /// journal's (`Authority::hand_over`).
+    HandOver(Succession, Reply<bool>),
     /// A read of the journal that also runs when there is none yet
     /// (`Authority::read_journal`): `gc` reads its live set and its
     /// residuals in one such call, so both are of one state (ADR 0030).
@@ -405,6 +412,16 @@ impl Authority {
         self
     }
 
+    /// Another machine manages a list of jobs from now on. When it is the
+    /// list of this node's journal, this node stops managing it (ADR 0037).
+    pub(crate) async fn hand_over(&self, now: Succession) -> Result<(), AuthorityError> {
+        if self.idle() {
+            return Ok(());
+        }
+        self.call(|reply| Call::HandOver(now, reply)).await?;
+        Ok(())
+    }
+
     /// How many threads this authority started.
     #[cfg(test)]
     pub(crate) fn threads(&self) -> usize {
@@ -419,6 +436,7 @@ impl Authority {
             Writer::Idle(state, node) => Place {
                 dir: managed_dir(state),
                 jobs: state.jobs(),
+                managers: crate::managers::dir(state.root()),
                 node: *node,
                 runner_limits: self.runner_limits.clone(),
                 trace: self.trace.clone(),
@@ -1123,6 +1141,8 @@ impl fabric_bridge::Hand<Journal> for Turn {
 struct Place {
     dir: PathBuf,
     jobs: PathBuf,
+    /// What this node knows of hand-overs (`Managers`).
+    managers: PathBuf,
     node: NodeId,
     runner_limits: Option<Arc<RunnerLimits>>,
     /// Where the spans of what the thread records on its own go.
@@ -1144,7 +1164,48 @@ impl Place {
 enum Holder {
     Absent,
     Open(Journal),
+    /// The journal as it was when the machine named here took the jobs
+    /// over: read, never written (ADR 0037).
+    HandedOver(Journal, NodeId),
     Stopped(String),
+}
+
+impl Holder {
+    /// The journal to read, whoever manages the jobs; `None` before the first job.
+    fn read(&self) -> Result<Option<&Journal>, AuthorityError> {
+        match self {
+            Holder::Absent => Ok(None),
+            Holder::Open(journal) | Holder::HandedOver(journal, _) => Ok(Some(journal)),
+            Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
+        }
+    }
+
+    /// The journal for work that may change it, or that only reads it.
+    fn lent(&mut self, writes: bool) -> Result<Option<&mut Journal>, AuthorityError> {
+        match self {
+            Holder::HandedOver(_, by) if writes => Err(AuthorityError::HandedOver(*by)),
+            Holder::Open(journal) | Holder::HandedOver(journal, _) => Ok(Some(journal)),
+            Holder::Absent => Ok(None),
+            Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
+        }
+    }
+
+    /// The journal to write; `None` before the first job.
+    fn write(&mut self) -> Result<Option<&mut Journal>, AuthorityError> {
+        self.lent(true)
+    }
+}
+
+/// The journal as this machine may use it: to read once it handed the jobs
+/// over.
+fn holding(journal: Journal) -> Result<Holder, CommitError> {
+    let manager = journal.succession()?.manager();
+    Ok(if manager == journal.authority()? {
+        Holder::Open(journal)
+    } else {
+        tracing::info!(%manager, "another machine manages the jobs of this journal");
+        Holder::HandedOver(journal, manager)
+    })
 }
 
 /// Opens and recovers an existing journal; nothing when there is none.
@@ -1191,6 +1252,27 @@ fn open_existing(place: &Place, ids: &watch::Sender<Ids>) -> Holder {
         ),
         Err(e) => return stopped(&e),
     }
+    // Only its manager acts on what the journal leaves open. This node may
+    // have learned of a hand-over and stopped before the journal had it.
+    let learned = journal
+        .succession()
+        .map(|own| own.lineage())
+        .map_err(|e| e.to_string())
+        .and_then(|list| {
+            let mut known = crate::managers::read(&place.managers).map_err(|e| e.to_string())?;
+            match known.remove(&list) {
+                Some(now) => learn(place, &mut journal, &now).map_err(|e| e.to_string()),
+                None => Ok(false),
+            }
+        });
+    if let Err(e) = learned {
+        return stopped(&e);
+    }
+    let mut journal = match holding(journal) {
+        Ok(Holder::Open(journal)) => journal,
+        Ok(holder) => return holder,
+        Err(e) => return stopped(&e),
+    };
     // No attempt records a process group yet (an executor reports one in
     // M3), so nothing can be verified gone or running: attempts stay as
     // they are, and only dispatched operations change, to unknown.
@@ -1250,13 +1332,10 @@ fn serve(
                         }
                     }
                 }
-                let answer = work(match &mut holder {
-                    Holder::Open(journal) => Ok(journal),
-                    Holder::Absent => {
-                        Err(AuthorityError::Unavailable("no managed journal yet".into()))
-                    }
-                    Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
-                });
+                let answer = work(holder.lent(writes).and_then(|journal| {
+                    journal
+                        .ok_or_else(|| AuthorityError::Unavailable("no managed journal yet".into()))
+                }));
                 if writes {
                     bump();
                 }
@@ -1267,11 +1346,15 @@ fn serve(
                 bump();
                 answer();
             }
-            Call::Read(work) => work(match &holder {
-                Holder::Absent => Ok(None),
-                Holder::Open(journal) => Ok(Some(journal)),
-                Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
-            }),
+            Call::Read(work) => work(holder.read()),
+            Call::HandOver(now, reply) => {
+                let answer = hand_over(place, &mut holder, &now);
+                if matches!(answer, Ok(true)) {
+                    presence = Presence::default();
+                    bump();
+                }
+                let _ = reply.send(answer);
+            }
             Call::PrepareConsumer(key, plan, inputs, reply) => {
                 let answer = consumer_journal(&mut holder, &key).and_then(|journal| {
                     Ok(match journal.checkpoint_consumer(&key, &plan, inputs)? {
@@ -1386,6 +1469,7 @@ fn serve(
                 let from = from.unwrap_or(place.node);
                 let answer = match &mut holder {
                     Holder::Absent => Ok(Err(FenceVerdict::UnknownJob)),
+                    Holder::HandedOver(..) => Ok(Err(FenceVerdict::Superseded { by: None })),
                     _ => open(&mut holder, token.job).and_then(|j| {
                         presence_of(place, j, &mut presence, from, &token);
                         Ok(j.observe(&token, Some(from), &observation, now_ms())?)
@@ -1401,6 +1485,7 @@ fn serve(
                 let from = from.unwrap_or(place.node);
                 let fenced = match &mut holder {
                     Holder::Absent => Ok(Err(FenceVerdict::UnknownJob)),
+                    Holder::HandedOver(..) => Ok(Err(FenceVerdict::Superseded { by: None })),
                     _ => open(&mut holder, token.job).and_then(|j| {
                         presence_of(place, j, &mut presence, from, &token);
                         Ok(j.fence(&token, path, Some(from), now_ms())?)
@@ -1489,17 +1574,20 @@ fn serve(
                 let _ = reply.send(answer);
             }
             Call::Job(job, reply) => {
-                let _ = reply.send(match &holder {
-                    Holder::Absent => Ok(None),
-                    Holder::Open(j) => j.job(job).map_err(AuthorityError::from),
-                    Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
-                });
+                let _ = reply.send(holder.read().and_then(|journal| match journal {
+                    Some(journal) => Ok(journal.job(job)?),
+                    None => Ok(None),
+                }));
             }
             Call::List(reply) => {
                 let _ = reply.send(list(&holder));
             }
             Call::Pending(fair_dispatch, reply) => {
                 let _ = reply.send((|| {
+                    // Another machine does what these jobs still wait for.
+                    if matches!(holder, Holder::HandedOver(..)) {
+                        return Ok(Vec::new());
+                    }
                     if let Holder::Open(journal) = &holder
                         && !journal.has_accepted_operations()?
                     {
@@ -1547,19 +1635,45 @@ fn pending(jobs: &[ManagedState]) -> Vec<PendingEffect> {
 
 /// The open journal; with none yet, `job` is a job the authority does not have.
 fn open(holder: &mut Holder, job: JobId) -> Result<&mut Journal, AuthorityError> {
-    match holder {
-        Holder::Open(journal) => Ok(journal),
-        Holder::Absent => Err(CommitError::Domain(DomainError::UnknownJob { job }).into()),
-        Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
-    }
+    holder
+        .write()?
+        .ok_or_else(|| CommitError::Domain(DomainError::UnknownJob { job }).into())
 }
 
 fn list(holder: &Holder) -> Result<Vec<ManagedState>, AuthorityError> {
-    match holder {
-        Holder::Absent => Ok(Vec::new()),
-        Holder::Open(journal) => job_states(journal, journal.jobs()?),
-        Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
+    match holder.read()? {
+        Some(journal) => job_states(journal, journal.jobs()?),
+        None => Ok(Vec::new()),
     }
+}
+
+/// Writes into the journal that another machine manages its jobs, when `now`
+/// says so of this list and stands above what the journal has.
+fn learn(place: &Place, journal: &mut Journal, now: &Succession) -> Result<bool, CommitError> {
+    let known = journal.succession()?;
+    if now.lineage() != known.lineage()
+        || now.standing() <= known.standing()
+        || now.manager() == place.node
+    {
+        return Ok(false);
+    }
+    journal.retire(now)?;
+    Ok(true)
+}
+
+/// Ends this machine's part when `now` says that another one manages the
+/// jobs of this journal. Returns whether it ended.
+fn hand_over(place: &Place, holder: &mut Holder, now: &Succession) -> Result<bool, AuthorityError> {
+    let Holder::Open(journal) = holder else {
+        return Ok(false);
+    };
+    if !learn(place, journal, now)? {
+        return Ok(false);
+    }
+    if let Holder::Open(journal) = std::mem::replace(holder, Holder::Absent) {
+        *holder = holding(journal)?;
+    }
+    Ok(true)
 }
 
 pub(crate) fn job_states(
@@ -1595,7 +1709,9 @@ fn track_live(place: &Place, journal: &Journal, presence: &mut Presence, now: u6
         };
         for attempt in state.attempts.iter().filter(|a| a.status.may_run()) {
             let ResourceRef::Node { node } = attempt.resource;
-            if node == place.node {
+            // What this node runs for itself does not beat. What the last
+            // manager ran on it ended, and only its silence says so.
+            if node == place.node && !matches!(journal.handed_over(attempt.id), Ok(true)) {
                 continue;
             }
             if attempt.status == AttemptStatus::Unknown && attempt.unavailable_since_ms.is_some() {
@@ -1733,19 +1849,20 @@ fn heartbeat(
     beat: &Heartbeat,
     wrote: &mut bool,
 ) -> Result<HeartbeatAnswer, AuthorityError> {
-    let journal = match holder {
-        Holder::Open(journal) => journal,
-        Holder::Absent => {
-            let verdicts = beat
+    let all = |verdict: &FenceVerdict| {
+        Ok(HeartbeatAnswer {
+            verdicts: beat
                 .attempts
                 .iter()
-                .map(|t| (t.attempt, FenceVerdict::UnknownJob))
-                .collect();
-            return Ok(HeartbeatAnswer {
-                verdicts,
-                decision: None,
-            });
-        }
+                .map(|t| (t.attempt, verdict.clone()))
+                .collect(),
+            decision: None,
+        })
+    };
+    let journal = match holder {
+        Holder::Open(journal) => journal,
+        Holder::Absent => return all(&FenceVerdict::UnknownJob),
+        Holder::HandedOver(..) => return all(&FenceVerdict::Superseded { by: None }),
         Holder::Stopped(reason) => return Err(AuthorityError::Unavailable(reason.clone())),
     };
     let mut verdicts = Vec::with_capacity(beat.attempts.len());
@@ -1778,7 +1895,7 @@ fn tick(
 ) -> Result<Ticked, AuthorityError> {
     let journal = match holder {
         Holder::Open(journal) => journal,
-        Holder::Absent => return Ok(Ticked::default()),
+        Holder::Absent | Holder::HandedOver(..) => return Ok(Ticked::default()),
         Holder::Stopped(reason) => return Err(AuthorityError::Unavailable(reason.clone())),
     };
     let wall = now_ms();
@@ -2149,11 +2266,7 @@ fn derived<E>(
             CommitError::Domain(DomainError::UnknownJob { job }).into()
         }
     };
-    let journal = match holder {
-        Holder::Open(journal) => journal,
-        Holder::Absent => return Err(unknown()),
-        Holder::Stopped(reason) => return Err(AuthorityError::Unavailable(reason.clone())),
-    };
+    let journal = holder.write()?.ok_or_else(unknown)?;
     match journal.keyed_request(key, request)? {
         KeyedRequest::Other => {
             return Err(
@@ -2192,9 +2305,7 @@ fn submit(
     holder: &mut Holder,
     envelope: &Envelope<Command>,
 ) -> Result<Answer, AuthorityError> {
-    if let Holder::Stopped(reason) = holder {
-        return Err(AuthorityError::Unavailable(reason.clone()));
-    }
+    holder.write()?;
     if let Some(job) = envelope.job
         && place.standalone(job)
         && !matches!(holder, Holder::Open(j) if j.contains(job).unwrap_or(false))
@@ -2227,9 +2338,7 @@ fn submit_group(
     holder: &mut Holder,
     group: Vec<Envelope<Command>>,
 ) -> Result<Vec<Answer>, AuthorityError> {
-    if let Holder::Stopped(reason) = holder {
-        return Err(AuthorityError::Unavailable(reason.clone()));
-    }
+    holder.write()?;
     if matches!(holder, Holder::Absent) {
         *holder = Holder::Open(create(place)?);
     }
@@ -2259,11 +2368,9 @@ fn consumer_journal<'a>(
     holder: &'a mut Holder,
     key: &OperationKey,
 ) -> Result<&'a mut Journal, AuthorityError> {
-    match holder {
-        Holder::Open(journal) => Ok(journal),
-        Holder::Absent => Err(CommitError::ConsumerUnreserved { key: key.clone() }.into()),
-        Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
-    }
+    holder
+        .write()?
+        .ok_or_else(|| CommitError::ConsumerUnreserved { key: key.clone() }.into())
 }
 
 /// Makes the journal and its private directory for the first managed command.

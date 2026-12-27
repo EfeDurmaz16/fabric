@@ -91,6 +91,7 @@ fn grant_reason(report: &InspectReport, attempt: &AttemptRecord) -> Option<&'sta
     }
     Some(match decision.kind.as_str() {
         "failover" => "Replacement after runner loss",
+        "taken_over" => "Started again by the machine that took over",
         "planned_handoff" => "Planned handoff",
         "initial" if eligible.next().is_none() => "Only eligible runner",
         "initial" => "Highest ranked eligible runner",

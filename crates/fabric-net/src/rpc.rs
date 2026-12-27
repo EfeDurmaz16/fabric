@@ -32,6 +32,7 @@ use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{ChunkId, Epoch, JobId, MoveId, NodeId, RecordHash, SnapshotId};
 use fabric_core::lease::FencingToken;
+use fabric_core::managed::Succession;
 use fabric_core::managed::launch::{
     GrantToken, Heartbeat, HeartbeatAnswer, InstructAnswer, Instruction, LaunchAnswer,
     LaunchRequest, Report, ReportAnswer,
@@ -405,6 +406,13 @@ pub trait Service: Send + Sync {
         })
     }
 
+    /// Takes in who `peer` says manages the lists of jobs that changed
+    /// hands (ADR 0037). The default keeps none of it.
+    fn managers(&self, peer: NodeId, known: Vec<Succession>) -> BoxFuture<'_, Result<(), Fault>> {
+        let _ = (peer, known);
+        Box::pin(async { Ok(()) })
+    }
+
     /// Answers `Heartbeat` from `peer`: the fence's verdict on each grant
     /// it names (ADR 0028). The default refuses.
     fn heartbeat(
@@ -541,6 +549,7 @@ fn kind_of(body: &ResponseBody) -> &'static str {
         ResponseBody::Report(_) => "report",
         ResponseBody::CheckpointWarm => "checkpoint warm",
         ResponseBody::Heartbeat(_) | ResponseBody::AgentHeartbeat(_) => "heartbeat",
+        ResponseBody::Managers => "managers",
     }
 }
 
@@ -913,6 +922,20 @@ impl Session {
         {
             ResponseBody::CheckpointWarm => Ok(()),
             other => Err(unexpected("checkpoint warm", &other)),
+        }
+    }
+
+    /// Tells the peer who manages the lists of jobs that changed hands,
+    /// waiting at most `deadline` for it to have kept that (ADR 0037).
+    pub async fn managers(
+        &self,
+        known: Vec<Succession>,
+        deadline: Duration,
+    ) -> Result<(), RpcError> {
+        let body = RequestBody::Managers(BoundedList::new(known)?);
+        match self.call(body, deadline).await? {
+            ResponseBody::Managers => Ok(()),
+            other => Err(unexpected("managers", &other)),
         }
     }
 
@@ -1485,6 +1508,10 @@ async fn handle(
                 .unwrap_or(Err(Fault::Deadline))
                 .map_or_else(ResponseBody::Fault, |()| ResponseBody::CheckpointWarm)
         }
+        RequestBody::Managers(known) => timeout(budget, service.managers(peer, known.into_inner()))
+            .await
+            .unwrap_or(Err(Fault::Deadline))
+            .map_or_else(ResponseBody::Fault, |()| ResponseBody::Managers),
         RequestBody::WantChunks(batch) => {
             let Ok(Ok(_run)) = timeout(budget, limits.chunk_runs.acquire()).await else {
                 let deadline = ResponseBody::Fault(Fault::Deadline);

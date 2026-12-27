@@ -846,6 +846,65 @@ async fn a_failover_onto_the_unavailable_node_is_refused() {
     );
 }
 
+/// `journal`'s list, handed to `to`.
+async fn handed_to(authority: &Authority, to: NodeId) -> Succession {
+    let now = authority
+        .with_journal(false, |journal| Ok(journal.succession()?))
+        .await
+        .unwrap();
+    let term = now.term().next().unwrap();
+    now.then(fabric_core::managed::Appointment {
+        term,
+        from: NODE,
+        to,
+        signature: fabric_core::managed::succession::Signature::from_bytes([0; 64]),
+    })
+}
+
+/// The machine that managed a list still shows it after another one took it
+/// over, and changes nothing in it, also when it stopped between learning
+/// of that and writing it into the journal.
+#[tokio::test]
+async fn a_replaced_authority_reads_its_list_and_writes_nothing() {
+    for crashed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let mut authority = Authority::start(&state, NODE).unwrap();
+        let (job, token) =
+            running_on_runner(&authority, RecoveryPolicy::RestartFromAcknowledged).await;
+        let now = handed_to(&authority, RUNNER).await;
+        if crashed {
+            drop(authority);
+            let managers = crate::managers::dir(state.root());
+            std::fs::create_dir_all(&managers).unwrap();
+            crate::local::write(&managers.join(format!("{}.json", now.lineage())), &now).unwrap();
+            authority = Authority::start(&state, NODE).unwrap();
+        } else {
+            authority.hand_over(now.clone()).await.unwrap();
+            authority.hand_over(now).await.unwrap();
+        }
+        let before = authority.job(job).await.unwrap().unwrap();
+
+        assert!(matches!(
+            authority.submit(create("another")).await,
+            Err(AuthorityError::HandedOver(RUNNER))
+        ));
+        assert_eq!(
+            authority
+                .heartbeat(RUNNER, beat(token))
+                .await
+                .unwrap()
+                .verdicts,
+            vec![(token.attempt, FenceVerdict::Superseded { by: None })]
+        );
+        let later = mono_ms() + 10 * UNAVAILABLE_AFTER_MS;
+        assert!(authority.tick(later).await.unwrap().is_empty());
+        assert!(authority.pending().await.unwrap().is_empty());
+        assert_eq!(authority.job(job).await.unwrap().unwrap(), before);
+        assert_eq!(authority.list().await.unwrap().len(), 1);
+    }
+}
+
 /// The job's open recover.
 fn recover_of(s: &ManagedState) -> fabric_core::managed::OperationId {
     s.operations

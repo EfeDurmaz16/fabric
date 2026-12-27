@@ -305,6 +305,7 @@ fn reason_variant(reason: &Reason) -> (Option<usize>, usize) {
             Reason::ManagedRefused { .. },
             Reason::OperationConflict { .. },
             Reason::ManagedUnavailable,
+            Reason::ManagedElsewhere { .. },
             Reason::StandaloneJob { .. },
             Reason::ManagedJob { .. },
         ],

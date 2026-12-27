@@ -424,6 +424,18 @@ INSERT INTO meta (key, value) VALUES ('lineage', lower(hex(randomblob(16))));
 CREATE TABLE handed_over (
   attempt_id BLOB PRIMARY KEY REFERENCES attempts(attempt_id)
 ) STRICT;
+CREATE TABLE placements_v10 (
+  seq        INTEGER PRIMARY KEY REFERENCES events(seq),
+  job_id     BLOB NOT NULL REFERENCES jobs(job_id),
+  task_id    BLOB NOT NULL REFERENCES tasks(task_id),
+  kind       TEXT NOT NULL CHECK (kind IN ('initial','planned_handoff','failover','taken_over')),
+  chosen     BLOB CHECK (chosen IS NULL OR length(chosen) = 32),
+  decided_ms INTEGER NOT NULL
+) STRICT;
+INSERT INTO placements_v10 SELECT * FROM placements;
+DROP TABLE placements;
+ALTER TABLE placements_v10 RENAME TO placements;
+CREATE INDEX placements_by_job ON placements (job_id, seq);
 ";
 
 /// A query that prepares only on the version 2 table ADR 0022 completed:

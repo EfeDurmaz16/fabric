@@ -274,7 +274,10 @@ mod tests {
             term: term(n),
             from,
             to,
-            signature: sign(from, &Succession::message(list.lineage(), term(n), from, to)),
+            signature: sign(
+                from,
+                &Succession::message(list.lineage(), term(n), from, to),
+            ),
         }
     }
 

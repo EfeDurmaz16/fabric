@@ -512,6 +512,7 @@ const reasonOptions = [
   }),
   z.object({ code: z.literal("operation_conflict"), operation_key: OperationKey }),
   z.object({ code: z.literal("managed_unavailable") }),
+  z.object({ code: z.literal("managed_elsewhere"), node: NodeId }),
   z.object({ code: z.literal("standalone_job"), job: JobId }),
   z.object({ code: z.literal("managed_job"), job: JobId }),
 ] as const;
@@ -583,6 +584,7 @@ export const REASON_KIND: Readonly<Record<KnownReason["code"], RefusalKind>> = {
   internal: "failed",
   operation_conflict: "failed",
   managed_unavailable: "failed",
+  managed_elsewhere: "not_owner",
   standalone_job: "failed",
   managed_job: "failed",
 };

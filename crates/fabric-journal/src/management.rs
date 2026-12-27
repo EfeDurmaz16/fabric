@@ -233,7 +233,10 @@ mod tests {
     #[test]
     fn each_backup_gets_a_term_of_its_own() {
         let mut f = Fixture::new();
-        assert_eq!(f.journal.succession().unwrap().standing(), (Term::FIRST, NODE));
+        assert_eq!(
+            f.journal.succession().unwrap().standing(),
+            (Term::FIRST, NODE)
+        );
         assert_eq!(f.journal.backup().unwrap(), None);
         let desk = f.journal.appoint(DESK, unsigned).unwrap();
         assert_eq!(desk.standing(), (term(2), DESK));

@@ -39,8 +39,9 @@ use fabric_core::managed::launch::{
 use fabric_core::managed::placement::PathLayout;
 use fabric_core::managed::readiness::UsageLimit;
 use fabric_core::managed::{
-    AllowedFidelity, AttemptId, DrainBudget, ExitOutcome, Fidelity, GrantToken, NodeAdvert,
-    Observation, OperationId, Program, ReceiptStatus, TaskClass, TaskReceipt,
+    AllowedFidelity, AttemptId, DrainBudget, ExitOutcome, Fidelity, GrantToken, Lineage,
+    NodeAdvert, Observation, OperationId, Program, ReceiptStatus, Succession, TaskClass,
+    TaskReceipt,
 };
 use fabric_core::path::AbsPath;
 use fabric_core::session::SessionId;
@@ -50,6 +51,7 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 
 use crate::executor::{Executor, ExecutorError};
 use crate::local;
+use crate::managers::{HearError, Heard, Managers};
 
 mod activity;
 pub(crate) mod approval;
@@ -235,6 +237,11 @@ pub(crate) trait Host: Send + Sync {
         to: Option<NodeId>,
         beat: Heartbeat,
     ) -> BoxFuture<'_, Result<HeartbeatAnswer, String>>;
+    /// Another machine manages a list of jobs from now on, which may be
+    /// this node's own (ADR 0037).
+    fn managed_by(&self, _now: Succession) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     /// Called once an attempt's root is known and before anything starts in
     /// it, and once it ended (`None`), so the capturer can find it.
     fn attempt_root(&self, attempt: AttemptId, root: Option<(&LaunchRequest, &AbsPath)>);
@@ -272,6 +279,9 @@ pub(crate) struct Taken {
     /// The authority that granted it; `None` is this node's own.
     #[serde(default)]
     pub(crate) from: Option<NodeId>,
+    /// The list its job is in; `None` in a record from before ADR 0037.
+    #[serde(default)]
+    pub(crate) list: Option<Lineage>,
     /// How this node's part in the grant ended; `None` while it may run.
     #[serde(default)]
     pub(crate) ended: Option<TakenEnd>,
@@ -297,6 +307,10 @@ pub(crate) enum TakenEnd {
     },
 }
 
+/// The verdict on a grant of a machine that no longer manages the job, as
+/// `FenceVerdict::Superseded` is named.
+const SUPERSEDED: &str = "superseded";
+
 /// Work the attempt's own task does on an instruction.
 #[derive(Debug)]
 enum Work {
@@ -310,6 +324,10 @@ struct Ctl {
     token: GrantToken,
     /// The authority that launched it; only it instructs it.
     from: Option<NodeId>,
+    /// The list its job is in.
+    list: Lineage,
+    /// Set to the verdict that ended the grant, which stops the attempt.
+    stale: watch::Sender<Option<&'static str>>,
     work: mpsc::UnboundedSender<Work>,
     /// Set while an instruction's work runs; a second one is `Busy`.
     busy: AtomicBool,
@@ -323,6 +341,8 @@ pub(crate) struct Runner {
     host: OnceLock<Arc<dyn Host>>,
     /// Where the records of the launches taken live.
     taken: PathBuf,
+    /// Who manages each list of jobs that changed hands.
+    pub(crate) managers: Managers,
     limits: Option<(NodeId, Arc<crate::authority_config::RunnerLimits>)>,
     adaptive: Option<adaptive::Monitor>,
     attempts: Mutex<BTreeMap<AttemptId, Arc<Ctl>>>,
@@ -374,11 +394,12 @@ enum Ended {
 impl Runner {
     /// A runner whose tasks the executor runs and whose launch records
     /// live under `taken`. The host is bound once the node exists.
-    pub(crate) fn new(executor: Arc<Executor>, taken: PathBuf) -> Self {
+    pub(crate) fn new(executor: Arc<Executor>, taken: PathBuf, managers: Managers) -> Self {
         Runner {
             executor,
             host: OnceLock::new(),
             taken,
+            managers,
             limits: None,
             adaptive: None,
             attempts: Mutex::new(BTreeMap::new()),
@@ -501,10 +522,54 @@ impl Runner {
         self.taken.join(format!("{attempt}.json"))
     }
 
+    /// Takes in who manages a list of jobs. When that is another machine
+    /// than before, what the one before it launched here is stopped, and
+    /// the node learns of it. It is on disk before either.
+    pub(crate) async fn hear(&self, told: &Succession) -> Result<Heard, HearError> {
+        let heard = self.managers.hear(told)?;
+        if heard == Heard::New {
+            let (list, now) = (told.lineage(), told.manager());
+            tracing::info!(%list, manager = %now, term = %told.term(), "another machine manages a list of jobs now");
+            for ctl in self.attempts.lock().await.values() {
+                if ctl.list == list && ctl.from.unwrap_or(self.managers.own()) != now {
+                    ctl.stale.send_replace(Some(SUPERSEDED));
+                }
+            }
+            if let Some(host) = self.host.get().cloned() {
+                host.managed_by(told.clone()).await;
+            }
+        }
+        Ok(heard)
+    }
+
+    /// Whether `from` may launch a job of the list `told` names (ADR 0037).
+    async fn check_manager(
+        &self,
+        from: Option<NodeId>,
+        told: &Succession,
+    ) -> Result<(), LaunchRefusal> {
+        if told.manager() != from.unwrap_or(self.managers.own()) {
+            return Err(LaunchRefusal::NotTheManager {
+                reason: format!("the launch says that {} does", told.manager()),
+            });
+        }
+        match self.hear(told).await {
+            Ok(Heard::New | Heard::Known) => Ok(()),
+            Ok(Heard::Below(by)) => Err(LaunchRefusal::Retired { by }),
+            Err(HearError::NotBelieved(e)) => Err(LaunchRefusal::NotTheManager {
+                reason: e.to_string(),
+            }),
+            Err(e) => Err(LaunchRefusal::Internal {
+                reason: e.to_string(),
+            }),
+        }
+    }
+
     fn record_launch(
         &self,
         token: GrantToken,
         from: Option<NodeId>,
+        list: Lineage,
     ) -> Result<(), local::LocalError> {
         std::fs::create_dir_all(&self.taken).map_err(|source| local::LocalError::Io {
             path: self.taken.clone(),
@@ -515,6 +580,7 @@ impl Runner {
             &Taken {
                 token,
                 from,
+                list: Some(list),
                 ended: None,
             },
         )
@@ -548,7 +614,15 @@ impl Runner {
                 });
             }
         }
+        if let Err(reason) = self.check_manager(from, &request.managed_by).await {
+            return refused(reason);
+        }
         let mut attempts = self.attempts.lock().await;
+        // Again under the lock `hear` stops attempts under: a hand-over
+        // heard since then would otherwise miss this one.
+        if let Some(by) = self.managers.above(&request.managed_by) {
+            return refused(LaunchRefusal::Retired { by });
+        }
         if attempts.contains_key(&token.attempt) {
             return refused(LaunchRefusal::AlreadyLaunched);
         }
@@ -592,7 +666,8 @@ impl Runner {
             Ok(charge) => charge,
             Err(reason) => return refused(reason),
         };
-        if let Err(e) = self.record_launch(token, from) {
+        let list = request.managed_by.lineage();
+        if let Err(e) = self.record_launch(token, from, list) {
             return refused(LaunchRefusal::Internal {
                 reason: e.to_string(),
             });
@@ -602,6 +677,8 @@ impl Runner {
             charge,
             token,
             from,
+            list,
+            stale: watch::Sender::new(None),
             work,
             busy: AtomicBool::new(false),
             root: OnceLock::new(),
@@ -720,9 +797,9 @@ impl Runner {
         let budget = DrainBudget::new(request.policy.drain_budget_ms).unwrap_or_default();
         // Step 7's heartbeat runs beside everything else: a verdict that
         // the grant is stale reaches every wait below.
-        let (stale_tx, stale) = watch::channel::<Option<&'static str>>(None);
+        let stale = ctl.stale.subscribe();
         let retry = Arc::new(Notify::new());
-        let beat = self.monitor_grant(from, token, stale_tx, Arc::clone(&retry));
+        let beat = self.monitor_grant(from, token, ctl.stale.clone(), Arc::clone(&retry));
         let reporter = Reporter {
             runner: &self,
             host: &*host,
@@ -1015,7 +1092,12 @@ impl Runner {
             }
             Ok(()) => TakenEnd::Finished,
         };
-        self.mark_ended(token, from, end);
+        self.mark_ended(&Taken {
+            token,
+            from,
+            list: Some(ctl.list),
+            ended: Some(end),
+        });
         drop(beat);
         let _ = self.executor.end(attempt).await;
         host.attempt_root(attempt, None);
@@ -1339,14 +1421,10 @@ impl Runner {
     /// Writes how this node's part in `token`'s grant ended into its
     /// marker; a marker that cannot be written is logged, never retried
     /// into a second run.
-    fn mark_ended(&self, token: GrantToken, from: Option<NodeId>, end: TakenEnd) {
-        let marker = Taken {
-            token,
-            from,
-            ended: Some(end),
-        };
-        if let Err(e) = local::write(&self.taken_path(token.attempt), &marker) {
-            tracing::warn!(attempt = %token.attempt, error = %e, "the taken marker was not updated");
+    fn mark_ended(&self, marker: &Taken) {
+        let attempt = marker.token.attempt;
+        if let Err(e) = local::write(&self.taken_path(attempt), marker) {
+            tracing::warn!(%attempt, error = %e, "the taken marker was not updated");
         }
     }
 
@@ -1383,6 +1461,22 @@ impl Runner {
             interval.tick().await;
             let mut still = Vec::new();
             for taken in open {
+                // Its list has another manager, so there is nobody to ask.
+                let from = taken.from.unwrap_or(self.managers.own());
+                if taken
+                    .list
+                    .is_some_and(|list| self.managers.left(list, from))
+                {
+                    let marker = Taken {
+                        ended: Some(TakenEnd::GrantEnded {
+                            verdict: SUPERSEDED.to_owned(),
+                        }),
+                        ..taken
+                    };
+                    self.mark_ended(&marker);
+                    written.push(marker);
+                    continue;
+                }
                 let answer = host
                     .heartbeat(
                         taken.from,
@@ -1422,11 +1516,12 @@ impl Runner {
                     }
                 };
                 tracing::info!(attempt = %taken.token.attempt, verdict = verdict.name(), "a grant taken before the restart was presented; it is not resumed");
-                self.mark_ended(taken.token, taken.from, end.clone());
-                written.push(Taken {
+                let marker = Taken {
                     ended: Some(end),
                     ..taken
-                });
+                };
+                self.mark_ended(&marker);
+                written.push(marker);
             }
             open = still;
         }
@@ -1827,6 +1922,15 @@ async fn read_turn(
 }
 
 impl Host for NodeHost {
+    fn managed_by(&self, now: Succession) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Ok(node) = self.node() else { return };
+            if let Err(e) = node.authority.hand_over(now).await {
+                tracing::error!(error = %e, "this node did not stop managing its jobs; it does at the next start");
+            }
+        })
+    }
+
     fn state_root(&self) -> Option<PathBuf> {
         Some(self.node.upgrade()?.cfg.state.root().to_owned())
     }
@@ -2469,7 +2573,7 @@ mod tests {
             Arc::new(NoCapture),
         ));
         let runner = Arc::new(
-            Runner::new(executor, dir.path().join("taken"))
+            Runner::new(executor, dir.path().join("taken"), managers(dir.path()))
                 .with_heartbeat(Duration::from_millis(50)),
         );
         let host = Arc::new(FakeHost {
@@ -2482,6 +2586,11 @@ mod tests {
     }
 
     const JOB: JobId = JobId::from_bytes([1; 16]);
+    const HERE: NodeId = NodeId::from_bytes([42; 32]);
+
+    fn managers(dir: &std::path::Path) -> Managers {
+        Managers::open(HERE, dir.join("managers")).unwrap()
+    }
 
     fn token(n: u8) -> GrantToken {
         GrantToken {
@@ -2509,6 +2618,7 @@ mod tests {
             tasks: Vec::new(),
             continuation: None,
             package: None,
+            managed_by: Succession::founded(HERE, [0; 16]),
         }
     }
 
@@ -2860,6 +2970,7 @@ mod tests {
         let again = Arc::new(Runner::new(
             Arc::clone(b.runner.executor()),
             b.dir.path().join("taken"),
+            managers(b.dir.path()),
         ));
         again.bind(b.host.clone());
         assert_eq!(
@@ -3243,6 +3354,7 @@ mod tests {
                 &Taken {
                     token: t,
                     from: None,
+                    list: None,
                     ended,
                 },
             )
@@ -3304,6 +3416,83 @@ mod tests {
             b.runner.launch(None, request(1)).await,
             refused(LaunchRefusal::AlreadyLaunched)
         );
+    }
+
+    /// Once a node hears that another machine took over a list of jobs, the
+    /// machine before it launches nothing here and what it launched stops,
+    /// without a word to it. Only the machine that took over may launch.
+    #[tokio::test]
+    async fn a_replaced_manager_launches_nothing_and_what_it_launched_stops() {
+        use fabric_net::identity::NodeIdentity;
+
+        use crate::managers::tests::{handed, identity};
+
+        let b = bench(Script {
+            harness_secs: 30,
+            ..Script::default()
+        });
+        let (laptop, desk) = (identity(b.dir.path(), "a"), identity(b.dir.path(), "b"));
+        let first = Succession::founded(laptop.node_id(), [1; 16]);
+        let now = handed(&first, &laptop, desk.node_id());
+        let from = |list: &Succession, n| LaunchRequest {
+            managed_by: list.clone(),
+            ..request(n)
+        };
+        let launch = |by: &NodeIdentity, request| b.runner.launch(Some(by.node_id()), request);
+
+        assert_eq!(
+            launch(&laptop, from(&first, 1)).await,
+            LaunchAnswer::Accepted
+        );
+        until("started", || names(&b.host).contains(&"started")).await;
+        let harness = b.host.harness_pids.lock().unwrap()[0];
+        // A grant of the old manager that a crash left open.
+        b.runner
+            .record_launch(token(7), Some(laptop.node_id()), first.lineage())
+            .unwrap();
+
+        assert_eq!(b.runner.hear(&now).await.unwrap(), Heard::New);
+        until("the harness stopped", || !alive(harness)).await;
+        let marker = || {
+            local::read::<Taken>(&b.runner.taken_path(token(1).attempt))
+                .unwrap()
+                .unwrap()
+                .ended
+        };
+        until("the grant's end", || marker().is_some()).await;
+        let superseded = TakenEnd::GrantEnded {
+            verdict: "superseded".into(),
+        };
+        assert_eq!(marker(), Some(superseded.clone()));
+
+        assert_eq!(
+            launch(&laptop, from(&first, 2)).await,
+            refused(LaunchRefusal::Retired {
+                by: Box::new(now.clone())
+            })
+        );
+        assert!(matches!(
+            launch(&laptop, from(&now, 2)).await,
+            LaunchAnswer::Refused {
+                reason: LaunchRefusal::NotTheManager { .. }
+            }
+        ));
+        let presented = b.runner.present_taken().await;
+        assert_eq!(presented.len(), 1);
+        assert_eq!(presented[0].ended, Some(superseded));
+        assert_eq!(b.runner.counters().presented, 0, "nobody was asked");
+
+        assert_eq!(launch(&desk, from(&now, 3)).await, LaunchAnswer::Accepted);
+        b.runner
+            .instruct(
+                Some(desk.node_id()),
+                token(3),
+                Instruction::Stop {
+                    reason: "end of test".into(),
+                },
+            )
+            .await;
+        ended(&b, 3).await;
     }
 
     /// A `NotWritable { Unknown }` heartbeat verdict is the authority not

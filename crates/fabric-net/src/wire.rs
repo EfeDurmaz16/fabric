@@ -20,11 +20,11 @@ use fabric_core::harness::HarnessKind;
 use fabric_core::id::{ChunkId, Epoch, JobId, MoveId, NodeId, RecordHash, SnapshotId};
 use fabric_core::lease::FencingToken;
 use fabric_core::ledger::MAX_RECORD_LEN;
-use fabric_core::managed::FenceVerdict;
 use fabric_core::managed::launch::{
     GrantToken, Heartbeat, HeartbeatAnswer, InstructAnswer, Instruction, LaunchAnswer,
     LaunchRequest, MAX_HEARTBEAT_ATTEMPTS, MAX_TASK_LAUNCHES, Report, ReportAnswer,
 };
+use fabric_core::managed::{FenceVerdict, Succession};
 use fabric_core::moves::MoveOffer;
 use fabric_core::path::AbsPath;
 use fabric_core::snapshot::{MAX_CHUNK_LEN, MAX_MANIFEST_LEN};
@@ -47,7 +47,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// `Instruct`, `Report`, `Heartbeat`) were never released under 4, and
 /// `Heartbeat::running` (a restarted node's presentation is not presence)
 /// was added before 5 was released.
-pub const PROTOCOL_VERSION: u16 = 5;
+///
+/// 6 added the managing machine to `Launch` (`LaunchRequest::managed_by`)
+/// and `RequestBody::Managers` (ADR 0037): a node refuses a launch from a
+/// machine that no longer manages the jobs, and a node of version 5 could
+/// not, so the two do not work together.
+pub const PROTOCOL_VERSION: u16 = 6;
+
+/// The most lists of jobs one `Managers` message names the manager of.
+pub const MAX_MANAGERS: usize = 64;
 
 /// The most chunk ids one `WantChunks` request may name.
 pub const MAX_CHUNK_BATCH: usize = 256;
@@ -831,8 +839,11 @@ pub enum RequestBody {
     Heartbeat(#[serde(deserialize_with = "plain_heartbeat")] Heartbeat),
     /// Optional request for a paired spare to verify and cache one checkpoint.
     WarmCheckpoint(SnapshotId),
-    /// A heartbeat with agent activity. Kept last to preserve the v5 tags.
+    /// A heartbeat with agent activity. Kept here to preserve the v5 tags.
     AgentHeartbeat(Heartbeat),
+    /// Who manages the lists of jobs that changed hands, as the sender
+    /// knows it; answered with `Managers` (ADR 0037). Protocol 6.
+    Managers(BoundedList<Succession, MAX_MANAGERS>),
 }
 
 impl RequestBody {
@@ -1067,6 +1078,8 @@ pub enum ResponseBody {
     CheckpointWarm,
     /// A heartbeat answer with a request-scoped decision.
     AgentHeartbeat(HeartbeatAnswer),
+    /// The receiver kept what it did not know. Protocol 6.
+    Managers,
 }
 
 /// The answer to a per-job message.
@@ -1646,8 +1659,22 @@ mod tests {
                     tasks,
                     continuation: None,
                     package: None,
+                    managed_by: succession(),
                 },
             )
+    }
+
+    /// A list that changed hands once, with a signature nothing checks here.
+    fn succession() -> Succession {
+        use fabric_core::managed::Term;
+        use fabric_core::managed::succession::{Appointment, Signature};
+        let (from, to) = (NodeId::from_bytes([1; 32]), NodeId::from_bytes([2; 32]));
+        Succession::founded(from, [3; 16]).then(Appointment {
+            term: Term::FIRST.next().unwrap(),
+            from,
+            to,
+            signature: Signature::from_bytes([4; 64]),
+        })
     }
 
     fn instruction() -> impl Strategy<Value = Instruction> {

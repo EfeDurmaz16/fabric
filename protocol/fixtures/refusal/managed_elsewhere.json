@@ -1,0 +1,8 @@
+{
+  "kind": "not_owner",
+  "reason": {
+    "code": "managed_elsewhere",
+    "node": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba"
+  },
+  "message": "studio manages these jobs now; give and accept work there, or run `fabric takeover` here if studio is gone"
+}

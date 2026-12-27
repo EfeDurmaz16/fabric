@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use fabric_client::api::{Answer, ClientEnv, Event, Request};
+use fabric_client::api::{self, Answer, ClientEnv, Event, Request};
 use fabric_core::id::{JobId, NodeId};
 use fabric_net::endpoint::{DialOrder, Endpoint};
 use fabric_net::identity::NodeIdentity;
@@ -229,12 +229,15 @@ impl Node {
         .map_err(|e| NodeError::io(crate::authority::managed_dir(&cfg.state), e))?
         .with_fair_dispatch(policy.fair_dispatch);
         authority.routing = policy.routing.map(Arc::new);
+        let managers =
+            crate::managers::Managers::open(identity.node_id(), crate::managers::dir(root))?;
         let (runner, capturer) = prepare_runner(
             &cfg.state,
             &store,
             identity.node_id(),
             trace.on(),
             policy.runner_limits,
+            managers,
         );
         let node = Arc::new(Self {
             id: identity.node_id(),
@@ -411,9 +414,22 @@ impl Node {
         match answer {
             Ok(reply) => Answer::Done { reply },
             Err(e) => Answer::Refused {
-                refusal: e.to_refusal(),
+                refusal: self.named(e.to_refusal()),
             },
         }
+    }
+
+    /// A refusal that says another machine manages the jobs, with the name
+    /// the user gave that machine.
+    fn named(&self, refusal: api::Refusal) -> api::Refusal {
+        let api::Reason::ManagedElsewhere { node } = refusal.reason() else {
+            return refusal;
+        };
+        let name = self.name_of(*node).unwrap_or_else(|| node.to_string());
+        let message = format!(
+            "{name} manages these jobs now; give and accept work there, or run `fabric takeover` here if {name} is gone"
+        );
+        api::Refusal::new(refusal.reason().clone(), message)
     }
 
     pub(crate) async fn accept_session(self: Arc<Self>, connection: Box<dyn Connection>) {
@@ -479,6 +495,7 @@ impl Node {
             old.close();
         }
         self.spawn_catch_up(peer);
+        self.tell_managers(&session);
         let node = Arc::clone(self);
         tokio::spawn(async move {
             let service: Arc<dyn Service> = node.clone();
@@ -784,6 +801,7 @@ fn prepare_runner(
     node: NodeId,
     tracing: bool,
     limits: Option<Arc<crate::authority_config::RunnerLimits>>,
+    managers: crate::managers::Managers,
 ) -> (
     Arc<crate::runner::Runner>,
     Arc<crate::capturer::NodeCapturer>,
@@ -805,7 +823,8 @@ fn prepare_runner(
     ));
     executor.set_traceparent(tracing);
     let runner = Arc::new(
-        crate::runner::Runner::new(executor, runs.join("taken")).with_limits(node, limits),
+        crate::runner::Runner::new(executor, runs.join("taken"), managers)
+            .with_limits(node, limits),
     );
     (runner, capturer)
 }
@@ -900,7 +919,7 @@ fn open_store(dir: &std::path::Path) -> Result<Store, NodeError> {
 /// where the adapters keep departure records and the Claude config lock
 /// under `~/.fabric`, which is the state directory unless `FABRIC_HOME`
 /// names another.
-const STATE_ENTRIES: [&str; 22] = [
+const STATE_ENTRIES: [&str; 23] = [
     crate::model_gate::SOCKET_NAME,
     "agent",
     "at-login.json",
@@ -915,6 +934,7 @@ const STATE_ENTRIES: [&str; 22] = [
     "locks",
     "login-notice",
     "managed",
+    "managers",
     "names",
     "names.lock",
     "node.key",

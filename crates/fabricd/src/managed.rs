@@ -83,6 +83,7 @@ impl From<AuthorityError> for NodeError {
         let message = error.to_string();
         let reason = match error {
             AuthorityError::Unavailable(_) => Reason::ManagedUnavailable,
+            AuthorityError::HandedOver(node) => Reason::ManagedElsewhere { node },
             AuthorityError::Standalone(job) => Reason::StandaloneJob { job },
             AuthorityError::Commit(CommitError::GroupRejected {
                 key,

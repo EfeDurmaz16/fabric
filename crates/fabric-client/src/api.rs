@@ -5804,6 +5804,13 @@ pub enum Reason {
     /// The managed authority stopped on a journal it could not trust;
     /// standalone jobs are not affected.
     ManagedUnavailable,
+    /// Another machine took over managing these jobs; this one only reads
+    /// them (ADR 0037).
+    ManagedElsewhere {
+        /// The machine that manages them now.
+        #[serde(with = "text")]
+        node: NodeId,
+    },
     /// The job is a standalone job, which a managed command does not act on.
     StandaloneJob {
         /// The job.
@@ -5831,7 +5838,8 @@ impl Reason {
             | Reason::Departed { .. }
             | Reason::StaleEpoch { .. }
             | Reason::EpochAhead { .. }
-            | Reason::WrongJob { .. } => RefusalKind::NotOwner,
+            | Reason::WrongJob { .. }
+            | Reason::ManagedElsewhere { .. } => RefusalKind::NotOwner,
             Reason::Departing { .. } | Reason::Forked { .. } => RefusalKind::Frozen,
             Reason::Unreachable { .. } | Reason::UnknownPeer { .. } | Reason::SshFailed { .. } => {
                 RefusalKind::Unreachable
