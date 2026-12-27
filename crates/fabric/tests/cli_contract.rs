@@ -1125,3 +1125,86 @@ fn inside_a_job_init_only_checks_and_gc_only_reports() {
         );
     }
 }
+
+/// `--llms` lists every command once, and after a command describes its
+/// arguments. Both come from the definitions the parser runs on.
+#[test]
+fn llms_lists_every_command_and_describes_the_arguments_of_each() {
+    let sandbox = Sandbox::new();
+    let llms = |path: &[&str]| -> serde_json::Value {
+        let output = sandbox.run(&[words(path), words(&["--llms", "--json"])].concat());
+        assert_eq!(output.status.code(), Some(0), "{path:?}: {output:?}");
+        assert_eq!(stderr(&output), "", "{path:?}");
+        serde_json::from_str(&stdout(&output)).unwrap()
+    };
+    let names = |doc: &serde_json::Value| -> Vec<String> {
+        let commands = doc["commands"].as_array().unwrap();
+        commands
+            .iter()
+            .map(|c| c["command"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let leaves: Vec<String> = contract::paths()
+        .into_iter()
+        // `psf verdicts` is hidden, from the help as well.
+        .filter(|path| is_leaf(path) && path.join(" ") != "psf verdicts")
+        .map(|path| format!("fabric {}", path.join(" ")))
+        .collect();
+    assert_eq!(names(&llms(&[])), leaves);
+    let group: Vec<String> = leaves
+        .iter()
+        .filter(|name| name.starts_with("fabric node "))
+        .cloned()
+        .collect();
+    assert_eq!(names(&llms(&["node"])), group);
+
+    // Without `--json` the list is one line per command, for a small context.
+    let output = sandbox.run(&words(&["--llms"]));
+    let text = stdout(&output);
+    assert_eq!(text.lines().count(), leaves.len());
+    for (line, name) in text.lines().zip(&leaves) {
+        assert!(line.starts_with(name.as_str()), "{line}");
+    }
+
+    // A command's missing arguments are no error here, and nothing runs.
+    let ping = llms(&["node", "ping"]);
+    assert_eq!(ping["title"], "fabric node ping");
+    assert_eq!(ping["required"], serde_json::json!(["node"]));
+    assert_eq!(ping["properties"]["node"]["type"], "string");
+    assert_eq!(ping["properties"]["node"]["x-cli"], "<NODE>");
+    let run = llms(&["run"]);
+    let goal = &run["properties"]["goal"];
+    assert_eq!(goal["type"], "array", "{goal}");
+    assert_eq!(goal["items"]["type"], "string", "{goal}");
+    assert_eq!(goal["x-cli"], "--goal <TEXT>", "{goal}");
+    assert_eq!(run["properties"]["plan"]["type"], "boolean");
+    assert_eq!(run["properties"]["agents"]["type"], "integer");
+    assert!(
+        goal["x-conflicts-with"]
+            .as_array()
+            .unwrap()
+            .contains(&"approve".into())
+    );
+    let wire = &llms(&["serve"])["properties"]["wire"];
+    assert!(wire["enum"].as_array().unwrap().len() > 1, "{wire}");
+    assert!(wire["default"].is_string(), "{wire}");
+    let allow = &llms(&["facade", "mint"])["properties"]["allow"];
+    assert_eq!(allow["default"], serde_json::json!(["inspect", "watch"]));
+    // Declared on `question` alone, and it holds on both sides.
+    let answer = &llms(&["managed", "note"])["properties"]["answer"];
+    let conflicts = answer["x-conflicts-with"].as_array().unwrap();
+    assert!(conflicts.contains(&"question".into()), "{answer}");
+    // One of several, which `required` cannot say.
+    let note = llms(&["managed", "note"]);
+    let one = serde_json::json!([
+        { "required": ["question"] },
+        { "required": ["decision"] },
+        { "required": ["answer"] },
+    ]);
+    assert_eq!(note["anyOf"], one, "{note}");
+
+    // As with `--version`, invalid input still fails.
+    let output = sandbox.run(&words(&["job", "mvoe", "--llms"]));
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout(&output), "");
+}

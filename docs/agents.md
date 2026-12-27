@@ -22,6 +22,19 @@ Run it again after you install another Fabric release: it replaces the text of t
 
 Fabric never replaces or removes a file it did not write. It knows its own by a digest in the last line, so a skill you edited counts as yours. `add` then changes nothing, names the file and fails with the reason `skill_not_ours`. `rm` leaves it where it is and says so.
 
+## Read the commands as data
+
+```sh
+fabric --llms
+fabric run --llms
+```
+
+`fabric --llms` prints one line for each command: its name and what it does. Add `--json` for one document, `{ "commands": [{ "command", "summary" }] }`. After a group, as in `fabric node --llms`, it lists that group.
+
+After a command it prints that command's arguments as a [JSON Schema](https://json-schema.org/draft/2020-12/schema), and runs nothing. `x-cli` says how to write each argument, `x-conflicts-with` which ones it cannot be used with, `x-usage` holds the usage line and `x-examples` what the help shows. The [options every command takes](reference/cli.md) are left out, as in the help of a command. A few rules between arguments show only in the usage line, and in the error of a run that breaks them.
+
+Both come from the definitions the command line is parsed with, so they always describe the release you run.
+
 ## Inside a job
 
 An agent that Fabric started is inside a job. If it ran `fabric run` there, a job would start jobs, and each of those could start more. So the node sets `FABRIC_IN_JOB=1` for every process it starts for a job: the agent, a task's program and a setup step. Where it finds that variable, the `fabric` command runs only what reads or leaves a note:

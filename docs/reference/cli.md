@@ -50,6 +50,7 @@ Global Options:
   -d, --debug            Print diagnostic detail on stderr
   -h, --help             Print help
       --json             Print the result as one JSON document on stdout, and a failure as one JSON line on stderr
+      --llms             List the commands for a coding agent; after a command, print its arguments as a JSON Schema
       --no-color         Disable color
       --non-interactive  Never prompt; fail with the input or approval needed instead
   -v, --version          Print the version

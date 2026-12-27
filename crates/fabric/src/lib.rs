@@ -79,6 +79,7 @@ mod gc;
 mod guard;
 mod init;
 mod invite;
+mod llms;
 mod managed;
 mod psf;
 mod render;

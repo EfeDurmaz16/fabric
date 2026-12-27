@@ -55,8 +55,29 @@ const GLOBALS: &[(&str, &str, Option<char>, &str)] = &[
         None,
         "Never prompt; fail with the input or approval needed instead",
     ),
+    (
+        "llms",
+        "llms",
+        None,
+        "List the commands for a coding agent; after a command, print its arguments as a JSON Schema",
+    ),
     ("version", "version", Some('v'), "Print the version"),
 ];
+
+/// Whether `arg` is `--help` or one of the options every command takes.
+pub(crate) fn is_global(arg: &Arg) -> bool {
+    arg.get_id() == "help" || GLOBALS.iter().any(|&(id, ..)| arg.get_id() == id)
+}
+
+/// The examples of the command at `path`, such as `fabric job move`.
+pub(crate) fn examples(path: &str) -> Vec<&'static str> {
+    let key = path.strip_prefix("fabric ").unwrap_or_default();
+    EXAMPLES
+        .iter()
+        .filter(|(at, _)| *at == key)
+        .flat_map(|(_, examples)| examples.iter().map(|(_, example)| *example))
+        .collect()
+}
 
 /// How the root help groups the commands: in the order a user meets them.
 const GROUPS: &[(&str, &[&str])] = &[
@@ -928,8 +949,7 @@ fn decorate(cmd: Command, path: &[&str]) -> Command {
     // move it and leave clap's index of the options stale.
     let mut cmd = cmd
         .mut_args(|arg| {
-            let global =
-                arg.get_id() == "help" || GLOBALS.iter().any(|&(id, ..)| arg.get_id() == id);
+            let global = is_global(&arg);
             // Options sort by long name: one display order for all of them.
             // A global option is shown in the root help; every other help
             // points there.
@@ -1024,10 +1044,37 @@ pub(crate) struct Globals {
     pub(crate) json: bool,
     pub(crate) no_color: bool,
     pub(crate) non_interactive: bool,
+    pub(crate) llms: bool,
     pub(crate) version: bool,
 }
 
+/// The command path a parse reached, such as `fabric job status`.
+fn reached(matches: &ArgMatches) -> String {
+    let mut path = "fabric".to_owned();
+    let mut at = matches;
+    while let Some((name, sub)) = at.subcommand() {
+        path.push(' ');
+        path.push_str(name);
+        at = sub;
+    }
+    path
+}
+
 impl Globals {
+    /// Prints what `--version` or `--llms` asks for in place of a run of
+    /// the command at `path`; `None` when neither is there.
+    fn answered(self, path: &str) -> Option<std::process::ExitCode> {
+        if !self.version && !self.llms {
+            return None;
+        }
+        let modes = Modes::resolve(self, &process_env);
+        Some(if self.version {
+            version(modes)
+        } else {
+            crate::llms::print(path, modes)
+        })
+    }
+
     /// The options set at any depth of `matches`.
     fn from_matches(matches: &ArgMatches) -> Self {
         let mut globals = Self::default();
@@ -1038,6 +1085,7 @@ impl Globals {
             globals.json |= flag("json");
             globals.no_color |= flag("no_color");
             globals.non_interactive |= flag("non_interactive");
+            globals.llms |= flag("llms");
             globals.version |= flag("version");
             at = matches.subcommand().map(|(_, sub)| sub);
         }
@@ -1050,19 +1098,14 @@ impl Globals {
     /// `cmd` is not built yet, so `ignore_errors` reaches every command of it.
     fn lenient(cmd: Command, argv: &[OsString]) -> (Self, String) {
         let parsed = cmd.ignore_errors(true).try_get_matches_from(argv);
-        let mut path = vec!["fabric".to_owned()];
-        if let Ok(matches) = &parsed {
-            let mut at = matches;
-            while let Some((name, sub)) = at.subcommand() {
-                path.push(name.to_owned());
-                at = sub;
-            }
-        }
+        let path = parsed
+            .as_ref()
+            .map_or_else(|_| "fabric".to_owned(), reached);
         let globals = parsed
             .map(|matches| Self::from_matches(&matches))
             .unwrap_or_default()
             .or_written(argv);
-        (globals, path.join(" "))
+        (globals, path)
     }
 
     /// The options of a command line that is only global options, each
@@ -1085,6 +1128,7 @@ impl Globals {
                 "json" => globals.json = true,
                 "no_color" => globals.no_color = true,
                 "non_interactive" => globals.non_interactive = true,
+                "llms" => globals.llms = true,
                 _ => globals.version = true,
             }
         }
@@ -1342,8 +1386,8 @@ pub(crate) fn parse(argv: Vec<OsString>) -> Parsed {
     let mut cmd = parsing_command(&argv);
     let mut matches = match cmd.try_get_matches_from_mut(&argv) {
         Ok(matches) => matches,
-        // `--version` stands in for the command's missing input; see
-        // `parse_and_render`.
+        // `--version` and `--llms` stand in for the command's missing
+        // input; see `parse_and_render`.
         Err(e)
             if matches!(
                 e.kind(),
@@ -1354,21 +1398,22 @@ pub(crate) fn parse(argv: Vec<OsString>) -> Parsed {
         {
             // The lenient parse runs on a tree not yet built: clap carries
             // `ignore_errors` to the commands below only when it builds them.
-            let early = Globals::only(&argv)
-                .unwrap_or_else(|| Globals::lenient(parsing_command(&argv), &argv).0);
-            if early.version {
-                return Parsed::Exit(version(Modes::resolve(early, &process_env)));
+            let (early, reached) = Globals::only(&argv).map_or_else(
+                || Globals::lenient(parsing_command(&argv), &argv),
+                |early| (early, "fabric".to_owned()),
+            );
+            if let Some(code) = early.answered(&reached) {
+                return Parsed::Exit(code);
             }
             return parse_and_render(argv);
         }
         Err(_) => return parse_and_render(argv),
     };
     let globals = Globals::from_matches(&matches);
-    if globals.version {
-        // What `parse_and_render` resolves from its lenient parse, which
-        // sees what this parse saw when it succeeds.
-        let early = globals.or_written(&argv);
-        return Parsed::Exit(version(Modes::resolve(early, &process_env)));
+    // What `parse_and_render` resolves from its lenient parse, which sees
+    // what this parse saw when it succeeds.
+    if let Some(code) = globals.or_written(&argv).answered(&reached(&matches)) {
+        return Parsed::Exit(code);
     }
     if matches.subcommand_name() == Some("help") {
         return parse_and_render(argv);
@@ -1441,24 +1486,25 @@ fn parse_and_render(argv: Vec<OsString>) -> Parsed {
         |error: clap::Error| -> Parsed { Parsed::Exit(clap_exit(&error, modes, &reached)) };
     let matches = match cmd.try_get_matches_from_mut(&argv) {
         Ok(matches) => matches,
-        // `--version` stands in for the command's missing input, and for
-        // nothing else: an unknown option or an invalid value still fails.
-        Err(e)
-            if early.version
-                && matches!(
-                    e.kind(),
-                    ErrorKind::MissingRequiredArgument
-                        | ErrorKind::MissingSubcommand
-                        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-                ) =>
-        {
-            return Parsed::Exit(version(modes));
+        // `--version` and `--llms` stand in for the command's missing
+        // input, and for nothing else: an unknown option or an invalid
+        // value still fails.
+        Err(e) => {
+            let missing = matches!(
+                e.kind(),
+                ErrorKind::MissingRequiredArgument
+                    | ErrorKind::MissingSubcommand
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            );
+            return match missing.then(|| early.answered(&reached)).flatten() {
+                Some(code) => Parsed::Exit(code),
+                None => failed(e),
+            };
         }
-        Err(e) => return failed(e),
     };
     let globals = Globals::from_matches(&matches);
-    if globals.version {
-        return Parsed::Exit(version(modes));
+    if let Some(code) = globals.or_written(&argv).answered(&reached) {
+        return Parsed::Exit(code);
     }
     if let Some(("help", asked)) = matches.subcommand() {
         let path: Vec<String> = asked
