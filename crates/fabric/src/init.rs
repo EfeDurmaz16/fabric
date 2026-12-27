@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::time::{sleep, timeout};
 
 use crate::setup::{self, AGENTS, Serve};
-use crate::{Refused, client, contract, home, state_dir};
+use crate::{Refused, client, contract, home, next, state_dir};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -403,13 +403,14 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     info["agents"] = json!(ready);
     info["ready"] = true.into();
     if run.modes.json {
-        contract::print_document(run.modes, &info)?;
+        next::print_document(run, info, Some(&next::preview_goal()))?;
     } else {
         writeln!(
             std::io::stdout().lock(),
             "{action} at {listen}\nNode: {node}\n{}",
             agents_line(&ready, harness)
         )?;
+        next::note(run, &next::preview_goal())?;
     }
     Ok(ExitCode::SUCCESS)
 }

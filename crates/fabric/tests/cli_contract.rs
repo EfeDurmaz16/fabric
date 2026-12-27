@@ -684,9 +684,10 @@ fn does_no_work(path: &[String]) -> bool {
 }
 
 /// The commands that read only files and never ask a node, so no node
-/// is missing for them; their failure is input that does not read.
+/// is missing for them; their failure is input that does not read. Those
+/// of `skills` succeed without one: tests/skills.rs holds their failure.
 fn asks_no_node(path: &[String]) -> bool {
-    matches!(path, [group, _] if group == "psf")
+    matches!(path, [group, _] if group == "psf" || group == "skills")
 }
 
 fn sample_fails_locally(path: &[String]) -> bool {
@@ -735,7 +736,8 @@ fn misses_input(path: &[String]) -> bool {
 #[test]
 fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
     let sandbox = Sandbox::new();
-    for path in contract::paths().into_iter().filter(|path| is_leaf(path)) {
+    let held_here = |path: &Vec<String>| is_leaf(path) && path[0] != "skills";
+    for path in contract::paths().into_iter().filter(held_here) {
         let name = joined(&path);
         let mut args = runnable(&path, &sandbox);
         let harness = runs_a_harness(&path);
@@ -780,10 +782,6 @@ fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
         if sample_fails_locally(&path) {
             let doc = error_document(&sandbox.run(&args), &name);
             assert_eq!(doc["reason"], "failed", "{name}: {doc}");
-            continue;
-        }
-        // These need no node: held in tests/skills.rs.
-        if path[0] == "skills" {
             continue;
         }
         // These commands can start without a daemon.
@@ -869,7 +867,7 @@ fn no_color_removes_every_escape_sequence() {
             .unwrap();
         // Only an error is colored; `fabric help` does not fail, and a
         // command that asks no node succeeds on its sample.
-        if !does_no_work(&path) && !asks_no_node(&path) && path[0] != "skills" {
+        if !does_no_work(&path) && !asks_no_node(&path) {
             assert!(escapes(&forced), "{name}: FORCE_COLOR shows no color");
         }
         let off = sandbox

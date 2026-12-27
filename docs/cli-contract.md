@@ -24,6 +24,7 @@ This page describes the behaviour, not the names: the command vocabulary (`job n
 - Everything else goes to standard error: progress (each phase of a move, a suspend, a restore, a setup step), context (`root ...`, `harness ...`, `listening on ...`), the hint of an empty list, a count of rows left out, warnings, prompts and errors.
 - An empty list is success: exit 0, nothing on standard output, a first-use hint on standard error [Tables, details & empty results].
 - `job run` and `job resume` hand standard output to the harness [Streams & other protocols: Child process]. A headless turn prints the harness's answer and a last line naming the session there, as before; `fabric`'s own lines are on standard error.
+- A change or a read that has a clear next command names it: on standard error for a person, and with `--json` as `next`, in the shape an error has. A caller that does not know the field can ignore it ([Use Fabric from a coding agent](agents.md#follow-the-next-command)).
 - `--llms` prints the commands, or after a command the JSON Schema of its arguments, and runs nothing, like `--version` ([Use Fabric from a coding agent](agents.md#read-the-commands-as-data)).
 - `serve` runs until stopped; the node id and address it listens on are context, on standard error.
 - `psf inspect` and `psf verdicts` read only files and never ask a node, so no node is missing for them; their failure is input that does not read.

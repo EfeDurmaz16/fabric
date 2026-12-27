@@ -35,6 +35,22 @@ After a command it prints that command's arguments as a [JSON Schema](https://js
 
 Both come from the definitions the command line is parsed with, so they always describe the release you run.
 
+## Follow the next command
+
+A command that worked names the one that comes next, where there is one, as an error names the one that gets past it. A person reads it on standard error. With `--json` it is the first entry of `next`: `command` to show, `argv` to run, and `when`, if something must be true first. For a batch the steps are:
+
+| After | Next |
+|---|---|
+| `fabric init` | `fabric run --goal <TEXT> --plan` |
+| `fabric run --goal <TEXT> --plan` | the same command without `--plan` |
+| `fabric run "<OBJECTIVE>" --agents <N>` | `fabric run --approve <DIGEST>` |
+| `fabric run` | `fabric ps <BATCH> --watch` |
+| `fabric ps <BATCH> --watch`, `fabric run --follow` | `fabric diff <BATCH>` |
+| `fabric diff <BATCH>` | `fabric accept <BATCH> --all`, or the jobs that changed something |
+| `fabric accept <BATCH> --all` | the same with `--apply <DIGEST>` |
+
+`fabric job new` names `job run`, and `job suspend` names `job resume`. Where `when` says that the user agrees, an agent should ask first. A command that ends the work, such as an applied patch, names nothing, and inside a job no command does.
+
 ## Inside a job
 
 An agent that Fabric started is inside a job. If it ran `fabric run` there, a job would start jobs, and each of those could start more. So the node sets `FABRIC_IN_JOB=1` for every process it starts for a job: the agent, a task's program and a setup step. Where it finds that variable, the `fabric` command runs only what reads or leaves a note:

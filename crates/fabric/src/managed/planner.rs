@@ -21,7 +21,7 @@ use super::{
     scope::{self, Scope},
     source,
 };
-use crate::{Notes, contract, doctor};
+use crate::{Notes, contract, doctor, next};
 
 const MAX_BYTES: u64 = 128 * 1024;
 
@@ -276,7 +276,7 @@ fn save(dir: &Path, plan: &Plan, staged: &source::Staged, run: &contract::Run) -
         if let Some(route) = &plan.automatic {
             preview["automatic"] = json!(route);
         }
-        contract::print_document(run.modes, &preview)?;
+        next::print_document(run, preview, Some(&next::approve(&digest)))?;
     } else {
         let name = plan.model.as_deref().unwrap_or("runner default");
         Notes::Stdout.print(&[format!(

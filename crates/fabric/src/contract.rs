@@ -1714,12 +1714,41 @@ impl Next {
         }
     }
 
+    /// The command of `run` again, without `option`.
+    pub(crate) fn again_without(run: &Run, option: &str, label: &str, when: &str) -> Self {
+        let mut argv = run.again();
+        argv.retain(|arg| arg != option);
+        Self {
+            label: label.to_owned(),
+            argv,
+            when: Some(when.to_owned()),
+        }
+    }
+
     fn command(&self) -> String {
         self.argv
             .iter()
             .map(|word| shell_word(word))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// What it is for, and the command, safe to print.
+    pub(crate) fn lines(&self) -> [String; 2] {
+        let command = self.command();
+        let command = fabric_client::sentences::printable(&command);
+        [self.label.clone(), command.into_owned()]
+    }
+
+    /// The entry of a document's `next`.
+    pub(crate) fn document(&self) -> Value {
+        let mut entry = Map::new();
+        entry.insert("command".to_owned(), Value::from(self.command()));
+        entry.insert("argv".to_owned(), Value::from(self.argv.as_slice()));
+        if let Some(when) = &self.when {
+            entry.insert("when".to_owned(), Value::from(when.as_str()));
+        }
+        Value::Object(entry)
     }
 }
 
@@ -1778,12 +1807,8 @@ impl Failure {
             let _ = writeln!(out, "  {label:<16}{}", printable(value));
         }
         if let Some(next) = &self.next {
-            let _ = write!(
-                out,
-                "\n  {}:\n    {}\n",
-                next.label,
-                printable(&next.command())
-            );
+            let [label, command] = next.lines();
+            let _ = write!(out, "\n  {label}:\n    {command}\n");
         }
         out
     }
@@ -1805,16 +1830,7 @@ impl Failure {
             Value::from(fabric_client::sentences::printable(&self.headline).into_owned()),
         );
         if let Some(next) = &self.next {
-            let mut entry = Map::new();
-            entry.insert("command".to_owned(), Value::from(next.command()));
-            entry.insert(
-                "argv".to_owned(),
-                Value::from(next.argv.iter().map(String::as_str).collect::<Vec<_>>()),
-            );
-            if let Some(when) = &next.when {
-                entry.insert("when".to_owned(), Value::from(when.as_str()));
-            }
-            doc.insert("next".to_owned(), Value::Array(vec![Value::Object(entry)]));
+            doc.insert("next".to_owned(), Value::Array(vec![next.document()]));
         }
         if let Some(data) = &self.data {
             doc.insert("data".to_owned(), data.clone());
@@ -1862,8 +1878,8 @@ impl Run {
         }
     }
 
-    /// The same command again with `option` added.
-    fn again_with(&self, option: &str) -> Vec<String> {
+    /// The same command again.
+    fn again(&self) -> Vec<String> {
         let mut argv: Vec<String> = self
             .argv
             .iter()
@@ -1872,6 +1888,12 @@ impl Run {
         if let Some(first) = argv.first_mut() {
             "fabric".clone_into(first);
         }
+        argv
+    }
+
+    /// The same command again with `option` added.
+    fn again_with(&self, option: &str) -> Vec<String> {
+        let mut argv = self.again();
         if !argv.iter().any(|arg| arg == option) {
             argv.push(option.to_owned());
         }

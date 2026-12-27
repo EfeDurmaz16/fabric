@@ -23,8 +23,7 @@ use crate::{Command, JobCommand, NodeCommand, Refused, codex_runner, contract, s
 /// Refuses `command` when this process runs inside a Fabric job and the
 /// command could start work, add a machine, stop the node or apply a patch.
 pub(crate) fn check(command: &Command, run: &contract::Run) -> Result<()> {
-    let inside = std::env::var_os(IN_JOB_ENV).is_some_and(|mark| !mark.is_empty());
-    if !inside || allowed(command) {
+    if !inside() || allowed(command) {
         return Ok(());
     }
     // The quoted command is the failure's next step (`Run::refused`).
@@ -37,6 +36,11 @@ pub(crate) fn check(command: &Command, run: &contract::Run) -> Result<()> {
         ),
     )
     .into())
+}
+
+/// Whether a node started this process, or one above it, for a job.
+pub(crate) fn inside() -> bool {
+    std::env::var_os(IN_JOB_ENV).is_some_and(|mark| !mark.is_empty())
 }
 
 /// The commands that read, or write only a note or a copy of their own.
