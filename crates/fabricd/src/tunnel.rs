@@ -50,6 +50,7 @@ const GRACE: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Saved {
     /// The peer it leads to; `None` until one paired over it.
+    #[serde(with = "id")]
     node: Option<NodeId>,
     destination: Destination,
     local_port: u16,
@@ -57,6 +58,31 @@ struct Saved {
     /// The `ssh` that runs for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ssh: Option<Process>,
+}
+
+/// A node id as its text, which a person can compare.
+mod id {
+    use super::NodeId;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    #[expect(clippy::ref_option, reason = "serde calls it so")]
+    pub(super) fn serialize<S: Serializer>(
+        node: &Option<NodeId>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        match node {
+            Some(node) => to.collect_str(node),
+            None => to.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Option<NodeId>, D::Error> {
+        let text = Option::<String>::deserialize(from)?;
+        text.map(|text| text.parse().map_err(D::Error::custom))
+            .transpose()
+    }
 }
 
 /// A process, told apart from a later one with its pid by its start.

@@ -101,7 +101,7 @@ fn untrusted(what: &str) -> anyhow::Error {
 
 /// Reads `url` with the curl the installer needs too. HTTPS only, on
 /// redirects as well, and without the user's curl settings.
-fn curl<S: AsRef<OsStr>>(url: &str, more: &[S]) -> Result<Vec<u8>> {
+pub(crate) fn curl<S: AsRef<OsStr>>(url: &str, more: &[S]) -> Result<Vec<u8>> {
     let output = Command::new("curl")
         .args(["-q", "-fsSL", "--proto", "=https", "--tlsv1.2"])
         .args(["--connect-timeout", "20", "--max-time", "600"])

@@ -64,6 +64,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+mod add;
 mod audit;
 mod checkpoint_fork;
 mod codex_checkpoint;
@@ -121,6 +122,8 @@ enum Command {
     Invite(invite::InviteArgs),
     /// Join the machine that made a code with fabric invite, starting this machine's node if needed.
     Join(invite::JoinArgs),
+    /// Make a server you can ssh into one of your machines: install and start Fabric there, pair, connect through SSH.
+    Add(add::Args),
     /// Check or pair a trusted worker by its verified identity.
     Connect(connect::Args),
     /// Restore two independent workspace copies from one local checkpoint (offline).
@@ -879,6 +882,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Stop(args) => stop::run(&client, &state, &args, run).await,
         Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
         Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
+        Command::Add(args) => Box::pin(add::run(&client, &home, &state, &args, run)).await,
         Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,
         Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
         Command::Workspace(command) => workspace::run(&state, &command, run),

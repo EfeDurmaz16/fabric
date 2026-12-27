@@ -68,6 +68,9 @@ impl Sandbox {
             case["input"].as_str().unwrap(),
         )
         .unwrap();
+        // No test here connects to a machine: `ssh` fails at once.
+        std::fs::create_dir(dir.path().join("bin")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/false", dir.path().join("bin/ssh")).unwrap();
         Self { dir }
     }
 
@@ -82,6 +85,10 @@ impl Sandbox {
             .args(args)
             .env("HOME", self.path("home"))
             .env("FABRIC_HOME", self.path("state"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.path("bin").display()),
+            )
             .env_remove("NO_COLOR")
             .env_remove("FORCE_COLOR")
             .env_remove("CLICOLOR_FORCE")
@@ -251,6 +258,7 @@ goals = ["demo"]
         }
         "goal" | "prompt" | "reason" | "note" | "TEXT" | "label" | "question" => "demo".to_owned(),
         "code" | "CODE" => "fabjoin1example".to_owned(),
+        "destination" | "USER@HOST" => "me@box.example".to_owned(),
         "addr" | "HOST:PORT" => "127.0.0.1:7777".to_owned(),
         "operation_key" | "KEY" => "retry-1".to_owned(),
         "REVISION" => "3".to_owned(),
@@ -704,6 +712,10 @@ fn sample_fails_locally(path: &[String]) -> Option<&'static str> {
     }
     if path == ["uninstall"] {
         return Some("not_uninstallable");
+    }
+    // The test's `ssh` runs nothing.
+    if path == ["add"] {
+        return Some("add_failed");
     }
     (path == ["checkpoint-fork"]
         || path == ["accept"]
