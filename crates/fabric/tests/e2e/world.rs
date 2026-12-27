@@ -141,6 +141,7 @@ impl Env {
             &format!(
                 "#!/bin/sh\n{WARM_GUARD}{}",
                 "if [ \"$1\" = --version ]; then echo '2.1.294 (Claude Code)'; exit 0; fi\n\
+             [ \"$1\" != auth ] || exit 0\n\
              printf '%s\\n' \"$@\" > \"$HOME/claude-args\"\n\
              env > \"$HOME/claude-env\"\n\
              headless=; session=; prompt=\n\
@@ -225,6 +226,7 @@ impl Env {
                    if [ -n \"$FAKE_CODEX_PROBE_WAIT\" ]; then touch \"$HOME/codex-probing\"; sleep 3; fi\n\
                    echo \"codex-cli $version\"; exit 0\n\
                  fi\n\
+                 [ \"$1\" != login ] || exit 0\n\
                  printf '%s\\n' \"$@\" > \"$HOME/codex-args\"\n\
                  env > \"$HOME/codex-env\"\n\
                  [ \"$1\" = exec ] || exit 0\n\

@@ -73,3 +73,15 @@ The dispatch landed in the acceptance step (`fabricd::dispatch`): an accepted cr
 
 An authority may opt in to [ranking by estimated transfer and load](../managed-jobs.md#trade-snapshot-transfer-time-against-runner-load).
 The estimate breaks ties after current healthy placement and before the previous warmth ordering. An unconfigured authority keeps the original rule. Use the existing per-snapshot advert and the local catalog to bound the payload estimate. This avoids a chunk membership oracle, extra peer round trips and a peer protocol change. The authority records both estimates in the appended `Locality` rank variant. All preexisting variant indices remain unchanged.
+
+## Amendment 2026-12-27: an installed agent must be able to run
+
+Selected by the implementation agent for the first-use sprint. Efe can veto it at the pull request.
+
+A machine whose agent was signed out, or whose account had no quota left, failed each job at once. It then looked idle and got the next one. A node now says whether the agent a job asks for can run a turn, and two exclusions carry the answer: `harness_signed_out` and `harness_limited` with a time.
+
+- The advert's shape does not change. The state takes the place of the version text, as `signed-out` or `limited:<Unix milliseconds>`, which no version parser accepts. A node of an older release reads the agent as not installed, so it does not choose the machine either.
+- The sign-in is what the agent's own status command says, by its exit code, asked as the daemon runs it. Only a clear "no" excludes. No answer in 3 s, or any other exit code, does not. A Codex set to another provider or base URL does not need the sign-in. A job that brings its own API key skips both checks.
+- This is the second exception, after the version hint, to "no fact is reused from an earlier placement": a "yes" is reused for 30 s and dropped when a turn fails. A "no" is asked again for each placement, so signing in needs no restart.
+- A usage limit is read from the failure a turn printed, and only from messages Claude Code and Codex are known to print for an account with nothing left. A server throttle and a limit of one model are ordinary failures. A reset time counts only when it names UTC or is a Unix time, and lies within 8 days. Otherwise the node waits 15 minutes. A turn that succeeds ends the wait. The daemon keeps this in memory, so a restart forgets it.
+- A node asks only the wanted agent for its version when a peer asks, where it asked both before. So an advert starts at most as many processes as it did.

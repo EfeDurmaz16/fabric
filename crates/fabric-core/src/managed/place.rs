@@ -15,6 +15,7 @@ use super::placement::{
     Candidate, CurrentPlacement, Exclusion, MAX_CANDIDATES, NodeAdvert, PROBE_BOUND_MS,
     PlacementDecision, PlacementInput, PlacementKind, Probe, RankReason, Verdict,
 };
+use super::readiness::Unready;
 use crate::harness::HarnessKind;
 use crate::id::NodeId;
 
@@ -317,8 +318,18 @@ fn passes_requirements(
         .iter()
         .any(|have| same_harness(&have.kind, harness))
     {
-        exclude!(Exclusion::HarnessMissing {
-            kind: harness.clone(),
+        let unready = advert
+            .unready
+            .iter()
+            .find(|(kind, _)| same_harness(kind, harness));
+        let kind = harness.clone();
+        exclude!(match unready {
+            None => Exclusion::HarnessMissing { kind },
+            Some((_, Unready::SignedOut)) => Exclusion::HarnessSignedOut { kind },
+            Some((_, Unready::Limited { until_ms })) => Exclusion::HarnessLimited {
+                kind,
+                until_ms: *until_ms,
+            },
         });
     }
     if let Some(need) = &input.required_layout

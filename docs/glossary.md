@@ -32,7 +32,7 @@ Terms used in the architecture page and the ADRs. One meaning each. If a word is
 
 **Escaped child.** A process in a managed task's process group that no registered task owns (ADR 0023). It blocks a strong handoff with its pid and is never adopted or killed in silence.
 
-**Exclusion.** The structured reason a node was not eligible for one placement: no answer in time, platform, a missing or old harness, path layout, an unresolvable secret, disk, or the user's pin (ADR 0026). Every exclusion of every candidate is in the decision.
+**Exclusion.** The structured reason a node was not eligible for one placement: no answer in time, platform, a missing, old, signed-out or out-of-quota harness, path layout, an unresolvable secret, disk, or the user's pin (ADR 0026). Every exclusion of every candidate is in the decision.
 
 **Epoch.** A counter on a job's lease. It starts at 1 and increases by one on every `MoveImported` or `Stolen` record. Any message or write carrying an older epoch than the current one is stale and is refused.
 

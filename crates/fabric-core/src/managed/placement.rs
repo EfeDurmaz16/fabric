@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ids::TaskId;
 use super::model::ManagedJob;
+use super::readiness::Unready;
 use super::secret_ref::SecretName;
 use crate::harness::HarnessKind;
 use crate::id::NodeId;
@@ -25,7 +26,7 @@ pub const MAX_CANDIDATES: usize = 64;
 /// The free disk a job needs when its policy names no other: 2 GiB.
 pub const DEFAULT_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// One harness a node has installed.
+/// One harness a node has installed and can run a turn with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessInventory {
     /// The harness.
@@ -68,8 +69,10 @@ pub struct NodeAdvert {
     pub node: NodeId,
     /// Its operating system and architecture.
     pub platform: Platform,
-    /// The harnesses it has installed.
+    /// The harnesses it can run a turn with.
     pub harnesses: Vec<HarnessInventory>,
+    /// The harnesses it has installed and cannot run a turn with now.
+    pub unready: Vec<(HarnessKind, Unready)>,
     /// Its home and the root it would run the job at.
     pub layout: PathLayout,
     /// What it has to spare.
@@ -230,6 +233,19 @@ pub enum Exclusion {
     },
     /// The authority requires a price but none was declared for this runner.
     UnknownPrice,
+    /// Its harness is installed and nobody is signed in to it. New reasons
+    /// go after this one: the journal stores a variant by its position.
+    HarnessSignedOut {
+        /// The harness.
+        kind: HarnessKind,
+    },
+    /// Its harness met a usage limit there.
+    HarnessLimited {
+        /// The harness.
+        kind: HarnessKind,
+        /// When the node tries it again, Unix milliseconds of its clock.
+        until_ms: u64,
+    },
 }
 
 /// Authority reservation unit.

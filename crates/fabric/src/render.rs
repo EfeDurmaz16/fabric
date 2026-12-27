@@ -703,7 +703,13 @@ fn candidate_line(candidate: &fabric_client::api::CandidateWire) -> String {
                 .iter()
                 .map(|r| match r {
                     ExclusionWire::Named(name) => name.clone(),
-                    ExclusionWire::Detailed(map) => serde_json::to_string(map).unwrap_or_default(),
+                    ExclusionWire::Detailed(map) => match map
+                        .get("harness_limited")
+                        .and_then(|limit| limit["until_ms"].as_u64())
+                    {
+                        Some(until) => format!("harness_limited until {}", iso_utc(until)),
+                        None => serde_json::to_string(map).unwrap_or_default(),
+                    },
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
