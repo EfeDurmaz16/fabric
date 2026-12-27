@@ -1,6 +1,6 @@
 //! What put this copy of Fabric on the machine, and the files that belong
-//! to it. `fabric update` touches only the files `install.sh` recorded, and
-//! only while they are still the recorded ones.
+//! to it. `fabric update` and `fabric uninstall` touch only the files
+//! `install.sh` recorded, and only while they are still the recorded ones.
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Read, Write as _};
@@ -19,6 +19,12 @@ use crate::setup::Serve;
 /// version of `fabric` is what tells an update whether it is needed, so it
 /// changes last.
 pub(crate) const PROGRAMS: [&str; 2] = ["fabric-dashboard", "fabric"];
+
+/// The lines `install.sh` adds to a startup file.
+const PATH_LINES: [&str; 2] = [
+    r#"export PATH="$HOME/.local/bin:$PATH" # Added by the Fabric installer"#,
+    r#"set -gx PATH "$HOME/.local/bin" $PATH # Added by the Fabric installer"#,
+];
 
 /// Where this copy came from.
 #[derive(Debug)]
@@ -45,6 +51,7 @@ pub(crate) struct Other {
     pub(crate) by: &'static str,
     why: String,
     update: String,
+    uninstall: String,
 }
 
 impl Other {
@@ -62,6 +69,10 @@ impl Other {
         self.refusal("not_updatable", "To update it:", &self.update)
     }
 
+    pub(crate) fn uninstall_refusal(&self) -> anyhow::Error {
+        self.refusal("not_uninstallable", "To remove it:", &self.uninstall)
+    }
+
     pub(crate) fn update_command(&self) -> &str {
         &self.update
     }
@@ -76,6 +87,7 @@ pub(crate) fn origin(home: &Path) -> Result<Origin> {
             by: "homebrew",
             why: "Homebrew installed this Fabric.".into(),
             update: "brew upgrade EfeDurmaz16/tap/fabric-node".into(),
+            uninstall: "brew uninstall EfeDurmaz16/tap/fabric-node".into(),
         }));
     }
     let bin = home.join(".local/bin");
@@ -98,6 +110,7 @@ pub(crate) fn origin(home: &Path) -> Result<Origin> {
                 "cargo install --locked --git {} fabric",
                 crate::update::REPOSITORY
             ),
+            uninstall: "cargo uninstall fabric".into(),
         }));
     }
     Ok(Origin::Other(Other {
@@ -110,6 +123,7 @@ pub(crate) fn origin(home: &Path) -> Result<Origin> {
             "replace it the way you installed it, or use the installer: {}/blob/main/docs/start/install.md",
             crate::update::REPOSITORY
         ),
+        uninstall: format!("delete {} yourself", exe.display()),
     }))
 }
 
@@ -172,7 +186,7 @@ impl Installed {
             Err(fs::TryLockError::WouldBlock) => Err(Refused::local(
                 RefusalKind::Failed,
                 "install_busy",
-                "Another fabric update is at work. Run this again when it is done.".into(),
+                "Another fabric update or fabric uninstall is at work. Run this again when it is done.".into(),
             )
             .into()),
             Err(fs::TryLockError::Error(e)) => Err(e.into()),
@@ -220,4 +234,76 @@ pub(crate) fn how_to_stop(state: &StateDir) -> String {
         || "stop its fabric serve process".to_owned(),
         |saved| format!("stop it with kill {}", saved.pid),
     )
+}
+
+/// The startup files that hold a line `install.sh` added.
+pub(crate) fn startup_files(home: &Path) -> Vec<PathBuf> {
+    let dir = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    };
+    let mut files: Vec<PathBuf> = [
+        ".zshrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".bashrc",
+    ]
+    .iter()
+    .map(|name| home.join(name))
+    .collect();
+    files.push(home.join(".config/fish/config.fish"));
+    files.extend(dir("ZDOTDIR").map(|dir| dir.join(".zshrc")));
+    files.extend(dir("XDG_CONFIG_HOME").map(|dir| dir.join("fish/config.fish")));
+    files.retain(|file| fs::read(file).is_ok_and(|text| without_path_line(&text).is_some()));
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// `text` without the lines `install.sh` added, `None` when it has none.
+fn without_path_line(text: &[u8]) -> Option<Vec<u8>> {
+    let kept: Vec<u8> = text
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            !PATH_LINES.iter().any(|ours| ours.as_bytes() == line)
+        })
+        .flatten()
+        .copied()
+        .collect();
+    (kept.len() < text.len()).then_some(kept)
+}
+
+/// Takes the added line out of `file`.
+pub(crate) fn remove_path_line(file: &Path) -> Result<()> {
+    let Some(kept) = without_path_line(&fs::read(file)?) else {
+        return Ok(());
+    };
+    // A reader, and a crash, see the old file or the new one.
+    let dir = file.parent().context("the startup file has no directory")?;
+    let mut new = tempfile::NamedTempFile::new_in(dir)?;
+    new.write_all(&kept)?;
+    new.as_file()
+        .set_permissions(fs::metadata(file)?.permissions())?;
+    new.as_file().sync_all()?;
+    new.persist(file)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_installer_adds_the_lines_that_uninstall_removes() {
+        let installer = include_str!("../../../install.sh");
+        let mark = " # Added by the Fabric installer";
+        assert!(installer.contains(&format!("marked=\"$line{mark}\"")));
+        for line in PATH_LINES {
+            let line = line.strip_suffix(mark).unwrap();
+            assert!(installer.contains(&format!("line='{line}'")), "{line}");
+        }
+    }
 }

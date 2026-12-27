@@ -84,6 +84,7 @@ mod psf;
 mod render;
 mod setup;
 mod terminal;
+mod uninstall;
 mod update;
 mod workspace;
 
@@ -104,6 +105,8 @@ enum Command {
     Init(init::Args),
     /// Replace this Fabric with the newest release.
     Update(update::Args),
+    /// Remove this Fabric from the machine. It keeps your jobs and this machine's identity.
+    Uninstall(uninstall::Args),
     /// Let another machine join this one: print a code that works once, for 10 minutes.
     Invite(invite::InviteArgs),
     /// Join the machine that made a code with fabric invite, starting this machine's node if needed.
@@ -839,6 +842,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Ps(args) => Box::pin(managed::ps::run(&client, args, run)).await,
         Command::Init(args) => Box::pin(init::run(args, run)).await,
         Command::Update(args) => Box::pin(update::run(&args, run)).await,
+        Command::Uninstall(args) => Box::pin(uninstall::run(&args, run)).await,
         Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
         Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
         Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,

@@ -692,6 +692,9 @@ fn sample_fails_locally(path: &[String]) -> Option<&'static str> {
     if path == ["update"] {
         return Some("not_updatable");
     }
+    if path == ["uninstall"] {
+        return Some("not_uninstallable");
+    }
     (path == ["checkpoint-fork"]
         || path == ["accept"]
         || path.first().is_some_and(|name| name == "workspace"))

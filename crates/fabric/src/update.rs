@@ -322,7 +322,7 @@ fn swap(installed: &Installed, staging: &Path) -> Result<()> {
 
 /// Removes what an update that was killed left beside the programs. Only
 /// for a caller that holds the lock.
-fn clear_leftovers(bin: &Path) -> Result<()> {
+pub(crate) fn clear_leftovers(bin: &Path) -> Result<()> {
     for entry in fs::read_dir(bin)? {
         let entry = entry?;
         if entry

@@ -30,6 +30,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "update.rs: update_replaces_both_programs_and_leaves_the_node_alone",
     ),
     (
+        "uninstall",
+        "uninstall.rs: uninstall_takes_only_what_the_installer_put_there",
+    ),
+    (
         "invite",
         "invite.rs: a_reachable_node_keeps_its_address_and_a_code_can_come_on_stdin",
     ),

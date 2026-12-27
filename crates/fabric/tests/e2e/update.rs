@@ -336,14 +336,21 @@ fn a_fabric_the_installer_did_not_place_names_who_updates_it() -> Fallible {
         fs::hard_link(dir.join("fabric"), machine.bin.join("fabric"))?;
     }
     fs::write(machine.env.home.join(".cargo/.crates.toml"), "")?;
-    for (dir, wanted) in [(&brew, "brew upgrade"), (&cargo, "cargo install")] {
-        let (passed, said) = machine.run_at(&dir.join("fabric"), &["update"])?;
-        assert!(!passed && said.contains(wanted), "{said}");
+    for (dir, update, remove) in [
+        (&brew, "brew upgrade", "brew uninstall"),
+        (&cargo, "cargo install", "cargo uninstall"),
+    ] {
+        for (command, wanted) in [("update", update), ("uninstall", remove)] {
+            let (passed, said) = machine.run_at(&dir.join("fabric"), &[command])?;
+            assert!(!passed && said.contains(wanted), "{said}");
+        }
     }
     // The user's own build over the installed one.
     machine.receipt_for(&["fabric-dashboard"])?;
-    let said = machine.refused(&["update"])?;
-    assert!(said.contains("the file changed since"), "{said}");
+    for command in ["update", "uninstall"] {
+        let said = machine.refused(&[command])?;
+        assert!(said.contains("the file changed since"), "{said}");
+    }
     assert_eq!(machine.log("curl.log"), "");
     assert_eq!(machine.programs()?, before);
     Ok(())
