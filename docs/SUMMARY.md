@@ -51,6 +51,7 @@
 
 - [Two Macs](guides/two-macs.md)
 - [Headless turns](guides/headless.md)
+- [From GitHub issues to one pull request](guides/issues.md)
 - [Modal VM checkpoint](guides/modal-handoff.md)
 - [Managed jobs](guides/managed-jobs.md)
 - [Compare verified runs](fleet-usage.md)
@@ -114,6 +115,7 @@
   - [ADR 0032: Compress SSH push metadata against the shared head](adr/0032-incremental-ssh-metadata.md)
   - [ADR 0033: Pair two nodes with a one-time invite](adr/0033-pair-with-a-one-time-invite.md)
   - [ADR 0034: What an agent may do with the fabric command](adr/0034-what-an-agent-may-do-with-fabric.md)
+  - [ADR 0036: GitHub issues to one draft pull request](adr/0036-github-issues-to-one-draft-pull-request.md)
 <!-- adr:end -->
 
 # Project
