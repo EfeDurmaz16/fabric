@@ -115,7 +115,7 @@ fn e2e_gc_after_a_kill_lists_and_removes_only_what_superseded_tenures_left() -> 
     let (p, cut, staged) = crashed()?;
     // The live attempt: a's own job, its harness held running.
     let live = new_job(&p.env, &p.a, AGENT)?;
-    let (running, pid) = p.a.run_lingering(&live)?;
+    let (mut running, pid) = p.a.run_lingering(&live)?;
 
     let found = gc(&p.a, &["gc"])?;
     let residuals = listed(&found);
@@ -181,6 +181,8 @@ fn e2e_gc_after_a_kill_lists_and_removes_only_what_superseded_tenures_left() -> 
 
     let again = gc(&p.a, &["gc"])?;
     assert_eq!(again["residuals"], Value::Array(Vec::new()), "{again:#}");
-    drop(running);
+    // Dropping it would leave the command waiting after the test.
+    running.kill()?;
+    running.wait()?;
     Ok(())
 }
