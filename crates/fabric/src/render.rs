@@ -20,6 +20,7 @@ use fabric_client::api::{
 };
 use fabric_client::sentences::{NO_SESSION, carry_lines, named, row};
 use fabric_core::id::JobId;
+use fabric_core::time::iso_utc;
 use serde_json::{Value, json};
 
 /// The lines an event prints: none for a kind this CLI does not know, and
@@ -1220,38 +1221,13 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
     }
 }
 
-/// Milliseconds since the Unix epoch as an ISO 8601 time in UTC, such as
-/// `2026-11-08T09:30:00.250Z`.
-pub(crate) fn iso_utc(ms: u64) -> String {
-    let secs = ms / 1000;
-    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX);
-    let rest = secs % 86_400;
-    // Howard Hinnant's days-to-civil, for the proleptic Gregorian calendar.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60,
-        ms % 1000
-    )
-}
-
 #[cfg(test)]
 mod contract_tests {
     use fabric_client::api::{JobCreated, JobList, Reply};
     use fabric_core::harness::HarnessKind;
     use fabric_core::id::{Epoch, JobId};
 
-    use super::{answer, document, iso_utc};
+    use super::{answer, document};
 
     fn created() -> (JobId, Reply) {
         let job: JobId = "01JABCDEFGHJKMNPQRSTVWXYZ0".parse().unwrap();
@@ -1355,12 +1331,5 @@ mod contract_tests {
         }
         let doc = document(&incomplete, None);
         assert!(doc.get("outcome").is_none(), "{doc}");
-    }
-
-    #[test]
-    fn a_ledger_time_prints_as_iso_8601_in_utc() {
-        assert_eq!(iso_utc(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(iso_utc(1_794_151_814_167), "2026-11-08T15:30:14.167Z");
-        assert_eq!(iso_utc(951_782_400_000), "2000-02-29T00:00:00.000Z");
     }
 }
