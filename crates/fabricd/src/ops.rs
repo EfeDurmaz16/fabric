@@ -143,6 +143,7 @@ impl Node {
             }
             Request::NodeJoin { code } => Reply::NodeJoin(self.node_join(&code).await?),
             Request::NodeRemove { node } => Reply::NodeRemove(self.node_remove(node).await?),
+            Request::NodeClose => Reply::NodeClose(self.node_close()?),
             Request::NodeStop { force } => Reply::NodeStop(self.node_stop(force).await?),
             Request::JobNew {
                 repo,
@@ -325,6 +326,7 @@ impl Node {
                 | Request::NodeJoin { .. }
                 | Request::NodeRemove { .. }
                 | Request::NodeStop { .. }
+                | Request::NodeClose
                 | Request::Doctor { .. }
         );
         if reads && !self.is_recovered() {

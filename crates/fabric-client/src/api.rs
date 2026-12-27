@@ -205,11 +205,13 @@ pub enum Op {
     NodeRemove,
     /// [`Request::NodeStop`].
     NodeStop,
+    /// [`Request::NodeClose`].
+    NodeClose,
 }
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 54] = [
+    pub const ALL: [Op; 55] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -264,6 +266,7 @@ impl Op {
         Op::NodeJoin,
         Op::NodeRemove,
         Op::NodeStop,
+        Op::NodeClose,
     ];
 
     /// The op's name on the wire: the request's `op` and the reply's `kind`.
@@ -324,6 +327,7 @@ impl Op {
             Op::NodeJoin => "node_join",
             Op::NodeRemove => "node_remove",
             Op::NodeStop => "node_stop",
+            Op::NodeClose => "node_close",
         }
     }
 }
@@ -810,6 +814,10 @@ pub enum Request {
         #[serde(with = "text")]
         node: NodeId,
     },
+    /// Undoes what [`Request::NodeInvite`] opened: closes the open invite
+    /// and every listener other machines reach. Live connections go on until
+    /// they end. The caller keeps the change for the next start.
+    NodeClose,
     /// Ends the node's own process once this is answered, so a client never
     /// has to signal a pid that may belong to another program by now.
     NodeStop {
@@ -1588,6 +1596,7 @@ impl Request {
             | Request::NodeJoin { .. }
             | Request::NodeRemove { .. }
             | Request::NodeStop { .. }
+            | Request::NodeClose
             | Request::JobNew { .. }
             | Request::JobList
             | Request::JobStatus { .. }
@@ -1645,6 +1654,7 @@ impl Request {
             Request::NodeJoin { .. } => Op::NodeJoin,
             Request::NodeRemove { .. } => Op::NodeRemove,
             Request::NodeStop { .. } => Op::NodeStop,
+            Request::NodeClose => Op::NodeClose,
             Request::JobNew { .. } => Op::JobNew,
             Request::JobList => Op::JobList,
             Request::JobStatus { .. } => Op::JobStatus,
@@ -2025,6 +2035,8 @@ pub enum Reply {
     NodeRemove(Unpaired),
     /// For [`Request::NodeStop`].
     NodeStop(Stopping),
+    /// For [`Request::NodeClose`].
+    NodeClose(Closed),
     /// For [`Request::JobNew`].
     JobNew(JobCreated),
     /// For [`Request::JobList`].
@@ -2150,6 +2162,7 @@ impl Reply {
             Reply::NodeJoin(_) => Op::NodeJoin,
             Reply::NodeRemove(_) => Op::NodeRemove,
             Reply::NodeStop(_) => Op::NodeStop,
+            Reply::NodeClose(_) => Op::NodeClose,
             Reply::JobNew(_) => Op::JobNew,
             Reply::JobList(_) => Op::JobList,
             Reply::JobStatus(_) => Op::JobStatus,
@@ -3822,6 +3835,15 @@ pub struct Stopping {
     pub node: NodeId,
     /// How many jobs ran here when it was told to stop.
     pub jobs: u64,
+}
+
+/// A node that other machines cannot dial any more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closed {
+    /// Where the node listens now, on this machine only.
+    pub listen: SocketAddr,
+    /// The addresses it stopped listening on; empty when there were none.
+    pub closed: Vec<SocketAddr>,
 }
 
 /// An open invite.

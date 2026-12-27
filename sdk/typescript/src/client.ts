@@ -95,6 +95,7 @@ import {
   type SessionRecorded,
   type Suspended,
   type SystemPath,
+  type Closed,
   type Stopping,
   type Unpaired,
   type Welcome,
@@ -275,6 +276,15 @@ export class FabricClient {
   /** Unpairs a node and ends its connection. */
   nodeRemove(node: NodeId, options?: CallOptions): Promise<Unpaired> {
     return this.call({ op: "node_remove", node }, options);
+  }
+
+  /**
+   * Closes the open invite and stops the node from listening where other
+   * machines reach it. Live connections go on until they end. Start the
+   * node on 127.0.0.1 from then on.
+   */
+  nodeClose(options?: CallOptions): Promise<Closed> {
+    return this.call({ op: "node_close" }, options);
   }
 
   /** Ends the node's process after it answers. Refused while jobs run there, unless `force`. */

@@ -309,6 +309,40 @@ impl Endpoint {
         Err(last)
     }
 
+    /// Refuses new connections from now on. Live ones go on, and so do
+    /// dials from here; `accept` ends once it handed out what was ready.
+    pub fn stop_accepting(&self) {
+        self.quic.stop_accepting();
+        self.tcp.stop_accepting();
+    }
+
+    /// Whether a connection still holds this endpoint's UDP socket. TCP
+    /// connections do not keep its port from being bound again.
+    #[must_use]
+    pub fn has_connections(&self) -> bool {
+        self.quic.has_connections()
+    }
+
+    /// An endpoint that accepts again where this one did, after
+    /// `stop_accepting`. It shares the UDP socket, so connections that
+    /// still use it are left alone.
+    pub fn reopen(
+        &self,
+        identity: &NodeIdentity,
+        trust: &Arc<dyn Trust>,
+    ) -> Result<Self, TransportError> {
+        let addr = self.local_addr()?;
+        // First, as it can fail.
+        let tcp = TcpTlsTransport::bind(identity, Arc::clone(trust), addr)?;
+        Ok(Self {
+            node: identity.node_id(),
+            quic: self.quic.reopen(identity, Arc::clone(trust))?,
+            tcp,
+            quic_timeout: self.quic_timeout,
+            order: self.order,
+        })
+    }
+
     /// Waits for the next connection from a paired peer on either transport.
     ///
     /// Both transports finish handshakes in the background and only queue

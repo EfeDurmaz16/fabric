@@ -307,3 +307,103 @@ fn an_invite_finds_this_machines_addresses() -> Fallible {
     guest.ok(&["join", &code.to_text()?, "--json"])?;
     Ok(())
 }
+
+fn eventually(machine: &User, args: &[&str]) -> Fallible {
+    let began = Instant::now();
+    while let Err(e) = said(machine, args) {
+        if began.elapsed() > Duration::from_secs(45) {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+/// `host` invited `guest`, and joined `other` itself. After it closes, no
+/// machine can dial it. What is connected stays, and what it dials works.
+#[test]
+fn a_closed_node_keeps_its_connections_and_the_ones_it_dials() -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_claude()?;
+    let (host, guest) = (User::on(&env, "host"), User::on(&env, "guest"));
+    let (other, late) = (User::on(&env, "other"), User::on(&env, "late"));
+    let host_id = string(&host.ok(&["init", "--json"])?, "node")?;
+    let port = free_port()?;
+    guest.ok(&["join", &string(&invite(&host, port)?, "code")?, "--json"])?;
+    let guest_id = string(&guest.ok(&["init", "--json"])?, "node")?;
+    other.ok(&["init", "--json"])?;
+    let there = string(&invite(&other, free_port()?)?, "code")?;
+    host.ok(&["join", &there, "--json"])?;
+    let unused = string(&invite(&host, port)?, "code")?;
+    let pid = host.pid();
+
+    let closed = host.ok(&["invite", "--close", "--json"])?;
+    assert_eq!(
+        closed["closed"],
+        serde_json::json!([format!("0.0.0.0:{port}")]),
+        "{closed}"
+    );
+    let cut: Vec<_> = closed["peers"]
+        .as_array()
+        .ok_or("no peers")?
+        .iter()
+        .filter(|peer| peer["dials_in_only"] == true)
+        .map(|peer| peer["node"].clone())
+        .collect();
+    assert_eq!(cut, [guest_id.as_str()], "{closed}");
+    assert_eq!(host.pid(), pid);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert!(late.refused(&["join", &unused])?.contains("unreachable"));
+    // Both connections made before still carry work.
+    said(&host, &["node", "ping", &guest_id])?;
+    said(&other, &["node", "ping", &host_id])?;
+
+    // Closed again, there is nothing to close.
+    let again = host.ok(&["invite", "--close", "--json"])?;
+    assert_eq!(again["closed"], serde_json::json!([]), "{again}");
+
+    // Opened again at once, it has the address the guest knows, though the
+    // guest is still connected.
+    invite(&host, port)?;
+    guest.reboot()?;
+    guest.ok(&["init", "--json"])?;
+    eventually(&host, &["node", "ping", &guest_id])?;
+    host.ok(&["invite", "--close", "--json"])?;
+
+    // The next start keeps it closed.
+    host.reboot()?;
+    let started = host.ok(&["init", "--json"])?;
+    assert!(
+        string(&started, "listen")?.starts_with("127.0.0.1:"),
+        "{started}"
+    );
+    assert!(said(&guest, &["node", "ping", &host_id]).is_err());
+    // It dials the machine it joined by itself, which then can use it.
+    eventually(&other, &["node", "ping", &host_id])?;
+    invite(&host, port)?;
+    eventually(&host, &["node", "ping", &guest_id])?;
+    Ok(())
+}
+
+/// A node that listens where others reach it from its start closes too.
+#[test]
+fn a_node_started_reachable_can_close() -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_claude()?;
+    let host = User::on(&env, "host");
+    host.ok(&["init", "--json"])?;
+    let port = free_port()?;
+    invite(&host, port)?;
+    host.ok(&["stop", "--json"])?;
+    host.ok(&["init", "--json"])?;
+    let pid = host.pid();
+    let (passed, words) = host.fabric(&["invite", "--close"])?;
+    assert!(passed && words.contains("Closed"), "{words}");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert_eq!(saved(&host)?["listen"], "127.0.0.1:0");
+    assert!(string(&host.ok(&["init", "--json"])?, "listen")?.starts_with("127.0.0.1:"));
+    assert_eq!(host.pid(), pid);
+    invite(&host, port)?;
+    std::net::TcpStream::connect(("127.0.0.1", port))?;
+    Ok(())
+}

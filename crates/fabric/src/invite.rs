@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use fabric_client::Client;
-use fabric_client::api::{JoinCode, RefusalKind};
+use fabric_client::api::{JoinCode, Peer, RefusalKind};
 use fabric_net::invite::InviteCode;
 use fabric_net::peers::HostPort;
 use fabricd::paths::StateDir;
@@ -29,6 +29,9 @@ pub(crate) struct InviteArgs {
     /// Close the invite sooner than after 10 minutes, in milliseconds.
     #[arg(long, value_name = "MS", default_value_t = MAX_TTL_MS, value_parser = clap::value_parser!(u64).range(1..=MAX_TTL_MS))]
     ttl_ms: u64,
+    /// Stop listening for other machines, also after a restart, and close the open invite. Connections that are open stay.
+    #[arg(long, conflicts_with_all = ["addr", "ttl_ms"])]
+    close: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -44,6 +47,9 @@ pub(crate) async fn invite(
     run: &contract::Run,
 ) -> Result<ExitCode> {
     let before = client.node_id(|_| {}).await.map_err(Refused::from_client)?;
+    if args.close {
+        return close(client, state, run).await;
+    }
     let invited = client
         .node_invite(
             args.addr.as_ref().map(ToString::to_string),
@@ -96,6 +102,77 @@ pub(crate) async fn invite(
     ));
     Notes::Stderr.print(&notes)?;
     Notes::Stdout.print(&[command])?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Undoes what an invite opened.
+async fn close(client: &Client, state: &StateDir, run: &contract::Run) -> Result<ExitCode> {
+    // Saved first: a crash in between leaves the next start closed.
+    let saved = Serve::narrow(state.root())?;
+    let closed = client
+        .node_close(|_| {})
+        .await
+        .map_err(Refused::from_client)?;
+    let peers = client
+        .node_list(|_| {})
+        .await
+        .map_err(Refused::from_client)?
+        .peers;
+    // This node has no address for these, so only they could connect.
+    let cut = |peer: &&Peer| peer.addrs.is_empty();
+    let mut notes = Vec::new();
+    if !saved {
+        notes.push("This node has no saved start settings. After a stop, start it with fabric serve --listen 127.0.0.1:0.".to_owned());
+    }
+    if run.modes.json {
+        let peers: Vec<_> = peers
+            .iter()
+            .map(|peer| {
+                json!({
+                    "node": peer.node.to_string(), "connected": peer.connected,
+                    "dials_in_only": cut(&peer),
+                })
+            })
+            .collect();
+        contract::print_document(
+            run.modes,
+            &json!({
+                "listen": closed.listen.to_string(),
+                "closed": closed.closed.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "peers": peers, "notes": notes,
+            }),
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if closed.closed.is_empty() {
+        notes.push(format!(
+            "This node listens on {} only, which other machines cannot reach. No invite is open.",
+            closed.listen
+        ));
+    } else {
+        let addrs: Vec<_> = closed.closed.iter().map(ToString::to_string).collect();
+        notes.push(format!(
+            "Closed {}, also for the next start. No other machine can open a connection to this node, and no invite is open. Jobs here go on.",
+            addrs.join(", ")
+        ));
+    }
+    for peer in &peers {
+        notes.push(match (cut(&peer), peer.connected) {
+            (true, true) => format!(
+                "{} is still connected and keeps working. Once that connection ends it cannot come back until you run fabric invite again. To end it now: fabric node rm {0}.",
+                peer.node
+            ),
+            (true, false) => format!(
+                "{} cannot connect until you run fabric invite again.",
+                peer.node
+            ),
+            (false, _) => format!(
+                "{} works as before, because this node connects to it.",
+                peer.node
+            ),
+        });
+    }
+    Notes::Stdout.print(&notes)?;
     Ok(ExitCode::SUCCESS)
 }
 

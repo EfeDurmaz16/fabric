@@ -227,6 +227,7 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "Name the address the other machine uses",
                 "fabric invite --addr <HOST:PORT>",
             ),
+            ("Stop listening for other machines", "fabric invite --close"),
         ],
     ),
     (
@@ -918,7 +919,8 @@ fn decorate(cmd: Command, path: &[&str]) -> Command {
             // Options sort by long name: one display order for all of them.
             // A global option is shown in the root help; every other help
             // points there.
-            arg.display_order(0).hide(global && !root)
+            let hidden = arg.is_hide_set() || (global && !root);
+            arg.display_order(0).hide(hidden)
         })
         .help_template(if root {
             root_template()

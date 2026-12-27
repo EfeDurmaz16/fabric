@@ -56,6 +56,7 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
         Reply::NodeJoin(paired) => vec![format!("paired with {}", paired.node)],
         Reply::NodeRemove(gone) if gone.removed => vec![format!("removed {}", gone.node)],
         Reply::NodeRemove(gone) => vec![format!("{} was not paired", gone.node)],
+        Reply::NodeClose(closed) => vec![format!("listening on {}", closed.listen)],
         Reply::NodeStop(stopping) => vec![format!("stopping {}", stopping.node)],
         Reply::NodeList(list) if list.peers.is_empty() && list.left_out == 0 => {
             vec![
@@ -1043,6 +1044,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         Reply::NodeId(identity) => id(identity.node.to_string(), lines.split_off(1)),
         Reply::NodeAdd(paired) | Reply::NodeJoin(paired) => id(paired.node.to_string(), lines),
         Reply::NodeRemove(gone) => id(gone.node.to_string(), lines),
+        Reply::NodeClose(closed) => id(closed.listen.to_string(), lines),
         Reply::NodeStop(stopping) => id(stopping.node.to_string(), lines),
         Reply::JobNew(created) => id(created.job.to_string(), lines.split_off(1)),
         Reply::ManagedCreate(operation)
@@ -1139,6 +1141,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::NodeInvite(_) => json!({ "invite": fields }),
         Reply::NodeJoin(_) => json!({ "node": fields, "outcome": "joined" }),
         Reply::NodeRemove(_) => json!({ "node": fields, "outcome": "removed" }),
+        Reply::NodeClose(_) => json!({ "node": fields, "outcome": "closed" }),
         Reply::NodeStop(_) => json!({ "node": fields, "outcome": "stopping" }),
         Reply::NodeAdd(_) => json!({ "node": fields, "outcome": "added" }),
         Reply::JobNew(_) => json!({ "job": fields, "outcome": "created" }),

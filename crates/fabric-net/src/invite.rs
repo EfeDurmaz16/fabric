@@ -216,6 +216,11 @@ impl Invites {
         Ok(secret)
     }
 
+    /// Closes the open invite, if any.
+    pub(crate) fn close(&self) {
+        *self.slot() = None;
+    }
+
     /// Whether an invite is open now.
     pub(crate) fn is_open(&self) -> bool {
         self.slot().as_ref().is_some_and(Open::live)

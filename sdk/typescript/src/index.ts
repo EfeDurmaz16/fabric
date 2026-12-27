@@ -188,6 +188,7 @@ export {
   Outcome,
   PathDir,
   type Paired,
+  type Closed,
   type Stopping,
   type Unpaired,
   Peer,

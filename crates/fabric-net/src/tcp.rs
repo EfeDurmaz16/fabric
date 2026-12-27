@@ -71,6 +71,11 @@ impl TcpTlsTransport {
         })
     }
 
+    /// Closes the listener.
+    pub(crate) fn stop_accepting(&self) {
+        self.inbox.stop();
+    }
+
     /// Sets how long a dial may take, TCP connect and TLS handshake together.
     #[must_use]
     pub fn with_dial_timeout(mut self, timeout: Duration) -> Self {

@@ -591,6 +591,11 @@ impl Peers {
         self.invites.open(ttl)
     }
 
+    /// Closes the open invite, if any: its secret pairs nobody any more.
+    pub fn close_invite(&self) {
+        self.invites.close();
+    }
+
     /// Returns a copy of the book as the file holds it now.
     #[must_use]
     pub fn snapshot(&self) -> PeerBook {

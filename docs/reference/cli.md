@@ -115,6 +115,7 @@ Let another machine join this one: print a code that works once, for 10 minutes
 
 Options:
       --addr <HOST:PORT>  Where the other machine reaches this one. Without it, the code holds this machine's own network addresses
+      --close             Stop listening for other machines, also after a restart, and close the open invite. Connections that are open stay
       --ttl-ms <MS>       Close the invite sooner than after 10 minutes, in milliseconds [default: 600000]
 
 Global Options: See `fabric --help`
@@ -125,6 +126,9 @@ Examples:
 
   Name the address the other machine uses
     fabric invite --addr <HOST:PORT>
+
+  Stop listening for other machines
+    fabric invite --close
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-invite
 ```
@@ -180,7 +184,6 @@ Usage: fabric serve [OPTIONS]
 Run the node daemon in the foreground
 
 Options:
-      --at-login             What the entry of fabric init --at-login runs: the saved settings, and no start that could run unfinished jobs
       --listen <ADDR>        Where both transports listen [default: 0.0.0.0:7777]
       --otlp-endpoint <URL>  Export one OpenTelemetry span per operation as OTLP/HTTP JSON to this collector, `http://host:port` (spans go to /v1/traces). Without it, `OTEL_EXPORTER_OTLP_ENDPOINT` is read; without both, nothing is exported
       --standby-for <NODE>   Wait for this active local authority to release its state lock, then serve its journal

@@ -63,6 +63,19 @@ impl Serve {
         Ok(true)
     }
 
+    /// Makes the next start listen on this machine only. False when nothing
+    /// was saved to change.
+    pub(crate) fn narrow(root: &Path) -> Result<bool> {
+        let Some(mut saved) = Self::read(root)? else {
+            return Ok(false);
+        };
+        if !saved.listen.ip().is_loopback() {
+            saved.listen = SocketAddr::from(([127, 0, 0, 1], 0));
+            saved.write(root)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn forget(root: &Path) -> Result<()> {
         match std::fs::remove_file(root.join(SERVE)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
@@ -163,6 +176,24 @@ mod tests {
         for listen in [open, other, "127.0.0.1:5".parse()?] {
             assert!(Serve::widen(root, listen)?);
             assert_eq!(Serve::read(root)?.context("not saved")?.listen, open);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_node_keeps_its_own_loopback_port() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(!Serve::narrow(root)?);
+        for (saved, next) in [
+            ("0.0.0.0:7777", "127.0.0.1:0"),
+            ("127.0.0.1:5", "127.0.0.1:5"),
+        ] {
+            Serve::new(saved.parse()?, Wire::Quic, None).write(root)?;
+            assert!(Serve::narrow(root)?);
+            let kept = Serve::read(root)?.context("not saved")?;
+            assert_eq!(kept.listen, next.parse()?);
+            assert_eq!(kept.wire, "quic");
         }
         Ok(())
     }

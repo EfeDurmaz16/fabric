@@ -58,6 +58,7 @@
     "node_join",
     "node_remove",
     "node_stop",
+    "node_close",
     "harness_started.planned",
     "harness_started.version",
     "managed_submit.policy.platform",
