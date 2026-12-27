@@ -22,7 +22,7 @@
 //! every command's answer to the CLI contract's streams and JSON shape
 //! against a live node. `opencode`, `pi`, `gemini` and `cursor` hold one
 //! row per PR 5 adapter (docs/harness-adapters.md). `issues` takes GitHub
-//! issues as goals with a fake `gh`.
+//! issues to one draft pull request with a fake `gh`.
 
 mod ab;
 mod accept;

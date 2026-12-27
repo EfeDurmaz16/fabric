@@ -315,6 +315,11 @@ pub(super) fn started_issues() -> Result<Vec<Started>> {
     Ok(started)
 }
 
+/// The issues the goals of a batch came from, in the order of its jobs.
+pub(super) fn batch_issues(batch: &str) -> Result<Vec<IssueRef>> {
+    Ok(read(batch)?.issues)
+}
+
 #[derive(Serialize, Deserialize)]
 struct ScopedIndex {
     scope: Scope,

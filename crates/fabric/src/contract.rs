@@ -576,7 +576,13 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ),
     (
         "accept",
-        &[("Preview an edit", "fabric accept <BATCH> --job <JOB>")],
+        &[
+            ("Preview an edit", "fabric accept <BATCH> --job <JOB>"),
+            (
+                "Open one draft pull request for a batch of issues",
+                "fabric accept <BATCH> --all --pr <DIGEST>",
+            ),
+        ],
     ),
     (
         "diff",
@@ -2131,6 +2137,7 @@ impl Run {
                     match self.path().as_str() {
                         "fabric uninstall" => "Only after a human approves: removes the files the message names",
                         "fabric run" => "Only after a human approves: starts one agent run for each issue listed",
+                        "fabric accept" => "Only after a human approves: pushes a branch and opens a draft pull request on GitHub",
                         _ => "Only after a human approves: runs the setup steps this node has not run for the job",
                     }
                     .to_owned(),
@@ -2158,7 +2165,11 @@ impl Run {
             rows: Vec::new(),
             next,
             data: refused.data.clone(),
-            retryable: Some(false),
+            // A second run finds what the first one left on GitHub.
+            retryable: Some(matches!(
+                refused.code.as_str(),
+                "push_failed" | "pull_request_failed"
+            )),
             user_action_required: needs,
         }
     }

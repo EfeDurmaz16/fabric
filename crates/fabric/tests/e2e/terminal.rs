@@ -88,7 +88,7 @@ fn codex_job() -> Fallible<(std::sync::Arc<Env>, Node, String)> {
 }
 
 /// A pseudo-terminal: the master this test holds, and the path of the slave.
-fn open_pty() -> Fallible<(OwnedFd, std::ffi::CString)> {
+pub fn open_pty() -> Fallible<(OwnedFd, std::ffi::CString)> {
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
     grantpt(&master)?;

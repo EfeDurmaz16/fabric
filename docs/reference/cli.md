@@ -1258,13 +1258,18 @@ Options:
       --apply <DIGEST>     Apply only the exact digest from a previous preview
       --job <JOB>          Verified job to include. Repeat to combine compatible edits
       --no-merge           Start no agent when two jobs changed the same lines. Choose with --job
+      --pr <DIGEST>        Open one draft pull request with exactly this digest from a previous preview. It closes the GitHub issues whose jobs are in the patch. Asks before it pushes. For a batch from fabric run --issues. The checkout stays as it is
       --verify [<DIGEST>]  Run the owner's Git-local fabric-verify script on the previewed changes. Without a digest, check whatever the jobs and their merge produced, and let an agent repair a combination that fails. Only verify trusted code. The disposable copy is not a sandbox
+      --yes                Push and open the pull request without asking
 
 Global Options: See `fabric --help`
 
 Examples:
   Preview an edit
     fabric accept <BATCH> --job <JOB>
+
+  Open one draft pull request for a batch of issues
+    fabric accept <BATCH> --all --pr <DIGEST>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-accept
 ```

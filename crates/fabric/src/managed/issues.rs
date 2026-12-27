@@ -364,7 +364,7 @@ mod tests {
                 .collect();
             Pick {
                 repository: serde_json::from_value(json!({
-                    "name": "a/b", "url": "", "host": ""
+                    "name": "a/b", "url": "", "host": "", "default_branch": "main",
                 }))
                 .unwrap(),
                 label: "ready".into(),

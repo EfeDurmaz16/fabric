@@ -80,6 +80,7 @@ pub(crate) struct Repository {
     pub(crate) name: String,
     pub(crate) url: String,
     pub(crate) host: String,
+    pub(crate) default_branch: String,
 }
 
 impl Repository {
@@ -112,11 +113,11 @@ impl Repository {
             .map(|branch| branch.name)
             .filter(|name| !name.is_empty())
             .context("the repository on GitHub has no default branch yet")?;
-        Self::checked(view.name_with_owner, view.url, &default_branch)
+        Self::checked(view.name_with_owner, view.url, default_branch)
     }
 
     // These become arguments of gh and git later.
-    fn checked(name: String, url: String, default_branch: &str) -> Result<Self> {
+    fn checked(name: String, url: String, default_branch: String) -> Result<Self> {
         let plain = |text: &str, more: &str| {
             !text.is_empty()
                 && !text.starts_with('-')
@@ -137,7 +138,17 @@ impl Repository {
                 && !default_branch.chars().any(char::is_control),
             "gh named a repository or a branch Fabric does not accept"
         );
-        Ok(Self { name, url, host })
+        Ok(Self {
+            name,
+            url,
+            host,
+            default_branch,
+        })
+    }
+
+    /// The form `gh --repo` takes on any host.
+    fn full(&self) -> String {
+        format!("{}/{}", self.host, self.name)
     }
 
     /// The open issues with `label`, oldest first. `gh issue list` does not
@@ -187,6 +198,67 @@ impl Repository {
         }
         Ok(found)
     }
+
+    /// The pull request from `branch` of this repository, in any state. One
+    /// from a fork can have a branch of the same name.
+    pub(crate) fn pull_request(&self, root: &Path, branch: &str) -> Result<Option<PullRequest>> {
+        let answer = gh(
+            root,
+            &[
+                "pr",
+                "list",
+                "--repo",
+                &self.full(),
+                "--head",
+                branch,
+                "--state",
+                "all",
+                "--limit",
+                "100",
+                "--json",
+                "url,state,isCrossRepository",
+            ],
+            "",
+        )?;
+        let found: Vec<PullRequest> = serde_json::from_slice(&answer)
+            .context("the answer of gh about pull requests does not read")?;
+        Ok(found.into_iter().find(|pull| !pull.is_cross_repository))
+    }
+
+    /// Opens a draft and returns its URL.
+    pub(crate) fn open_draft(
+        &self,
+        root: &Path,
+        branch: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<String> {
+        let answer = gh(
+            root,
+            &[
+                "pr",
+                "create",
+                "--repo",
+                &self.full(),
+                "--draft",
+                "--base",
+                &self.default_branch,
+                "--head",
+                branch,
+                "--title",
+                title,
+                "--body-file",
+                "-",
+            ],
+            body,
+        )?;
+        String::from_utf8_lossy(&answer)
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(&format!("{}/pull/", self.url)))
+            .map(str::to_owned)
+            .context("gh named no pull request")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,6 +289,15 @@ impl Issue {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PullRequest {
+    pub(crate) url: String,
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    pub(crate) state: String,
+    is_cross_repository: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,10 +305,10 @@ mod tests {
     #[test]
     fn a_name_from_github_never_becomes_an_option() {
         let check = |name: &str, url: &str, branch: &str| {
-            Repository::checked(name.into(), url.into(), branch)
+            Repository::checked(name.into(), url.into(), branch.into())
         };
         let repo = check("a/b", "https://ghe.example.com/a/b", "main").unwrap();
-        assert_eq!(repo.host, "ghe.example.com");
+        assert_eq!(repo.full(), "ghe.example.com/a/b");
         for (name, url, branch) in [
             ("-a/b", "https://github.com/-a/b", "main"),
             ("a/-b", "https://github.com/a/-b", "main"),

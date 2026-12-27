@@ -24,6 +24,7 @@ mod issues;
 pub(crate) mod permission;
 pub(crate) mod planner;
 pub(crate) mod ps;
+mod pull;
 mod resolve;
 mod scope;
 pub(crate) mod source;

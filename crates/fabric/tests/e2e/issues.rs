@@ -1,15 +1,18 @@
-//! GitHub issues to the jobs of one batch.
+//! GitHub issues to jobs, and their result to one draft pull request.
 //! Nothing leaves the machine: `gh` is a fake that answers from files, the
 //! agent is a fake, and the repository on GitHub is a bare one in the
 //! test's directory that Git reaches under its GitHub URL.
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Output;
+use std::process::{Output, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::placement::answer;
-use crate::world::{Env, Fallible, Node, WARM_GUARD, Wire};
+use crate::terminal::open_pty;
+use crate::world::{Env, Fallible, Node, WARM_GUARD, Wire, finish};
 
 const URL: &str = "https://github.com/acme/widgets";
 
@@ -97,6 +100,10 @@ impl World {
         Ok(fs::write(self.env.root.join("gh").join(name), text)?)
     }
 
+    fn said(&self, name: &str) -> String {
+        fs::read_to_string(self.env.root.join("gh").join(name)).unwrap_or_default()
+    }
+
     fn issues(&self, issues: &[Value]) -> Fallible {
         self.gh("issues", &json!(issues).to_string())
     }
@@ -110,6 +117,16 @@ impl World {
             .output()?;
         assert!(output.status.success(), "{args:?} {output:?}");
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    /// Every branch on the remote, with its commit.
+    fn branches(&self) -> Fallible<Vec<String>> {
+        let remote = self.remote.to_str().ok_or("remote")?;
+        Ok(self
+            .git(&["ls-remote", "--heads", remote])?
+            .lines()
+            .map(str::to_owned)
+            .collect())
     }
 
     fn fabric(&self, args: &[&str]) -> Fallible<Output> {
@@ -141,6 +158,21 @@ impl World {
         let batch = run["batch"].as_str().ok_or("batch")?.to_owned();
         self.ok(&["ps", &batch, "--watch"])?;
         Ok(batch)
+    }
+
+    fn preview(&self, batch: &str) -> Fallible<String> {
+        let preview = self.ok(&["accept", batch, "--all"])?;
+        let next = preview["next"].as_array().ok_or("next")?;
+        assert_eq!(next.len(), 2, "{preview}");
+        assert_eq!(next[1]["argv"][4], "--pr", "{preview}");
+        Ok(preview["digest"].as_str().ok_or("digest")?.to_owned())
+    }
+
+    /// The checkout is where it was: branch, commit, index and files.
+    fn untouched(&self) -> Fallible {
+        assert_eq!(self.git(&["status", "--porcelain"])?, "");
+        assert_eq!(self.git(&["symbolic-ref", "--short", "HEAD"])?, "main");
+        Ok(())
     }
 
     fn jobs(&self) -> Fallible<usize> {
@@ -225,5 +257,156 @@ fn an_issue_is_not_started_twice() -> Fallible {
     let again = world.ok(&[&run[..], &["--again"]].concat())?;
     assert_ne!(again["batch"], first["batch"]);
     assert_eq!(world.jobs()?, 3);
+    Ok(())
+}
+
+#[test]
+fn a_crash_after_the_push_ends_in_one_branch_and_one_pull_request() -> Fallible {
+    let world = World::new(&[
+        issue(1, "OWNER", "One, closes #99", "first"),
+        issue(2, "OWNER", "Two", "second"),
+    ])?;
+    let main = world.branches()?;
+    let batch = world.batch()?;
+    let digest = world.preview(&batch)?;
+    let open = ["accept", &batch, "--all", "--pr", &digest, "--yes"];
+
+    // The process dies between the push and the pull request.
+    world.gh("create", "kill -9 $PPID; exit 1")?;
+    let crashed = world.fabric(&open)?;
+    assert_eq!(crashed.status.code(), None, "{crashed:?}");
+    let pushed = world.branches()?;
+    assert_eq!(pushed.len(), 2, "{pushed:?}");
+    world.untouched()?;
+
+    // GitHub fails, and the message says what is there and how to go on.
+    world.gh("create", "echo 'HTTP 502' >&2; exit 1")?;
+    let failed = world.refused(&open, "pull_request_failed")?;
+    assert_eq!(failed["next"][0]["argv"][4], "--pr", "{failed}");
+    assert_eq!(failed["retryable"], true, "{failed}");
+
+    fs::remove_file(world.env.root.join("gh/create"))?;
+    let opened = world.ok(&open)?;
+    assert_eq!(opened["outcome"], "created");
+    assert_eq!(opened["closes"], json!([1, 2]));
+    let again = world.ok(&open)?;
+    assert_eq!(again["outcome"], "unchanged");
+    assert_eq!(again["pull_request"], opened["pull_request"]);
+    assert_eq!(world.branches()?, pushed);
+    assert!(pushed.contains(&main[0]), "the default branch moved");
+    assert_eq!(world.said("opened"), "opened\n");
+
+    let body = world.said("body");
+    assert!(body.starts_with("Closes #1\nCloses #2\n\n"), "{body}");
+    assert!(!body.contains("#99"), "{body}");
+    let log = world.said("log");
+    assert!(log.contains("<--draft><--base><main>"), "{log}");
+    let branch = opened["branch"].as_str().ok_or("branch")?;
+    let shown = world.git(&["show", "--format=%P %B", "--name-only", branch])?;
+    let head = world.git(&["rev-parse", "HEAD"])?;
+    assert_eq!(
+        shown,
+        format!("{head} fix: address issues #1 and #2\n\n\nfixed-1\nfixed-2")
+    );
+    world.untouched()?;
+
+    // One job alone closes its own issue only.
+    let run = world.ok(&["ps", &batch])?;
+    let job = run["jobs"][1].as_str().ok_or("job")?;
+    world.gh("pulls", "[]")?;
+    let one = world.ok(&["accept", &batch, "--job", job])?;
+    let digest = one["digest"].as_str().ok_or("digest")?;
+    let args = ["accept", &batch, "--job", job, "--pr", digest];
+    let asked = world.refused(&args, "confirmation_required")?;
+    assert_eq!(asked["data"]["closes"], json!([2]), "{asked}");
+    Ok(())
+}
+
+#[test]
+fn a_clash_stops_the_pull_request_and_dropped_work_closes_nothing() -> Fallible {
+    let world = World::new(&[
+        issue(1, "OWNER", "One", "clash"),
+        issue(2, "OWNER", "Two", "clash"),
+        issue(3, "OWNER", "Three", "idle"),
+    ])?;
+    let before = world.branches()?;
+    let batch = world.batch()?;
+    let jobs = world.ok(&["ps", &batch])?["jobs"].clone();
+    let job = |index: usize| jobs[index].as_str().unwrap_or_default();
+    let mut select = vec!["accept", &batch];
+    for index in 0..3 {
+        select.extend(["--job", job(index)]);
+    }
+    let digest = "0".repeat(64);
+    let output = world.fabric(&[&select[..], &["--pr", &digest, "--yes"]].concat())?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("conflicting job edits"), "{stderr}");
+    assert_eq!(world.branches()?, before);
+    assert!(!world.said("log").contains("<pr>"));
+
+    // An agent merges, keeps issue 1 and drops 2. The job of 3 did nothing.
+    let merged = world.ok(&select)?;
+    let digest = merged["digest"].as_str().ok_or("digest")?;
+    let args = [&select[..], &["--pr", digest]].concat();
+    let asked = world.refused(&args, "confirmation_required")?;
+    assert_eq!(asked["data"]["closes"], json!([1]), "{asked}");
+    let body = asked["data"]["body"].as_str().ok_or("body")?;
+    assert!(body.contains("work on #2 and #3 is in it"), "{body}");
+    Ok(())
+}
+
+#[test]
+fn a_no_changes_nothing_and_a_branch_of_someone_else_is_never_replaced() -> Fallible {
+    let world = World::new(&[issue(1, "OWNER", "One", "first")])?;
+    let before = world.branches()?;
+    let batch = world.batch()?;
+    let digest = world.preview(&batch)?;
+    let open = ["accept", &batch, "--all", "--pr", &digest];
+
+    let (master, slave) = open_pty()?;
+    let slave = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(slave.to_str()?)?;
+    let mut master = fs::File::from(master);
+    master.write_all(b"n\n")?;
+    let child = world
+        .env
+        .command(world.env.fabric(), world.node.state())
+        .current_dir(&world.env.repo)
+        .env("TERM", "dumb")
+        .args(open)
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stderr(Stdio::from(slave))
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let output = finish(child, Duration::from_mins(1))?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(world.branches()?, before);
+    assert_eq!(world.git(&["branch", "--format=%(refname:short)"])?, "main");
+    assert!(!world.said("log").contains("<create>"));
+    world.untouched()?;
+
+    let asked = world.refused(&open, "confirmation_required")?;
+    let branch = asked["data"]["branch"].as_str().ok_or("branch")?;
+    let bare = world.remote.to_str().ok_or("remote")?;
+    world.git(&["push", "-q", bare, &format!("HEAD:refs/heads/{branch}")])?;
+    let theirs = world.branches()?;
+    world.refused(&[&open[..], &["--yes"]].concat(), "branch_exists")?;
+    assert_eq!(world.branches()?, theirs);
+    Ok(())
+}
+
+#[test]
+fn commits_that_are_not_on_github_never_go_along() -> Fallible {
+    let world = World::new(&[issue(1, "OWNER", "One", "first")])?;
+    world.git(&["commit", "-q", "--allow-empty", "-m", "private"])?;
+    let batch = world.batch()?;
+    let digest = world.preview(&batch)?;
+    let open = ["accept", &batch, "--all", "--pr", &digest, "--yes"];
+    world.refused(&open, "commits_not_on_github")?;
+    assert_eq!(world.branches()?.len(), 1);
     Ok(())
 }

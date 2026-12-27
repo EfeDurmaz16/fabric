@@ -88,6 +88,19 @@ pub(super) enum Start {
 }
 
 impl Merge<'_> {
+    /// Whether `merged` has nothing of what `job` wrote.
+    pub(super) fn dropped(&self, merged: &Merged, job: &str) -> bool {
+        self.tasks
+            .iter()
+            .filter(|task| task.job == job)
+            .all(|task| {
+                task.changed.keys().all(|name| {
+                    merged.undone.contains_key(name)
+                        || merged.one_sided.get(name).is_some_and(|kept| kept != job)
+                })
+            })
+    }
+
     fn id(&self, round: usize) -> Result<String> {
         // A repair answers one script. When the owner changes it, the edits
         // that merged as text are judged again.
