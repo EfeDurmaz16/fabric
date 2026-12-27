@@ -61,6 +61,7 @@ fn probe(c: usize, x: u32) -> Probe {
             },
             version: HarnessVersion::parse("0.50.0").unwrap(),
         }],
+        unready: Vec::new(),
         layout: PathLayout {
             home: AbsPath::parse("/home/fabric").unwrap(),
             root: AbsPath::parse("/home/fabric/project").unwrap(),

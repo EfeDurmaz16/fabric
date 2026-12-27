@@ -10,6 +10,7 @@ import time
 CODEX = """#!/bin/sh
 set -eu
 if [ "$1" = --version ]; then echo 'codex-cli 0.155.1'; exit; fi
+if [ "$1" = login ]; then exit 0; fi
 [ "$1" = exec ]
 echo checkpoint > marker
 echo '{"type":"thread.started","thread_id":"019f233e-bb33-7342-85fa-f2d33b14368a"}'
