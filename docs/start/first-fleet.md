@@ -123,13 +123,22 @@ and run the `fabric join` line it prints on the other machine, within 10
 minutes. This starts a node there if none runs, pairs the two, and says
 whether an agent is ready. The code works once. Treat it as a password: it
 lets its holder run work on your machine. `fabric node ls` shows who is paired,
-and `fabric node rm NODE` ends it.
+the machine that joined last first, and `fabric node rm NODE` ends it.
+
+Each machine is called what its computer is called, and a command that takes a
+node takes that name: `fabric node ping mac-mini`. If two have the same name,
+Fabric asks for an id. `fabric node rename NODE NAME` changes a name on this
+machine only.
 
 The first invite opens a port on this machine, 7777 if it is free, and keeps
-it open after a restart. Only paired machines get past it. Both machines have
-to be on the same network or the same VPN, such as Tailscale. If the other
-machine cannot reach the first one, allow the port in the firewall, or name an
-address that works with `fabric invite --addr HOST:PORT`.
+it open after a restart. Only paired machines get past it. `fabric invite
+--close` closes it for good: jobs and open connections go on, but a machine
+that joined this one cannot connect again until the next `fabric invite`.
+
+Both machines have to be on the same network or the same VPN, such as
+Tailscale. If the other machine cannot reach the first one, allow the port in
+the firewall, or name an address that works with
+`fabric invite --addr HOST:PORT`.
 
 To pair by hand instead, start a [reachable worker](../guides/two-macs.md)
 with a working harness. Exchange `fabric node id` values through a trusted

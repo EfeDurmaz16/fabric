@@ -63,6 +63,19 @@ impl Serve {
         Ok(true)
     }
 
+    /// Makes the next start listen on this machine only. False when nothing
+    /// was saved to change.
+    pub(crate) fn narrow(root: &Path) -> Result<bool> {
+        let Some(mut saved) = Self::read(root)? else {
+            return Ok(false);
+        };
+        if !saved.listen.ip().is_loopback() {
+            saved.listen = SocketAddr::from(([127, 0, 0, 1], 0));
+            saved.write(root)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn forget(root: &Path) -> Result<()> {
         match std::fs::remove_file(root.join(SERVE)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
@@ -79,6 +92,18 @@ impl Serve {
         serde_json::from_slice(&bytes)
             .with_context(|| format!("read {}", root.join(SERVE).display()))
             .map(Some)
+    }
+
+    /// The same, for a start in this process.
+    pub(crate) fn settings(&self) -> Result<crate::ServeArgs> {
+        let endpoint = self.otlp_endpoint.as_ref();
+        Ok(crate::ServeArgs {
+            standby_for: None,
+            listen: self.listen,
+            wire: Wire::from_str(&self.wire, false).map_err(anyhow::Error::msg)?,
+            otlp_endpoint: endpoint.map(|url| url.parse()).transpose()?,
+            at_login: false,
+        })
     }
 
     /// The arguments that start the node the same way.
@@ -110,7 +135,7 @@ pub(crate) fn save_agent(root: &Path, name: &str) -> Result<()> {
 }
 
 /// A reader sees the old file or the new one, and only this user can.
-fn replace(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root)?;
     file.write_all(bytes)?;
     file.persist(root.join(name))?;
@@ -151,6 +176,24 @@ mod tests {
         for listen in [open, other, "127.0.0.1:5".parse()?] {
             assert!(Serve::widen(root, listen)?);
             assert_eq!(Serve::read(root)?.context("not saved")?.listen, open);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_node_keeps_its_own_loopback_port() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(!Serve::narrow(root)?);
+        for (saved, next) in [
+            ("0.0.0.0:7777", "127.0.0.1:0"),
+            ("127.0.0.1:5", "127.0.0.1:5"),
+        ] {
+            Serve::new(saved.parse()?, Wire::Quic, None).write(root)?;
+            assert!(Serve::narrow(root)?);
+            let kept = Serve::read(root)?.context("not saved")?;
+            assert_eq!(kept.listen, next.parse()?);
+            assert_eq!(kept.wire, "quic");
         }
         Ok(())
     }

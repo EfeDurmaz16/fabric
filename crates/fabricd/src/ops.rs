@@ -9,6 +9,7 @@
 //! does anything else with the job, and never becomes runnable again
 //! without a record the target wrote (ADR 0003).
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -132,6 +133,7 @@ impl Node {
             Request::NodeId => Reply::NodeId(NodeIdentity {
                 node: self.id,
                 listen: self.local_addr()?,
+                name: self.name_of(self.id),
             }),
             Request::NodeAdd { node, addr } => {
                 Reply::NodeAdd(self.node_add(node, addr.as_deref()).await?)
@@ -143,6 +145,8 @@ impl Node {
             }
             Request::NodeJoin { code } => Reply::NodeJoin(self.node_join(&code).await?),
             Request::NodeRemove { node } => Reply::NodeRemove(self.node_remove(node).await?),
+            Request::NodeClose => Reply::NodeClose(self.node_close()?),
+            Request::NodeStop { force } => Reply::NodeStop(self.node_stop(force).await?),
             Request::JobNew {
                 repo,
                 goal,
@@ -323,6 +327,8 @@ impl Node {
                 | Request::NodeInvite { .. }
                 | Request::NodeJoin { .. }
                 | Request::NodeRemove { .. }
+                | Request::NodeStop { .. }
+                | Request::NodeClose
                 | Request::Doctor { .. }
         );
         if reads && !self.is_recovered() {
@@ -353,7 +359,11 @@ impl Node {
         tokio::task::spawn_blocking(move || peers.update(|book| book.pair(node, addr)))
             .await
             .map_err(|e| NodeError::Task(e.to_string()))??;
-        Ok(Paired { node, addr: shown })
+        Ok(Paired {
+            node,
+            addr: shown,
+            name: self.name_of(node),
+        })
     }
 
     /// Takes `node` out of the peer book first, so it cannot come back while
@@ -363,6 +373,9 @@ impl Node {
         let removed = tokio::task::spawn_blocking(move || {
             let mut removed = false;
             peers.update(|book| removed = book.unpair(node))?;
+            if let Err(error) = peers.names().forget(node) {
+                tracing::warn!(peer = %node, %error, "the name of a removed node was not dropped");
+            }
             Ok::<_, NodeError>(removed)
         })
         .await
@@ -370,6 +383,13 @@ impl Node {
         self.close_sessions(node);
         self.keep_joined(node, false)?;
         Ok(Unpaired { node, removed })
+    }
+
+    /// What people call `node`, if it has a name here.
+    pub(crate) fn name_of(&self, node: NodeId) -> Option<String> {
+        let names = self.peers.names().all();
+        let kept = names.into_iter().find(|one| one.node == node);
+        kept.map(|one| one.name.to_string())
     }
 
     fn node_list(&self) -> PeerList {
@@ -383,9 +403,18 @@ impl Node {
     /// frame cap.
     fn node_list_within(&self, budget: usize) -> PeerList {
         let book = self.peers.snapshot();
+        let names: HashMap<_, _> = self
+            .peers
+            .names()
+            .all()
+            .into_iter()
+            .map(|one| (one.node, one))
+            .collect();
         let peers = book
             .iter()
             .map(|entry| Peer {
+                name: names.get(&entry.node()).map(|one| one.name.to_string()),
+                joined_ms: names.get(&entry.node()).and_then(|one| one.joined_ms),
                 node: entry.node(),
                 addrs: entry.addrs().iter().map(ToString::to_string).collect(),
                 connected: self.open_session(entry.node()).is_some(),

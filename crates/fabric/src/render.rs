@@ -44,7 +44,10 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
     match reply {
         Reply::NodeId(identity) => vec![
             identity.node.to_string(),
-            format!("listening on {}", identity.listen),
+            match &identity.name {
+                Some(name) => format!("{name}, listening on {}", identity.listen),
+                None => format!("listening on {}", identity.listen),
+            },
         ],
         Reply::NodeAdd(paired) => vec![match &paired.addr {
             Some(addr) => format!("paired {} at {addr}", paired.node),
@@ -54,9 +57,14 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             ),
         }],
         Reply::NodeInvite(invited) => vec![format!("fabric join {}", invited.code.as_str())],
-        Reply::NodeJoin(paired) => vec![format!("paired with {}", paired.node)],
+        Reply::NodeJoin(paired) => vec![format!(
+            "paired with {}",
+            crate::names::label(paired.name.as_deref(), paired.node)
+        )],
         Reply::NodeRemove(gone) if gone.removed => vec![format!("removed {}", gone.node)],
         Reply::NodeRemove(gone) => vec![format!("{} was not paired", gone.node)],
+        Reply::NodeClose(closed) => vec![format!("listening on {}", closed.listen)],
+        Reply::NodeStop(stopping) => vec![format!("stopping {}", stopping.node)],
         Reply::NodeList(list) if list.peers.is_empty() && list.left_out == 0 => {
             vec![
                 "no paired nodes; run `fabric invite` here and the line it prints on the other machine".to_owned(),
@@ -71,21 +79,22 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                 )
             })
             .into_iter()
-            .chain(list.peers.iter().map(|peer| {
-                format!(
-                    "{} {} ({})",
-                    peer.node,
-                    if peer.addrs.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        peer.addrs.join(",")
-                    },
-                    if peer.connected {
-                        "connected"
-                    } else {
-                        "not connected"
-                    }
-                )
+            .chain(crate::names::newest_first(&list.peers).map(|peer| {
+                let addrs = match peer.addrs.as_slice() {
+                    [] => "-".to_owned(),
+                    addrs => addrs.join(","),
+                };
+                let state = if peer.connected {
+                    "connected"
+                } else {
+                    "not connected"
+                };
+                let joined = peer
+                    .joined_ms
+                    .map(|ms| format!(", joined {}", crate::names::ago(ms)))
+                    .unwrap_or_default();
+                let node = crate::names::label(peer.name.as_deref(), peer.node);
+                format!("{node} {addrs} ({state}{joined})")
             }))
             .collect(),
         Reply::NodePing(pong) => vec![format!(
@@ -1049,6 +1058,8 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         Reply::NodeId(identity) => id(identity.node.to_string(), lines.split_off(1)),
         Reply::NodeAdd(paired) | Reply::NodeJoin(paired) => id(paired.node.to_string(), lines),
         Reply::NodeRemove(gone) => id(gone.node.to_string(), lines),
+        Reply::NodeClose(closed) => id(closed.listen.to_string(), lines),
+        Reply::NodeStop(stopping) => id(stopping.node.to_string(), lines),
         Reply::JobNew(created) => id(created.job.to_string(), lines.split_off(1)),
         Reply::ManagedCreate(operation)
         | Reply::ManagedCancel(operation)
@@ -1144,6 +1155,8 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::NodeInvite(_) => json!({ "invite": fields }),
         Reply::NodeJoin(_) => json!({ "node": fields, "outcome": "joined" }),
         Reply::NodeRemove(_) => json!({ "node": fields, "outcome": "removed" }),
+        Reply::NodeClose(_) => json!({ "node": fields, "outcome": "closed" }),
+        Reply::NodeStop(_) => json!({ "node": fields, "outcome": "stopping" }),
         Reply::NodeAdd(_) => json!({ "node": fields, "outcome": "added" }),
         Reply::JobNew(_) => json!({ "job": fields, "outcome": "created" }),
         Reply::JobStatus(_) | Reply::ManagedStatus(_) | Reply::ManagedInspect(_) => {

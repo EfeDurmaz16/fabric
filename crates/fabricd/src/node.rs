@@ -20,17 +20,17 @@ pub use standby::Standby;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use fabric_client::api::{Answer, ClientEnv, Event, Request};
 use fabric_core::id::{JobId, NodeId};
 use fabric_net::endpoint::{DialOrder, Endpoint};
 use fabric_net::identity::NodeIdentity;
-use fabric_net::peers::{HostPort, Peers};
+use fabric_net::peers::Peers;
 use fabric_net::rpc::{RpcError, ServeLimits, Service, Session};
 use fabric_net::tls::Trust;
 use fabric_net::transport::{Connection, TransportError};
@@ -42,6 +42,7 @@ use tokio::net::UnixListener;
 use crate::error::NodeError;
 use crate::harnesses::{HarnessConfig, HarnessEnv};
 use crate::job::Job;
+use crate::listeners::{Listeners, accept_on};
 use crate::paths::StateDir;
 use crate::tool_env::ToolEnv;
 
@@ -79,14 +80,6 @@ pub struct NodeConfig {
     pub otlp: Option<crate::otel::OtlpEndpoint>,
 }
 
-/// The listener opened after the start, if any.
-#[derive(Default)]
-struct Reachable {
-    endpoint: OnceLock<Arc<Endpoint>>,
-    /// Held while `endpoint` is opened, so two invites open one.
-    opening: Mutex<()>,
-}
-
 /// A running node.
 pub struct Node {
     pub(crate) cfg: NodeConfig,
@@ -100,14 +93,7 @@ pub struct Node {
     pub(crate) served_bytes: std::sync::atomic::AtomicU64,
     pub(crate) jobs: tokio::sync::Mutex<BTreeMap<JobId, Arc<tokio::sync::Mutex<Job>>>>,
     pub(crate) broken: Mutex<BTreeMap<JobId, String>>,
-    /// The listener the node started with. It stays open as long as the
-    /// node runs, so opening another one interrupts nothing.
-    endpoint: Endpoint,
-    /// The listener other machines reach, opened by an invite on a node
-    /// that started on loopback (ADR 0033).
-    reachable: Reachable,
-    /// This node's key, for `reachable`.
-    identity: NodeIdentity,
+    pub(crate) listeners: Listeners,
     sessions: Mutex<HashMap<NodeId, Arc<Session>>>,
     /// Advisory placement hints shared across jobs, discarded on restart.
     pub(crate) capacity_index: crate::placement::CapacityIndex,
@@ -152,6 +138,7 @@ pub struct Node {
     pub(crate) verifier: crate::recovery::Verifier,
     /// The span exporter, off unless `NodeConfig::otlp` names an endpoint.
     pub(crate) trace: crate::otel::Tracer,
+    pub(crate) stop: crate::stop::Stop,
     _lock: File,
 }
 
@@ -166,24 +153,6 @@ impl std::fmt::Debug for Node {
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The port an invite opens when the user names none and it is free: the
-/// one `fabric serve` listens on.
-const INVITE_PORT: u16 = 7777;
-
-/// Hands the connections of a listener opened after the start to the node, as `run` does with the first one's.
-async fn accept_on(endpoint: Arc<Endpoint>, node: Weak<Node>) {
-    loop {
-        match endpoint.accept().await {
-            Ok(connection) => {
-                let Some(node) = node.upgrade() else { return };
-                tokio::spawn(async move { node.accept_session(connection).await });
-            }
-            Err(TransportError::EndpointClosed) => return,
-            Err(e) => tracing::warn!(error = %e, "accept failed"),
-        }
-    }
 }
 
 impl Node {
@@ -215,6 +184,7 @@ impl Node {
             None => NodeIdentity::load_or_generate(&cfg.state.node_key())?,
         };
         let peers = Peers::open(cfg.state.peers())?;
+        name_self(&peers, identity.node_id());
         let store = if standby {
             Store::open(&cfg.state.store())?
         } else {
@@ -232,7 +202,6 @@ impl Node {
             .map(|_| crate::model_gate::bind(root))
             .transpose()?;
 
-        let version = VersionText::new(env!("CARGO_PKG_VERSION"))?;
         // One stat on the start path. The authority's thread starts only
         // for an existing journal, which it opens and recovers on its own,
         // or with the first managed command; it makes no journal.
@@ -263,16 +232,14 @@ impl Node {
             client_env: Mutex::new(saved_client_env(&cfg.state)),
             joined: Mutex::new(saved_joined(&cfg.state)),
             cfg,
-            version,
+            version: VersionText::new(env!("CARGO_PKG_VERSION"))?,
             peers,
             store,
             #[cfg(test)]
             served_bytes: std::sync::atomic::AtomicU64::new(0),
             jobs: tokio::sync::Mutex::new(jobs),
             broken: Mutex::new(broken),
-            endpoint,
-            reachable: Reachable::default(),
-            identity,
+            listeners: Listeners::new(identity, endpoint),
             sessions: Mutex::new(HashMap::new()),
             arrivals: tokio::sync::Notify::new(),
             capacity_index: crate::placement::CapacityIndex::default(),
@@ -295,6 +262,7 @@ impl Node {
             runner,
             verifier: crate::recovery::Verifier::default(),
             trace,
+            stop: crate::stop::Stop::default(),
             _lock: lock_file,
         });
         node.verifier.bind(Arc::downgrade(&node));
@@ -321,69 +289,6 @@ impl Node {
         Ok(self.endpoint().local_addr()?)
     }
 
-    /// The endpoint this node dials from and names as its own.
-    pub(crate) fn endpoint(&self) -> &Endpoint {
-        self.reachable
-            .endpoint
-            .get()
-            .map_or(&self.endpoint, Arc::as_ref)
-    }
-
-    /// Makes this node reachable from other machines, if it is not, and
-    /// returns the address it listens on.
-    ///
-    /// A node that started on loopback and let the system pick its port
-    /// gets a second listener, at `port` or else at the usual one if that
-    /// is free. One given a loopback port of its own was put there by its
-    /// user, so it is left alone and refused, unless `named` says the user
-    /// has another way in, such as a tunnel.
-    pub(crate) fn open_to_network(
-        self: &Arc<Self>,
-        named: Option<&HostPort>,
-    ) -> Result<SocketAddr, NodeError> {
-        let _opening = lock(&self.reachable.opening);
-        let now = self.local_addr()?;
-        if !now.ip().is_loopback() {
-            return Ok(now);
-        }
-        if self.cfg.listen.port() != 0 || named.is_some_and(|addr| addr.port() == now.port()) {
-            if named.is_some() {
-                return Ok(now);
-            }
-            return Err(NodeError::NoInviteAddress(format!(
-                "this node listens on {now} only, which other machines cannot reach; stop it and start it with fabric serve --listen 0.0.0.0:{}, or name an address that leads to it with --addr HOST:PORT",
-                now.port()
-            )));
-        }
-        let any: IpAddr = match named.and_then(HostPort::socket_addr) {
-            Some(SocketAddr::V6(_)) => Ipv6Addr::UNSPECIFIED.into(),
-            _ => Ipv4Addr::UNSPECIFIED.into(),
-        };
-        let bind = |port| {
-            let trust: Arc<dyn Trust> = self.peers.clone();
-            Endpoint::bind(&self.identity, &trust, SocketAddr::new(any, port))
-        };
-        let bound = match named {
-            Some(addr) => bind(addr.port()),
-            None => bind(INVITE_PORT).or_else(|_| bind(0)),
-        };
-        let endpoint = Arc::new(
-            bound
-                .map_err(|e| {
-                    NodeError::NoInviteAddress(format!(
-                        "this node could not open a port for other machines: {e}; choose another one with --addr HOST:PORT"
-                    ))
-                })?
-                .with_dial_order(self.cfg.dial),
-        );
-        let listen = endpoint.local_addr()?;
-        tokio::spawn(accept_on(Arc::clone(&endpoint), Arc::downgrade(self)));
-        // `opening` is held, so nothing set it since `now` was read.
-        let _ = self.reachable.endpoint.set(endpoint);
-        tracing::info!(addr = %listen, "opened a listener for other machines");
-        Ok(listen)
-    }
-
     /// Called by `fabric serve` once it was told to stop, while it still
     /// holds the node and so the state directory. It does nothing outside
     /// the end-to-end test, which can arm the `while_stopping` fault point
@@ -404,7 +309,7 @@ impl Node {
         ));
         // What a crashed runner left running is stopped before anything new
         // is launched (the launch path, failure mode 5).
-        let records = self.cfg.state.root().join("runs").join("records");
+        let records = crate::stop::records(self.cfg.state.root());
         match crate::executor::Executor::recover(
             &records,
             fabric_core::managed::DrainBudget::default(),
@@ -447,16 +352,12 @@ impl Node {
         }));
         tokio::spawn(crate::dispatch::run(Arc::clone(&self)));
         tokio::spawn(crate::invite::stay_joined(Arc::downgrade(&self)));
+        tokio::spawn(accept_on(self.endpoint(), Arc::downgrade(&self)));
         loop {
             tokio::select! {
-                accepted = self.endpoint.accept() => match accepted {
-                    Ok(connection) => {
-                        let node = Arc::clone(&self);
-                        tokio::spawn(async move { node.accept_session(connection).await });
-                    }
-                    Err(TransportError::EndpointClosed) => return Err(TransportError::EndpointClosed.into()),
-                    Err(e) => tracing::warn!(error = %e, "accept failed"),
-                },
+                () = self.listeners.failed.notified() => {
+                    return Err(TransportError::EndpointClosed.into());
+                }
                 accepted = crate::model_gate::accept(model_gate.as_ref()) => match accepted {
                     Ok(stream) => {
                         if let Ok(slot) = Arc::clone(&gate_slots).try_acquire_owned() {
@@ -501,7 +402,7 @@ impl Node {
         }
     }
 
-    async fn accept_session(self: Arc<Self>, connection: Box<dyn Connection>) {
+    pub(crate) async fn accept_session(self: Arc<Self>, connection: Box<dyn Connection>) {
         match Session::accept(
             Arc::from(connection),
             self.id,
@@ -850,7 +751,7 @@ pub(crate) fn is_transport(err: &RpcError) -> bool {
 /// lock is refused once `wait` has passed, so one process still serves the
 /// directory (issue #28, gate finding F14). A start with no other daemon
 /// takes the lock at the first try and never sleeps.
-fn take_lock(
+pub(crate) fn take_lock(
     root: &std::path::Path,
     path: &std::path::Path,
     wait: Duration,
@@ -919,9 +820,10 @@ fn open_store(dir: &std::path::Path) -> Result<Store, NodeError> {
 /// where the adapters keep departure records and the Claude config lock
 /// under `~/.fabric`, which is the state directory unless `FABRIC_HOME`
 /// names another.
-const STATE_ENTRIES: [&str; 16] = [
+const STATE_ENTRIES: [&str; 21] = [
     crate::model_gate::SOCKET_NAME,
     "agent",
+    "at-login.json",
     "authority.toml",
     "client-env",
     "daemon.lock",
@@ -929,14 +831,27 @@ const STATE_ENTRIES: [&str; 16] = [
     "harness",
     "harness.toml",
     "jobs",
+    "joined",
     "locks",
+    "login-notice",
     "managed",
+    "names",
+    "names.lock",
     "node.key",
     "peers",
     "peers.lock",
     "serve.json",
     "store",
 ];
+
+/// Names this node after its computer. A node without a name still runs.
+fn name_self(peers: &Peers, node: NodeId) {
+    let system = rustix::system::uname();
+    let host = system.nodename().to_string_lossy();
+    if let Err(error) = peers.names().name_self(node, &host) {
+        tracing::warn!(%error, "this node's name was not kept");
+    }
+}
 
 /// Makes the state directory private to this user without taking over one
 /// it does not own.
@@ -1197,7 +1112,7 @@ mod tests {
         // Sessions b opens without keeping them, so only a can close them.
         let open = || async {
             let dialed = b
-                .endpoint
+                .endpoint()
                 .dial_any(a.id, std::slice::from_ref(&addr))
                 .await
                 .unwrap();
@@ -1235,7 +1150,7 @@ mod tests {
         // A session b opens without keeping it, so a holds one each way.
         let accepted = Session::connect(
             Arc::from(
-                b.endpoint
+                b.endpoint()
                     .dial_any(a.id, std::slice::from_ref(&addr))
                     .await
                     .unwrap()

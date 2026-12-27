@@ -1,0 +1,12 @@
+{
+  "kind": "node_list",
+  "peers": [
+    {
+      "node": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba",
+      "addrs": [],
+      "connected": true,
+      "name": "laptop",
+      "joined_ms": 1766800000000
+    }
+  ]
+}

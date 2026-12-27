@@ -19,13 +19,13 @@ use fabric_core::version::HarnessVersion;
 use tokio::net::UnixStream;
 
 use crate::api::{
-    API_VERSION, Answer, AuditPage, ClientEnv, Decision, DoctorReport, Event, Exported,
+    API_VERSION, Answer, AuditPage, ClientEnv, Closed, Decision, DoctorReport, Event, Exported,
     FidelityName, GcApproval, GcReport, GcWorker, Hello, HelloAnswer, Imported, InspectReport,
     Inspection, Invited, JobCreated, JobList, JobLog, JobScopeWire, JobStatus, JoinCode, Lease,
     ManagedJob, ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired,
     PeerList, PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered,
-    Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Suspended,
-    SystemPath, Unpaired, Welcome,
+    Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Stopping,
+    Suspended, SystemPath, Unpaired, Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -304,6 +304,26 @@ impl Client {
         match self.call(&Request::NodeRemove { node }, on_event).await? {
             Reply::NodeRemove(reply) => Ok(reply),
             other => Err(unexpected(Op::NodeRemove, &other)),
+        }
+    }
+
+    /// Stops the node from listening where other machines reach it.
+    pub async fn node_close(&self, on_event: impl FnMut(Event)) -> Result<Closed, ClientError> {
+        match self.call(&Request::NodeClose, on_event).await? {
+            Reply::NodeClose(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeClose, &other)),
+        }
+    }
+
+    /// Tells the node to end its process. The answer comes before it does.
+    pub async fn node_stop(
+        &self,
+        force: bool,
+        on_event: impl FnMut(Event),
+    ) -> Result<Stopping, ClientError> {
+        match self.call(&Request::NodeStop { force }, on_event).await? {
+            Reply::NodeStop(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeStop, &other)),
         }
     }
 

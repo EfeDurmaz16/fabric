@@ -331,6 +331,9 @@ pub enum NodeError {
     /// No other machine could join this node.
     #[error("{0}")]
     NoInviteAddress(String),
+    /// A stop would cut off work.
+    #[error("{} here now. A stop ends the agents that Fabric started for them; those jobs wait, unfinished, until the node starts again. An agent in a terminal goes on there, but Fabric does not see it end. To stop anyway, add --force", .0.text())]
+    JobsRunning(crate::stop::Running),
     /// The peer could not be reached.
     #[error("{peer} is unreachable: {reason}")]
     Unreachable {
@@ -628,6 +631,7 @@ impl NodeError {
             NodeError::BadAddress { text, .. } => Reason::BadAddress { text: text.clone() },
             NodeError::InviteRefused(_) => Reason::InviteRefused,
             NodeError::NoInviteAddress(_) => Reason::NoInviteAddress,
+            NodeError::JobsRunning(running) => Reason::JobsRunning { jobs: running.0 },
             NodeError::Peer { peer, .. } => Reason::Peer { peer: *peer },
             NodeError::PeerFact { fact, .. } | NodeError::LedgerFact { fact, .. } => {
                 (**fact).clone()
