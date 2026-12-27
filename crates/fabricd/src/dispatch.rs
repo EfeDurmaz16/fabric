@@ -108,6 +108,7 @@ pub(crate) async fn run(node: Arc<Node>) {
     let link = NodeLink(Arc::clone(&node));
     let mut seen = Seen::default();
     let pool = node.capsule_pool.as_ref();
+    node.before_dispatch().await;
     loop {
         commits.borrow_and_update();
         // Sessions registered before this point are visible in the regular

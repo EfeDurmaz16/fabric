@@ -72,6 +72,8 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
         Reply::NodeClose(closed) => vec![format!("listening on {}", closed.listen)],
         Reply::NodeTunnel(tunnel) => vec![format!("SSH leads there from {}", tunnel.addr)],
         Reply::NodeStop(stopping) => vec![format!("stopping {}", stopping.node)],
+        Reply::Backup(state) => crate::backup::state_lines(state),
+        Reply::Takeover(takeover) => crate::backup::takeover_lines(takeover),
         Reply::NodeList(list) if list.peers.is_empty() && list.left_out == 0 => {
             vec![
                 "no paired nodes; run `fabric invite` here and the line it prints on the other machine".to_owned(),
@@ -1139,6 +1141,8 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         | Reply::NodeList(_)
         | Reply::NodePing(_)
         | Reply::NodeInvite(_)
+        | Reply::Backup(_)
+        | Reply::Takeover(_)
         | Reply::JobList(_)
         | Reply::JobStatus(_)
         | Reply::JobLog(_)
@@ -1190,6 +1194,8 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::NodeClose(_) => json!({ "node": fields, "outcome": "closed" }),
         Reply::NodeTunnel(_) => json!({ "tunnel": fields }),
         Reply::NodeStop(_) => json!({ "node": fields, "outcome": "stopping" }),
+        Reply::Backup(_) => json!({ "backup": fields }),
+        Reply::Takeover(_) => json!({ "takeover": fields, "outcome": "taken_over" }),
         Reply::NodeAdd(_) => json!({ "node": fields, "outcome": "added" }),
         Reply::JobNew(_) => json!({ "job": fields, "outcome": "created" }),
         Reply::JobStatus(_) | Reply::ManagedStatus(_) | Reply::ManagedInspect(_) => {

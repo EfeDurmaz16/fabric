@@ -148,6 +148,8 @@ pub struct Node {
     pub(crate) capsule_pool: Option<crate::capsule_pool::Pool>,
     /// The attempts this node runs for an authority (the launch path).
     pub(crate) runner: Arc<crate::runner::Runner>,
+    /// What this node keeps for another machine, and gave its own backup.
+    pub(crate) backup: crate::backup::Backup,
     /// The verifier of the captures this node's authority records (ADR 0028).
     pub(crate) verifier: crate::recovery::Verifier,
     /// The span exporter, off unless `NodeConfig::otlp` names an endpoint.
@@ -239,6 +241,7 @@ impl Node {
             policy.runner_limits,
             managers,
         );
+        let backup = crate::backup::Backup::open(root)?;
         let node = Arc::new(Self {
             id: identity.node_id(),
             client_env: Mutex::new(saved_client_env(&cfg.state)),
@@ -275,22 +278,28 @@ impl Node {
             gc_worker: crate::gc::Resident::default(),
             capsule_pool,
             runner,
+            backup,
             verifier: crate::recovery::Verifier::default(),
             trace,
             stop: crate::stop::Stop::default(),
             _lock: lock_file,
         });
-        node.verifier.bind(Arc::downgrade(&node));
-        capturer.bind(
-            Arc::new(crate::runner::AdapterSuspend::new(Arc::downgrade(&node))),
-            Arc::new(crate::runner::NodeFactsNow::new(Arc::downgrade(&node))),
-        );
-        node.runner.bind(Arc::new(crate::runner::NodeHost::new(
-            Arc::downgrade(&node),
-            capturer,
-        )));
+        node.bind_parts(capturer);
         tracing::info!(node = %node.id, addr = ?node.local_addr().ok(), "node started");
         Ok(node)
+    }
+
+    /// Gives the parts that call back into the node a way to it.
+    fn bind_parts(self: &Arc<Self>, capturer: Arc<crate::capturer::NodeCapturer>) {
+        let node = Arc::downgrade(self);
+        self.verifier.bind(node.clone());
+        self.backup.bind(node.clone());
+        capturer.bind(
+            Arc::new(crate::runner::AdapterSuspend::new(node.clone())),
+            Arc::new(crate::runner::NodeFactsNow::new(node.clone())),
+        );
+        let host = crate::runner::NodeHost::new(node, capturer);
+        self.runner.bind(Arc::new(host));
     }
 
     /// This node's id.
@@ -367,6 +376,7 @@ impl Node {
             }
         }));
         tokio::spawn(crate::dispatch::run(Arc::clone(&self)));
+        tokio::spawn(crate::backup::run(Arc::downgrade(&self)));
         self.start_tunnels().await;
         tokio::spawn(crate::invite::stay_joined(Arc::downgrade(&self)));
         tokio::spawn(accept_on(self.endpoint(), Arc::downgrade(&self)));
@@ -463,6 +473,18 @@ impl Node {
                 },
             );
         }
+    }
+
+    /// Whether `peer` answered last with a Fabric this one cannot talk to.
+    pub(crate) fn misunderstood(&self, peer: NodeId) -> bool {
+        lock(&self.greeted)
+            .get(&peer)
+            .is_some_and(|greeted| !greeted.understood)
+    }
+
+    /// Drops such an answer, so that the next one says how it is now.
+    pub(crate) fn forget_misunderstood(&self, peer: NodeId) {
+        lock(&self.greeted).retain(|node, greeted| *node != peer || greeted.understood);
     }
 
     /// Keeps `session` for calls to its peer, serves the peer's requests on
@@ -919,11 +941,12 @@ fn open_store(dir: &std::path::Path) -> Result<Store, NodeError> {
 /// where the adapters keep departure records and the Claude config lock
 /// under `~/.fabric`, which is the state directory unless `FABRIC_HOME`
 /// names another.
-const STATE_ENTRIES: [&str; 23] = [
+const STATE_ENTRIES: [&str; 24] = [
     crate::model_gate::SOCKET_NAME,
     "agent",
     "at-login.json",
     "authority.toml",
+    "backup",
     "client-env",
     "daemon.lock",
     "fabric.sock",

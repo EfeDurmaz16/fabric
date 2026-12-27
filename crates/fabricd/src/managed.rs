@@ -29,7 +29,7 @@ use crate::node::Node;
 /// The JSON bytes a list answer may use, half a frame as `job_list` uses.
 const LIST_BUDGET: usize = fabric_client::frame::MAX_FRAME / 2;
 
-fn refused(reason: Reason, message: impl Into<String>) -> NodeError {
+pub(crate) fn refused(reason: Reason, message: impl Into<String>) -> NodeError {
     NodeError::Managed {
         reason: Box::new(reason),
         message: message.into(),
@@ -106,7 +106,8 @@ impl From<AuthorityError> for NodeError {
                 | CommitError::ConsumerInput { .. }
                 | CommitError::ReviewCandidateMismatch
                 | CommitError::ReviewInput { .. },
-            ) => Reason::BadRequest,
+            )
+            | AuthorityError::OwnJobs { .. } => Reason::BadRequest,
             AuthorityError::Open(_) | AuthorityError::Commit(_) => Reason::Internal,
         };
         refused(reason, message)

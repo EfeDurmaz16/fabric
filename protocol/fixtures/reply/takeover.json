@@ -1,0 +1,12 @@
+{
+  "kind": "takeover",
+  "from": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba",
+  "how": "planned",
+  "done": true,
+  "copied_at_ms": 1798373329538,
+  "unfinished": 0,
+  "restarting_count": 0,
+  "restarting": [],
+  "files_missing": 0,
+  "set_aside": "/Users/ada/.fabric/managed/journal.sqlite.1798373329600"
+}

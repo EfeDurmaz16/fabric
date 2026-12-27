@@ -97,6 +97,9 @@ import {
   type SystemPath,
   type Closed,
   type Tunneled,
+  type BackupState,
+  type Takeover,
+  type TakeoverKind,
   type Stopping,
   type Unpaired,
   type Welcome,
@@ -298,6 +301,24 @@ export class FabricClient {
    */
   nodeTunnel(destination: string, remotePort: number, options?: CallOptions): Promise<Tunneled> {
     return this.call({ op: "node_tunnel", destination, remote_port: remotePort }, options);
+  }
+
+  /**
+   * Makes the paired node `to` the backup of this one's managed jobs: it
+   * keeps a copy of the list and can take it over. With `off` there is no
+   * backup any more; with neither, nothing changes. Answers how it stands.
+   */
+  backup(options: CallOptions & { readonly to?: NodeId; readonly off?: boolean } = {}): Promise<BackupState> {
+    return this.call({ op: "backup", to: options.to, off: options.off }, options);
+  }
+
+  /**
+   * Makes this node the manager of the jobs it keeps a copy of. Without
+   * `go` nothing changes and the answer says what would happen; pass the
+   * `how` of that answer as `go` to do it.
+   */
+  takeover(options: CallOptions & { readonly go?: TakeoverKind } = {}): Promise<Takeover> {
+    return this.call({ op: "takeover", go: options.go }, options);
   }
 
   /** Ends the node's process after it answers. Refused while jobs run there, unless `force`. */

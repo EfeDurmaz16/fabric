@@ -19,13 +19,13 @@ use fabric_core::version::HarnessVersion;
 use tokio::net::UnixStream;
 
 use crate::api::{
-    API_VERSION, Answer, AuditPage, ClientEnv, Closed, Decision, DoctorReport, Event, Exported,
-    FidelityName, GcApproval, GcReport, GcWorker, Hello, HelloAnswer, Imported, InspectReport,
-    Inspection, Invited, JobCreated, JobList, JobLog, JobScopeWire, JobStatus, JoinCode, Lease,
-    ManagedJob, ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired,
-    PeerList, PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered,
-    Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Stopping,
-    Suspended, SystemPath, Tunneled, Unpaired, Welcome,
+    API_VERSION, Answer, AuditPage, BackupState, ClientEnv, Closed, Decision, DoctorReport, Event,
+    Exported, FidelityName, GcApproval, GcReport, GcWorker, Hello, HelloAnswer, Imported,
+    InspectReport, Inspection, Invited, JobCreated, JobList, JobLog, JobScopeWire, JobStatus,
+    JoinCode, Lease, ManagedJob, ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op,
+    Paired, PeerList, PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass,
+    Registered, Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded,
+    Stopping, Suspended, SystemPath, Takeover, TakeoverKind, Tunneled, Unpaired, Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -351,6 +351,33 @@ impl Client {
         match self.call(&Request::NodeStop { force }, on_event).await? {
             Reply::NodeStop(reply) => Ok(reply),
             other => Err(unexpected(Op::NodeStop, &other)),
+        }
+    }
+
+    /// Chooses `to` as this node's backup, ends that choice with `off`, or
+    /// asks how it stands (ADR 0037).
+    pub async fn backup(
+        &self,
+        to: Option<NodeId>,
+        off: bool,
+        on_event: impl FnMut(Event),
+    ) -> Result<BackupState, ClientError> {
+        match self.call(&Request::Backup { to, off }, on_event).await? {
+            Reply::Backup(reply) => Ok(reply),
+            other => Err(unexpected(Op::Backup, &other)),
+        }
+    }
+
+    /// Takes over the jobs this node keeps a copy of, as the user agreed;
+    /// without `go` it says what that would do (ADR 0037).
+    pub async fn takeover(
+        &self,
+        go: Option<TakeoverKind>,
+        on_event: impl FnMut(Event),
+    ) -> Result<Takeover, ClientError> {
+        match self.call(&Request::Takeover { go }, on_event).await? {
+            Reply::Takeover(reply) => Ok(reply),
+            other => Err(unexpected(Op::Takeover, &other)),
         }
     }
 

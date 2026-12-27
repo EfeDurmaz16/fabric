@@ -101,6 +101,15 @@ pub(crate) async fn accept_on(endpoint: Arc<Endpoint>, node: Weak<Node>) {
 }
 
 impl Node {
+    /// Signs `message` as this node.
+    pub(crate) fn sign(
+        &self,
+        message: &[u8],
+    ) -> Result<fabric_core::managed::succession::Signature, fabric_net::identity::IdentityError>
+    {
+        self.listeners.identity.sign(message)
+    }
+
     /// The endpoint this node dials from and names as its own.
     pub(crate) fn endpoint(&self) -> Arc<Endpoint> {
         self.listeners.current()

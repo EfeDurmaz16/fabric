@@ -15,6 +15,8 @@ Move a development job between your machines and harnesses
 Set up a node:
   init             Prepare a private local fleet and check the harness
   stop             Stop this machine's node. It asks first when jobs run here
+  backup           Keep a copy of this machine's jobs on another one, which can go on with them if this one is gone
+  takeover         Manage the jobs this machine keeps a copy of, in place of the machine that did. It asks first
   invite           Let another machine join this one: print a code that works once, for 10 minutes
   join             Join the machine that made a code with fabric invite, starting this machine's node if needed
   add              Make a server you can ssh into one of your machines: install and start Fabric there, pair, connect through SSH
@@ -112,6 +114,48 @@ Examples:
     fabric stop
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-stop
+```
+
+### `fabric backup`
+
+```text
+Usage: fabric backup [OPTIONS] [NODE]
+Keep a copy of this machine's jobs on another one, which can go on with them if this one is gone
+
+Arguments:
+  [NODE]  The paired machine that keeps the copy. Leave it out to see how the backup stands
+
+Options:
+      --off  Keep no copy on another machine any more
+
+Global Options: See `fabric --help`
+
+Examples:
+  Keep a copy of the jobs on another machine
+    fabric backup <NODE>
+
+  See how old the copy is
+    fabric backup
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-backup
+```
+
+### `fabric takeover`
+
+```text
+Usage: fabric takeover [OPTIONS]
+Manage the jobs this machine keeps a copy of, in place of the machine that did. It asks first
+
+Options:
+      --yes  Take over without asking
+
+Global Options: See `fabric --help`
+
+Examples:
+  Go on here with the jobs of a machine that is gone
+    fabric takeover
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-takeover
 ```
 
 ### `fabric invite`

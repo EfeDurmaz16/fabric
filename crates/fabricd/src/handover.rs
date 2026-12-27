@@ -36,12 +36,21 @@ impl Node {
         });
     }
 
-    /// Tells every machine this one is connected to.
-    pub(crate) fn tell_managers_everywhere(&self) {
+    /// Tells every paired machine, connecting to those it can.
+    pub(crate) fn tell_managers_everywhere(self: &Arc<Self>) {
         for peer in self.peers.snapshot().iter() {
-            if let Some(session) = self.open_session(peer.node()) {
+            let peer = peer.node();
+            if let Some(session) = self.open_session(peer) {
                 self.tell_managers(&session);
+                continue;
             }
+            // A new session begins with it.
+            let node = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(error) = node.session(peer).await {
+                    tracing::info!(%peer, %error, "a machine does not answer; it hears who manages the jobs when it does");
+                }
+            });
         }
     }
 

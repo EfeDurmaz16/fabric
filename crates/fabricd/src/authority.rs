@@ -112,6 +112,12 @@ pub(crate) enum AuthorityError {
     /// (ADR 0037).
     #[error("{0} manages these jobs now, this machine only keeps the list as it was")]
     HandedOver(NodeId),
+    /// A machine manages one list, and the jobs of this one did not finish.
+    #[error("this machine has unfinished jobs of its own ({unfinished})")]
+    OwnJobs {
+        /// How many.
+        unfinished: u64,
+    },
 }
 
 impl AuthorityError {
@@ -246,6 +252,9 @@ enum Call {
     /// Another machine manages a list of jobs now, which may be this
     /// journal's (`Authority::hand_over`).
     HandOver(Succession, Reply<bool>),
+    /// This machine manages the jobs of a copy it keeps
+    /// (`Authority::take_over`).
+    TakeOver(Vec<u8>, Succession, Reply<Option<PathBuf>>),
     /// A read of the journal that also runs when there is none yet
     /// (`Authority::read_journal`): `gc` reads its live set and its
     /// residuals in one such call, so both are of one state (ADR 0030).
@@ -422,6 +431,16 @@ impl Authority {
         Ok(())
     }
 
+    /// Makes `copy` the journal of this node, managed under `next`.
+    /// Returns where the journal it had before is kept.
+    pub(crate) async fn take_over(
+        &self,
+        copy: Vec<u8>,
+        next: Succession,
+    ) -> Result<Option<PathBuf>, AuthorityError> {
+        self.call(|reply| Call::TakeOver(copy, next, reply)).await
+    }
+
     /// How many threads this authority started.
     #[cfg(test)]
     pub(crate) fn threads(&self) -> usize {
@@ -552,7 +571,7 @@ impl Authority {
     /// Whether no thread runs: no journal at start and no command since,
     /// so the authority holds no job. Read under the lock a command
     /// starts the thread under.
-    fn idle(&self) -> bool {
+    pub(crate) fn idle(&self) -> bool {
         matches!(*crate::node::lock(&self.writer), Writer::Idle(..))
     }
 
@@ -1355,6 +1374,15 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
+            Call::TakeOver(copy, next, reply) => {
+                let answer = take_over(place, &mut holder, ids, &copy, &next);
+                presence = Presence::default();
+                if let Holder::Open(journal) = &holder {
+                    track_live(place, journal, &mut presence, mono_ms());
+                }
+                bump();
+                let _ = reply.send(answer);
+            }
             Call::PrepareConsumer(key, plan, inputs, reply) => {
                 let answer = consumer_journal(&mut holder, &key).and_then(|journal| {
                     Ok(match journal.checkpoint_consumer(&key, &plan, inputs)? {
@@ -1659,6 +1687,40 @@ fn learn(place: &Place, journal: &mut Journal, now: &Succession) -> Result<bool,
     }
     journal.retire(now)?;
     Ok(true)
+}
+
+/// Makes `copy` the journal of this machine, which manages its jobs under
+/// `next` from now on. Returns where the journal it had is kept.
+fn take_over(
+    place: &Place,
+    holder: &mut Holder,
+    ids: &watch::Sender<Ids>,
+    copy: &[u8],
+    next: &Succession,
+) -> Result<Option<PathBuf>, AuthorityError> {
+    match &*holder {
+        Holder::Absent => private_dir(place)?,
+        Holder::Open(journal) => {
+            if journal.succession()? == *next {
+                return Ok(None);
+            }
+            let unfinished = journal.unfinished()?;
+            if unfinished > 0 {
+                return Err(AuthorityError::OwnJobs { unfinished });
+            }
+        }
+        Holder::HandedOver(..) => {}
+        Holder::Stopped(reason) => return Err(AuthorityError::Unavailable(reason.clone())),
+    }
+    // The file must not be open while another takes its name.
+    drop(std::mem::replace(holder, Holder::Absent));
+    let adopted = Journal::adopt(&place.journal(), copy, place.node, next, now_ms());
+    *holder = open_existing(place, ids);
+    let before = adopted?;
+    if let Holder::Stopped(reason) = holder {
+        return Err(AuthorityError::Unavailable(reason.clone()));
+    }
+    Ok(before)
 }
 
 /// Ends this machine's part when `now` says that another one manages the
@@ -2373,8 +2435,8 @@ fn consumer_journal<'a>(
         .ok_or_else(|| CommitError::ConsumerUnreserved { key: key.clone() }.into())
 }
 
-/// Makes the journal and its private directory for the first managed command.
-fn create(place: &Place) -> Result<Journal, AuthorityError> {
+/// Makes the directory of the journal, which only this user reads.
+fn private_dir(place: &Place) -> Result<(), AuthorityError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     match fs::DirBuilder::new().mode(0o700).create(&place.dir) {
         Ok(()) => {}
@@ -2393,6 +2455,12 @@ fn create(place: &Place) -> Result<Journal, AuthorityError> {
             source,
         }
     })?;
+    Ok(())
+}
+
+/// Makes the journal and its private directory for the first managed command.
+fn create(place: &Place) -> Result<Journal, AuthorityError> {
+    private_dir(place)?;
     tracing::info!(path = %place.journal().display(), "made the managed journal");
     let mut journal = Journal::create(&place.journal(), place.node, now_ms())?;
     if let Some(limits) = &place.runner_limits {

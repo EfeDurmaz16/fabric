@@ -124,12 +124,18 @@ pub(crate) fn newest_first(peers: &[Peer]) -> impl Iterator<Item = &Peer> {
     peers.into_iter()
 }
 
-/// How long ago `ms` was, in words.
-pub(crate) fn ago(ms: u64) -> String {
+/// How many milliseconds ago `ms` was.
+pub(crate) fn since(ms: u64) -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let (count, unit) = match now.saturating_sub(ms / 1000) {
+        .ok()
+        .and_then(|since| u64::try_from(since.as_millis()).ok());
+    now.map_or(0, |now| now.saturating_sub(ms))
+}
+
+/// How long ago `ms` was, in words.
+pub(crate) fn ago(ms: u64) -> String {
+    let (count, unit) = match since(ms) / 1000 {
         s if s < 60 => return "just now".to_owned(),
         s if s < 3600 => (s / 60, "minute"),
         s if s < 86_400 => (s / 3600, "hour"),

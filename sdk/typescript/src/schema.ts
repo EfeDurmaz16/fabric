@@ -78,6 +78,8 @@ export const OPS = [
   "node_stop",
   "node_close",
   "node_tunnel",
+  "backup",
+  "takeover",
 ] as const;
 
 /** The name of a request, which is also the kind of its reply. */
@@ -1321,6 +1323,34 @@ const ReviewChange = z.object({
   edit: z.object({ line: count, removed: UnicodeText, added: UnicodeText }).nullish(),
 });
 
+/** How managed jobs change hands: the last manager answers and stops first, or it does not answer. */
+export const TakeoverKind = z.enum(["planned", "lost"]);
+export type TakeoverKind = z.infer<typeof TakeoverKind>;
+
+const MissingFiles = optional(z.number().int().min(0).max(U32_MAX));
+
+/** The backup of a node, as that node knows it. */
+export const ChosenBackup = z.object({
+  node: NodeId,
+  name: optional(UnicodeText),
+  heard_at_ms: optional(count),
+  copied_at_ms: optional(count),
+  files_missing: MissingFiles,
+  own_unfinished: optional(count),
+  cannot_reach: optional(z.array(NodeId)),
+});
+export type ChosenBackup = z.infer<typeof ChosenBackup>;
+
+/** The copy a backup keeps of another node's list. */
+export const KeptCopy = z.object({
+  node: NodeId,
+  name: optional(UnicodeText),
+  copied_at_ms: optional(count),
+  files_missing: MissingFiles,
+  own_unfinished: optional(count),
+});
+export type KeptCopy = z.infer<typeof KeptCopy>;
+
 export const Request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("node_id") }),
   z.object({ op: z.literal("node_add"), node: NodeId, addr: optional(UnicodeText) }),
@@ -1540,6 +1570,8 @@ export const Request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("node_stop"), force: optional(z.boolean()) }),
   z.object({ op: z.literal("node_close") }),
   z.object({ op: z.literal("node_tunnel"), destination: UnicodeText, remote_port: z.number().int().min(0).max(0xffff) }),
+  z.object({ op: z.literal("backup"), to: optional(NodeId), off: optional(z.boolean()) }),
+  z.object({ op: z.literal("takeover"), go: optional(TakeoverKind) }),
 ]);
 export type Request = z.infer<typeof Request>;
 export type RequestOf<K extends Op> = Extract<Request, { op: K }>;
@@ -1839,6 +1871,28 @@ export const Reply = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("node_stop"), node: NodeId, jobs: count }),
   z.object({ kind: z.literal("node_close"), listen: SocketAddr, closed: z.array(SocketAddr) }),
   z.object({ kind: z.literal("node_tunnel"), addr: UnicodeText }),
+  /** Who keeps a copy of whose list of managed jobs (ADR 0037). */
+  z.object({
+    kind: z.literal("backup"),
+    backup: optional(ChosenBackup),
+    keeps: optional(KeptCopy),
+    managed_by: optional(NodeId),
+  }),
+  /** What a takeover does, or did when `done`. */
+  z.object({
+    kind: z.literal("takeover"),
+    from: NodeId,
+    name: optional(UnicodeText),
+    how: TakeoverKind,
+    done: z.boolean(),
+    copied_at_ms: count,
+    unfinished: count,
+    restarting_count: count,
+    restarting: z.array(z.object({ job: JobId, node: NodeId, goal: UnicodeText })),
+    unreachable: optional(z.array(NodeId)),
+    files_missing: MissingFiles,
+    set_aside: optional(UnicodeText),
+  }),
 ]);
 export type Reply = z.infer<typeof Reply>;
 export type ReplyTo<K extends Op> = Extract<Reply, { kind: K }>;
@@ -1852,6 +1906,8 @@ export type Unpaired = ReplyTo<"node_remove">;
 export type Closed = ReplyTo<"node_close">;
 export type Tunneled = ReplyTo<"node_tunnel">;
 export type Stopping = ReplyTo<"node_stop">;
+export type BackupState = ReplyTo<"backup">;
+export type Takeover = ReplyTo<"takeover">;
 export type JobCreated = ReplyTo<"job_new">;
 export type JobList = ReplyTo<"job_list">;
 export type JobStatus = ReplyTo<"job_status">;

@@ -66,6 +66,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod add;
 mod audit;
+mod backup;
 mod checkpoint_fork;
 mod codex_checkpoint;
 mod codex_handoff;
@@ -119,6 +120,10 @@ enum Command {
     Uninstall(uninstall::Args),
     /// Stop this machine's node. It asks first when jobs run here.
     Stop(stop::Args),
+    /// Keep a copy of this machine's jobs on another one, which can go on with them if this one is gone.
+    Backup(backup::BackupArgs),
+    /// Manage the jobs this machine keeps a copy of, in place of the machine that did. It asks first.
+    Takeover(backup::TakeoverArgs),
     /// Let another machine join this one: print a code that works once, for 10 minutes.
     Invite(invite::InviteArgs),
     /// Join the machine that made a code with fabric invite, starting this machine's node if needed.
@@ -881,6 +886,8 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Update(args) => Box::pin(update::run(&args, run)).await,
         Command::Uninstall(args) => Box::pin(uninstall::run(&args, run)).await,
         Command::Stop(args) => stop::run(&client, &state, &args, run).await,
+        Command::Backup(args) => Box::pin(backup::backup(&client, &args, run)).await,
+        Command::Takeover(args) => Box::pin(backup::takeover(&client, &args, run)).await,
         Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
         Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
         Command::Add(args) => Box::pin(add::run(&client, &home, &state, &args, run)).await,

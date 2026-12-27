@@ -156,6 +156,8 @@ impl Node {
                 remote_port,
             } => Reply::NodeTunnel(self.node_tunnel(&destination, remote_port).await?),
             Request::NodeStop { force } => Reply::NodeStop(self.node_stop(force).await?),
+            Request::Backup { to, off } => Reply::Backup(self.backup_request(to, off).await?),
+            Request::Takeover { go } => Reply::Takeover(self.takeover(go).await?),
             Request::JobNew {
                 repo,
                 goal,
@@ -337,6 +339,7 @@ impl Node {
                 | Request::NodeJoin { .. }
                 | Request::NodeRemove { .. }
                 | Request::NodeStop { .. }
+                | Request::Backup { .. }
                 | Request::NodeClose
                 | Request::NodeTunnel { .. }
                 | Request::Doctor { .. }
