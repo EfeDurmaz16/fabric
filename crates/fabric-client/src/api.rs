@@ -3778,6 +3778,10 @@ pub struct NodeIdentity {
     pub node: NodeId,
     /// The address both transports listen on.
     pub listen: SocketAddr,
+    /// What people call it here: a label, never an identity. Two nodes may
+    /// have one name. Absent when it has none, or from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A peer just paired.
@@ -3789,6 +3793,10 @@ pub struct Paired {
     /// The address this node dials it at; absent when this node never dials it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
+    /// What people call it here: a label, never an identity. Two nodes may
+    /// have one name. Absent when it has none, or from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A join code. It lets its holder pair a machine with the node that made
@@ -3884,6 +3892,13 @@ pub struct Peer {
     pub addrs: Vec<String>,
     /// Whether a session with it is open now.
     pub connected: bool,
+    /// What people call it here: a label, never an identity. Two nodes may
+    /// have one name. Absent when it has none, or from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When it and this node paired with a join code, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_ms: Option<u64>,
 }
 
 /// A peer's answer to a ping.

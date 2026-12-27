@@ -2362,6 +2362,9 @@ reply/node_close.json /listen
 reply/node_id.json /kind
 reply/node_id.json /listen
 reply/node_id.json /node
+reply/node_id_named.json /kind
+reply/node_id_named.json /listen
+reply/node_id_named.json /node
 reply/node_id_scoped.json /kind
 reply/node_id_scoped.json /listen
 reply/node_id_scoped.json /node
@@ -2372,6 +2375,8 @@ reply/node_invite.json /listen
 reply/node_invite.json /ttl_ms
 reply/node_join.json /kind
 reply/node_join.json /node
+reply/node_join_named.json /kind
+reply/node_join_named.json /node
 reply/node_list.json /kind
 reply/node_list.json /peers
 reply/node_list.json /peers/0/addrs
@@ -2387,6 +2392,11 @@ reply/node_list_cut.json /peers/0/connected
 reply/node_list_cut.json /peers/0/node
 reply/node_list_empty.json /kind
 reply/node_list_empty.json /peers
+reply/node_list_named.json /kind
+reply/node_list_named.json /peers
+reply/node_list_named.json /peers/0/addrs
+reply/node_list_named.json /peers/0/connected
+reply/node_list_named.json /peers/0/node
 reply/node_remove.json /kind
 reply/node_remove.json /node
 reply/node_remove.json /removed

@@ -25,6 +25,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "init",
         "scripts/zero-fleet-smoke.py: fresh setup and a second check",
     ),
+    (
+        "node rename",
+        "names.rs: a_machine_is_shown_and_named_by_its_name",
+    ),
     ("stop", "stop.rs: stop_ends_this_node_and_can_be_repeated"),
     (
         "invite",

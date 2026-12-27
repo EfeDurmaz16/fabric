@@ -145,12 +145,12 @@ enum Primary {
 }
 
 impl std::str::FromStr for Primary {
-    type Err = <NodeId as std::str::FromStr>::Err;
+    type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pool" => Ok(Self::Pool),
-            _ => value.parse().map(Self::Pinned),
+            _ => crate::names::node_arg(value).map(Self::Pinned),
         }
     }
 }

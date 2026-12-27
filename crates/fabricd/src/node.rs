@@ -184,6 +184,7 @@ impl Node {
             None => NodeIdentity::load_or_generate(&cfg.state.node_key())?,
         };
         let peers = Peers::open(cfg.state.peers())?;
+        name_self(&peers, identity.node_id());
         let store = if standby {
             Store::open(&cfg.state.store())?
         } else {
@@ -819,7 +820,7 @@ fn open_store(dir: &std::path::Path) -> Result<Store, NodeError> {
 /// where the adapters keep departure records and the Claude config lock
 /// under `~/.fabric`, which is the state directory unless `FABRIC_HOME`
 /// names another.
-const STATE_ENTRIES: [&str; 18] = [
+const STATE_ENTRIES: [&str; 21] = [
     crate::model_gate::SOCKET_NAME,
     "agent",
     "at-login.json",
@@ -830,15 +831,27 @@ const STATE_ENTRIES: [&str; 18] = [
     "harness",
     "harness.toml",
     "jobs",
+    "joined",
     "locks",
     "login-notice",
     "managed",
+    "names",
+    "names.lock",
     "node.key",
     "peers",
     "peers.lock",
     "serve.json",
     "store",
 ];
+
+/// Names this node after its computer. A node without a name still runs.
+fn name_self(peers: &Peers, node: NodeId) {
+    let system = rustix::system::uname();
+    let host = system.nodename().to_string_lossy();
+    if let Err(error) = peers.names().name_self(node, &host) {
+        tracing::warn!(%error, "this node's name was not kept");
+    }
+}
 
 /// Makes the state directory private to this user without taking over one
 /// it does not own.

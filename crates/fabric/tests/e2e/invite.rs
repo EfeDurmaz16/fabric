@@ -13,7 +13,7 @@ use crate::init::User;
 use crate::placement::answer;
 use crate::world::{Env, Fallible, Node, Wire, finish, free_port, text};
 
-fn string(document: &Value, field: &str) -> Fallible<String> {
+pub fn string(document: &Value, field: &str) -> Fallible<String> {
     Ok(document[field]
         .as_str()
         .ok_or_else(|| format!("no {field} in {document}"))?
@@ -32,12 +32,12 @@ fn peers(machine: &User) -> Fallible<Vec<String>> {
 }
 
 /// Invites at a loopback address, so the test needs no network.
-fn invite(host: &User, port: u16) -> Fallible<Value> {
+pub fn invite(host: &User, port: u16) -> Fallible<Value> {
     host.ok(&["invite", "--addr", &format!("127.0.0.1:{port}"), "--json"])
 }
 
 /// Runs a command whose words do not matter, only that it passes.
-fn said(machine: &User, args: &[&str]) -> Fallible {
+pub fn said(machine: &User, args: &[&str]) -> Fallible {
     match machine.fabric(args)? {
         (true, _) => Ok(()),
         (false, text) => Err(text.into()),

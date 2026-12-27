@@ -74,6 +74,9 @@ prints on the second one. Both need Fabric and the same network or VPN.
 fabric invite
 ```
 
+`fabric node ls` then shows the second machine by its name. `fabric stop` stops
+a node, and `fabric init --at-login` starts it with your computer.
+
 Jobs then spread over both machines. Add `--harness claude,codex` to use both
 agents. If a machine goes away, its jobs
 [start again on another one](docs/start/first-fleet.md#use-both-agents-and-more-than-one-machine).

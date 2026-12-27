@@ -52,6 +52,7 @@ mod launch;
 mod legacy;
 mod login;
 mod managed;
+mod names;
 mod observability;
 mod opencode;
 mod partition;

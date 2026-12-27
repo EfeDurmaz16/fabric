@@ -43,7 +43,10 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
     match reply {
         Reply::NodeId(identity) => vec![
             identity.node.to_string(),
-            format!("listening on {}", identity.listen),
+            match &identity.name {
+                Some(name) => format!("{name}, listening on {}", identity.listen),
+                None => format!("listening on {}", identity.listen),
+            },
         ],
         Reply::NodeAdd(paired) => vec![match &paired.addr {
             Some(addr) => format!("paired {} at {addr}", paired.node),
@@ -53,7 +56,10 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             ),
         }],
         Reply::NodeInvite(invited) => vec![format!("fabric join {}", invited.code.as_str())],
-        Reply::NodeJoin(paired) => vec![format!("paired with {}", paired.node)],
+        Reply::NodeJoin(paired) => vec![format!(
+            "paired with {}",
+            crate::names::label(paired.name.as_deref(), paired.node)
+        )],
         Reply::NodeRemove(gone) if gone.removed => vec![format!("removed {}", gone.node)],
         Reply::NodeRemove(gone) => vec![format!("{} was not paired", gone.node)],
         Reply::NodeClose(closed) => vec![format!("listening on {}", closed.listen)],
@@ -72,21 +78,22 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                 )
             })
             .into_iter()
-            .chain(list.peers.iter().map(|peer| {
-                format!(
-                    "{} {} ({})",
-                    peer.node,
-                    if peer.addrs.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        peer.addrs.join(",")
-                    },
-                    if peer.connected {
-                        "connected"
-                    } else {
-                        "not connected"
-                    }
-                )
+            .chain(crate::names::newest_first(&list.peers).map(|peer| {
+                let addrs = match peer.addrs.as_slice() {
+                    [] => "-".to_owned(),
+                    addrs => addrs.join(","),
+                };
+                let state = if peer.connected {
+                    "connected"
+                } else {
+                    "not connected"
+                };
+                let joined = peer
+                    .joined_ms
+                    .map(|ms| format!(", joined {}", crate::names::ago(ms)))
+                    .unwrap_or_default();
+                let node = crate::names::label(peer.name.as_deref(), peer.node);
+                format!("{node} {addrs} ({state}{joined})")
             }))
             .collect(),
         Reply::NodePing(pong) => vec![format!(

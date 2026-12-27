@@ -44,7 +44,12 @@ open, that ALPN is refused.
 
 A node that listens on 127.0.0.1 opens a second listener on 0.0.0.0 at its
 first invite, on port 7777 if it is free, and later starts use that address.
-Nothing running is interrupted.
+Nothing running is interrupted. `fabric invite --close` closes that listener,
+also for later starts. Live connections go on until they end.
+
+In the join, each node also sends the name of its computer. Names are labels,
+kept in `names` beside the book: nothing trusts one, and a command that takes a
+node takes a name instead of an id.
 
 By hand, each node prints its id with `fabric node id`. On
 the side that can dial, pair the other with its id and an address it reaches

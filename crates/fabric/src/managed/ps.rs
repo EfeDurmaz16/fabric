@@ -1,6 +1,7 @@
 //! Read a fleet without admitting new work or disclosing job instructions.
 mod usage;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,6 +14,7 @@ use fabric_client::{
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{ChunkId, JobId, NodeId};
 use fabric_core::managed::OperationId;
+use fabric_net::names::{Named, Names};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -33,6 +35,9 @@ struct Row {
     harness: String,
     #[serde(flatten)]
     observation: Observation,
+    /// What people here call the runner; the id stays the identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_name: Option<String>,
     #[serde(flatten)]
     details: Option<Details>,
 }
@@ -170,7 +175,63 @@ fn cleanup_label(released: bool) -> &'static str {
     }
 }
 
+/// `text` in the 13 columns the runner has.
+fn fit(text: &str) -> String {
+    if text.len() > 13 {
+        format!("{text:.11}..")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Names the runners, and says in words which node each name is. In a
+/// terminal the column has no room for both.
+fn name_runners(rows: &mut [Row], names: &[Named]) -> Vec<String> {
+    let mut shown = BTreeSet::new();
+    for row in rows {
+        let runner = row.observation.runner.as_ref();
+        let known = names
+            .iter()
+            .find(|one| Some(&one.node.to_string()) == runner);
+        if let Some(one) = known {
+            row.runner_name = Some(one.name.to_string());
+            shown.insert(crate::names::label(Some(one.name.as_str()), one.node));
+        }
+    }
+    shown.into_iter().collect()
+}
+
+fn table(rows: &[Row], runners: &[String], terminal: bool) -> Vec<String> {
+    let mut lines = vec![
+        "JOB                         HARNESS       EXECUTION     JOB STATE  RUNNER".to_owned(),
+    ];
+    if terminal {
+        lines.extend(rows.iter().map(|row| row.compact(rows)));
+        if !runners.is_empty() {
+            lines.push(format!("Runners: {}", runners.join(", ")));
+        }
+    } else {
+        lines.extend(rows.iter().map(|row| row.line(false)));
+    }
+    lines
+}
+
 impl Row {
+    /// The line in a terminal. A name that does not tell its runner from
+    /// another one of `rows` gives way to the id.
+    fn compact(&self, rows: &[Row]) -> String {
+        let shown = self.runner_name.as_deref().map(fit);
+        let unclear = shown.is_some()
+            && rows.iter().any(|row| {
+                row.observation.runner != self.observation.runner
+                    && row.runner_name.as_deref().map(fit) == shown
+            });
+        if unclear {
+            return self.row_line(true, None);
+        }
+        self.line(true)
+    }
+
     fn new(job: &ManagedJob, observation: Observation) -> Self {
         // Display for ACP includes arbitrary command arguments.
         let harness = match job.harness {
@@ -180,21 +241,25 @@ impl Row {
         Self {
             harness,
             observation,
+            runner_name: None,
             details: None,
         }
     }
 
     fn line(&self, compact: bool) -> String {
+        self.row_line(compact, self.runner_name.as_deref())
+    }
+
+    fn row_line(&self, compact: bool, name: Option<&str>) -> String {
         let row = &self.observation;
         // Keep the complete job ID for inspection. Only the human overview
         // abbreviates node IDs. Pairing must always use the complete identity.
         let runner = row.runner.as_deref().unwrap_or("-");
-        let short;
-        let display = if compact && runner.len() > 13 {
-            short = format!("{runner:.11}..");
-            &short
-        } else {
-            runner
+        let display = match name {
+            Some(name) if compact => fit(name),
+            Some(name) => format!("{runner}  {name}"),
+            None if compact => fit(runner),
+            None => runner.to_owned(),
         };
         format!(
             "{}  {:<12}  {:<12}  {:<9}  {}",
@@ -272,6 +337,8 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         }
     }
 
+    let state = crate::state_dir(&crate::home()?)?;
+    let runners = name_runners(&mut rows, &Names::of(state.root()).all());
     if run.modes.json {
         let ids: Vec<_> = rows.iter().map(|row| &row.observation.job).collect();
         let mut doc = json!({"jobs":ids, "outcomes":rows, "left_out":left_out});
@@ -289,11 +356,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         if rows.is_empty() {
             Notes::Stdout.print(&["No managed jobs."])?;
         } else {
-            let mut lines = vec![
-                "JOB                         HARNESS       EXECUTION     JOB STATE  RUNNER"
-                    .to_owned(),
-            ];
-            lines.extend(rows.iter().map(|row| row.line(run.modes.stdout_tty)));
+            let mut lines = table(&rows, &runners, run.modes.stdout_tty);
             if args.batch.is_some() {
                 lines.extend(usage.finish().lines());
             }
@@ -533,6 +596,42 @@ mod tests {
         assert!(line.ends_with(".."));
         assert!(row.line(false).ends_with(&id));
         assert_eq!(serde_json::to_value(row)?["runner"], id);
+        Ok(())
+    }
+
+    #[test]
+    fn a_runner_is_shown_by_a_name_that_tells_it_apart() -> Result<()> {
+        let job = job()?;
+        let machine = |b: u8, name: &str| -> Result<Named> {
+            Ok(Named {
+                node: NodeId::from_bytes([b; 32]),
+                name: name.parse()?,
+                own: false,
+                chosen: false,
+                joined_ms: None,
+            })
+        };
+        let names = [
+            machine(1, "mac-mini")?,
+            machine(2, "laptop")?,
+            machine(3, "laptop")?,
+        ];
+        let mut rows = Vec::new();
+        for b in [1, 2, 3, 4] {
+            let mut row = Row::new(&job, Observation::from_job(&job, None)?);
+            row.observation.runner = Some(NodeId::from_bytes([b; 32]).to_string());
+            rows.push(row);
+        }
+        assert_eq!(name_runners(&mut rows, &names).len(), 3);
+        let lines: Vec<_> = rows.iter().map(|row| row.compact(&rows)).collect();
+        assert!(lines[0].ends_with("mac-mini"), "{lines:?}");
+        for (row, line) in rows.iter().zip(&lines).skip(1) {
+            let id = row.observation.runner.as_deref().unwrap_or_default();
+            assert!(line.ends_with(&fit(id)) && line.len() == 80, "{line}");
+        }
+        let doc = serde_json::to_value(&rows[1])?;
+        assert_eq!(doc["runner_name"], "laptop");
+        assert_eq!(doc["runner"], names[1].node.to_string());
         Ok(())
     }
 

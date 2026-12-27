@@ -205,11 +205,12 @@ Usage: fabric node <COMMAND>
 Read this node's identity and pair it with other nodes
 
 Commands:
-  id    Print this node's id and address
-  add   Pair a node; give its address when this node can dial it
-  rm    Unpair a node and end its connection. It can run nothing here from then on
-  ls    List the paired nodes
-  ping  Ping a paired node over its session, dialing it when none is open
+  id      Print this node's id and address
+  add     Pair a node; give its address when this node can dial it
+  rm      Unpair a node and end its connection. It can run nothing here from then on
+  ls      List the paired nodes, the one that joined last first
+  rename  Name a machine, this one included. Machines that know it keep the name they have
+  ping    Ping a paired node over its session, dialing it when none is open
 
 Global Options: See `fabric --help`
 
@@ -262,7 +263,7 @@ Usage: fabric node rm <NODE>
 Unpair a node and end its connection. It can run nothing here from then on
 
 Arguments:
-  <NODE>  The node
+  <NODE>  The node: its name, its id, or the start of its id
 
 Global Options: See `fabric --help`
 
@@ -277,7 +278,7 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 
 ```text
 Usage: fabric node ls
-List the paired nodes
+List the paired nodes, the one that joined last first
 
 
 
@@ -290,6 +291,25 @@ Examples:
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-node-ls
 ```
 
+#### `fabric node rename`
+
+```text
+Usage: fabric node rename <NODE> <NAME>
+Name a machine, this one included. Machines that know it keep the name they have
+
+Arguments:
+  <NODE>  The node: its name, its id, or the start of its id
+  <NAME>  Its name here: up to 40 letters, digits, dots, dashes and underscores
+
+Global Options: See `fabric --help`
+
+Examples:
+  Name a machine
+    fabric node rename <NODE> <NAME>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-node-rename
+```
+
 #### `fabric node ping`
 
 ```text
@@ -297,7 +317,7 @@ Usage: fabric node ping <NODE>
 Ping a paired node over its session, dialing it when none is open
 
 Arguments:
-  <NODE>  The node
+  <NODE>  The node: its name, its id, or the start of its id
 
 Global Options: See `fabric --help`
 

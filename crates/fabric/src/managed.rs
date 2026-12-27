@@ -131,7 +131,7 @@ pub(crate) struct PolicyArgs {
         help = "Require a runner platform such as linux/x86_64 or macos/aarch64")]
     platform: Option<String>,
     /// The one node the job may run on.
-    #[arg(long)]
+    #[arg(long, value_parser = crate::names::node_arg)]
     pin: Option<NodeId>,
     /// What the authority does when the job's node goes silent; block by default.
     #[arg(long, value_parser = recovery_arg, value_name = "POLICY")]
@@ -263,10 +263,10 @@ pub(crate) struct BranchArgs {
     #[arg(long)]
     goal_b: String,
     /// Runner for branch A.
-    #[arg(long)]
+    #[arg(long, value_parser = crate::names::node_arg)]
     pin_a: NodeId,
     /// Distinct runner for branch B.
-    #[arg(long)]
+    #[arg(long, value_parser = crate::names::node_arg)]
     pin_b: NodeId,
     /// What the authority does when branch B's node goes silent; block by default.
     #[arg(long, value_parser = recovery_arg, value_name = "POLICY")]
@@ -619,7 +619,7 @@ pub(crate) enum ManagedCommand {
         #[arg(long, value_parser = harness_arg, value_name = "HARNESS")]
         target_harness: Option<HarnessKind>,
         /// The one node the new attempt may run on.
-        #[arg(long)]
+        #[arg(long, value_parser = crate::names::node_arg)]
         pin: Option<NodeId>,
         /// Refuse unless the job is at this revision.
         #[arg(long, value_parser = revision_arg, value_name = "REVISION")]
@@ -693,6 +693,7 @@ pub(crate) enum ManagedCommand {
     /// Stop new managed grants to a runner and list the attempts still blocking maintenance.
     Drain {
         /// Runner identity at this authority.
+        #[arg(value_parser = crate::names::node_arg)]
         node: NodeId,
         /// Read the barrier and blockers without changing them.
         #[arg(long, conflicts_with_all = ["resume", "to"])]
@@ -752,7 +753,7 @@ pub(crate) enum FacadeCommand {
         #[arg(long = "job")]
         jobs: Vec<JobId>,
         /// A node the token may pin or place on; repeatable; any node without it.
-        #[arg(long = "node")]
+        #[arg(long = "node", value_parser = crate::names::node_arg)]
         nodes: Vec<NodeId>,
         /// When the token stops working, in Unix milliseconds.
         #[arg(long, conflicts_with = "ttl_ms")]
@@ -846,7 +847,7 @@ pub(crate) enum FacadeCommand {
         #[arg(long = "allow-fidelity", value_parser = fidelity_arg)]
         allow_fidelity: Vec<FidelityName>,
         /// The one node the new attempt may run on.
-        #[arg(long)]
+        #[arg(long, value_parser = crate::names::node_arg)]
         pin: Option<NodeId>,
         /// Refuse unless the job is at this revision.
         #[arg(long, value_parser = revision_arg, value_name = "REVISION")]
@@ -861,7 +862,7 @@ pub(crate) enum FacadeCommand {
 #[derive(Debug, Args, Clone)]
 pub(crate) struct Authority {
     /// The authority node; this node's own id is allowed.
-    #[arg(long)]
+    #[arg(long, value_parser = crate::names::node_arg)]
     authority: NodeId,
     /// The bearer, 64 lowercase hex characters, as `fabric facade mint` printed it.
     #[arg(long, value_parser = bearer_arg)]

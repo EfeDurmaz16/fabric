@@ -395,8 +395,7 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     let node = identity.node.to_string();
     let listen = identity.listen.to_string();
     let wanted = args.harness.as_deref();
-    let mut info =
-        json!({"node":node, "listen":listen, "started":pid.is_some(), "pid":pid, "harness":wanted});
+    let mut info = json!({"node":node, "name":identity.name, "listen":listen, "started":pid.is_some(), "pid":pid, "harness":wanted});
     let action = pid.map_or_else(
         || "Using running node".to_owned(),
         |pid| format!("Started node (PID {pid})"),
@@ -431,7 +430,11 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     } else {
         writeln!(
             std::io::stdout().lock(),
-            "{action} at {listen}\nNode: {node}\n{}",
+            "{action} at {listen}\nNode: {node}{}\n{}",
+            identity
+                .name
+                .map(|name| format!(" ({name})"))
+                .unwrap_or_default(),
             agents_line(&ready, harness)
         )?;
         Notes::Stdout.print(&notes)?;

@@ -282,6 +282,7 @@ goals = ["demo"]
         "ttl_ms" => "60000".to_owned(),
         "psf" | "container" | "DIR" | "CONTAINER" => sandbox.path("psf").display().to_string(),
         "OPERATION_APPROVAL" => "01JABCDEFGHJKMNPQRSTVWXYZ3=apr-demo".to_owned(),
+        "NAME" => "mac-mini".to_owned(),
         "PROFILE" => "docker".to_owned(),
         "thread" | "THREAD" => "018e23e0-51ca-7a78-bce5-ffde3ddc1f8b".to_owned(),
         "executor" | "EXECUTOR" => "wss://example.vercel.run".to_owned(),
@@ -688,7 +689,7 @@ fn asks_no_node(path: &[String]) -> bool {
 
 /// The command that ends the node, which passes when none runs.
 fn wants_no_node(path: &[String]) -> bool {
-    path == ["stop"]
+    path == ["stop"] || path == ["node", "rename"]
 }
 
 fn sample_fails_locally(path: &[String]) -> bool {

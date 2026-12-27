@@ -794,7 +794,14 @@ export type LedgerEvent = z.infer<typeof LedgerEvent>;
 export const LogRecord = z.object({ id: EventId, epoch: Epoch, at: count, event: LedgerEvent });
 export type LogRecord = z.infer<typeof LogRecord>;
 
-export const Peer = z.object({ node: NodeId, addrs: z.array(UnicodeText), connected: z.boolean() });
+export const Peer = z.object({
+  node: NodeId,
+  addrs: z.array(UnicodeText),
+  connected: z.boolean(),
+  /** What people call it: a label, never an identity. */
+  name: optional(UnicodeText),
+  joined_ms: optional(count),
+});
 export type Peer = z.infer<typeof Peer>;
 
 export const JobSummary = z.object({ job: JobId, standing: Standing, epoch: Epoch, goal: UnicodeText });
@@ -1650,8 +1657,8 @@ export type RepairOutcome = z.infer<typeof RepairOutcome>;
 
 /** The result of a request; its kind is the request's op, and an unknown kind is an error. */
 export const Reply = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("node_id"), node: NodeId, listen: SocketAddr }),
-  z.object({ kind: z.literal("node_add"), node: NodeId, addr: optional(UnicodeText) }),
+  z.object({ kind: z.literal("node_id"), node: NodeId, listen: SocketAddr, name: optional(UnicodeText) }),
+  z.object({ kind: z.literal("node_add"), node: NodeId, addr: optional(UnicodeText), name: optional(UnicodeText) }),
   /** `left_out` counts the first peers left out so the rest fit in one answer; absent when none is. */
   z.object({ kind: z.literal("node_list"), peers: z.array(Peer), left_out: optional(count) }),
   z.object({ kind: z.literal("node_ping"), node: NodeId, rtt_ms: count, wire: Wire, clock_skew_ms: signedCount }),
@@ -1816,7 +1823,7 @@ export const Reply = z.discriminatedUnion("kind", [
     addrs: z.array(UnicodeText),
     ttl_ms: count,
   }),
-  z.object({ kind: z.literal("node_join"), node: NodeId, addr: optional(UnicodeText) }),
+  z.object({ kind: z.literal("node_join"), node: NodeId, addr: optional(UnicodeText), name: optional(UnicodeText) }),
   z.object({ kind: z.literal("node_remove"), node: NodeId, removed: z.boolean() }),
   z.object({ kind: z.literal("node_stop"), node: NodeId, jobs: count }),
   z.object({ kind: z.literal("node_close"), listen: SocketAddr, closed: z.array(SocketAddr) }),

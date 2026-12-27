@@ -299,6 +299,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         &[("List the paired nodes as JSON", "fabric node ls --json")],
     ),
     (
+        "node rename",
+        &[("Name a machine", "fabric node rename <NODE> <NAME>")],
+    ),
+    (
         "node ping",
         &[("Ping a paired node", "fabric node ping <NODE>")],
     ),

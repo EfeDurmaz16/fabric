@@ -13,7 +13,7 @@ use fabricd::paths::StateDir;
 use serde_json::json;
 
 use crate::setup::{self, Serve};
-use crate::{Notes, Refused, contract, init};
+use crate::{Notes, Refused, contract, init, names};
 
 /// The longest an invite stays open, in milliseconds.
 const MAX_TTL_MS: u64 = 600_000;
@@ -97,7 +97,7 @@ pub(crate) async fn invite(
         return Ok(ExitCode::SUCCESS);
     }
     notes.push(format!(
-        "Run this on the other machine within {}. It works once, and lets that machine and this one run work on each other.",
+        "Run this on the other machine within {}. It works once, and lets that machine and this one run work on each other. fabric node ls shows who joined.",
         lifetime(invited.ttl_ms)
     ));
     Notes::Stderr.print(&notes)?;
@@ -129,7 +129,7 @@ async fn close(client: &Client, state: &StateDir, run: &contract::Run) -> Result
             .iter()
             .map(|peer| {
                 json!({
-                    "node": peer.node.to_string(), "connected": peer.connected,
+                    "node": peer.node.to_string(), "name": peer.name, "connected": peer.connected,
                     "dials_in_only": cut(&peer),
                 })
             })
@@ -157,19 +157,16 @@ async fn close(client: &Client, state: &StateDir, run: &contract::Run) -> Result
         ));
     }
     for peer in &peers {
+        let who = names::label(peer.name.as_deref(), peer.node);
         notes.push(match (cut(&peer), peer.connected) {
             (true, true) => format!(
-                "{} is still connected and keeps working. Once that connection ends it cannot come back until you run fabric invite again. To end it now: fabric node rm {0}.",
-                peer.node
+                "{who} is still connected and keeps working. Once that connection ends it cannot come back until you run fabric invite again. `fabric node rm {}` ends it now.",
+                names::short(peer.node)
             ),
-            (true, false) => format!(
-                "{} cannot connect until you run fabric invite again.",
-                peer.node
-            ),
-            (false, _) => format!(
-                "{} works as before, because this node connects to it.",
-                peer.node
-            ),
+            (true, false) => {
+                format!("{who} cannot connect until you run fabric invite again.")
+            }
+            (false, _) => format!("{who} works as before, because this node connects to it."),
         });
     }
     Notes::Stdout.print(&notes)?;
@@ -242,7 +239,7 @@ pub(crate) async fn join(
     })?;
     let agents = init::ready_agents(client, None, pid.is_some()).await?;
     let mut info = json!({
-        "node": joined.node.to_string(), "addr": joined.addr, "local": local.node.to_string(),
+        "node": joined.node.to_string(), "name": joined.name, "addr": joined.addr, "local": local.node.to_string(),
         "started": pid.is_some(), "pid": pid, "connected": true, "ready": agents.is_ok(),
     });
     let line = match agents {
@@ -270,7 +267,7 @@ pub(crate) async fn join(
         }
         lines.push(format!(
             "Paired and connected with {} at {}.",
-            joined.node,
+            names::label(joined.name.as_deref(), joined.node),
             joined.addr.as_deref().unwrap_or("an unknown address")
         ));
         lines.push(line);

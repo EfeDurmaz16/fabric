@@ -27,6 +27,7 @@ The core, the store, the network layer, the harness adapters and the environment
   daemon.lock   node.key   peers   peers.lock   harness.toml (optional)   fabric.sock
   client-env    the environment the last local client sent, once one has (ADR 0018)
   joined        the peers this node joined and keeps a connection to (ADR 0033)
+  names         what people call this node and its peers (ADR 0033), beside `peers`
   at-login.json the login entry `fabric init --at-login` wrote, and the program it runs
   login-notice  why the last login started no node
   login.log     what a node that launchd started prints

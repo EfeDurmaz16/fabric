@@ -165,9 +165,10 @@ impl InviteCode {
     }
 
     /// The first message of the exchange, from a node that listens at `ours`.
-    pub(crate) fn request(&self, ours: &[HostPort]) -> Result<Vec<u8>, FrameError> {
+    pub(crate) fn request(&self, ours: &[HostPort], name: &str) -> Result<Vec<u8>, FrameError> {
         encode(&JoinRequest {
             secret: self.secret.0,
+            name: name.to_owned(),
             addrs: ours
                 .iter()
                 .take(MAX_ADDRS)
@@ -254,12 +255,17 @@ struct JoinRequest {
     secret: [u8; SECRET_LEN],
     /// Where the joining node can be dialed; empty when it only dials.
     addrs: Vec<String>,
+    /// What the joining node calls itself; a label, cleaned on receipt.
+    name: String,
 }
 
 /// What the inviting node answers. A refusal gives no reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum JoinAnswer {
-    Paired,
+    Paired {
+        /// What the inviting node calls itself; a label, cleaned on receipt.
+        name: String,
+    },
     Refused,
 }
 
@@ -294,27 +300,26 @@ where
     let request = postcard::from_bytes::<JoinRequest>(&payload)
         .ok()
         .filter(|request| request.addrs.len() <= MAX_ADDRS)
-        .and_then(|request| Some((Secret(request.secret), parse_addrs(&request.addrs)?)));
+        .and_then(|request| {
+            let addrs = parse_addrs(&request.addrs)?;
+            Some((Secret(request.secret), addrs, request.name))
+        });
     let paired = match request {
         // It writes the peer book, so it runs off the connection threads.
-        Some((secret, addrs)) => {
-            tokio::task::spawn_blocking(move || trust.redeem(peer, &secret, &addrs))
+        Some((secret, addrs, name)) => {
+            tokio::task::spawn_blocking(move || trust.redeem(peer, &secret, &addrs, &name))
                 .await
-                .unwrap_or(false)
+                .unwrap_or_default()
         }
-        None => false,
+        None => None,
     };
-    let answer = if paired {
-        JoinAnswer::Paired
-    } else {
-        JoinAnswer::Refused
-    };
+    let answer = paired.map_or(JoinAnswer::Refused, |name| JoinAnswer::Paired { name });
     write_frame(stream, &encode(&answer)?, MAX_FRAME).await?;
     stream.shutdown().await.map_err(FrameError::Io)
 }
 
 /// Sends `request` to the inviting node over a connection that proved it, and reads its answer.
-pub(crate) async fn ask<S>(stream: &mut S, request: &[u8]) -> Result<(), JoinError>
+pub(crate) async fn ask<S>(stream: &mut S, request: &[u8]) -> Result<String, JoinError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -325,7 +330,7 @@ where
         .await
         .map_err(JoinError::NoAnswer)?;
     match postcard::from_bytes(&payload) {
-        Ok(JoinAnswer::Paired) => Ok(()),
+        Ok(JoinAnswer::Paired { name }) => Ok(name),
         Ok(JoinAnswer::Refused) => Err(JoinError::Refused),
         Err(err) => Err(JoinError::NoAnswer(FrameError::Io(std::io::Error::other(
             err,
