@@ -2,6 +2,7 @@
 # A deterministic stand-in for the Codex CLI, installed only for this test.
 set -eu
 if [ "$1" = --version ]; then echo 'codex-cli 0.155.1'; exit 0; fi
+if [ "$1" = login ]; then exit 0; fi
 [ "$1" = exec ]
 [ "$(cat base.txt)" = daytona ]
 job=$(basename "$(dirname "$(pwd -P)")")
