@@ -134,6 +134,11 @@ for case in link readonly zdotdir unknown; do
     grep -q 'export PATH="$HOME/.local/bin:$PATH"' "$root/log"
 done
 
+# What fabric update and fabric uninstall go by.
+new_home
+again --no-modify-path
+(cd "$HOME/.local/bin" && grep -v '^#' "$HOME/.local/share/fabric/installed" | shasum -a 256 -c -) >/dev/null
+
 # Piped to sh in a terminal it asks, reading the answer from the terminal
 # and not from the script. In CI it does not ask.
 printf '#!/bin/sh\necho "ran $*"\n' >"$build/fabric"

@@ -158,8 +158,21 @@ install_fabric() {
         tar -xOzf "$tmp/$file" "fabric-$target/fabric-dashboard" > "$tmp/fabric-dashboard"
         chmod 755 "$tmp/fabric-dashboard"
     fi
+    # What this script put here, for fabric update and fabric uninstall. It
+    # lists the old files too until the new ones are in place.
+    receipt=$HOME/.local/share/fabric/installed
+    mkdir -p "${receipt%/*}"
+    {
+        printf '# The files the Fabric installer put in %s, by SHA-256.\n' "$bin"
+        for name in fabric fabric-dashboard; do
+            [ ! -f "$tmp/$name" ] || printf '%s  %s\n' "$(digest_of "$tmp/$name")" "$name"
+        done
+    } >"$tmp/installed"
+    cat "$tmp/installed" "$receipt" 2>/dev/null >"$tmp/both" || :
+    mv -f "$tmp/both" "$receipt"
     [ -z "$dashboard" ] || mv -f "$tmp/fabric-dashboard" "$bin/fabric-dashboard"
     mv -f "$tmp/fabric" "$bin/fabric"
+    mv -f "$tmp/installed" "$receipt"
     printf 'Installed %s/fabric\n' "$bin"
     if [ -z "$dashboard" ]; then
         printf 'This release does not include the dashboard. A later release will.\n'
