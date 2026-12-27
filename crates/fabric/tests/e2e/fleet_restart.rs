@@ -23,11 +23,12 @@ struct Pair {
     project: PathBuf,
 }
 
-fn home(env: &Env, name: &str) -> PathBuf {
+pub(crate) fn home(env: &Env, name: &str) -> PathBuf {
     env.root.join(format!("home-{name}"))
 }
 
-fn two_machines() -> Fallible<Pair> {
+/// Agents that write which machine ran them and then wait for `release`.
+pub(crate) fn waiting_agents() -> Fallible<Arc<Env>> {
     let env = Env::new()?;
     env.install_fake_codex()?;
     env.install_fake_claude()?;
@@ -52,15 +53,24 @@ exec fixture-{name} "$@"
             ),
         )?;
     }
-    let mut owner = Node::new(&env, "owner", Wire::TcpTls)?;
-    let mut other = Node::new(&env, "other", Wire::TcpTls)?;
-    for (node, name) in [(&mut owner, "owner"), (&mut other, "other")] {
-        let home = home(&env, name);
-        fs::create_dir(&home)?;
-        node.daemon_env("HOME", home.into_os_string());
-        node.daemon_env("FAKE_CODEX_BURST_DELAY", "0.1".into());
-        node.start(None)?;
-    }
+    Ok(env)
+}
+
+/// A running machine with a home of its own.
+pub(crate) fn machine(env: &Arc<Env>, name: &'static str) -> Fallible<Node> {
+    let mut node = Node::new(env, name, Wire::TcpTls)?;
+    let home = home(env, name);
+    fs::create_dir(&home)?;
+    node.daemon_env("HOME", home.into_os_string());
+    node.daemon_env("FAKE_CODEX_BURST_DELAY", "0.1".into());
+    node.start(None)?;
+    Ok(node)
+}
+
+fn two_machines() -> Fallible<Pair> {
+    let env = waiting_agents()?;
+    let owner = machine(&env, "owner")?;
+    let other = machine(&env, "other")?;
     pair(&owner, &other)?;
     let project = env.root.join("source");
     fs::create_dir(&project)?;

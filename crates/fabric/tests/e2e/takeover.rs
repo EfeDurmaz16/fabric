@@ -1,0 +1,324 @@
+//! Another machine goes on with the jobs (ADR 0037): laptop manages them,
+//! desk is its backup, and both and cloud run them. Three daemons on one
+//! host with homes of their own; the agents are stand-ins that wait to be
+//! let go, so every loss comes while they work.
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Value, json};
+
+use crate::fleet_restart::{home, machine, waiting_agents};
+use crate::placement::answer;
+use crate::world::{Env, Fallible, Node, pair};
+
+/// A silent machine is given up after 20 seconds, and starts take some more.
+const WITHIN: Duration = Duration::from_mins(2);
+
+struct Fleet {
+    env: Arc<Env>,
+    laptop: Node,
+    desk: Node,
+    cloud: Node,
+    project: PathBuf,
+}
+
+fn fleet() -> Fallible<Fleet> {
+    let env = waiting_agents()?;
+    let laptop = machine(&env, "laptop")?;
+    let desk = machine(&env, "desk")?;
+    let cloud = machine(&env, "cloud")?;
+    pair(&laptop, &desk)?;
+    pair(&laptop, &cloud)?;
+    pair(&desk, &cloud)?;
+    let project = env.root.join("source");
+    fs::create_dir(&project)?;
+    fs::write(project.join("hello.txt"), "original\n")?;
+    let fleet = Fleet {
+        env,
+        laptop,
+        desk,
+        cloud,
+        project,
+    };
+    fleet.git(&["init", "-q"])?;
+    fleet.git(&["add", "hello.txt"])?;
+    fleet.git(&["commit", "-qm", "base"])?;
+    Ok(fleet)
+}
+
+fn json_of(node: &Node, args: &[&str]) -> Fallible<Value> {
+    answer(&node.ok(&[args, &["--json"]].concat())?)
+}
+
+/// Asks `node` until `done` holds for the answer.
+fn until(node: &Node, args: &[&str], what: &str, done: impl Fn(&Value) -> bool) -> Fallible<Value> {
+    let started = Instant::now();
+    loop {
+        let said = json_of(node, args)?;
+        if done(&said) {
+            return Ok(said);
+        }
+        if started.elapsed() > WITHIN {
+            return Err(format!("{what}: {said:#}\n{}", node.log()).into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn all_jobs(said: &Value, state: &str) -> bool {
+    said["outcomes"]
+        .as_array()
+        .is_some_and(|jobs| !jobs.is_empty() && jobs.iter().all(|job| job["state"] == state))
+}
+
+impl Fleet {
+    fn run(&self, on: &Node, goals: &[&str]) -> Fallible<String> {
+        let project = self.project.to_str().ok_or("project")?;
+        let mut args = vec!["run", "--repo", project];
+        for goal in goals {
+            args.extend(["--goal", goal]);
+        }
+        let admission = json_of(on, &args)?;
+        Ok(admission["batch"].as_str().ok_or("batch")?.to_owned())
+    }
+
+    fn git(&self, args: &[&str]) -> Fallible {
+        let mut git = self.env.command("git", self.laptop.state());
+        git.current_dir(&self.project).args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+        ]);
+        let output = git.args(args).output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(format!("git {args:?}: {output:?}").into())
+    }
+
+    /// Takes the result of `job` into desk's own checkout of the project.
+    fn accept_on_desk(&self, batch: &str, job: &str) -> Fallible<String> {
+        let checkout = self.env.root.join("checkout");
+        self.git(&["clone", "-q", ".", checkout.to_str().ok_or("checkout")?])?;
+        let accept = |more: &[&str]| -> Fallible<Value> {
+            let mut fabric = self.env.command(self.env.fabric(), self.desk.state());
+            let args = ["accept", batch, "--job", job, "--json"];
+            let output = fabric
+                .current_dir(&checkout)
+                .args(args)
+                .args(more)
+                .output()?;
+            if output.status.success() {
+                return answer(&String::from_utf8(output.stdout)?);
+            }
+            Err(format!("accept {more:?}: {output:?}").into())
+        };
+        let preview = accept(&[])?;
+        accept(&["--apply", preview["digest"].as_str().ok_or("digest")?])?;
+        // The stand-in writes one file, named by its goal.
+        let file = preview["files"][0].as_str().ok_or("files")?;
+        Ok(fs::read_to_string(checkout.join(file))?)
+    }
+
+    fn release(&self, name: &str) -> Fallible {
+        Ok(fs::write(home(&self.env, name).join("release"), "")?)
+    }
+
+    /// desk has the list as it is, with every file of it.
+    fn copied(&self, after_ms: u64) -> Fallible {
+        until(&self.laptop, &["backup"], "a copy on desk", |said| {
+            let backup = &said["backup"]["backup"];
+            backup["files_missing"] == 0
+                && backup["copied_at_ms"]
+                    .as_u64()
+                    .is_some_and(|at| at >= after_ms)
+        })
+        .map(drop)
+    }
+}
+
+fn now_ms() -> Fallible<u64> {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(u64::try_from(since.as_millis())?)
+}
+
+fn signal(node: &Node, signal: Signal) -> Fallible {
+    let pid = node.daemon_pid().ok_or("it does not run")?;
+    let pid = Pid::from_raw(i32::try_from(pid)?).ok_or("pid")?;
+    Ok(kill_process(pid, signal)?)
+}
+
+/// laptop answers, so its list as it is now goes to desk: also the job it
+/// got a moment ago, and what it finished before desk was its backup.
+#[test]
+fn a_manager_that_answers_hands_over_every_job() -> Fallible {
+    let fleet = fleet()?;
+    let said = fleet.desk.fails(&["takeover", "--yes"])?;
+    assert!(said.contains("keeps no copy"), "{said}");
+    for name in ["laptop", "desk", "cloud"] {
+        fleet.release(name)?;
+    }
+    let done = fleet.run(&fleet.laptop, &["early", "bird"])?;
+    until(&fleet.laptop, &["ps", &done], "the first batch", |said| {
+        all_jobs(said, "succeeded")
+    })?;
+    for name in ["laptop", "desk", "cloud"] {
+        fs::remove_file(home(&fleet.env, name).join("release"))?;
+    }
+
+    let chosen = json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    let backup = &chosen["backup"]["backup"];
+    assert_eq!(backup["node"], json!(fleet.desk.id), "{chosen}");
+    assert!(backup["copied_at_ms"].is_u64(), "no first copy: {chosen}");
+    assert!(backup["cannot_reach"].is_null(), "{chosen}");
+    fleet.copied(0)?;
+
+    let late = fleet.run(&fleet.laptop, &["one", "two", "three"])?;
+    until(&fleet.laptop, &["ps", &late], "all running", |said| {
+        all_jobs(said, "running")
+    })?;
+    // Without a yes it says what it would do, and does nothing.
+    let said = fleet.desk.fails(&["takeover"])?;
+    assert!(said.contains("needs a yes"), "{said}");
+    assert!(said.contains("so no job is lost"), "{said}");
+    assert!(
+        said.contains("3 jobs are not finished. 3 run now"),
+        "{said}"
+    );
+    let last = fleet.run(&fleet.laptop, &["at the last moment"])?;
+
+    let taken = json_of(&fleet.desk, &["takeover", "--yes"])?;
+    assert_eq!(taken["takeover"]["how"], "planned", "{taken}");
+    assert_eq!(taken["takeover"]["unfinished"], 4, "{taken}");
+    let project = fleet.project.to_str().ok_or("project")?;
+    let said = fleet
+        .laptop
+        .fails(&["run", "--repo", project, "--goal", "too late"])?;
+    assert!(said.contains(&fleet.desk.id), "{said}");
+    let said = json_of(&fleet.laptop, &["backup"])?;
+    assert_eq!(said["backup"]["managed_by"], json!(fleet.desk.id));
+
+    for name in ["laptop", "desk", "cloud"] {
+        fleet.release(name)?;
+    }
+    for batch in [&done, &late, &last] {
+        until(&fleet.desk, &["ps", batch], "the batch on desk", |said| {
+            all_jobs(said, "succeeded")
+        })?;
+        // The result itself is there, also of a job that ended before.
+        let diff = json_of(&fleet.desk, &["diff", batch])?;
+        let results = diff["alternatives"].as_array().ok_or("alternatives")?;
+        for result in results {
+            let changes = result["changes"].to_string();
+            assert!(changes.contains("by codex on "), "{diff}");
+        }
+    }
+    let first = json_of(&fleet.desk, &["ps", &done])?;
+    let job = first["outcomes"][0]["job"].as_str().ok_or("job")?;
+    let accepted = fleet.accept_on_desk(&done, job)?;
+    assert!(accepted.contains("by codex on "), "{accepted}");
+    Ok(())
+}
+
+/// laptop is frozen, as a closed lid freezes it, and desk goes on with the
+/// copy. laptop wakes, thinks for a moment that it still manages the jobs,
+/// hears that it does not and stops what it runs.
+#[test]
+fn a_manager_that_wakes_up_after_a_takeover_stops() -> Fallible {
+    let mut fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    let batch = fleet.run(&fleet.laptop, &["one", "two", "three"])?;
+    let before = until(&fleet.laptop, &["ps", &batch], "all running", |said| {
+        all_jobs(said, "running")
+    })?;
+    fleet.copied(now_ms()?)?;
+    signal(&fleet.laptop, Signal::STOP)?;
+
+    let taken = json_of(&fleet.desk, &["takeover", "--yes"])?;
+    assert_eq!(taken["takeover"]["how"], "lost", "{taken}");
+    assert_eq!(taken["takeover"]["restarting_count"], 3, "{taken}");
+    // Every job starts again, on a machine that is there.
+    let after = until(&fleet.desk, &["ps", &batch], "running again", |said| {
+        all_jobs(said, "running")
+            && said["outcomes"].as_array().is_some_and(|jobs| {
+                jobs.iter()
+                    .all(|job| job["runner"] != json!(fleet.laptop.id))
+            })
+    })?;
+    assert_ne!(before["outcomes"], after["outcomes"]);
+
+    signal(&fleet.laptop, Signal::CONT)?;
+    until(&fleet.laptop, &["backup"], "laptop hears of it", |said| {
+        said["backup"]["managed_by"] == json!(fleet.desk.id)
+    })?;
+    // Its agents would finish at once now, and nothing they did counts.
+    fleet.release("laptop")?;
+    fleet.release("desk")?;
+    fleet.release("cloud")?;
+    until(&fleet.desk, &["ps", &batch], "done on desk", |said| {
+        all_jobs(said, "succeeded")
+    })?;
+    let diff = json_of(&fleet.desk, &["diff", &batch])?;
+    let changes = diff["alternatives"].to_string();
+    assert_eq!(changes.matches("by codex on ").count(), 3, "{diff}");
+    assert!(!changes.contains("on laptop"), "{diff}");
+
+    // It stays so after a restart, and the jobs can come back.
+    fleet.laptop.kill()?;
+    fleet.laptop.start(None)?;
+    let said = json_of(&fleet.laptop, &["backup"])?;
+    assert_eq!(said["backup"]["managed_by"], json!(fleet.desk.id), "{said}");
+    json_of(&fleet.desk, &["backup", &fleet.laptop.id])?;
+    let back = json_of(&fleet.laptop, &["takeover", "--yes"])?;
+    assert_eq!(back["takeover"]["how"], "planned", "{back}");
+    let again = json_of(&fleet.laptop, &["ps", &batch])?;
+    assert!(all_jobs(&again, "succeeded"), "{again}");
+    let more = fleet.run(&fleet.laptop, &["and one more"])?;
+    until(&fleet.laptop, &["ps", &more], "a job after it", |said| {
+        all_jobs(said, "succeeded")
+    })?;
+    drop(fleet.cloud);
+    Ok(())
+}
+
+/// desk gives jobs of its own, so it cannot take over laptop's as well: a
+/// machine manages one list. Another machine can be the backup instead,
+/// and then desk's copy counts no more.
+#[test]
+fn a_backup_with_jobs_of_its_own_says_so_and_can_be_replaced() -> Fallible {
+    let fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    fleet.copied(0)?;
+    let own = fleet.run(&fleet.desk, &["desk's own"])?;
+    until(&fleet.desk, &["ps", &own], "desk's job runs", |said| {
+        all_jobs(said, "running")
+    })?;
+    let said = fleet.desk.fails(&["takeover", "--yes"])?;
+    assert!(said.contains("unfinished jobs of its own (1)"), "{said}");
+    until(&fleet.laptop, &["backup"], "laptop knows of it", |said| {
+        said["backup"]["backup"]["own_unfinished"] == 1
+    })?;
+
+    json_of(&fleet.laptop, &["backup", &fleet.cloud.id])?;
+    fleet.copied(0)?;
+    let batch = fleet.run(&fleet.laptop, &["after the change"])?;
+    let said = json_of(&fleet.laptop, &["backup"])?;
+    assert_eq!(said["backup"]["backup"]["node"], json!(fleet.cloud.id));
+    fleet.release("desk")?;
+    until(&fleet.desk, &["ps", &own], "desk's job ends", |said| {
+        all_jobs(said, "succeeded")
+    })?;
+    let said = fleet.desk.fails(&["takeover", "--yes"])?;
+    assert!(
+        said.contains("another backup") || said.contains("keeps no copy"),
+        "{said}"
+    );
+    let taken = json_of(&fleet.cloud, &["takeover", "--yes"])?;
+    assert_eq!(taken["takeover"]["how"], "planned", "{taken}");
+    json_of(&fleet.cloud, &["ps", &batch])?;
+    Ok(())
+}
