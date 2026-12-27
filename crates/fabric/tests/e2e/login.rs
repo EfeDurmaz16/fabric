@@ -66,7 +66,12 @@ fn read(file: &Path) -> Fallible<Entry> {
     };
     for line in text.lines() {
         if line.starts_with("ExecStart=") {
+            // Only the program is quoted.
             entry.args = quoted(line);
+            let rest = line.rsplit('"').next().unwrap_or_default();
+            entry
+                .args
+                .extend(rest.split_whitespace().map(str::to_owned));
         } else if line.starts_with("Environment=") {
             for pair in quoted(line) {
                 let (name, value) = pair.split_once('=').ok_or("no value")?;
