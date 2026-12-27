@@ -56,6 +56,7 @@ impl Node {
         self: &Arc<Self>,
         addr: Option<&str>,
         ttl_ms: Option<u64>,
+        tunnel: bool,
     ) -> Result<Invited, NodeError> {
         let named = addr.map(host_port).transpose()?;
         if named.as_ref().is_some_and(|addr| addr.port() == 0) {
@@ -64,11 +65,20 @@ impl Node {
                 reason: "port 0 names no port".to_owned(),
             });
         }
+        if tunnel && named.is_none() {
+            return Err(NodeError::NoInviteAddress(
+                "an invite through a tunnel needs the address of the tunnel's other end; name it with --addr HOST:PORT".to_owned(),
+            ));
+        }
         // Checked before a port opens, so a machine with no network opens none.
         if named.is_none() && self.local_addr()?.ip().is_loopback() && lan_ips().is_empty() {
             return Err(no_network());
         }
-        let listen = self.open_to_network(named.as_ref())?;
+        let listen = if tunnel {
+            self.keep_port()?
+        } else {
+            self.open_to_network(named.as_ref())?
+        };
         let addrs = named.map_or_else(|| addresses(listen), |addr| vec![addr]);
         if addrs.is_empty() {
             return Err(no_network());

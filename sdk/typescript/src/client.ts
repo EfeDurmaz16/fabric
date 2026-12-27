@@ -263,9 +263,12 @@ export class FabricClient {
    * Opens an invite another machine joins with once, at `addr` or this
    * machine's network addresses. It can open a port on a node that listens
    * on loopback only; start the node at the reply's `listen` from then on.
+   * With `tunnel`, `addr` is the end of a tunnel to the node and no port opens.
    */
-  nodeInvite(options: CallOptions & { readonly addr?: string; readonly ttlMs?: number } = {}): Promise<Invited> {
-    return this.call({ op: "node_invite", addr: options.addr, ttl_ms: options.ttlMs }, options);
+  nodeInvite(
+    options: CallOptions & { readonly addr?: string; readonly ttlMs?: number; readonly tunnel?: boolean } = {},
+  ): Promise<Invited> {
+    return this.call({ op: "node_invite", addr: options.addr, ttl_ms: options.ttlMs, tunnel: options.tunnel }, options);
   }
 
   /** Pairs the node with the one whose invite gave `code`. */

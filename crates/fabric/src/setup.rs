@@ -63,6 +63,19 @@ impl Serve {
         Ok(true)
     }
 
+    /// Makes the next start use the port of `listen`, which a tunnel leads
+    /// to, if the saved address leaves the port to the system.
+    pub(crate) fn pin(root: &Path, listen: SocketAddr) -> Result<bool> {
+        let Some(mut saved) = Self::read(root)? else {
+            return Ok(false);
+        };
+        if saved.listen.port() == 0 && saved.listen.ip() == listen.ip() {
+            saved.listen = listen;
+            saved.write(root)?;
+        }
+        Ok(true)
+    }
+
     /// Makes the next start listen on this machine only. False when nothing
     /// was saved to change.
     pub(crate) fn narrow(root: &Path) -> Result<bool> {
@@ -176,6 +189,27 @@ mod tests {
         for listen in [open, other, "127.0.0.1:5".parse()?] {
             assert!(Serve::widen(root, listen)?);
             assert_eq!(Serve::read(root)?.context("not saved")?.listen, open);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tunnel_fixes_a_port_the_system_picked_and_opens_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let picked = "127.0.0.1:5".parse()?;
+        assert!(!Serve::pin(root, picked)?);
+        for (saved, next) in [
+            ("127.0.0.1:0", "127.0.0.1:5"),
+            ("0.0.0.0:7777", "0.0.0.0:7777"),
+            ("127.0.0.1:9", "127.0.0.1:9"),
+        ] {
+            Serve::new(saved.parse()?, Wire::Auto, None).write(root)?;
+            assert!(Serve::pin(root, picked)?);
+            assert_eq!(
+                Serve::read(root)?.context("not saved")?.listen,
+                next.parse()?
+            );
         }
         Ok(())
     }

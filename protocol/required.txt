@@ -446,6 +446,11 @@ hello_answer/welcome_with_node_stop.json /capabilities
 hello_answer/welcome_with_node_stop.json /node
 hello_answer/welcome_with_node_stop.json /node_version
 hello_answer/welcome_with_node_stop.json /type
+hello_answer/welcome_with_node_tunnel.json /api
+hello_answer/welcome_with_node_tunnel.json /capabilities
+hello_answer/welcome_with_node_tunnel.json /node
+hello_answer/welcome_with_node_tunnel.json /node_version
+hello_answer/welcome_with_node_tunnel.json /type
 hello_answer/welcome_with_placement_and_facade.json /api
 hello_answer/welcome_with_placement_and_facade.json /capabilities
 hello_answer/welcome_with_placement_and_facade.json /node
@@ -2397,9 +2402,6 @@ reply/node_list_named.json /peers
 reply/node_list_named.json /peers/0/addrs
 reply/node_list_named.json /peers/0/connected
 reply/node_list_named.json /peers/0/node
-reply/node_remove.json /kind
-reply/node_remove.json /node
-reply/node_remove.json /removed
 reply/node_ping.json /clock_skew_ms
 reply/node_ping.json /kind
 reply/node_ping.json /node
@@ -2410,6 +2412,9 @@ reply/node_ping_tcp.json /kind
 reply/node_ping_tcp.json /node
 reply/node_ping_tcp.json /rtt_ms
 reply/node_ping_tcp.json /wire
+reply/node_remove.json /kind
+reply/node_remove.json /node
+reply/node_remove.json /removed
 reply/node_stop.json /jobs
 reply/node_stop.json /kind
 reply/node_stop.json /node
@@ -2817,11 +2822,12 @@ request/node_close.json /op
 request/node_id.json /op
 request/node_invite.json /op
 request/node_invite_at_an_address.json /op
+request/node_invite_through_a_tunnel.json /op
 request/node_join.json /code
 request/node_join.json /op
 request/node_list.json /op
-request/node_remove.json /node
-request/node_remove.json /op
 request/node_ping.json /node
 request/node_ping.json /op
+request/node_remove.json /node
+request/node_remove.json /op
 request/node_stop.json /op

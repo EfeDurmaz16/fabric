@@ -801,6 +801,11 @@ pub enum Request {
         /// than the node allows, for the longest it allows.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_ms: Option<u64>,
+        /// `addr` is the end of a tunnel to this node, so no port is opened
+        /// to the network (ADR 0035). The caller keeps the reply's `listen`
+        /// for the next start, because the tunnel leads there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tunnel: bool,
     },
     /// Pairs this node and the one that made the code with each other.
     NodeJoin {
@@ -1527,13 +1532,14 @@ pub fn capabilities() -> Vec<&'static str> {
 impl Request {
     /// The optional fields of requests a node lists as `<op>.<field>` once
     /// it applies them; a node that does not know one ignores it.
-    pub const FIELDS: [&'static str; 6] = [
+    pub const FIELDS: [&'static str; 7] = [
         "harness_started.planned",
         "harness_started.version",
         "managed_submit.policy.platform",
         "managed_create.policy.platform",
         "managed_consumer_plan.plan.policy.platform",
         "managed_consumer_admit.plan.policy.platform",
+        "node_invite.tunnel",
     ];
 
     /// The capabilities, beyond its op, a node must list for this request
@@ -1560,6 +1566,10 @@ impl Request {
             if version.is_some() {
                 needs.push(Self::FIELDS[1]);
             }
+        }
+        // An older node would open a port to the network instead.
+        if let Request::NodeInvite { tunnel: true, .. } = self {
+            needs.push(Self::FIELDS[6]);
         }
         // Older daemons ignore optional fields. Never let one drop a hard
         // placement constraint. Facade messages have their own strict parser.

@@ -267,15 +267,24 @@ impl Client {
     }
 
     /// Opens a one-time invite, for at most `ttl_ms`, that names `addr` or
-    /// the addresses of the node's machine.
+    /// the addresses of the node's machine. With `tunnel`, `addr` is the end
+    /// of a tunnel to the node, which then opens no port to the network.
     pub async fn node_invite(
         &self,
         addr: Option<String>,
         ttl_ms: Option<u64>,
+        tunnel: bool,
         on_event: impl FnMut(Event),
     ) -> Result<Invited, ClientError> {
         match self
-            .call(&Request::NodeInvite { addr, ttl_ms }, on_event)
+            .call(
+                &Request::NodeInvite {
+                    addr,
+                    ttl_ms,
+                    tunnel,
+                },
+                on_event,
+            )
             .await?
         {
             Reply::NodeInvite(reply) => Ok(reply),

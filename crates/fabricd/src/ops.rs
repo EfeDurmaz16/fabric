@@ -140,9 +140,11 @@ impl Node {
             }
             Request::NodeList => Reply::NodeList(self.node_list()),
             Request::NodePing { node } => Reply::NodePing(self.node_ping(node).await?),
-            Request::NodeInvite { addr, ttl_ms } => {
-                Reply::NodeInvite(self.node_invite(addr.as_deref(), ttl_ms)?)
-            }
+            Request::NodeInvite {
+                addr,
+                ttl_ms,
+                tunnel,
+            } => Reply::NodeInvite(self.node_invite(addr.as_deref(), ttl_ms, tunnel)?),
             Request::NodeJoin { code } => Reply::NodeJoin(self.node_join(&code).await?),
             Request::NodeRemove { node } => Reply::NodeRemove(self.node_remove(node).await?),
             Request::NodeClose => Reply::NodeClose(self.node_close()?),

@@ -26,11 +26,14 @@ pub(crate) struct InviteArgs {
     /// Where the other machine reaches this one. Without it, the code holds this machine's own network addresses.
     #[arg(long, value_name = "HOST:PORT")]
     addr: Option<HostPort>,
+    /// The address leads here through a tunnel, such as ssh -L. No port is opened to the network, and this node keeps its port after a restart.
+    #[arg(long, requires = "addr")]
+    tunnel: bool,
     /// Close the invite sooner than after 10 minutes, in milliseconds.
     #[arg(long, value_name = "MS", default_value_t = MAX_TTL_MS, value_parser = clap::value_parser!(u64).range(1..=MAX_TTL_MS))]
     ttl_ms: u64,
     /// Stop listening for other machines, also after a restart, and close the open invite. Connections that are open stay.
-    #[arg(long, conflicts_with_all = ["addr", "ttl_ms"])]
+    #[arg(long, conflicts_with_all = ["addr", "ttl_ms", "tunnel"])]
     close: bool,
 }
 
@@ -54,6 +57,7 @@ pub(crate) async fn invite(
         .node_invite(
             args.addr.as_ref().map(ToString::to_string),
             Some(args.ttl_ms),
+            args.tunnel,
             |_| {},
         )
         .await
@@ -75,7 +79,12 @@ pub(crate) async fn invite(
     }
     // Before the code is shown: a machine that pairs keeps this address, so
     // the next start has to use it again.
-    match Serve::widen(state.root(), listen) {
+    let kept = if args.tunnel {
+        Serve::pin(state.root(), listen)
+    } else {
+        Serve::widen(state.root(), listen)
+    };
+    match kept {
         Ok(true) => {}
         Ok(false) => notes.push(format!(
             "This node has no saved start settings. After a stop, start it with fabric serve --listen {listen}."
