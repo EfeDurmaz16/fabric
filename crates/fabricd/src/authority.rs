@@ -1280,7 +1280,7 @@ fn open_existing(place: &Place, ids: &watch::Sender<Ids>) -> Holder {
         .and_then(|list| {
             let mut known = crate::managers::read(&place.managers).map_err(|e| e.to_string())?;
             match known.remove(&list) {
-                Some(now) => learn(place, &mut journal, &now).map_err(|e| e.to_string()),
+                Some(now) => learn(place, &mut journal, &now),
                 None => Ok(()),
             }
         });
@@ -1367,9 +1367,14 @@ fn serve(
             }
             Call::Read(work) => work(holder.read()),
             Call::HandOver(now, reply) => {
-                let answer = hand_over(place, &mut holder, &now);
-                if matches!(holder, Holder::HandedOver(..)) {
-                    presence = Presence::default();
+                let fenced = matches!(holder, Holder::HandedOver(..));
+                let answer = hand_over(place, &mut holder, ids, &now);
+                match &holder {
+                    Holder::HandedOver(..) => presence = Presence::default(),
+                    Holder::Open(journal) if fenced => {
+                        track_live(place, journal, &mut presence, mono_ms());
+                    }
+                    _ => {}
                 }
                 if !matches!(answer, Ok(Word::Known)) {
                     bump();
@@ -1688,7 +1693,14 @@ pub(crate) enum Word {
     GoesOn,
     /// Another machine manages the jobs.
     Replaced,
+    /// This machine manages them again after another one did, and this
+    /// journal, put back since, is from before that.
+    Outdated,
 }
+
+/// Why nothing is done with a journal that is `Word::Outdated`: every
+/// machine would refuse what it sends out, and nothing would say why.
+const OUTDATED: &str = "this list of jobs is an old copy: another machine managed the jobs after it was made and gave them back. Put a newer copy in its place, or move it away to begin a new list";
 
 fn word(place: &Place, journal: &Journal, now: &Succession) -> Result<Word, CommitError> {
     let known = journal.succession()?;
@@ -1697,20 +1709,25 @@ fn word(place: &Place, journal: &Journal, now: &Succession) -> Result<Word, Comm
             Word::Known
         } else if now.manager() != place.node {
             Word::Replaced
-        } else if now.goes_on_from(&known) {
+        } else if journal.may_go_on(now)? {
             Word::GoesOn
+        } else if known.manager() == place.node {
+            Word::Outdated
         } else {
+            // The jobs come back from the other machine, and `take_over`
+            // brings the journal that says so.
             Word::Known
         },
     )
 }
 
 /// Writes into the journal what `now` says about who manages its jobs.
-fn learn(place: &Place, journal: &mut Journal, now: &Succession) -> Result<(), CommitError> {
-    match word(place, journal, now)? {
+fn learn(place: &Place, journal: &mut Journal, now: &Succession) -> Result<(), String> {
+    match word(place, journal, now).map_err(|e| e.to_string())? {
         Word::Known => Ok(()),
-        Word::GoesOn => journal.go_on(now),
-        Word::Replaced => journal.retire(now),
+        Word::GoesOn => journal.go_on(now).map_err(|e| e.to_string()),
+        Word::Replaced => journal.retire(now).map_err(|e| e.to_string()),
+        Word::Outdated => Err(OUTDATED.to_owned()),
     }
 }
 
@@ -1752,14 +1769,26 @@ fn take_over(
 
 /// Ends this machine's part when `now` says that another one manages the
 /// jobs of this journal.
-fn hand_over(place: &Place, holder: &mut Holder, now: &Succession) -> Result<Word, AuthorityError> {
+fn hand_over(
+    place: &Place,
+    holder: &mut Holder,
+    ids: &watch::Sender<Ids>,
+    now: &Succession,
+) -> Result<Word, AuthorityError> {
     let (Holder::Open(journal) | Holder::HandedOver(journal, _)) = holder else {
         return Ok(Word::Known);
     };
     let word = word(place, journal, now)?;
     match word {
         Word::Known => {}
-        Word::GoesOn => journal.go_on(now)?,
+        Word::Outdated => *holder = stopped(&OUTDATED),
+        Word::GoesOn => {
+            journal.go_on(now)?;
+            if matches!(holder, Holder::HandedOver(..)) {
+                drop(std::mem::replace(holder, Holder::Absent));
+                *holder = open_existing(place, ids);
+            }
+        }
         Word::Replaced => {
             let kept = journal.retire(now);
             // Whether or not the disk took it, this machine writes no more.

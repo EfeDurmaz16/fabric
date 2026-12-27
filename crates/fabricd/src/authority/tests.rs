@@ -846,19 +846,55 @@ async fn a_failover_onto_the_unavailable_node_is_refused() {
     );
 }
 
-/// `journal`'s list, handed to `to`.
-async fn handed_to(authority: &Authority, to: NodeId) -> Succession {
-    let now = authority
-        .with_journal(false, |journal| Ok(journal.succession()?))
-        .await
-        .unwrap();
-    let term = now.term().next().unwrap();
-    now.then(fabric_core::managed::Appointment {
-        term,
-        from: NODE,
+/// The step after `now` that names `to`, `terms` later.
+fn step(now: &Succession, terms: u64, to: NodeId) -> fabric_core::managed::Appointment {
+    fabric_core::managed::Appointment {
+        term: fabric_core::managed::Term::new(now.term().get() + terms).unwrap(),
+        from: now.manager(),
         to,
         signature: fabric_core::managed::succession::Signature::from_bytes([0; 64]),
-    })
+    }
+}
+
+async fn list_of(authority: &Authority) -> Succession {
+    authority
+        .with_journal(false, |journal| Ok(journal.succession()?))
+        .await
+        .unwrap()
+}
+
+/// `journal`'s list, handed to `to`.
+async fn handed_to(authority: &Authority, to: NodeId) -> Succession {
+    let now = list_of(authority).await;
+    now.then(step(&now, 1, to))
+}
+
+/// A journal put back from before this machine ended a backup hears first
+/// from that backup, which took over, and then of its own later term. One
+/// from before another machine managed the jobs is not used at all.
+#[tokio::test]
+async fn a_journal_put_back_goes_on_or_says_that_it_is_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path());
+    let authority = Authority::start(&state, NODE).unwrap();
+    let (_, token) = running_on_runner(&authority, RecoveryPolicy::RestartFromAcknowledged).await;
+    let founded = list_of(&authority).await;
+    let away = founded.then(step(&founded, 1, RUNNER));
+    authority.hand_over(away).await.unwrap();
+    let on = founded.renewed(step(&founded, 2, NODE));
+    authority.hand_over(on.clone()).await.unwrap();
+
+    assert_eq!(list_of(&authority).await, on);
+    authority.submit(create("another")).await.unwrap();
+    let later = mono_ms() + 10 * UNAVAILABLE_AFTER_MS;
+    let silent = authority.tick(later).await.unwrap();
+    assert_eq!(silent.len(), 1, "{token:?} is watched again");
+
+    let through = on.then(step(&on, 1, RUNNER));
+    let back = through.then(step(&through, 1, NODE));
+    authority.hand_over(back).await.unwrap();
+    let refused = authority.submit(create("one-more")).await.unwrap_err();
+    assert!(refused.to_string().contains("old copy"), "{refused}");
 }
 
 /// The machine that managed a list still shows it after another one took it

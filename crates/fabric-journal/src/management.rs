@@ -24,6 +24,8 @@ use crate::{
 
 const SUCCESSION: &str = "succession";
 const BACKUP: &str = "backup";
+/// How this machine managed the jobs before `retire`.
+const MANAGED: &str = "managed_before";
 const APPOINTED: &str = "appointed_term";
 const OWNER: &str = "authority_node";
 
@@ -229,22 +231,47 @@ impl Journal {
         Ok(Some(own))
     }
 
-    /// Records that this machine goes on managing these jobs under `on`, a
-    /// later term it gave itself before this journal was put back.
+    /// Whether `on` is this machine going on with these jobs under a later
+    /// term that it gave itself and that this journal, put back since, does
+    /// not have. A word from in between may have retired it already.
+    pub fn may_go_on(&self, on: &Succession) -> Result<bool, CommitError> {
+        let now = self.succession()?;
+        let own = stored(&self.conn, MANAGED)?.unwrap_or_else(|| now.clone());
+        Ok(on.manager() == self.authority()?
+            && on.standing() > now.standing()
+            && on.goes_on_from(&own))
+    }
+
+    /// Records that this machine goes on managing these jobs under `on`. The
+    /// backup this journal names was ended or replaced by it.
     pub fn go_on(&mut self, on: &Succession) -> Result<(), CommitError> {
-        if !on.goes_on_from(&self.succession()?) {
+        if !self.may_go_on(on)? {
             return Err(CommitError::Succession("another machine managed the jobs"));
         }
-        self.keep(|tx| set(tx, SUCCESSION, &hex(&on.encode())))
+        // Whom it chose under that term is not known here, so the next
+        // choice goes above it.
+        let given = on.term().next().ok_or(CommitError::Overflow)?;
+        self.keep(|tx| {
+            set(tx, SUCCESSION, &hex(&on.encode()))?;
+            set(tx, APPOINTED, &given.to_string())?;
+            tx.execute("DELETE FROM meta WHERE key IN (?1, ?2)", [BACKUP, MANAGED])?;
+            Ok(())
+        })
     }
 
     /// Records that another machine manages these jobs now.
     pub fn retire(&mut self, by: &Succession) -> Result<(), CommitError> {
-        not_below(&self.succession()?, by)?;
-        if by.manager() == self.authority()? {
+        let (now, own) = (self.succession()?, self.authority()?);
+        not_below(&now, by)?;
+        if by.manager() == own {
             return Err(CommitError::Succession("it names this machine"));
         }
-        self.keep(|tx| set(tx, SUCCESSION, &hex(&by.encode())))
+        self.keep(|tx| {
+            if now.manager() == own {
+                set(tx, MANAGED, &hex(&now.encode()))?;
+            }
+            set(tx, SUCCESSION, &hex(&by.encode()))
+        })
     }
 
     /// Makes `node` the manager of this copy of the journal, under `next`.
@@ -258,7 +285,7 @@ impl Journal {
         self.keep(|tx| {
             set(tx, OWNER, &node.to_string())?;
             set(tx, SUCCESSION, &hex(&next.encode()))?;
-            tx.execute("DELETE FROM meta WHERE key = ?1", [BACKUP])?;
+            tx.execute("DELETE FROM meta WHERE key IN (?1, ?2)", [BACKUP, MANAGED])?;
             tx.execute(
                 "INSERT INTO handed_over (attempt_id)
                  SELECT attempt_id FROM attempts
@@ -464,8 +491,13 @@ mod tests {
 
         let mut old = Fixture::new();
         assert_eq!(old.journal.succession().unwrap(), founded);
+        // It may hear first from desk, which took over and did not know.
+        old.journal.retire(&desk).unwrap();
         old.journal.go_on(&on).unwrap();
         assert_eq!(old.journal.succession().unwrap(), on);
+        assert_eq!(old.journal.backup().unwrap(), None);
+        let shelf = old.journal.appoint(SHELF, unsigned).unwrap();
+        assert!(shelf.before().term() > on.term().next().unwrap());
 
         let mut old = Fixture::new();
         let back = desk.then(step(&desk, term(2), NODE, &unsigned).unwrap());
