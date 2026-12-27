@@ -46,7 +46,14 @@ export type Fleet = {
   error: string | null
 }
 
-export type Machine = { node: string; this: boolean; connected: boolean }
+export type Machine = {
+  node: string
+  this: boolean
+  connected: boolean
+  name?: string | null
+  version?: string | null
+  incompatible?: boolean
+}
 export type AgentState =
   | "ready"
   | "signed_out"
@@ -121,7 +128,12 @@ export function machineName(
   details: Record<string, Detail | null>,
 ) {
   if (!node) return "Not placed yet"
-  if (machines.find((m) => m.node === node)?.this) return "This machine"
+  const machine = machines.find((m) => m.node === node)
+  if (machine?.this) return "This machine"
+  if (machine?.name) {
+    const twins = machines.filter((m) => m.name === machine.name).length
+    return twins > 1 ? `${machine.name} ${node.slice(4, 9)}` : machine.name
+  }
   const os = details[node]?.os
   const kind =
     os === "macos" ? "Mac" : os === "linux" ? "Linux machine" : "Machine"

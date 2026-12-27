@@ -401,7 +401,8 @@ export function Machines({ view }: { view: View }) {
           <span>Jobs</span>
           <span />
         </div>
-        {machines.map(({ node, connected, this: own }) => {
+        {machines.map((machine) => {
+          const { node, connected, this: own } = machine
           const detail = details[node]
           const ready = AGENTS.filter(
             ([agent]) => detail?.agents[agent] === "ready",
@@ -414,12 +415,19 @@ export function Machines({ view }: { view: View }) {
                 <p>
                   {[
                     detail?.os && (systems[detail.os] ?? detail.os),
-                    detail?.version && `Fabric ${detail.version}`,
-                    !connected && "Not connected",
+                    (detail?.version ?? machine.version) &&
+                      `Fabric ${detail?.version ?? machine.version}`,
+                    !connected && !machine.incompatible && "Not connected",
                   ]
                     .filter(Boolean)
                     .join(", ")}
                 </p>
+                {machine.incompatible && (
+                  <p className="warn">
+                    It cannot work with this machine. Install the same Fabric on
+                    both.
+                  </p>
+                )}
               </div>
               <span className="tags">
                 {ready.length ? (

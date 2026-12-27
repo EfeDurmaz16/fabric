@@ -30,10 +30,15 @@ fn machines(own: &Value, peers: &Value) -> Option<Value> {
     let this = own["node"]["node"].as_str().filter(|id| node_id(id))?;
     let mut rows = vec![json!({"node":this,"this":true,"connected":true})];
     for peer in peers["peers"].as_array()? {
+        // Labels from the other machine: short, and shown as text only.
+        let label = |key: &str| peer[key].as_str().filter(|text| text.len() <= 64);
         rows.push(json!({
             "node":peer["node"].as_str().filter(|id| node_id(id))?,
             "this":false,
             "connected":peer["connected"].as_bool()?,
+            "name":label("name"),
+            "version":label("version"),
+            "incompatible":peer["incompatible"] == true,
         }));
     }
     Some(json!(rows))
@@ -248,12 +253,15 @@ mod tests {
     const NODE: &str = "fab1aeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaq";
 
     #[test]
-    fn a_machine_lists_its_id_and_nothing_else_the_node_knows() {
+    fn a_machine_lists_its_labels_and_never_its_address() {
         let own = json!({"node":{"node":NODE,"listen":"private"}});
-        let peers = json!({"peers":[{"node":NODE,"connected":false,"addrs":["private"]}]});
+        let peers = json!({"peers":[{"node":NODE,"connected":false,"addrs":["private"],"name":"desk","version":"x".repeat(65)}]});
         let rows = machines(&own, &peers).unwrap();
         assert_eq!(rows[0], json!({"node":NODE,"this":true,"connected":true}));
-        assert_eq!(rows[1], json!({"node":NODE,"this":false,"connected":false}));
+        assert_eq!(
+            rows[1],
+            json!({"node":NODE,"this":false,"connected":false,"name":"desk","version":null,"incompatible":false})
+        );
         let bad = json!({"peers":[{"node":"--help","connected":true}]});
         assert!(machines(&own, &bad).is_none());
     }

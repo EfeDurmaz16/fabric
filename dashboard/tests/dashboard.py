@@ -159,7 +159,7 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
         assert set(json.loads(data)) == {"os", "arch", "version", "slots", "agents"}
         if fab is None:
             # A peer with another home directory is still described.
-            assert machines["machines"][1] == {"node": PRIMARY, "this": False, "connected": True}
+            assert machines["machines"][1] == {"node": PRIMARY, "this": False, "connected": False, "name": "desk", "version": "0.4.0", "incompatible": True}
             _, data = request("/api/machines/" + PRIMARY, 200, auth)
             assert json.loads(data)["agents"] == {"claude": "signed_out", "codex": "missing"}
             assert b"private" not in data
@@ -382,7 +382,7 @@ fi
 case "$*" in
   "ps --json") echo '{"jobs":[],"outcomes":[],"left_out":0}' ;;
   "node id --json") echo '{"node":{"node":"PEER","listen":"private"}}' ;;
-  "node ls --json") echo '{"peers":[{"node":"PEER","addrs":["private"],"connected":true}]}' ;;
+  "node ls --json") echo '{"peers":[{"node":"PEER","addrs":["private"],"connected":false,"name":"desk","version":"0.4.0","incompatible":true}]}' ;;
   "doctor --json") echo '{"report":{"kind":"facts","facts":[{"name":"home","value":"private"}]}}' ;;
   "doctor --peer PEER --json")
     echo '{"reason":"preflight","data":{"report":{"peer":"PEER","rows":[{"fact":"home","here":"a","peer":"private","outcome":"refuse_always"},{"fact":"claude.version","peer":"2"},{"fact":"claude.login","peer":"no"}]}}}' >&2
