@@ -50,6 +50,7 @@
 # Guides
 
 - [Two Macs](guides/two-macs.md)
+- [Add a cloud machine](guides/cloud-machine.md)
 - [Headless turns](guides/headless.md)
 - [Modal VM checkpoint](guides/modal-handoff.md)
 - [Managed jobs](guides/managed-jobs.md)
@@ -114,6 +115,7 @@
   - [ADR 0032: Compress SSH push metadata against the shared head](adr/0032-incremental-ssh-metadata.md)
   - [ADR 0033: Pair two nodes with a one-time invite](adr/0033-pair-with-a-one-time-invite.md)
   - [ADR 0034: What an agent may do with the fabric command](adr/0034-what-an-agent-may-do-with-fabric.md)
+  - [ADR 0035: Add a machine over SSH](adr/0035-add-a-machine-over-ssh.md)
 <!-- adr:end -->
 
 # Project

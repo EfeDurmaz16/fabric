@@ -140,6 +140,9 @@ Tailscale. If the other machine cannot reach the first one, allow the port in
 the firewall, or name an address that works with
 `fabric invite --addr HOST:PORT`.
 
+For a server you can `ssh` into, `fabric add USER@HOST` does all of this from
+here, and only SSH has to be open: [Add a cloud machine](../guides/cloud-machine.md).
+
 To pair by hand instead, start a [reachable worker](../guides/two-macs.md)
 with a working harness. Exchange `fabric node id` values through a trusted
 channel. On the worker run `fabric node add "$AUTHORITY_ID"`. On the

@@ -17,6 +17,7 @@ Set up a node:
   stop             Stop this machine's node. It asks first when jobs run here
   invite           Let another machine join this one: print a code that works once, for 10 minutes
   join             Join the machine that made a code with fabric invite, starting this machine's node if needed
+  add              Make a server you can ssh into one of your machines: install and start Fabric there, pair, connect through SSH
   connect          Check or pair a trusted worker by its verified identity
   serve            Run the node daemon in the foreground
   node             Read this node's identity and pair it with other nodes
@@ -123,6 +124,7 @@ Options:
       --addr <HOST:PORT>  Where the other machine reaches this one. Without it, the code holds this machine's own network addresses
       --close             Stop listening for other machines, also after a restart, and close the open invite. Connections that are open stay
       --ttl-ms <MS>       Close the invite sooner than after 10 minutes, in milliseconds [default: 600000]
+      --tunnel            The address leads here through a tunnel, such as ssh -L. No port is opened to the network, and this node keeps its port after a restart
 
 Global Options: See `fabric --help`
 
@@ -158,6 +160,31 @@ Examples:
     fabric join
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-join
+```
+
+### `fabric add`
+
+```text
+Usage: fabric add [OPTIONS] <USER@HOST>
+Make a server you can ssh into one of your machines: install and start Fabric there, pair, connect through SSH
+
+Arguments:
+  <USER@HOST>  The machine as you name it to ssh: HOST, USER@HOST, or a Host of your ~/.ssh/config
+
+Options:
+      --plan  Look at the machine and print what would be done. Nothing changes
+      --yes   Do it without asking
+
+Global Options: See `fabric --help`
+
+Examples:
+  See what it would do there
+    fabric add <USER@HOST> --plan
+
+  Add the server
+    fabric add <USER@HOST>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-add
 ```
 
 ### `fabric connect`

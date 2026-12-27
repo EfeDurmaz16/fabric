@@ -84,6 +84,13 @@ prints on the second one. Both need Fabric and the same network or VPN.
 fabric invite
 ```
 
+For a server you can `ssh` into, one command here is enough. It installs and
+starts Fabric there and needs no open port but SSH ([guide](docs/guides/cloud-machine.md)).
+
+```sh
+fabric add user@host
+```
+
 `fabric node ls` then shows the second machine by its name. `fabric stop` stops
 a node, and `fabric init --at-login` starts it with your computer.
 
