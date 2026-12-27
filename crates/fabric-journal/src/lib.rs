@@ -659,12 +659,10 @@ fn foreign_keys_hold(conn: &Connection) -> Result<(), rusqlite::Error> {
 
 /// Copies the journal to `<name>.v<version>` before a migration changes it.
 /// An earlier release does not open what a later one migrated, so without
-/// this copy nothing could go back. A copy that is there already is kept.
+/// this copy nothing could go back. It takes the place of one from an update
+/// before: who went back and updates again has newer jobs in this one.
 fn keep_as_it_was(conn: &Connection, path: &Path, version: u32) -> Result<(), OpenError> {
     let copy = beside(path, &format!(".v{version}"));
-    if copy.exists() {
-        return Ok(());
-    }
     let tmp = beside(path, &format!(".v{version}.tmp"));
     remove_if_present(&tmp)?;
     let Some(text) = tmp.to_str() else {
