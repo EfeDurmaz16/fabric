@@ -73,18 +73,30 @@ fn project_activity(value: &Value) -> Option<Value> {
     Some(activity)
 }
 
+/// A machine's facts. They have their own places, so the job list never waits
+/// for a tool on another machine. A comparison that finds a difference a move
+/// would refuse, such as another home directory, is a failure to the CLI. Its
+/// error line still holds the whole report, which is all that is asked here.
+pub(crate) async fn doctor(args: &[&str]) -> Option<Value> {
+    static DOCTORS: Semaphore = Semaphore::const_new(2);
+    let (done, out, err) = read(args, &DOCTORS, Duration::from_secs(30)).await?;
+    if done {
+        return serde_json::from_slice(&out).ok();
+    }
+    let mut refused: Value = serde_json::from_slice(&err).ok()?;
+    (refused["reason"] == "preflight").then(|| refused["data"].take())
+}
+
 pub(crate) async fn command(args: &[&str]) -> Option<Value> {
-    read(args, &READERS, Duration::from_secs(10)).await
+    let (done, out, _) = read(args, &READERS, Duration::from_secs(10)).await?;
+    done.then(|| serde_json::from_slice(&out).ok())?
 }
 
-/// For a command that asks tools on another machine. It has its own places,
-/// so the job list never waits for it.
-pub(crate) async fn slow_command(args: &[&str]) -> Option<Value> {
-    static SLOW: Semaphore = Semaphore::const_new(2);
-    read(args, &SLOW, Duration::from_secs(30)).await
-}
-
-async fn read(args: &[&str], places: &'static Semaphore, limit: Duration) -> Option<Value> {
+async fn read(
+    args: &[&str],
+    places: &'static Semaphore,
+    limit: Duration,
+) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     let exe = env::var_os("FABRIC_BIN").unwrap_or_else(|| OsString::from("fabric"));
     timeout(limit, async {
         let _permit = places.acquire().await.ok()?;
@@ -93,22 +105,18 @@ async fn read(args: &[&str], places: &'static Semaphore, limit: Duration) -> Opt
             .arg("--json")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .ok()?;
-        let mut data = Vec::new();
-        let n = child
-            .stdout
-            .take()?
-            .take(LIMIT + 1)
-            .read_to_end(&mut data)
-            .await
-            .ok()?;
-        if n as u64 > LIMIT || !child.wait().await.ok()?.success() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut stdout = child.stdout.take()?.take(LIMIT + 1);
+        let mut stderr = child.stderr.take()?.take(LIMIT + 1);
+        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)).ok()?;
+        if out.len().max(err.len()) as u64 > LIMIT {
             return None;
         }
-        serde_json::from_slice(&data).ok()
+        Some((child.wait().await.ok()?.success(), out, err))
     })
     .await
     .ok()

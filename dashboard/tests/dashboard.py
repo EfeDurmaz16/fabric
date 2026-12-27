@@ -64,7 +64,7 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
             and token not in cookie["Cookie"]
         )
         auth = {**cookie, "X-Fabric-Token": token}
-        for path in ["/api/fleet", "/api/batches/" + "a" * 64 + "/diff"]:
+        for path in ["/api/fleet", "/api/machines", "/api/machines/this", "/api/batches/" + "a" * 64 + "/diff"]:
             request(path, 403, cookie)
             request(path, 403, {"X-Fabric-Token": token})
             request(path, 403, {**cookie, "X-Fabric-Token": entry.fragment})
@@ -86,7 +86,7 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
             "Content-Type": "application/json",
             "X-Fabric-Action": "1",
         }
-        for route in ["/api/plan", "/api/run", "/api/preview", "/api/verify", "/api/accept"]:
+        for route in ["/api/plan", "/api/run", "/api/preview", "/api/verify", "/api/accept", "/api/remove", "/api/cancel"]:
             for key in action:
                 incomplete = action.copy()
                 del incomplete[key]
@@ -106,6 +106,11 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
                 json.dumps({"batch": "a" * 64, "jobs": ["0" * 26], "digest": "2" * 64}),
             )
             assert "Preview" in json.loads(failure)["error"]
+        for key in action:
+            incomplete = {k: v for k, v in action.items() if k != key}
+            request("/api/invite", 403, incomplete, "{}")
+        if not writable:
+            request("/api/invite", 403, action, "{}")
         request("/api/arbitrary", 403, action, "{}")
         request("/api/plan", 413, action, "x" * 16385)
         for path in ["/app.css", "/app.js"]:
@@ -146,6 +151,21 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
                 }))
         if not (writable and capsule):
             assert "capsule" not in fleet
+        request("/api/machines/--help", 400, auth)
+        _, data = request("/api/machines", 200, auth)
+        machines = json.loads(data)
+        assert machines["error"] is None and machines["machines"][0]["this"]
+        _, data = request("/api/machines/this", 200, auth)
+        assert set(json.loads(data)) == {"os", "arch", "version", "slots", "agents"}
+        if fab is None:
+            # A peer with another home directory is still described.
+            assert machines["machines"][1] == {"node": PRIMARY, "this": False, "connected": True}
+            _, data = request("/api/machines/" + PRIMARY, 200, auth)
+            assert json.loads(data)["agents"] == {"claude": "signed_out", "codex": "missing"}
+            assert b"private" not in data
+        if writable:
+            _, data = request("/api/invite", 200, action, "{}")
+            assert json.loads(data)["command"].startswith("fabric join ")
         request("/api/batches/--help/diff", 404, auth)
         request("/api/batches/" + "a" * 64 + "/diff", 404, auth)
         if fab is None:
@@ -195,7 +215,8 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
         batch = json.loads(batch)
         assert fab("ps", batch["batch"], "--watch")["succeeded"] == 2
         _, overview = request("/api/fleet", 200, auth)
-        assert len(json.loads(overview)["fleet"]["outcomes"]) == 2
+        named = json.loads(overview)["fleet"]["outcomes"]
+        assert sorted(row["title"] for row in named) == ["first", "second"]
         assert "usage" not in json.loads(overview)["fleet"]
         _, results = request("/api/fleet?batch=" + batch["batch"], 200, auth)
         fleet = json.loads(results)["fleet"]
@@ -358,9 +379,18 @@ if [ "$1" = run ]; then
   printf '{"batch":"%064d","digest":"%064d","goals":["one","two"],"files":["hello.txt"],"submitted":false,"capsule":{"primary":"%s","model":"cloud","goal_index":1,"replay_safe":true}}' 0 0 "$FABRIC_DASHBOARD_CAPSULE_PRIMARY"
   exit 0
 fi
-test "$*" = "ps --json" || exit 1
-echo '{"jobs":[],"outcomes":[],"left_out":0}'
-""")
+case "$*" in
+  "ps --json") echo '{"jobs":[],"outcomes":[],"left_out":0}' ;;
+  "node id --json") echo '{"node":{"node":"PEER","listen":"private"}}' ;;
+  "node ls --json") echo '{"peers":[{"node":"PEER","addrs":["private"],"connected":true}]}' ;;
+  "doctor --json") echo '{"report":{"kind":"facts","facts":[{"name":"home","value":"private"}]}}' ;;
+  "doctor --peer PEER --json")
+    echo '{"reason":"preflight","data":{"report":{"peer":"PEER","rows":[{"fact":"home","here":"a","peer":"private","outcome":"refuse_always"},{"fact":"claude.version","peer":"2"},{"fact":"claude.login","peer":"no"}]}}}' >&2
+    exit 1 ;;
+  "invite --json") echo '{"command":"fabric join abc-1","code":"abc-1","ttl_ms":600000}' ;;
+  *) exit 1 ;;
+esac
+""".replace("PEER", PRIMARY))
         exe.chmod(0o700)
         test(exe, home)
         test(exe, home, home)

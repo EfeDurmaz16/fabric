@@ -9,7 +9,7 @@ use tokio::{io::AsyncReadExt, process::Command, sync::Mutex, time::timeout};
 use crate::{
     Project,
     actions::job_id,
-    fleet::{command, slow_command},
+    fleet::{command, doctor},
 };
 
 /// The agents a node reports a version and a sign-in for.
@@ -116,8 +116,8 @@ pub async fn detail(Path(node): Path<String>) -> Result<Json<Value>, StatusCode>
         _ => return Err(StatusCode::BAD_REQUEST),
     };
     let doc = match peer {
-        None => slow_command(&["doctor"]).await,
-        Some(peer) => slow_command(&["doctor", "--peer", peer]).await,
+        None => doctor(&["doctor"]).await,
+        Some(peer) => doctor(&["doctor", "--peer", peer]).await,
     };
     doc.and_then(|doc| facts(&doc, peer))
         .map(|facts| Json(describe(&facts)))
