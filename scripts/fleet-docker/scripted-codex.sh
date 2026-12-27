@@ -5,6 +5,7 @@ if [ "$1" = --version ]; then
     echo 'codex-cli 0.155.1'
     exit 0
 fi
+if [ "$1" = login ]; then exit 0; fi
 [ "$1" = exec ]
 while [ "$1" != -- ]; do shift; done
 goal=$2
