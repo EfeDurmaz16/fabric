@@ -1285,6 +1285,7 @@ fn simple_serve(words: &[OsString]) -> Option<crate::ServeArgs> {
         wire: wire.unwrap_or(crate::Wire::Auto),
         standby_for: None,
         otlp_endpoint: None,
+        at_login: false,
     })
 }
 
@@ -2021,18 +2022,25 @@ fn client_failure(error: &ClientError) -> Failure {
         retryable: None,
         user_action_required: false,
     };
+    let login = match error {
+        ClientError::NoDaemon { path, .. } => path.parent().and_then(crate::login::why_not_running),
+        _ => None,
+    };
     match error {
         ClientError::NoDaemon { path, source } => Failure {
             reason: "no_daemon".to_owned(),
             exit: NO_DAEMON_EXIT,
             action_required: false,
             headline: "No Fabric node is running for this user.".to_owned(),
-            rows: vec![
+            rows: [
                 ("Socket".to_owned(), path.display().to_string()),
                 ("Cause".to_owned(), source.to_string()),
-            ],
+            ]
+            .into_iter()
+            .chain(login.clone().map(|why| ("Login".to_owned(), why)))
+            .collect(),
             next: Some(Next::text("Start one", "fabric init", None)),
-            data: Some(json!({ "socket": path.display().to_string() })),
+            data: Some(json!({ "socket": path.display().to_string(), "login": login })),
             retryable: Some(true),
             user_action_required: false,
         },

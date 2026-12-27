@@ -81,6 +81,18 @@ impl Serve {
             .map(Some)
     }
 
+    /// The same, for a start in this process.
+    pub(crate) fn settings(&self) -> Result<crate::ServeArgs> {
+        let endpoint = self.otlp_endpoint.as_ref();
+        Ok(crate::ServeArgs {
+            standby_for: None,
+            listen: self.listen,
+            wire: Wire::from_str(&self.wire, false).map_err(anyhow::Error::msg)?,
+            otlp_endpoint: endpoint.map(|url| url.parse()).transpose()?,
+            at_login: false,
+        })
+    }
+
     /// The arguments that start the node the same way.
     pub(crate) fn args(&self) -> Vec<String> {
         let mut args = vec![
@@ -110,7 +122,7 @@ pub(crate) fn save_agent(root: &Path, name: &str) -> Result<()> {
 }
 
 /// A reader sees the old file or the new one, and only this user can.
-fn replace(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root)?;
     file.write_all(bytes)?;
     file.persist(root.join(name))?;

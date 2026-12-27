@@ -78,6 +78,7 @@ mod gateway;
 mod gc;
 mod init;
 mod invite;
+mod login;
 mod managed;
 mod psf;
 mod render;
@@ -209,6 +210,9 @@ struct ServeArgs {
     /// exported.
     #[arg(long, value_name = "URL")]
     otlp_endpoint: Option<OtlpEndpoint>,
+    /// What the entry of fabric init --at-login runs: the saved settings, and no start that could run unfinished jobs.
+    #[arg(long, hide = true, conflicts_with_all = ["standby_for", "listen", "wire", "otlp_endpoint"])]
+    at_login: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -845,6 +849,9 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Workspace(command) => workspace::run(&state, &command, run),
         // Keep the server state machines off the stack of ordinary CLI calls.
         // Only the selected server command pays for its pinned allocation.
+        Command::Serve(ServeArgs { at_login: true, .. }) => {
+            Box::pin(login::serve(&client, state, home, run)).await
+        }
         Command::Serve(args) => Box::pin(serve(state, home, args, run)).await,
         Command::Gateway(args) => gateway::serve(client, args).await,
         Command::CodexRunner(args) => {
@@ -959,6 +966,7 @@ async fn serve(
             "fabric init may not start this node the same way again: {error:#}"
         )])?;
     }
+    login::forget_notice(&root);
     // The node runs until stopped, so its identity is context, on
     // standard error; under `--json` it is the one document.
     let listen = node.local_addr()?;

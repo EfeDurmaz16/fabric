@@ -81,6 +81,12 @@ pub(crate) async fn run(
             "{unfinished} unfinished {jobs}. fabric init --resume starts the node and goes on with that work."
         ));
     }
+    if node.is_some() && crate::login::entry(state.root()).is_some() {
+        lines.push(
+            "It starts again at your next login. To change that, run fabric init --at-login off."
+                .to_owned(),
+        );
+    }
     Notes::Stdout.print(&lines)?;
     Ok(ExitCode::SUCCESS)
 }

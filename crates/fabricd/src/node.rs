@@ -920,9 +920,10 @@ fn open_store(dir: &std::path::Path) -> Result<Store, NodeError> {
 /// where the adapters keep departure records and the Claude config lock
 /// under `~/.fabric`, which is the state directory unless `FABRIC_HOME`
 /// names another.
-const STATE_ENTRIES: [&str; 16] = [
+const STATE_ENTRIES: [&str; 18] = [
     crate::model_gate::SOCKET_NAME,
     "agent",
+    "at-login.json",
     "authority.toml",
     "client-env",
     "daemon.lock",
@@ -931,6 +932,7 @@ const STATE_ENTRIES: [&str; 16] = [
     "harness.toml",
     "jobs",
     "locks",
+    "login-notice",
     "managed",
     "node.key",
     "peers",

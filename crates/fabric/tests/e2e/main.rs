@@ -50,6 +50,7 @@ mod init;
 mod invite;
 mod launch;
 mod legacy;
+mod login;
 mod managed;
 mod observability;
 mod opencode;

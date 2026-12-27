@@ -73,11 +73,12 @@ Usage: fabric init [OPTIONS]
 Prepare a private local fleet and check the harness
 
 Options:
-      --check               Check an existing daemon without starting one
-      --harness <HARNESS>   Set up this agent and use it for new jobs. Without it, init finds the installed ones [possible values: codex, claude]
-      --image-output <DIR>  Write a new Docker build context. No image is built or published
-      --image-spec <FILE>   Validate a pinned Linux worker image spec without starting a node
-      --resume              Start a stopped node even when it has unfinished jobs, which can use your model account
+      --at-login [<on|off>]  Also start the node each time you log in, or stop doing that with `off`
+      --check                Check an existing daemon without starting one
+      --harness <HARNESS>    Set up this agent and use it for new jobs. Without it, init finds the installed ones [possible values: codex, claude]
+      --image-output <DIR>   Write a new Docker build context. No image is built or published
+      --image-spec <FILE>    Validate a pinned Linux worker image spec without starting a node
+      --resume               Start a stopped node even when it has unfinished jobs, which can use your model account
 
 Global Options: See `fabric --help`
 
@@ -179,6 +180,7 @@ Usage: fabric serve [OPTIONS]
 Run the node daemon in the foreground
 
 Options:
+      --at-login             What the entry of fabric init --at-login runs: the saved settings, and no start that could run unfinished jobs
       --listen <ADDR>        Where both transports listen [default: 0.0.0.0:7777]
       --otlp-endpoint <URL>  Export one OpenTelemetry span per operation as OTLP/HTTP JSON to this collector, `http://host:port` (spans go to /v1/traces). Without it, `OTEL_EXPORTER_OTLP_ENDPOINT` is read; without both, nothing is exported
       --standby-for <NODE>   Wait for this active local authority to release its state lock, then serve its journal
