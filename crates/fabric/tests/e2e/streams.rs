@@ -79,6 +79,14 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "tests/workspace.rs: workspace_streams_hold_versions_in_words_and_json",
     ),
     ("ps", "direct_fleet.rs: reconnect to submitted attempts"),
+    (
+        "backup",
+        "takeover.rs: a_manager_that_answers_hands_over_every_job",
+    ),
+    (
+        "takeover",
+        "takeover.rs: a_manager_that_answers_hands_over_every_job",
+    ),
     ("accept", "accept.rs: preview and apply verified outputs"),
     (
         "skills add",

@@ -338,6 +338,8 @@ if [ "$1" = exec ] && [ "$2" = --sandbox ]; then
 fi
 if [ "$1" = exec ]; then
     for arg do goal=$arg; done
+    # A job that started before is told so after its goal.
+    goal=$(printf '%s\n' "$goal" | head -n 1)
     case "$FABRIC_HOME/$goal" in
         */authority/Write\ greetings*) file=src/greet.txt; model=local ;;
         */authority/Document\ greetings)
