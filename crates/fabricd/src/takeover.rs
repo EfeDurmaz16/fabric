@@ -370,16 +370,19 @@ impl Node {
                 "no copy of the jobs has arrived here yet, so there is nothing to go on with",
             )
         };
-        let kept = self.backup.kept().ok_or_else(none)?;
-        let copy = kept.copy.clone().ok_or_else(none)?;
-        let looked = {
+        let (kept, copy, looked) = {
+            // A newer copy takes the file of the one before it away.
             let _changing = self.backup.changing.lock().await;
+            let kept = self.backup.kept().ok_or_else(none)?;
+            let copy = kept.copy.clone().ok_or_else(none)?;
             let bytes = self.kept_bytes(&copy).await?;
             let described = copy.clone();
             let scratch = self.backup.scratch();
-            tokio::task::spawn_blocking(move || look(described.split(&bytes).0, &scratch))
-                .await
-                .map_err(|e| NodeError::Task(e.to_string()))??
+            let looked =
+                tokio::task::spawn_blocking(move || look(described.split(&bytes).0, &scratch))
+                    .await
+                    .map_err(|e| NodeError::Task(e.to_string()))??;
+            (kept, copy, looked)
         };
         let running: BTreeSet<NodeId> = looked.restarting.iter().map(|job| job.node).collect();
         Ok(Takeover {
@@ -591,4 +594,50 @@ fn look(journal: &[u8], scratch: &std::path::Path) -> Result<Looked, NodeError> 
         unfinished,
         restarting,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use fabric_core::managed::backup::MAX_COPY_LEN;
+
+    use super::*;
+    use crate::managers::tests::{handed, identity};
+    use crate::ops::tests::node;
+
+    /// Keeps a list that began at `at_ms` as the only copy on `node`.
+    fn keep(node: &Node, dir: &std::path::Path, at_ms: u64) {
+        let laptop = identity(dir, "laptop");
+        let path = dir.join(format!("{at_ms}.sqlite"));
+        let mut journal = Journal::create(&path, laptop.node_id(), at_ms).unwrap();
+        let bytes = journal.copy(MAX_COPY_LEN).unwrap().unwrap();
+        let copy = CopyOf::of(&bytes, bytes.len() as u64, at_ms, Vec::new());
+        let file = node.backup.file(&copy);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, bytes).unwrap();
+        node.backup.kept.send_replace(Some(Arc::new(Kept {
+            by: handed(&journal.succession().unwrap(), &laptop, node.id),
+            copy: Some(copy),
+            missing: Vec::new(),
+            current_at_ms: None,
+            last: false,
+        })));
+    }
+
+    /// A newer copy takes the place of the one before it, whose file goes.
+    #[tokio::test]
+    async fn a_plan_is_made_of_the_copy_that_came_while_it_waited() {
+        let (dir, node) = node();
+        keep(&node, dir.path(), 1_000);
+        let arriving = node.backup.changing.lock().await;
+        let mut plan = Box::pin(node.plan(TakeoverKind::Lost, &[]));
+        tokio::select! {
+            biased;
+            _ = &mut plan => panic!("it did not wait for the copy"),
+            () = tokio::task::yield_now() => {}
+        }
+        keep(&node, dir.path(), 2_000);
+        drop(arriving);
+        assert_eq!(plan.await.unwrap().copied_at_ms, 2_000);
+    }
 }

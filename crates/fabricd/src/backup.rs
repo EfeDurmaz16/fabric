@@ -133,7 +133,7 @@ pub(crate) struct Backup {
     dir: PathBuf,
     /// The batches of the list this machine manages.
     pub(crate) batches: PathBuf,
-    kept: watch::Sender<Option<Arc<Kept>>>,
+    pub(crate) kept: watch::Sender<Option<Arc<Kept>>>,
     /// Held while the copy on disk changes.
     pub(crate) changing: tokio::sync::Mutex<()>,
     served: Arc<Mutex<Served>>,
