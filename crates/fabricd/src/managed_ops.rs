@@ -149,6 +149,10 @@ impl Node {
                 let review = self.review_checkpoint(*request).await?;
                 Ok(Reply::ManagedReviewPreview(Box::new(review)))
             }
+            Request::ManagedReviewChanges(request) => Ok(Reply::ManagedReviewChanges {
+                selection: (*request).into(),
+                directory: self.review_changes(*request).await?,
+            }),
             Request::ManagedReviewBatchDiff {
                 requests,
                 edit_budget,

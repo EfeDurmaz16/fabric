@@ -9,14 +9,16 @@ use fabric_client::api::{
     ManagedReviewStatus, Reason, SystemPath,
 };
 use fabric_core::id::SnapshotId;
-use fabric_core::managed::review_diff::{Change, EDIT_BUDGET};
+use fabric_core::managed::review_diff::{Change, EDIT_BUDGET, LISTING};
 use fabric_core::managed::{
     AcceptedCheckpointPair, GitReviewCandidate, OperationId, ReviewSelection,
 };
 use fabric_core::path::RelPath;
+use fabric_core::snapshot::SnapshotManifest;
 use fabric_journal::{CheckpointReviewApproval, CommitError, Journal, ReviewApprovalRequest};
 use fabric_store::restore::open_up;
 use fabric_store::review::{ReviewDisposition, preview_checkpoint_review};
+use fabric_store::review_changes::prepare_review_changes;
 use fabric_store::review_git::{GitCheckpointReview, preview_git_checkpoint_review};
 use fabric_store::store::{Store, StoreError};
 
@@ -49,13 +51,22 @@ impl Drop for ReviewScratch {
     }
 }
 
-fn preview(
+// Fills a review directory below the given parent.
+type Prepare<T> = fn(
+    &Store,
+    &AcceptedCheckpointPair,
+    ManagedReviewPreviewRequest,
+    &Path,
+) -> Result<(T, ReviewScratch), NodeError>;
+
+// The base, result and target of a review whose scratch directory may be
+// created under `parent`.
+fn review_manifests(
     store: &Store,
     pair: &AcceptedCheckpointPair,
     request: ManagedReviewPreviewRequest,
     parent: &Path,
-) -> Result<(ManagedReviewPreviewResult, ReviewScratch), NodeError> {
-    let parent = fs::canonicalize(parent).map_err(|error| NodeError::io(parent, error))?;
+) -> Result<[SnapshotManifest; 3], NodeError> {
     let base = store.manifest(pair.base())?;
     let result = store.manifest(pair.result())?;
     let target = match store.manifest(request.target) {
@@ -71,7 +82,17 @@ fn preview(
             ));
         }
     }
+    Ok([base, result, target])
+}
 
+fn preview(
+    store: &Store,
+    pair: &AcceptedCheckpointPair,
+    request: ManagedReviewPreviewRequest,
+    parent: &Path,
+) -> Result<(ManagedReviewPreviewResult, ReviewScratch), NodeError> {
+    let parent = fs::canonicalize(parent).map_err(|error| NodeError::io(parent, error))?;
+    let [base, ..] = review_manifests(store, pair, request, &parent)?;
     let (directory, scratch, format, mut conflicts, candidate): (_, _, _, Vec<RelPath>, _) =
         if base.git.is_some() {
             let review = preview_git_checkpoint_review(store, pair, request.target, &parent)
@@ -108,10 +129,7 @@ fn preview(
     conflicts.dedup();
     let conflict_count = u64::try_from(conflicts.len()).unwrap_or(u64::MAX);
     conflicts.truncate(CONFLICT_PATH_LIMIT);
-    let directory = directory
-        .to_str()
-        .ok_or_else(|| refused("the review directory is not UTF-8"))?;
-    let directory = SystemPath::parse(directory).map_err(refused)?;
+    let directory = system_path(&directory)?;
     Ok((
         ManagedReviewPreviewResult {
             base: pair.base(),
@@ -130,6 +148,35 @@ fn preview(
         },
         scratch,
     ))
+}
+
+fn system_path(directory: &Path) -> Result<SystemPath, NodeError> {
+    let directory = directory
+        .to_str()
+        .ok_or_else(|| refused("the review directory is not UTF-8"))?;
+    SystemPath::parse(directory).map_err(refused)
+}
+
+// The changed files and the list the caller proves its checkout against, or
+// nothing when only the full preview can show this comparison.
+fn changes(
+    store: &Store,
+    pair: &AcceptedCheckpointPair,
+    request: ManagedReviewPreviewRequest,
+    parent: &Path,
+) -> Result<(Option<SystemPath>, ReviewScratch), NodeError> {
+    let parent = fs::canonicalize(parent).map_err(|error| NodeError::io(parent, error))?;
+    let [base, result, target] = review_manifests(store, pair, request, &parent)?;
+    let Some(changes) =
+        prepare_review_changes(store, pair, [&base, &target, &result], &parent).map_err(refused)?
+    else {
+        return Ok((None, ReviewScratch(None)));
+    };
+    let scratch = ReviewScratch(Some(changes.root.clone()));
+    let path = changes.root.join(LISTING);
+    let listing = serde_json::to_vec(&changes.listing).map_err(refused)?;
+    fs::write(&path, listing).map_err(|error| NodeError::io(&path, error))?;
+    Ok((Some(system_path(&changes.root)?), scratch))
 }
 
 fn git_candidate(
@@ -334,10 +381,25 @@ impl Node {
         &self,
         request: ManagedReviewPreviewRequest,
     ) -> Result<ManagedReviewPreviewResult, NodeError> {
+        self.prepare_review(request, preview).await
+    }
+
+    pub(crate) async fn review_changes(
+        &self,
+        request: ManagedReviewPreviewRequest,
+    ) -> Result<Option<SystemPath>, NodeError> {
+        self.prepare_review(request, changes).await
+    }
+
+    async fn prepare_review<T: Send + 'static>(
+        &self,
+        request: ManagedReviewPreviewRequest,
+        prepare: Prepare<T>,
+    ) -> Result<T, NodeError> {
         let pair = self.read_review_pair(request).await?;
         let parent = self.cfg.state.root().to_owned();
         let (report, mut scratch) = with_store(&self.store, move |store| {
-            preview(store, &pair, request, &parent)
+            prepare(store, &pair, request, &parent)
         })
         .await?;
         if let Err(error) = self.read_review_pair(request).await {

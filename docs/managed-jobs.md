@@ -2671,6 +2671,26 @@ order on that response or when the batch capability is absent. Keep
 the same remaining excerpt budget across groups. Never retry a refusal,
 a malformed reply or a selection mismatch via a different operation.
 
+#### Read only the changed files of a plain result
+
+`fabric accept` uses the owner socket capability `managed_review_changes`.
+It takes the same selection as `managed_review_preview` and checks the grant
+before and after reading the store. The reply echoes `selection` and gives a
+new private `directory` under the node's state directory, which the owner
+removes when finished. `target` and `child` in it hold only files that differ
+between the two. `listing.json` gives the kind, mode and BLAKE3 hash of every
+file and link of both, changed or not, so a missing file in `target` or
+`child` never means that it is absent from the snapshot.
+
+The authority reads and hashes every object of the base, target and child
+snapshots first, as for a comparison without a directory. It reads each file
+it writes back against the store. A null `directory` means that only the full
+preview can show the comparison, for example for native Git checkpoints or
+an added directory that may be the target's under another spelling. Clients
+can also use the full preview when the capability is absent. A refusal is an
+error and must not trigger a retry via preview. An omitted `directory` is a
+malformed reply.
+
 #### Compare competing Git checkpoints
 
 On the authority, with this branch's `fabric` on PATH, pass two acknowledged

@@ -10,8 +10,9 @@ use fabric_client::api::{
     ManagedReviewPreviewRequest, ManagedReviewPreviewResult, ManagedReviewStatus, Reply, Request,
     SystemPath,
 };
-use fabric_core::id::SnapshotId;
+use fabric_core::id::{ChunkId, SnapshotId};
 use fabric_core::managed::AcceptedCheckpointPair;
+use fabric_core::managed::review_diff::{LISTING, Listing};
 use fabric_journal::{FILE_NAME, Journal};
 
 use crate::checkpoint_inputs::init_git_source;
@@ -105,7 +106,7 @@ fn review_count(node: &Node) -> std::io::Result<usize> {
         .filter(|entry| {
             matches!(
                 entry.path().extension().and_then(|ext| ext.to_str()),
-                Some("review" | "git-review")
+                Some("review" | "git-review" | "changes")
             )
         })
         .count())
@@ -208,6 +209,53 @@ async fn e2e_batch_review_keeps_order_budget_and_refuses_one_invalid_result() ->
         answer.after.as_ref()
     );
     assert_eq!(review_count(&node)?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_owner_reads_only_changed_files_of_a_current_result() -> Fallible {
+    let env = Env::new()?;
+    install_checkpoint_harness(&env)?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    node.start(None)?;
+    let client = Client::new(node.state().join("fabric.sock"));
+    let source = env.root.join("plain");
+    fs::create_dir(&source)?;
+    fs::write(source.join("base.txt"), "shared")?;
+    let base = import(&client, &source).await?;
+    let pair = produce(&env, &node, &client, base, "a", b"answer-a\n").await?;
+    let selection = request_for(pair, base);
+    let changes = |request| Request::ManagedReviewChanges(Box::new(request));
+    let mut wrong = selection;
+    wrong.input.result = base;
+    let mut stale = selection;
+    stale.input.generation = selection.input.generation.next().ok_or("generation")?;
+    for bad in [wrong, stale] {
+        assert!(matches!(
+            client.call(&changes(bad), |_| {}).await,
+            Err(fabric_client::ClientError::Refused(_))
+        ));
+    }
+    assert_eq!(review_count(&node)?, 0);
+    let Reply::ManagedReviewChanges {
+        selection: echoed,
+        directory: Some(directory),
+    } = client.call(&changes(selection), |_| {}).await?
+    else {
+        return Err("expected the changed files".into());
+    };
+    assert_eq!(echoed, selection.into());
+    let root = directory.as_path();
+    assert_eq!(root.parent(), Some(node.state().canonicalize()?.as_path()));
+    assert!(!root.join("target/base.txt").exists() && !root.join("child/base.txt").exists());
+    assert_eq!(fs::read(root.join("child/answer.bin"))?, b"answer-a\n");
+    let listing: Listing = serde_json::from_slice(&fs::read(root.join(LISTING))?)?;
+    let shared = Some(ChunkId::of(b"shared").to_string());
+    for side in [&listing.target, &listing.child] {
+        assert_eq!(side["base.txt"].blake3, shared);
+    }
+    assert!(!listing.target.contains_key("answer.bin"));
+    assert!(listing.child.contains_key("answer.bin"));
     Ok(())
 }
 
