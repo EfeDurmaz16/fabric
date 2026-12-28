@@ -514,6 +514,29 @@ impl Node {
         session.close();
     }
 
+    /// Ends when `peer` opens a session with this node after this call. A
+    /// session this node dials does not count: a caller that tries again on
+    /// it would try without a pause at a peer that takes sessions and
+    /// nothing else.
+    pub(crate) fn returned(&self, peer: NodeId) -> impl Future<Output = ()> + '_ {
+        let accepted = move || lock(&self.opened).get(&(peer, Side::Accepted)).cloned();
+        // Both are taken now and not at the first poll, so none is missed.
+        let mut arrival = self.arrivals.notified();
+        let before = accepted();
+        async move {
+            loop {
+                arrival.await;
+                arrival = self.arrivals.notified();
+                let now = accepted();
+                if now.as_ref().map(Arc::as_ptr) != before.as_ref().map(Arc::as_ptr)
+                    && now.is_some()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Dials `peer` at the addresses the peer book holds for it.
     pub(crate) async fn dial(self: &Arc<Self>, peer: NodeId) -> Result<Arc<Session>, NodeError> {
         let book = self.peers.snapshot();
