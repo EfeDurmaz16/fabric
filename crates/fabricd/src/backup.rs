@@ -139,6 +139,9 @@ pub(crate) struct Backup {
     pub(crate) last_word: LastWord,
     /// Held while the copy on disk changes.
     pub(crate) changing: tokio::sync::Mutex<()>,
+    /// Held while the copy becomes this machine's own list. A copy that
+    /// arrives does not hold it, and can take long.
+    pub(crate) promoting: tokio::sync::Mutex<()>,
     served: Arc<Mutex<Served>>,
     /// Held while a copy is taken, so that many asks at once take one at a
     /// time.
@@ -184,6 +187,7 @@ impl Backup {
             kept: watch::Sender::new(kept),
             last_word: LastWord::default(),
             changing: tokio::sync::Mutex::new(()),
+            promoting: tokio::sync::Mutex::new(()),
             served: Arc::default(),
             copying: tokio::sync::Mutex::new(()),
             node: OnceLock::new(),
@@ -435,6 +439,9 @@ impl Node {
             BackupAsk::Blocks { copy, at } => Ok(self.blocks(peer, copy, &at)),
             BackupAsk::HandOver(by) => self.hand_over(peer, &by).await,
             BackupAsk::Manager(list) => {
+                // While this machine takes a list over, the answer is about
+                // to change.
+                let _promoting = self.backup.promoting.lock().await;
                 let mut known = self.runner.managers.known().into_iter();
                 Ok(BackupAnswer::Manager(
                     known.find(|now| now.lineage() == list),

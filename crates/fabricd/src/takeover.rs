@@ -229,7 +229,7 @@ impl Node {
         }
         let done = async {
             let plan = self.plan(kind, &away).await?;
-            let set_aside = self.promote().await?;
+            let set_aside = self.promote(kind, &name).await?;
             Ok(Takeover {
                 done: true,
                 set_aside: set_aside.map(|path| path.display().to_string()),
@@ -280,6 +280,7 @@ impl Node {
         for _ in 0..TRIES {
             if !self.answers(from).await {
                 self.all_understood(&[from])?;
+                tracing::info!(%from, "the last manager does not answer");
                 return Ok(TakeoverKind::Lost);
             }
             let now = self.backup.kept().filter(|now| now.by == kept.by);
@@ -426,16 +427,31 @@ impl Node {
     }
 
     /// Makes the newest copy this machine's own list.
-    async fn promote(self: &Arc<Self>) -> Result<Option<PathBuf>, NodeError> {
-        // The list this machine had goes aside, and with it the word that
-        // another machine may take it over.
-        self.end_backup().await?;
+    async fn promote(
+        self: &Arc<Self>,
+        kind: TakeoverKind,
+        name: &str,
+    ) -> Result<Option<PathBuf>, NodeError> {
         let _changing = self.backup.changing.lock().await;
         let gone = || NodeError::Task("the copy is no longer here".into());
         let kept = self.backup.kept().ok_or_else(gone)?;
         let copy = kept.copy.clone().ok_or_else(gone)?;
+        // It may have come back since it was looked for, and heard that nobody
+        // took over. One that asks from here on waits.
+        let _promoting = self.backup.promoting.lock().await;
+        if kind == TakeoverKind::Lost && self.open_answers(kept.from(), OPEN_ANSWERS).await {
+            return Err(refused(
+                Reason::BadRequest,
+                format!(
+                    "{name} answers again, so its newest jobs can come along; nothing changed. Run `fabric takeover` again"
+                ),
+            ));
+        }
         let bytes = self.kept_bytes(&copy).await?;
         let journal = copy.split(&bytes).0.to_vec();
+        // The list this machine had goes aside, and with it the word that
+        // another machine may take it over.
+        self.end_backup().await?;
         let before = self.authority.take_over(journal, kept.by.clone()).await?;
         tracing::info!(from = %kept.from(), term = %kept.by.term(), "this machine manages the jobs now");
         self.finish_takeover(&kept).await?;

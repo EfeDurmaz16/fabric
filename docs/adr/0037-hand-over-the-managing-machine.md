@@ -60,7 +60,7 @@ The journal holds goals, results, the digests of facade tokens and the names of 
 `fabric takeover` first finds out whether the laptop answers. A connection can be dead for a while before it says so, so only a new one settles that.
 
 - **It answers.** Desk takes its newest copy, the laptop stops managing on disk, and desk takes the copy of that moment. An answer from before the stop that arrives late does not replace it. No job is lost. A result that desk could not fetch stays on the laptop, and the command says so. If desk stops in between, nobody manages the jobs until the same command goes on.
-- **It does not.** Desk goes on with what it has, after it said how old that is.
+- **It does not.** Desk goes on with what it has, after it said how old that is. If the laptop is back at the last moment, desk changes nothing and says so, because the laptop may have taken a job since.
 
 It shows what restarts and which machines do not answer, and asks. Without a terminal and without `--yes` it is refused with exit code 84 and the plan in `data`. The answer to the question is for the plan shown: when a laptop that answered is gone a moment later, the takeover is refused and not done as the other kind.
 

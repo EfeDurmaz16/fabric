@@ -391,6 +391,46 @@ fn a_backup_that_comes_back_late_is_still_heard() -> Fallible {
     Ok(())
 }
 
+/// laptop is silent long enough to count as lost, and comes back while desk
+/// still waits for cloud. It may take jobs from then on, so desk does not go
+/// on with the copy it has.
+#[test]
+fn a_manager_that_comes_back_during_a_takeover_is_not_lost() -> Fallible {
+    let fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    fleet.copied(0)?;
+    for node in [&fleet.laptop, &fleet.cloud] {
+        signal(node, Signal::STOP)?;
+    }
+    let (said, batch) = std::thread::scope(|scope| {
+        let desk = scope.spawn(|| {
+            let said = fleet.desk.fails(&["takeover", "--yes"]);
+            said.map_err(|e| e.to_string())
+        });
+        // `--yes` looks first and then does it, and the second time counts.
+        // cloud holds it up for 10 more seconds.
+        let lost = "the last manager does not answer";
+        while fleet.desk.log().matches(lost).count() < 2 && !desk.is_finished() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        signal(&fleet.laptop, Signal::CONT)?;
+        fleet
+            .laptop
+            .ok(&["node", "ping", &fleet.desk.id, "--json"])?;
+        let batch = fleet.run(&fleet.laptop, &["one more"])?;
+        let said = desk.join().map_err(|_| "the takeover did not end")??;
+        Ok::<_, Box<dyn std::error::Error>>((said, batch))
+    })?;
+    assert!(said.contains("answers again"), "{said}");
+    signal(&fleet.cloud, Signal::CONT)?;
+    let said = json_of(&fleet.laptop, &["backup"])?;
+    assert!(said["backup"]["managed_by"].is_null(), "{said}");
+    let taken = json_of(&fleet.desk, &["takeover", "--yes"])?;
+    assert_eq!(taken["takeover"]["how"], "planned", "{taken}");
+    json_of(&fleet.desk, &["ps", &batch])?;
+    Ok(())
+}
+
 /// desk is off when laptop starts. The first job waits for it a few seconds
 /// and is then taken, the next one does not wait, and what only reads never
 /// does.
