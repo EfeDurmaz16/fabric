@@ -368,6 +368,49 @@ mod tests {
         drop(held);
     }
 
+    /// The launches of a batch share one connection. When it ends in the
+    /// middle, the launch that fetches and those that wait go on over a
+    /// new one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_that_ends_fails_no_launch_of_a_batch() {
+        let (_a, source) = node();
+        let (_b, here) = node();
+        paired(&source, &here).await;
+        let snapshot = publish(&source, "cut", 400, None);
+        let session = here.session(source.id()).await.unwrap();
+        let mut launches = JoinSet::new();
+        for _ in 0..4 {
+            let (here, from) = (Arc::clone(&here), source.id());
+            launches.spawn(async move {
+                let mut launch = request(1);
+                launch.source = SourceBinding::Snapshot { snapshot };
+                here.fetch_launch_base(Some(from), from, snapshot, &launch)
+                    .await
+            });
+        }
+        begun(&source, &here, snapshot).await;
+        assert!(!is_complete(&here.store, snapshot).await.unwrap());
+        session.close();
+        while let Some(fetched) = timeout(HANDED_ON, launches.join_next()).await.unwrap() {
+            fetched.unwrap().unwrap();
+        }
+    }
+
+    /// A fetch can fail on a connection that works. Other calls use that
+    /// one too, so the launch leaves it open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_the_peer_lacks_leaves_the_connection_open() {
+        let (_a, source) = node();
+        let (_b, here) = node();
+        paired(&source, &here).await;
+        let (from, snapshot) = (source.id(), snap(1));
+        let session = here.session(from).await.unwrap();
+        let launch = request(1);
+        let fetched = here.fetch_launch_base(Some(from), from, snapshot, &launch);
+        assert!(fetched.await.is_err());
+        session.ping(HANDED_ON).await.unwrap();
+    }
+
     /// While objects arrive the tasks wait. Once the peer is silent they
     /// all go on, though the one that has the turn never ends it.
     #[tokio::test(flavor = "multi_thread")]
