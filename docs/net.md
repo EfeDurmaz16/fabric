@@ -188,7 +188,8 @@ Both transports listen on one port, and the node holds them as one
 how QUIC failed, and the connection says which wire served it, so a slow
 path is never silent. A forged handshake fails the dial at once. Another
 node answering at one of the peer's addresses, which a stale address can do,
-only moves the dial on to the next address.
+only moves the dial on to the next address. When one has not answered after
+a second, the next one saved for that peer is tried beside it.
 
 A host that opens sockets and stays silent, or a spoofed source, cannot
 hold up a paired peer: handshakes run in the background with a time limit,

@@ -9,10 +9,12 @@
 //! moves on to the next address.
 
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fabric_core::id::NodeId;
+use tokio::sync::Notify;
 
 use crate::identity::NodeIdentity;
 use crate::invite::{InviteCode, JoinError};
@@ -24,6 +26,9 @@ use crate::transport::{Connection, DIAL_TIMEOUT, Transport, TransportError};
 
 /// How long QUIC gets before the dial falls back to TCP with TLS.
 pub const QUIC_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long an address of a machine is tried alone.
+pub const NEXT_ADDRESS: Duration = Duration::from_secs(1);
 
 /// How many ports a bind to port 0 tries before it reports the TCP port taken.
 pub const EPHEMERAL_TRIES: usize = 8;
@@ -44,8 +49,7 @@ pub enum DialOrder {
 }
 
 /// The most addresses one name's lookup is dialed at, so a name that
-/// resolves to many dead addresses cannot keep `dial_any` from the peer's
-/// next saved address for long.
+/// resolves to many dead addresses does not take long to fail.
 pub const MAX_RESOLVED: usize = 4;
 
 /// The first `MAX_RESOLVED` distinct addresses of a lookup, in its order.
@@ -60,6 +64,15 @@ fn first_resolved(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr
         }
     }
     kept
+}
+
+/// Whether another address may still answer. A forged handshake ends the
+/// dial.
+fn failed_plainly(done: &Result<Dialed, TransportError>) -> bool {
+    !matches!(
+        done,
+        Ok(_) | Err(TransportError::Tls(TlsError::BadSignature))
+    )
 }
 
 /// The addresses to dial for `host`, its lookup bounded by `DIAL_TIMEOUT`.
@@ -253,11 +266,12 @@ impl Endpoint {
 
     /// Dials `peer` at the first of `addrs` that answers, resolving names as needed.
     ///
-    /// A name lookup gets `DIAL_TIMEOUT`, as a dial does, so a resolver
-    /// that does not answer, such as a tailnet name while Tailscale is
-    /// down, costs one bounded wait before the next address is tried. Only
-    /// the first `MAX_RESOLVED` distinct addresses a name resolves to are
-    /// dialed.
+    /// The next address is tried when the one before it failed, or beside
+    /// it after `NEXT_ADDRESS`: the addresses a machine has at home are dead
+    /// on the road, and each would cost its whole timeout.
+    ///
+    /// A name lookup gets `DIAL_TIMEOUT`, as a dial does. Only the first
+    /// `MAX_RESOLVED` distinct addresses a name resolves to are dialed.
     ///
     /// An address where another node answers, which a stale address can
     /// do after DHCP gave it away, is skipped like one that does not
@@ -268,26 +282,61 @@ impl Endpoint {
         peer: NodeId,
         addrs: &[HostPort],
     ) -> Result<Dialed, TransportError> {
-        let mut last = TransportError::NoAddress(peer);
-        for host in addrs {
-            let resolved = match resolve(host).await {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    last = err;
-                    continue;
-                }
+        self.dial_from(peer, addrs).await
+    }
+
+    fn dial_from<'a>(
+        &'a self,
+        peer: NodeId,
+        addrs: &'a [HostPort],
+    ) -> Pin<Box<dyn Future<Output = Result<Dialed, TransportError>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some((host, others)) = addrs.split_first() else {
+                return Err(TransportError::NoAddress(peer));
             };
-            for addr in resolved {
-                match self.dial(peer, addr).await {
-                    Ok(dialed) => return Ok(dialed),
-                    Err(TransportError::Tls(TlsError::BadSignature)) => {
-                        return Err(TlsError::BadSignature.into());
-                    }
-                    Err(err) => {
-                        tracing::debug!(%peer, %addr, error = %err, "dial failed");
-                        last = err;
-                    }
-                }
+            if others.is_empty() {
+                return self.dial_host(peer, host).await;
+            }
+            let failed = Notify::new();
+            let first = async {
+                let done = self.dial_host(peer, host).await;
+                failed.notify_one();
+                done
+            };
+            let others = async {
+                let _ = tokio::time::timeout(NEXT_ADDRESS, failed.notified()).await;
+                self.dial_from(peer, others).await
+            };
+            tokio::pin!(first, others);
+            // Returning drops the dial that lost, which closes it.
+            let (done, first_ended) = tokio::select! {
+                biased;
+                done = &mut first => (done, true),
+                done = &mut others => (done, false),
+            };
+            if !failed_plainly(&done) {
+                return done;
+            }
+            if first_ended {
+                return others.await;
+            }
+            // What the last address said is what the caller hears.
+            let first = first.await;
+            if failed_plainly(&first) { done } else { first }
+        })
+    }
+
+    /// Dials `peer` at the addresses `host` stands for, one after another.
+    async fn dial_host(&self, peer: NodeId, host: &HostPort) -> Result<Dialed, TransportError> {
+        let mut last = TransportError::NoAddress(peer);
+        for addr in resolve(host).await? {
+            let done = self.dial(peer, addr).await;
+            if !failed_plainly(&done) {
+                return done;
+            }
+            if let Err(err) = done {
+                tracing::debug!(%peer, %addr, error = %err, "dial failed");
+                last = err;
             }
         }
         Err(last)
