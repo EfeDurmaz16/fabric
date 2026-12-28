@@ -282,6 +282,54 @@ fn a_connection_that_dies_comes_back_and_ends_with_the_node() -> Fallible {
     Ok(())
 }
 
+/// The server is the backup, and only the tunnel leads there. The start ends
+/// the `ssh` of the run before and opens a new one, which takes a second. The
+/// laptop asks after that.
+#[test]
+fn a_backup_behind_a_tunnel_is_asked_once_the_tunnel_is_open() -> Fallible {
+    let lab = Lab::with_fabric()?;
+    let node = string(&lab.ok(&["add", BOX, "--yes", "--json"])?, "node")?;
+    lab.ok(&["backup", &node, "--json"])?;
+    until("the first copy", || {
+        let said = lab.ok(&["backup", "--json"])?;
+        Ok(said["backup"]["backup"]["copied_at_ms"].is_u64())
+    })?;
+    let saved: Value = serde_json::from_slice(&fs::read(lab.laptop.state.join("serve.json"))?)?;
+    kill(i32::try_from(saved["pid"].as_i64().ok_or("no pid")?)?)?;
+    let taken = lab.server.ok(&["takeover", "--yes", "--json"])?;
+    assert_eq!(taken["takeover"]["how"], "lost", "{taken}");
+
+    fs::write(lab.ssh.join("slow-tunnel"), "")?;
+    let log = lab.laptop.env.root.join("serve.log");
+    let said = fs::File::create(&log)?;
+    let mut serve = lab
+        .laptop
+        .env
+        .command(lab.laptop.bin.join("fabric"), &lab.laptop.state)
+        .args(["serve", "--listen", &string(&saved, "listen")?])
+        .stdout(Stdio::null())
+        .stderr(said)
+        .spawn()?;
+    until("the start", || {
+        Ok(fs::read_to_string(&log)?.contains("node started"))
+    })?;
+    let project = lab.laptop.env.root.join("project");
+    fs::create_dir(&project)?;
+    fs::write(project.join("hello.txt"), "hello\n")?;
+    let project = project.to_str().ok_or("project")?;
+    let run = ["run", "--repo", project, "--include", "hello.txt"];
+    let run = lab.fabric(&[&run[..], &["--goal", "too late", "--json"]].concat());
+    lab.ok(&["stop", "--force", "--json"])?;
+    serve.wait()?;
+    let (code, said) = run?;
+    assert!(code != Some(0) && said.contains(&node), "{code:?}: {said}");
+    let log = fs::read_to_string(log)?;
+    // A dial before that tries QUIC, which no tunnel carries.
+    assert!(!log.contains("falling back"), "{log}");
+    assert!(!log.contains("the backup does not answer"), "{log}");
+    Ok(())
+}
+
 #[test]
 fn a_run_cut_short_is_finished_by_the_same_command() -> Fallible {
     let lab = Lab::new()?;

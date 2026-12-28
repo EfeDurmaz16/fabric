@@ -375,9 +375,10 @@ impl Node {
                 }
             }
         }));
+        // Both ask another machine first, which may be behind a tunnel.
+        self.start_tunnels().await;
         tokio::spawn(crate::dispatch::run(Arc::clone(&self)));
         tokio::spawn(crate::backup::run(Arc::downgrade(&self)));
-        self.start_tunnels().await;
         tokio::spawn(crate::invite::stay_joined(Arc::downgrade(&self)));
         tokio::spawn(accept_on(self.endpoint(), Arc::downgrade(&self)));
         loop {
