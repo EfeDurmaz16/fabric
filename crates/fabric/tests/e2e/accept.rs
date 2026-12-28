@@ -31,6 +31,8 @@ if [ "$1" = exec ]; then
         printf '%s' "$last" > "$last"
     elif [ "$last" = add ]; then
         mkdir sub && printf 'new\000file' > 'sub/a b'
+    elif [ "$last" = kinds ]; then
+        chmod +x tool && rm gone && : > empty && printf tail >> large
     else
         printf '%s\n' "$last" > hello.txt
     fi
@@ -305,5 +307,61 @@ fn all_verifies_ten_outputs_before_exact_approval_and_never_skips_a_job() -> Fal
     for name in slots {
         assert_eq!(fs::read_to_string(env.repo.join(&name))?, name);
     }
+    Ok(())
+}
+
+#[test]
+fn every_kind_of_change_reaches_the_checkout_exactly() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    setup(&env)?;
+    node.start(None)?;
+    // The store keeps a file above 8 MiB in several chunks.
+    let large = "0123456789abcde\n".repeat(600_000);
+    for (name, text) in [("tool", "tool\n"), ("gone", "gone\n"), ("large", &large)] {
+        fs::write(env.repo.join(name), text)?;
+    }
+    git(&env, node.state(), &env.repo, &["add", "."])?;
+    git(&env, node.state(), &env.repo, &["commit", "-qm", "kinds"])?;
+    let repo = env.repo.to_str().ok_or("repo")?;
+    let result = answer(&node.ok(&["run", "--repo", repo, "--goal", "kinds", "--json"])?)?;
+    let batch = result["batch"].as_str().ok_or("batch")?;
+    let watch = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+    assert_eq!(watch["succeeded"], 1, "{watch}");
+    let accept = |args: &[&str]| -> Fallible<serde_json::Value> {
+        let output = env
+            .command(env.fabric(), node.state())
+            .current_dir(&env.repo)
+            .args(["accept", batch, "--all", "--json"])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        answer(&String::from_utf8(output.stdout)?)
+    };
+    let preview = accept(&[])?;
+    assert_eq!(
+        preview["files"],
+        serde_json::json!(["empty", "gone", "large", "tool"])
+    );
+    accept(&["--apply", preview["digest"].as_str().ok_or("digest")?])?;
+    let mode = |name: &str| -> Fallible<u32> {
+        Ok(fs::metadata(env.repo.join(name))?.permissions().mode() & 0o100)
+    };
+    assert_eq!((mode("tool")?, mode("large")?), (0o100, 0));
+    assert_eq!(fs::read(env.repo.join("tool"))?, b"tool\n");
+    assert_eq!(fs::read(env.repo.join("empty"))?, b"");
+    assert!(!env.repo.join("gone").exists());
+    // A failed comparison must not print both files.
+    let same = fs::read_to_string(env.repo.join("large"))? == large + "tail";
+    assert!(same, "the large file differs");
+    let left = fs::read_dir(node.state())?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let path = entry.path();
+            path.extension()
+                .is_some_and(|ext| ext == "changes" || ext == "review")
+        })
+        .count();
+    assert_eq!(left, 0);
     Ok(())
 }

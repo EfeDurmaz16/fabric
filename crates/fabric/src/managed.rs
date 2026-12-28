@@ -17,6 +17,7 @@
 
 pub(crate) mod accept;
 pub(crate) mod batch;
+mod changes;
 pub(crate) mod diff;
 pub(crate) mod fleet;
 pub(crate) mod follow;
