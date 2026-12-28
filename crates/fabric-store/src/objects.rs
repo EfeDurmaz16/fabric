@@ -231,6 +231,15 @@ pub struct StoredFile {
     pub new_bytes: u64,
 }
 
+/// What an object's file says about itself without its body being read.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Held {
+    /// The length of the file.
+    pub stored: u64,
+    /// The length its frame header says it decompresses to.
+    pub content: u64,
+}
+
 /// The object files of one store.
 ///
 /// Every method takes `&self`, so threads that share the store write and
@@ -462,10 +471,15 @@ impl ObjectStore {
     /// The header is not checked against the bytes here; `read` does that.
     /// A header that records no length, or one above `MAX_OBJECT_LEN`, is corrupt.
     pub(crate) fn content_len(&self, id: ChunkId) -> Result<u64, ObjectError> {
+        Ok(self.held(id)?.content)
+    }
+
+    /// Returns the length of the object's file and the one its frame header records.
+    fn held(&self, id: ChunkId) -> Result<Held, ObjectError> {
         /// `ZSTD_FRAMEHEADERSIZE_MAX`: no frame header is longer.
         const FRAME_HEADER_MAX: u64 = 18;
         let path = self.object_path(id);
-        let file = match open_regular(&path) {
+        let (file, stored) = match open_regular_with_len(&path) {
             Ok(Some(file)) => file,
             Ok(None) => return Err(ObjectError::Corrupt { id }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -478,7 +492,9 @@ impl ObjectStore {
             .read_to_end(&mut head)
             .map_err(|e| io_err(&path, e))?;
         match zstd::zstd_safe::get_frame_content_size(&head) {
-            Ok(Some(len)) if len <= u64::from(MAX_OBJECT_LEN) => Ok(len),
+            Ok(Some(content)) if content <= u64::from(MAX_OBJECT_LEN) => {
+                Ok(Held { stored, content })
+            }
             _ => Err(ObjectError::Corrupt { id }),
         }
     }

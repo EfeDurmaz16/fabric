@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 
-use super::{ChunkId, ObjectError, ObjectStore};
+use super::{ChunkId, Held, ObjectError, ObjectStore};
 
 const MAX_PROOFS: usize = 16_384;
 const MAX_READERS: usize = 4;
@@ -57,6 +57,20 @@ impl ObjectStore {
             }
         }
         Ok(lengths)
+    }
+
+    /// The two lengths of each object, in request order. No body is read, so
+    /// this finds what publish finds in an object and not what a read does.
+    pub(crate) fn held_lengths(&self, ids: &[ChunkId]) -> Result<Vec<Held>, ObjectError> {
+        let mut held = Vec::with_capacity(ids.len());
+        for part in map_blocks(ids, BLOCK, |part| {
+            part.iter().map(|&id| self.held(id)).collect::<Vec<_>>()
+        }) {
+            for lengths in part {
+                held.push(lengths?);
+            }
+        }
+        Ok(held)
     }
 
     fn verify_window(&self, ids: &[ChunkId], cache: &Lengths) -> Result<Vec<Proof>, ObjectError> {

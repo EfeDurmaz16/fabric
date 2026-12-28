@@ -32,7 +32,7 @@ use fabric_core::snapshot::{EntryKind, MAX_MANIFEST_LEN, ManifestError, Snapshot
 
 use crate::catalog::{Catalog, CatalogError, ChunkRef, Role, SnapshotRow};
 use crate::checkpoint;
-use crate::objects::{ChunkParams, ObjectError, ObjectStore};
+use crate::objects::{ChunkParams, Held, ObjectError, ObjectStore};
 
 /// Why the store refused.
 #[derive(Debug, thiserror::Error)]
@@ -399,6 +399,18 @@ impl Store {
     /// Publishes of all handles run one at a time; captures, restores and
     /// reads run beside one.
     pub fn publish(&mut self, manifest: &SnapshotManifest) -> Result<SnapshotId, StoreError> {
+        self.publish_over(manifest, None)
+    }
+
+    /// Publishes as [`Store::publish`] does, for a manifest that names mostly
+    /// objects of the published snapshot `base`. Those are looked at together
+    /// first. They need no adoption: `base` has their rows, and their shards
+    /// were flushed before it got them.
+    pub(crate) fn publish_over(
+        &mut self,
+        manifest: &SnapshotManifest,
+        base: Option<SnapshotId>,
+    ) -> Result<SnapshotId, StoreError> {
         let bytes = encode_manifest(manifest)?;
         let id = SnapshotId::of(&bytes);
         let _publishing = locked(&self.shared.publishing);
@@ -420,8 +432,16 @@ impl Store {
                 return Err(StoreError::IncompatibleBundleBase { base });
             }
         }
+        let held = base.map_or_else(|| Ok(HashMap::new()), |base| self.held_by(base))?;
         let mut data = Vec::new();
         for chunk in Self::data_chunks(manifest) {
+            if let Some(held) = held.get(&chunk) {
+                data.push(ChunkRef {
+                    id: chunk,
+                    stored_len: held.stored,
+                });
+                continue;
+            }
             let stored_len = match self.objects().stored_len(chunk) {
                 Ok(len) => len,
                 Err(ObjectError::Missing { .. }) => {
@@ -435,7 +455,7 @@ impl Store {
                 stored_len,
             });
         }
-        self.check_sizes(manifest)?;
+        self.check_sizes(manifest, &held)?;
         let stored = self.objects().put_bytes(&bytes)?;
         let mut manifest_refs = Vec::with_capacity(stored.chunks.len());
         for chunk in stored.chunks {
@@ -469,8 +489,13 @@ impl Store {
     ///
     /// Restore checks the same sum after it writes the file; a snapshot that
     /// fails it would publish and never restore.
-    fn check_sizes(&self, manifest: &SnapshotManifest) -> Result<(), StoreError> {
-        let mut lens: HashMap<ChunkId, u64> = HashMap::new();
+    fn check_sizes(
+        &self,
+        manifest: &SnapshotManifest,
+        held: &HashMap<ChunkId, Held>,
+    ) -> Result<(), StoreError> {
+        let mut lens: HashMap<ChunkId, u64> =
+            held.iter().map(|(id, held)| (*id, held.content)).collect();
         for entry in manifest
             .files
             .iter()
@@ -499,6 +524,35 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// The data objects of a published snapshot, each found on disk with the
+    /// length its row has and a header that can be read.
+    fn held_by(&self, id: SnapshotId) -> Result<HashMap<ChunkId, Held>, StoreError> {
+        let mut rows = self.catalog().snapshot_chunks(id, Role::Data)?;
+        rows.sort_unstable_by_key(|row| row.id);
+        rows.dedup_by_key(|row| row.id);
+        let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+        let held = self.objects().held_lengths(&ids)?;
+        rows.iter()
+            .zip(held)
+            .map(|(row, held)| {
+                if held.stored != row.stored_len {
+                    return Err(ObjectError::Corrupt { id: row.id }.into());
+                }
+                Ok((row.id, held))
+            })
+            .collect()
+    }
+
+    /// Checks of the objects of a published snapshot what publish checks, and
+    /// that no file changed its length since.
+    pub(crate) fn still_held(
+        &self,
+        id: SnapshotId,
+        manifest: &SnapshotManifest,
+    ) -> Result<(), StoreError> {
+        self.check_sizes(manifest, &self.held_by(id)?)
     }
 
     /// Makes an object on disk safe for a catalog row to name.
