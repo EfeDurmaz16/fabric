@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, hash_map};
 use fabric_core::id::{ChunkId, SnapshotId};
 use fabric_core::managed::AcceptedCheckpointPair;
 use fabric_core::managed::review_diff::{Change, Version, edit};
-use fabric_core::snapshot::{EntryKind, SnapshotManifest};
+use fabric_core::snapshot::{Entry, EntryKind, SnapshotManifest};
 
 use super::{
     CheckpointDiffError, PathVersion, compare_workspace_entries, verified_result, workspace_entries,
@@ -80,6 +80,29 @@ pub fn verified_batch_changes(
         }
     }
     Ok(Some(rows))
+}
+
+/// The checks [`verified_changes`] makes before it compares, for a caller
+/// that reads the changed files itself. Every object of all three snapshots
+/// is read and hashed. `false` asks for the full preview.
+pub(crate) fn verified(
+    store: &Store,
+    [base, target, result]: [&SnapshotManifest; 3],
+) -> Result<bool, CheckpointDiffError> {
+    if [base, target, result].iter().any(|m| m.git.is_some()) {
+        return Ok(false);
+    }
+    let mut batch = Batch::default();
+    let mut usable = true;
+    for (manifest, compared) in [(target, true), (result, true), (base, false)] {
+        usable &= batch.verify(store, manifest, compared)?;
+    }
+    Ok(usable)
+}
+
+/// A path as a reader of the restored tree would describe it.
+pub(crate) fn described(store: &Store, entry: &Entry) -> Result<Version, StoreError> {
+    Ok(describe(store, &HashMap::new(), entry.into(), false)?.0)
 }
 
 #[derive(Default)]
@@ -311,6 +334,16 @@ fn version(
     let Some(entry) = entry else {
         return Ok((None, Some(String::new())));
     };
+    let (version, text) = describe(store, excerpts, entry, excerpt)?;
+    Ok((Some(version), text))
+}
+
+fn describe(
+    store: &Store,
+    excerpts: &HashMap<ChunkId, Box<[u8]>>,
+    entry: PathVersion,
+    excerpt: bool,
+) -> Result<(Version, Option<String>), StoreError> {
     let mut mode = u32::from(entry.mode.bits());
     let mut text = None;
     let (kind, hash) = match entry.kind {
@@ -344,11 +377,11 @@ fn version(
         }
     };
     Ok((
-        Some(Version {
+        Version {
             kind: kind.to_owned(),
             mode,
             blake3: hash.map(|id| id.to_string()),
-        }),
+        },
         text,
     ))
 }

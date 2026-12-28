@@ -1874,6 +1874,29 @@ pub(crate) fn restore_review_side(
     )
 }
 
+/// Writes `files` into `target`, an existing directory of the caller's, and
+/// re-reads each one against the store. Directories come from the files'
+/// paths and keep no recorded mode.
+pub(crate) fn restore_review_files(
+    store: &Store,
+    files: &[Entry],
+    target: &Path,
+) -> Result<(), RestoreError> {
+    let writer = TreeWriter::open(target)?;
+    let all = |_: &RelPath| false;
+    write_entries(
+        store,
+        &writer,
+        files,
+        &all,
+        Durability::ProcessCrash,
+        &mut Written::default(),
+        &mut RestoreReport::default(),
+    )?;
+    verify_entries(store, &writer, files, &all, Verify::All)?;
+    Ok(())
+}
+
 fn check_destinations(
     store: &Store,
     req: &RestoreRequest<'_>,
