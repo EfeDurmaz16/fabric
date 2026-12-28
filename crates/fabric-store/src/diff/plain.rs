@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, hash_map};
 
-use fabric_core::id::{ChunkId, SnapshotId};
+use fabric_core::id::{ChunkHasher, ChunkId, SnapshotId};
 use fabric_core::managed::AcceptedCheckpointPair;
 use fabric_core::managed::review_diff::{Change, Version, edit};
 use fabric_core::snapshot::{Entry, EntryKind, SnapshotManifest};
@@ -359,19 +359,26 @@ fn describe(
             {
                 *id
             } else {
+                // Only an excerpt, which is small, is held whole.
+                let mut hasher = ChunkHasher::default();
                 let mut bytes = Vec::new();
                 for id in chunks {
-                    if let Some(data) = excerpts.get(&id) {
-                        bytes.extend_from_slice(data);
+                    let read;
+                    let data = if let Some(data) = excerpts.get(&id) {
+                        data
                     } else {
-                        bytes.extend(store.objects().review_bytes(id)?);
+                        read = store.objects().review_bytes(id)?;
+                        read.as_slice()
+                    };
+                    hasher.update(data);
+                    if excerpt {
+                        bytes.extend_from_slice(data);
                     }
                 }
-                let hash = ChunkId::of(&bytes);
                 if excerpt && !bytes.contains(&0) {
                     text = String::from_utf8(bytes).ok();
                 }
-                hash
+                hasher.finish()
             };
             ("file", Some(hash))
         }

@@ -159,6 +159,24 @@ hash_id!(
     ChunkId,
     "The identity of a stored object: blake3 of its uncompressed bytes."
 );
+
+/// Hashes bytes as they arrive to the id [`ChunkId::of`] gives them whole,
+/// for a reader that must not hold a large file in memory.
+#[derive(Debug, Clone, Default)]
+pub struct ChunkHasher(blake3::Hasher);
+
+impl ChunkHasher {
+    /// Adds the next bytes.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The id of everything added so far.
+    #[must_use]
+    pub fn finish(&self) -> ChunkId {
+        ChunkId(*self.0.finalize().as_bytes())
+    }
+}
 hash_id!(
     EnvSpecId,
     "The identity of an environment spec: blake3 of its postcard bytes."

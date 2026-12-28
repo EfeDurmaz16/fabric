@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use fabric_core::id::ChunkId;
+use fabric_core::id::{ChunkHasher, ChunkId};
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::Mode;
 
@@ -15,6 +15,9 @@ use crate::git::Git;
 use crate::objects::map_blocks;
 use crate::policy::{FABRICIGNORE, IgnorePolicy};
 use crate::writer::{TreeReader, TreeWriter, WriteError};
+
+// What one reader holds of a file, whatever its size.
+const PIECE: usize = 256 * 1024;
 
 fn refuse(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -187,6 +190,30 @@ pub struct HashedFile {
     pub hash: ChunkId,
 }
 
+// The hash and the length of everything `body` gives. Only a caller that has
+// to parse the same bytes passes `keep`.
+fn hash_pieces(
+    mut body: impl Read,
+    piece: &mut [u8],
+    mut keep: Option<&mut Vec<u8>>,
+) -> io::Result<(ChunkId, u64)> {
+    let mut hasher = ChunkHasher::default();
+    let mut size = 0;
+    loop {
+        let bytes = match body.read(piece) {
+            Ok(0) => return Ok((hasher.finish(), size)),
+            Ok(read) => &piece[..read],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(bytes);
+        size += bytes.len() as u64;
+        if let Some(kept) = &mut keep {
+            kept.extend_from_slice(bytes);
+        }
+    }
+}
+
 /// Read every named local file where it is, with the checks and refusals of
 /// [`stage_project`] and without its copy. Returns the files in the order
 /// asked, and the exclusions of `.fabricignore` when it is one of them,
@@ -201,23 +228,21 @@ pub fn hash_project(
         let mut reader = input.reader();
         let mut files = Vec::with_capacity(part.len());
         let mut listed = None;
-        let mut bytes = Vec::new();
+        let mut piece = vec![0; PIECE];
         for path in part {
             let (file, meta) = open_named(&mut reader, path, &policy)?;
             check_size(path, meta.len())?;
-            bytes.clear();
-            bytes.reserve(usize::try_from(meta.len()).map_err(io::Error::other)? + 1);
-            file.take(meta.len() + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != meta.len() {
+            let mut kept = (path.as_str() == FABRICIGNORE).then(Vec::new);
+            let body = file.take(meta.len() + 1);
+            let (hash, size) = hash_pieces(body, &mut piece, kept.as_mut())?;
+            if size != meta.len() {
                 return Err(changed_size(path));
             }
             files.push(HashedFile {
                 executable: meta.mode() & 0o100 != 0,
-                hash: ChunkId::of(&bytes),
+                hash,
             });
-            if path.as_str() == FABRICIGNORE {
-                listed = Some(bytes.clone());
-            }
+            listed = listed.or(kept);
         }
         Ok((files, listed))
     };
@@ -244,6 +269,23 @@ mod tests {
 
     fn paths(names: &[String]) -> Vec<RelPath> {
         names.iter().map(|n| RelPath::parse(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_file_of_several_pieces_is_hashed_and_parsed_whole() -> io::Result<()> {
+        let project = tempfile::tempdir()?;
+        let mut large = vec![b'a'; PIECE];
+        large.resize(2 * PIECE, b'b');
+        large.push(b'c');
+        let exclusions = format!("{}last\n", "# comment\n".repeat(PIECE / 8));
+        fs::write(project.path().join("large"), &large)?;
+        fs::write(project.path().join(FABRICIGNORE), &exclusions)?;
+        let names = [FABRICIGNORE, "large"].map(str::to_owned);
+        let (files, own) = hash_project(project.path(), &paths(&names))?;
+        assert_eq!(files[0].hash, ChunkId::of(exclusions.as_bytes()));
+        assert_eq!(files[1].hash, ChunkId::of(&large));
+        assert!(own.denies_anywhere(&RelPath::parse("last").unwrap()));
+        Ok(())
     }
 
     #[test]
