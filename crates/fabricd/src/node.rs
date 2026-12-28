@@ -339,6 +339,7 @@ impl Node {
                 );
             }
         });
+        self.owe_again().await;
         tokio::spawn(Arc::clone(&self).recover());
         // The authority's clock (ADR 0028): a tick every heartbeat
         // interval; nothing runs while no managed job exists.
@@ -552,12 +553,9 @@ impl Node {
         .await
         .map_err(|e| unreachable(e.to_string()))?;
         let session = Arc::new(session);
-        let peers = Arc::clone(&self.peers);
-        let now = crate::clock::now_ms();
         // Only an address this node dialed is recorded: the address an
         // accepted connection came from may sit behind a NAT (ADR 0013).
-        let _ =
-            tokio::task::spawn_blocking(move || peers.update(|book| book.seen(peer, now))).await;
+        self.note_seen(peer, crate::clock::now_ms()).await;
         self.register(Arc::clone(&session), Side::Dialed);
         Ok(session)
     }

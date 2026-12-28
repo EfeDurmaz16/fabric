@@ -10,6 +10,12 @@
 //! a time is copied to a peer and one task per peer tries again. A copy
 //! never changes who may run the job: the peer takes the records under the
 //! same rules as any other push.
+//!
+//! `Owed` is lost with the process. What survives is the last-seen time of
+//! the peer book: this node moves it forward only while it owes the peer
+//! nothing, so after a restart every job suspended here since then is owed
+//! again (`owe_again`). A clock that was set back or forward makes a copy
+//! asked for twice or missed; it never changes who owns a job.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -18,11 +24,13 @@ use std::time::Duration;
 
 use fabric_client::api::Event;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
+use fabric_core::ledger::{EventKind, Record};
 use fabric_core::moves::LeaseView;
 use fabric_net::rpc::Session;
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
+use crate::clock::now_ms;
 use crate::error::NodeError;
 use crate::node::{Node, Out, lock};
 use crate::ops::SHORT_DEADLINE;
@@ -148,13 +156,68 @@ impl Node {
         let turn = Arc::clone(&lock(&self.owed).entry(peer).or_default().turn);
         let _turn = turn.lock().await;
         let owed = |node: &Self| lock(&node.owed).get(&peer)?.jobs.get(&id).copied();
-        let before = owed(self);
+        let (before, now) = (owed(self), now_ms());
         self.push_records(id, peer).await?;
         // A suspend since then is still owed.
         if owed(self) == before {
             self.forget_owed(id, peer);
+            let node = Arc::clone(self);
+            tokio::spawn(async move { node.note_seen(peer, now).await });
         }
         Ok(())
+    }
+
+    /// Puts each job suspended here since a peer lacked nothing back into
+    /// `owed`; at start, before anything is dialed or answered. A peer
+    /// this node never reached has no such time and is owed nothing, so a
+    /// machine paired today is not sent every job of the past.
+    pub(crate) async fn owe_again(&self) {
+        let book = self.peers.snapshot();
+        let jobs: Vec<_> = self.jobs.lock().await.values().cloned().collect();
+        for job in jobs {
+            let job = job.lock().await;
+            let LeaseView::Owner(token) = job.view(self.id) else {
+                continue;
+            };
+            let here = job.ledger().records().iter().rev().map(Record::event);
+            let suspend = here
+                .take_while(|event| event.epoch == token.epoch)
+                .find_map(|event| match event.kind {
+                    EventKind::Suspended { snapshot } => Some((event.at, snapshot)),
+                    _ => None,
+                });
+            let Some((at, snapshot)) = suspend else {
+                continue;
+            };
+            for peer in book.iter() {
+                if peer.last_seen_ms().is_some_and(|seen| seen <= at) {
+                    let mut owed = lock(&self.owed);
+                    let owed = owed.entry(peer.node()).or_default();
+                    owed.jobs.insert(job.id(), snapshot);
+                }
+            }
+        }
+    }
+
+    /// Starts the background copies of what `owe_again` found.
+    pub(crate) fn copy_owed(self: &Arc<Self>) {
+        let peers: Vec<_> = lock(&self.owed).keys().copied().collect();
+        for peer in peers {
+            self.keep_copying(peer);
+        }
+    }
+
+    /// Records that `peer` was reached at `now`, unless it lacks a copy.
+    pub(crate) async fn note_seen(&self, peer: NodeId, now: u64) {
+        if lock(&self.owed)
+            .get(&peer)
+            .is_some_and(|owed| !owed.jobs.is_empty())
+        {
+            return;
+        }
+        let peers = Arc::clone(&self.peers);
+        let _ =
+            tokio::task::spawn_blocking(move || peers.update(|book| book.seen(peer, now))).await;
     }
 
     fn forget_owed(&self, id: JobId, peer: NodeId) {
@@ -271,8 +334,9 @@ mod tests {
     use fabric_client::api::Event;
     use fabric_core::id::{JobId, NodeId};
 
-    use super::ANSWER_DEADLINE;
+    use super::{ANSWER_DEADLINE, Owed};
     use crate::catchup::CHECK_DEADLINE;
+    use crate::clock::now_ms;
     use crate::node::{Node, Out, lock};
     use crate::ops::tests::{job, node, paired};
     use crate::tool_env::ToolEnv;
@@ -586,6 +650,93 @@ mod tests {
         a.ask_and_copy(known, b.id, &mut over).await.unwrap();
         a.ask_and_copy(new, b.id, &mut Weak::new()).await.unwrap();
         assert!(holds_copy(&b, new, &a).await);
+    }
+
+    /// After a restart a machine is owed the jobs suspended here since it
+    /// lacked nothing, and no others: none from before, none to a machine
+    /// that was never reached or was paired again, and none this node does
+    /// not own. A clock that was a day ahead costs a copy as it did before
+    /// there was a list, and one that was a day behind asks once more.
+    #[tokio::test]
+    async fn a_restart_owes_what_was_suspended_since_the_peer_lacked_nothing() {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        let (dir, a) = node();
+        let id = job(dir.path(), &a).await;
+        let env = ToolEnv::current();
+        let before = now_ms();
+        a.suspend(id, &env, &mut Out::default()).await.unwrap();
+        let after = now_ms() + 1;
+        let peer = |name: u8| NodeId::from_bytes([name; 32]);
+        let seen = [
+            (1, Some(before)),
+            (2, Some(after)),
+            (3, None),
+            (4, Some(before - DAY)),
+            (5, Some(after + DAY)),
+            (6, Some(before)),
+        ];
+        a.peers
+            .update(|book| {
+                for (name, at) in seen {
+                    book.pair(peer(name), None);
+                    if let Some(at) = at {
+                        book.seen(peer(name), at);
+                    }
+                }
+                book.unpair(peer(6));
+                book.pair(peer(6), None);
+            })
+            .unwrap();
+        a.owe_again().await;
+        assert_eq!(a.without_copy(id), [peer(1), peer(4)]);
+
+        lock(&a.owed).clear();
+        let (_dir_b, b) = node();
+        paired(&a, &b).await;
+        a.push_records(id, b.id).await.unwrap();
+        b.peers.update(|book| book.seen(peer(1), before)).unwrap();
+        b.owe_again().await;
+        assert!(b.without_copy(id).is_empty());
+    }
+
+    /// A peer that says it holds the ledger is sent the head alone, so a
+    /// restarted node does not send again what is not missing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_holds_the_ledger_is_not_sent_it_again() {
+        let (dir, a) = node();
+        let (_dir_b, b) = node();
+        paired(&a, &b).await;
+        let id = job(dir.path(), &a).await;
+        assert!(suspend(&a, id, &mut Out::default()).await.is_empty());
+        let mine = a.job(id).await.unwrap();
+        mine.lock().await.forget_acked(b.id);
+        assert!(mine.lock().await.unsent(b.id).len() > 1);
+        a.pull_records(id, b.id).await.unwrap();
+        assert_eq!(mine.lock().await.unsent(b.id).len(), 1);
+    }
+
+    /// The time a peer lacked nothing stands still while it lacks a copy, or
+    /// a stop of the node in between would lose the copy for good.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_seen_time_waits_for_the_missing_copy() {
+        let (dir, a) = node();
+        let (_dir_b, b) = node();
+        paired(&a, &b).await;
+        a.recovered().await;
+        let seen = || a.peers.snapshot().get(b.id).unwrap().last_seen_ms();
+        let id = job(dir.path(), &a).await;
+        let env = ToolEnv::current();
+        let snapshot = a.suspend(id, &env, &mut Out::default()).await.unwrap();
+        let mut owed = Owed::default();
+        owed.jobs.insert(id, snapshot);
+        lock(&a.owed).insert(b.id, owed);
+
+        let before = seen();
+        a.dial(b.id).await.unwrap();
+        assert_eq!(seen(), before);
+        a.keep_copying(b.id);
+        soon("the time moves", async || seen() > before).await;
+        assert!(holds_copy(&b, id, &a).await);
     }
 
     /// Every job owed to a machine gets its turn, whatever became of the

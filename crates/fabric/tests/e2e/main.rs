@@ -579,7 +579,8 @@ fn no_copy_on(node: &Node, command: &str, job: &str) -> Fallible<serde_json::Val
 
 /// A machine that is off during a job's first suspend has no copy, and the
 /// command, its JSON and the job's status name it. The copy reaches it once
-/// it is back, with no command in between, and the job can go on there.
+/// it is back, with no command in between and although the node that
+/// suspended the job was killed, and the job can go on there.
 #[test]
 fn e2e_a_copy_a_suspend_missed_arrives_once_the_machine_is_back() -> Fallible {
     let mut p = setup(Wire::TcpTls, None, None)?;
@@ -594,8 +595,10 @@ fn e2e_a_copy_a_suspend_missed_arrives_once_the_machine_is_back() -> Fallible {
     }
     let named = serde_json::json!([p.b.id]);
     assert_eq!(no_copy_on(&p.a, "suspend", &job)?, named);
-    assert_eq!(no_copy_on(&p.a, "status", &job)?, named);
 
+    p.a.kill()?;
+    p.a.start(None)?;
+    assert_eq!(no_copy_on(&p.a, "status", &job)?, named);
     p.b.start(None)?;
     let deadline = Instant::now() + GIVE_UP;
     while !no_copy_on(&p.a, "status", &job)?.is_null() {

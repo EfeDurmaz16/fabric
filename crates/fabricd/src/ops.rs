@@ -2457,7 +2457,13 @@ impl Node {
                 })
                 .await?;
             let (page, more) = match answer {
-                Fenced::Answer(Pulled::UpToDate) => return Ok(()),
+                Fenced::Answer(Pulled::UpToDate) => {
+                    // It holds what a push would send, up to this head.
+                    if let (Some(head), Ok(job)) = (after, self.job(id).await) {
+                        job.lock().await.acked_by(holder, head);
+                    }
+                    return Ok(());
+                }
                 Fenced::Answer(Pulled::Last(page)) => (page, false),
                 Fenced::Answer(Pulled::More(page)) => (page, true),
                 Fenced::Answer(Pulled::NotInChain { head }) => {
