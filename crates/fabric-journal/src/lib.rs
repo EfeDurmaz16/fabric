@@ -1680,13 +1680,23 @@ impl Journal {
             .collect::<Result<_, _>>()?)
     }
 
-    /// Avoid rebuilding historical projections on an idle dispatch pass.
+    /// Only jobs that can change what dispatch takes next, in the same order
+    /// as `jobs`. An accepted operation is still to be dispatched, and a
+    /// dispatched continue may hold its runner for another job. A job that
+    /// ran to its end has neither; one cancelled before its first grant
+    /// keeps its accepted create.
     #[doc(hidden)]
-    pub fn has_accepted_operations(&self) -> Result<bool, CommitError> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'accepted')")?
-            .query_row([], |row| row.get(0))?)
+    pub fn jobs_to_dispatch(&self) -> Result<Vec<JobId>, CommitError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT job_id FROM jobs WHERE job_id IN (
+                 SELECT job_id FROM operations
+                 WHERE status = 'accepted' OR (status = 'dispatched' AND kind = 'continue'))
+             ORDER BY created_ms, job_id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+        Ok(rows
+            .map(|r| r.map(JobId::from_bytes))
+            .collect::<Result<_, _>>()?)
     }
 
     /// A continue with a grant has already passed handoff placement.

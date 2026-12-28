@@ -1,5 +1,6 @@
-//! What dispatch takes next, against an oracle: the answer the state of
-//! every job gives, in the same order.
+//! What dispatch takes next is read from the open jobs alone. The answer
+//! is the one the state of every job gives, in the same order, and a job
+//! that ended is not read for it.
 
 use std::collections::HashMap;
 
@@ -251,4 +252,36 @@ async fn a_yield_holds_its_runner() {
     for jobs in agree(&world, "the source was cancelled").await {
         assert!(jobs.contains(&held));
     }
+}
+
+/// The cost of what dispatch takes next must not grow with the history.
+#[tokio::test]
+async fn a_job_that_ended_is_not_loaded_for_what_dispatch_takes_next() {
+    let world = World::new();
+    let (job, attempt) = running(&world, "finished", OWN).await;
+    finished(&world, job, attempt).await;
+    let (job, attempt) = running(&world, "failed", OWN).await;
+    exited(&world, job, attempt, ExitOutcome::Failed { code: None }).await;
+    let (job, attempt) = running(&world, "cancelled", OWN).await;
+    let stop = cancel(&world, job).await;
+    dispatched(&world, job, stop).await;
+    exited(&world, job, attempt, ExitOutcome::Cancelled).await;
+    running(&world, "running", OWN).await;
+    let (source, attempt) = running(&world, "source", REMOTE).await;
+    let urgent = world.created_on("urgent", Some(REMOTE)).await;
+    let yielded = yields(&world, source, attempt, urgent).await;
+    dispatched(&world, source, yielded).await;
+
+    let (every, mut chosen) = world
+        .authority
+        .read_journal(|journal| {
+            let journal = journal.unwrap();
+            Ok((journal.jobs()?.len(), journal.jobs_to_dispatch()?))
+        })
+        .await
+        .unwrap();
+    chosen.sort_unstable();
+    let mut open = [source, urgent];
+    open.sort_unstable();
+    assert_eq!((every, chosen.as_slice()), (6, open.as_slice()));
 }
