@@ -1227,6 +1227,7 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
         ManagedCommand::Import { dir, export } => Request::ManagedImport {
             path: system_path(&dir)?,
             export_allowlist: export,
+            known: None,
         },
         ManagedCommand::Status { job } => Request::ManagedStatus { job },
         ManagedCommand::Ls => Request::ManagedList,

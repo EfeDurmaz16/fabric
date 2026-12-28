@@ -120,7 +120,7 @@ impl Node {
                 let source = match &source {
                     ManagedSource::Repository { path } => repository(path)?,
                     ManagedSource::Directory { path } => {
-                        let snapshot = self.import_directory(path, &[]).await?;
+                        let snapshot = self.import_directory(path, &[], None).await?;
                         SourceBinding::Snapshot { snapshot }
                     }
                     remote => {
@@ -435,8 +435,11 @@ impl Node {
             Request::ManagedImport {
                 path,
                 export_allowlist,
+                known,
             } => {
-                let snapshot = self.import_directory(&path, &export_allowlist).await?;
+                let snapshot = self
+                    .import_directory(&path, &export_allowlist, known)
+                    .await?;
                 Ok(Reply::ManagedImport(fabric_client::api::Imported {
                     snapshot,
                 }))
@@ -613,6 +616,7 @@ impl Node {
         &self,
         path: &SystemPath,
         export_allowlist: &[String],
+        known: Option<fabric_core::id::SnapshotId>,
     ) -> Result<fabric_core::id::SnapshotId, NodeError> {
         let directory = path
             .as_path()
@@ -635,7 +639,7 @@ impl Node {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        crate::sources::import(self, &directory, &allowlist)
+        crate::sources::import(self, &directory, &allowlist, known)
             .await
             .map_err(|e| {
                 refused(

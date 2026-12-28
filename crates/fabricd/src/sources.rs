@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{CommitId, SourceBinding, SourceError};
 use fabric_core::path::{AbsPath, RelPath};
+use fabric_store::capture::listed::import_listed;
 use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
 use fabric_store::policy::IgnorePolicy;
 use fabric_store::restore::{Durability, RestoreRequest, Verify, restore};
@@ -209,11 +210,14 @@ fn prepare_at(
 /// Captures `directory` into a snapshot through the existing capture
 /// path, as `node` made it, without touching the directory. `allowlist`
 /// names the paths that may leave although a secret pattern matches them.
+/// With `known`, `directory` holds a list of its files and only those that
+/// this snapshot may lack.
 pub fn import_from(
     store: &mut Store,
     node: NodeId,
     directory: &Path,
     allowlist: &[RelPath],
+    known: Option<SnapshotId>,
 ) -> Result<SnapshotId, SourceError> {
     if !directory.is_dir() {
         return Err(unavailable(format!(
@@ -226,22 +230,22 @@ pub fn import_from(
     for path in allowlist {
         policy.allow_export(path.clone());
     }
-    let captured = capture(
-        store,
-        &CaptureRequest {
-            root: directory,
-            job_id: JobId::from_bytes(Ulid::generate().to_bytes()),
-            created_by: node,
-            created_at: now_ms(),
-            parent: None,
-            policy: &policy,
-            carry_keys: &UnmeasuredKeys,
-            harness_state: None,
-            env_spec: None,
-            allow_large_untracked: false,
-        },
-    )
-    .map_err(unavailable)?;
+    let request = CaptureRequest {
+        root: directory,
+        job_id: JobId::from_bytes(Ulid::generate().to_bytes()),
+        created_by: node,
+        created_at: now_ms(),
+        parent: None,
+        policy: &policy,
+        carry_keys: &UnmeasuredKeys,
+        harness_state: None,
+        env_spec: None,
+        allow_large_untracked: false,
+    };
+    if let Some(base) = known {
+        return import_listed(store, &request, base).map_err(unavailable);
+    }
+    let captured = capture(store, &request).map_err(unavailable)?;
     store.publish(&captured.manifest).map_err(unavailable)
 }
 
@@ -284,12 +288,13 @@ pub async fn import(
     node: &Node,
     directory: &AbsPath,
     allowlist: &[RelPath],
+    known: Option<SnapshotId>,
 ) -> Result<SnapshotId, SourceError> {
     let directory = PathBuf::from(directory.as_str());
     let allowlist = allowlist.to_vec();
     let me = node.id;
     with_store(&node.store, move |store| {
-        Ok(import_from(store, me, &directory, &allowlist))
+        Ok(import_from(store, me, &directory, &allowlist, known))
     })
     .await
     .map_err(unavailable)?
@@ -437,7 +442,7 @@ mod tests {
         std::fs::write(src.join("sub/b.txt"), "beta").unwrap();
         let before = tree(&src);
         let mut store = store(dir.path());
-        let snapshot = import_from(&mut store, NODE, &src, &[]).unwrap();
+        let snapshot = import_from(&mut store, NODE, &src, &[], None).unwrap();
         assert_eq!(tree(&src), before, "the directory is as it was");
         // The snapshot restores elsewhere with the same files.
         let root = dir.path().join("restored");
@@ -459,7 +464,7 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), "alpha").unwrap();
         let mut store = store(dir.path());
-        let snapshot = import_from(&mut store, NODE, &src, &[]).unwrap();
+        let snapshot = import_from(&mut store, NODE, &src, &[], None).unwrap();
         let root = dir.path().join("home/fabric/jobs/job/work");
         let prepared =
             prepare_in(&root, &SourceBinding::Snapshot { snapshot }, Some(&store)).unwrap();
@@ -559,7 +564,7 @@ mod tests {
         std::fs::write(src.join(".env"), "TOKEN=x").unwrap();
         std::fs::write(src.join("server.key"), "key").unwrap();
         let mut store = store(dir.path());
-        let kept_back = import_from(&mut store, NODE, &src, &[]).unwrap();
+        let kept_back = import_from(&mut store, NODE, &src, &[], None).unwrap();
         let root = dir.path().join("r1");
         prepare_in(
             &root,
@@ -572,8 +577,14 @@ mod tests {
         assert!(root.join("app.txt").exists());
         assert!(!root.join(".env").exists(), ".env is kept back by default");
         assert!(!root.join("server.key").exists());
-        let allowed =
-            import_from(&mut store, NODE, &src, &[RelPath::parse(".env").unwrap()]).unwrap();
+        let allowed = import_from(
+            &mut store,
+            NODE,
+            &src,
+            &[RelPath::parse(".env").unwrap()],
+            None,
+        )
+        .unwrap();
         assert_ne!(allowed, kept_back);
         let root = dir.path().join("r2");
         prepare_in(

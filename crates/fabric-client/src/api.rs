@@ -1300,6 +1300,17 @@ pub enum Request {
             deserialize_with = "null_as_default"
         )]
         export_allowlist: Vec<String>,
+        /// A snapshot this node made of an earlier copy of the directory.
+        /// Then `path` holds a list of all its files at `.fabric/list` and
+        /// only the files whose bytes that snapshot may lack. The node
+        /// refuses the request unless it can make the same snapshot as from
+        /// the whole directory. Needs `managed_import.known`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        known: Option<SnapshotId>,
     },
     /// Mints a facade token on this node's authority (ADR 0027): the
     /// bearer comes back once and is never stored.
@@ -1470,13 +1481,14 @@ pub fn capabilities() -> Vec<&'static str> {
 impl Request {
     /// The optional fields of requests a node lists as `<op>.<field>` once
     /// it applies them; a node that does not know one ignores it.
-    pub const FIELDS: [&'static str; 6] = [
+    pub const FIELDS: [&'static str; 7] = [
         "harness_started.planned",
         "harness_started.version",
         "managed_submit.policy.platform",
         "managed_create.policy.platform",
         "managed_consumer_plan.plan.policy.platform",
         "managed_consumer_admit.plan.policy.platform",
+        "managed_import.known",
     ];
 
     /// The capabilities, beyond its op, a node must list for this request
@@ -1517,6 +1529,11 @@ impl Request {
             && policy.platform.is_some()
         {
             needs.push(capability);
+        }
+        // An older daemon would take the few files for the whole directory.
+        // Named, not numbered: a wrong number would let it.
+        if let Request::ManagedImport { known: Some(_), .. } = self {
+            needs.push("managed_import.known");
         }
         needs
     }
