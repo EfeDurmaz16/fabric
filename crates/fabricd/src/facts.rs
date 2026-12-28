@@ -65,7 +65,7 @@ pub mod name {
     pub const FABRIC: &str = "fabric.version";
     /// `sw_vers -productVersion`.
     pub const MACOS: &str = "macos.version";
-    /// `xcrun --show-sdk-version`.
+    /// `xcrun --sdk macosx --show-sdk-version`.
     pub const MACOS_SDK: &str = "macos.sdk";
     /// `node --version`.
     pub const NODE: &str = "node.version";
@@ -199,7 +199,7 @@ pub enum Tool {
     Git,
     /// `sw_vers -productVersion`.
     Macos,
-    /// `xcrun --show-sdk-version`.
+    /// `xcrun --sdk macosx --show-sdk-version`.
     MacosSdk,
     /// `node --version` and the ABI of its native addons.
     Node,
@@ -324,7 +324,11 @@ impl Tool {
             Tool::User => &[(name::USER, &["-un"], Output)],
             Tool::Git => &[(name::GIT, &["--version"], Output)],
             Tool::Macos => &[(name::MACOS, &["-productVersion"], Output)],
-            Tool::MacosSdk => &[(name::MACOS_SDK, &["--show-sdk-version"], Output)],
+            Tool::MacosSdk => &[(
+                name::MACOS_SDK,
+                &["--sdk", "macosx", "--show-sdk-version"],
+                Output,
+            )],
             Tool::Node => &[
                 (name::NODE, &["--version"], Output),
                 (name::NODE_ABI, &["-p", "process.versions.modules"], Output),
@@ -1806,6 +1810,23 @@ pub(crate) mod tests {
         std::fs::write(&session, "Background\n").unwrap();
         std::fs::remove_file(&keychain).unwrap();
         assert_eq!(measured().await, (None, vec![]), "no login keychain");
+    }
+
+    /// The SDK is asked for by name. With Xcode selected, `/usr/bin/xcrun`
+    /// can set `SDKROOT` to the Command Line Tools SDK, which Xcode then
+    /// cannot locate, so a question that names no SDK fails. The `xcrun`
+    /// here fails for every other question, as that one does.
+    #[tokio::test]
+    async fn the_macos_sdk_is_asked_for_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = CountingTools::only(dir.path(), &[]);
+        tools.install(
+            "xcrun",
+            r#"[ "$*" = "--sdk macosx --show-sdk-version" ] && echo 27.3"#,
+        );
+        let sdk = Probes::NONE.with(Tool::MacosSdk);
+        let facts = NodeFacts::measure(dir.path(), &tools.env, sdk).await;
+        assert_eq!(facts.get(name::MACOS_SDK), Some("27.3"));
     }
 
     /// M2-13: a probe reads its output as it arrives and stops once the
