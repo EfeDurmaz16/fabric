@@ -76,6 +76,26 @@ the authority checks capacity on each write even when consecutive placements
 share a recent slot count. Runner heartbeats share a timer and travel in
 groups of up to 64 attempts per authority.
 
+### A commit that was sent before
+
+`fabric run --goal` copies the files of Git HEAD and imports the copy. In
+`sources/` of the state directory it remembers which snapshot that made. A
+later run that would send exactly the same files names this snapshot and
+copies nothing. The same files means the same paths, executable bits and Git
+blob IDs after all exclusions, and the same Fabric version. Batches of one
+commit then share a base, whose file times are those of its first import.
+
+The node refuses a new job of `fabric run` whose snapshot is not in the store
+with every object, before it admits anything. The CLI then copies and imports
+as if nothing were remembered, so a deleted store or a lost object costs one
+ordinary run. A node of another version may not check this, so for it every
+file is copied.
+
+The memory holds digests and no file names or contents, for up to 16
+selections. Deleting `sources/` costs one ordinary run for each. With
+`--include` and with replaced Git objects nothing is remembered. Under a scope
+policy every file is copied on each run.
+
 ## Local authority standby
 
 Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:
