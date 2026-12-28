@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use fabric_core::git::{GitConfigKey, RefName};
-use fabric_core::id::{JobId, NodeId, SnapshotId};
+use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::{
     CacheClass, CacheEntry, CarryKey, CarryState, Entry, EntryKind, GitHead, LeaveReason,
@@ -22,7 +22,7 @@ use fabric_store::capture::{
     MAX_BUNDLE_CHAIN, UnmeasuredKeys, capture,
 };
 use fabric_store::git::GitError;
-use fabric_store::objects::ChunkParams;
+use fabric_store::objects::{ChunkParams, ObjectError};
 use fabric_store::policy::{IgnorePolicy, PolicyError, SECRET_PATTERNS};
 use fabric_store::restore::{
     Durability, RestoreError, RestoreReport, RestoreRequest, RestoreState, Verify, Written,
@@ -1223,6 +1223,57 @@ fn a_secret_in_the_harness_state_is_left_behind_and_named() {
         report.denied_harness,
         vec![RelPath::parse(".credentials.json").unwrap()]
     );
+}
+
+/// Files go into the store before the manifest is built, so a file that must
+/// stay behind must not become an object either.
+#[test]
+fn bytes_that_stay_behind_never_become_an_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("plain");
+    let state = dir.path().join("state");
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    for i in 0..40 {
+        fs::write(root.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+        fs::write(state.join(format!("s{i}.jsonl")), format!("line {i}\n")).unwrap();
+    }
+    fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+    fs::write(root.join("node_modules/pkg/.env"), "TOKEN=2\n").unwrap();
+    fs::write(root.join("out.skip"), "excluded\n").unwrap();
+    fs::write(state.join(".credentials.json"), "{\"token\":3}\n").unwrap();
+
+    let store = store_in(dir.path()).unwrap();
+    let mut policy = IgnorePolicy::default();
+    policy.add_exclude("*.skip").unwrap();
+    let mut req = request(&root, &policy, None);
+    req.harness_state = Some(&state);
+    capture(&store, &req).unwrap();
+    let held = |bytes: &str| store.objects().stored_len(ChunkId::of(bytes.as_bytes()));
+    for carried in ["file 0\n", "file 39\n", "line 0\n", "line 39\n"] {
+        assert!(held(carried).is_ok(), "{carried}");
+    }
+    for left in ["TOKEN=1\n", "TOKEN=2\n", "excluded\n", "{\"token\":3}\n"] {
+        assert!(
+            matches!(held(left), Err(ObjectError::Missing { .. })),
+            "{left}"
+        );
+    }
+}
+
+#[test]
+fn files_with_the_same_bytes_count_as_one_new_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("plain");
+    fs::create_dir_all(&root).unwrap();
+    for i in 0..200 {
+        fs::write(root.join(format!("f{i}.txt")), format!("file {}\n", i % 5)).unwrap();
+    }
+    let store = store_in(dir.path()).unwrap();
+    let policy = IgnorePolicy::default();
+    let Captured { manifest, report } = capture(&store, &request(&root, &policy, None)).unwrap();
+    assert_eq!((report.files, report.new_objects), (200, 5));
+    assert_eq!(manifest.files.len(), 200);
 }
 
 #[test]
