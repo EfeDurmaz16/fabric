@@ -363,3 +363,216 @@ async fn the_loop_takes_the_answer_of_a_peer() {
     let ended = tokio::time::timeout(Duration::from_secs(30), ended).await;
     ended.expect("the peer runs nothing of the job, and the cancel is open");
 }
+
+/// What happens to the machine that runs a job and to the one that manages it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Turn {
+    Cancel,
+    Sleep,
+    Wake,
+    /// The machine dies with all it runs and is started again.
+    Crash,
+    /// The managing process dies and is started again.
+    Restart,
+}
+
+const TURNS: [Turn; 5] = [
+    Turn::Cancel,
+    Turn::Sleep,
+    Turn::Wake,
+    Turn::Crash,
+    Turn::Restart,
+];
+
+#[derive(Default)]
+struct Power {
+    asleep: bool,
+    /// Counts the starts: a request does not survive the machine it is at.
+    boots: usize,
+    /// A sleeping machine turns a request away instead of holding it.
+    refuses: bool,
+    /// The machine takes the next stop and its answer is lost.
+    mute: bool,
+    taken: HashSet<AttemptId>,
+    running: HashSet<AttemptId>,
+    stopped: Vec<Token>,
+}
+
+/// A machine that runs what it is sent, once.
+#[derive(Default)]
+struct Machine {
+    power: Arc<Mutex<Power>>,
+    moved: Arc<tokio::sync::Notify>,
+}
+
+fn unreachable<T>(peer: NodeId) -> Result<T, NodeError> {
+    let reason = "the test cut the link".to_owned();
+    Err(NodeError::Unreachable { peer, reason })
+}
+
+impl Machine {
+    fn change(&self, change: impl FnOnce(&mut Power)) {
+        change(&mut self.power.lock().unwrap());
+        self.moved.notify_waiters();
+    }
+}
+
+impl Link for Machine {
+    fn launch(
+        &self,
+        target: NodeId,
+        request: LaunchRequest,
+    ) -> BoxFuture<'_, Result<LaunchAnswer, NodeError>> {
+        let mut power = self.power.lock().unwrap();
+        let answer = if power.asleep {
+            unreachable(target)
+        } else if power.taken.insert(request.token.attempt) {
+            power.running.insert(request.token.attempt);
+            Ok(LaunchAnswer::Accepted)
+        } else {
+            let reason = LaunchRefusal::AlreadyLaunched;
+            Ok(LaunchAnswer::Refused { reason })
+        };
+        Box::pin(async move { answer })
+    }
+
+    fn instruct(
+        &self,
+        target: NodeId,
+        token: Token,
+        _instruction: Instruction,
+    ) -> BoxFuture<'static, Result<InstructAnswer, NodeError>> {
+        let (power, moved) = (Arc::clone(&self.power), Arc::clone(&self.moved));
+        let boot = power.lock().unwrap().boots;
+        Box::pin(async move {
+            loop {
+                let next = moved.notified();
+                {
+                    let mut power = power.lock().unwrap();
+                    if power.boots != boot || power.asleep && power.refuses {
+                        return unreachable(target);
+                    }
+                    if !power.asleep {
+                        let ran = power.running.remove(&token.attempt);
+                        if ran {
+                            power.stopped.push(token);
+                        }
+                        if ran && std::mem::take(&mut power.mute) {
+                            return unreachable(target);
+                        }
+                        let reason = InstructRefusal::NotRunning;
+                        let refused = InstructAnswer::Refused { reason };
+                        return Ok(if ran {
+                            InstructAnswer::Accepted
+                        } else {
+                            refused
+                        });
+                    }
+                }
+                next.await;
+            }
+        })
+    }
+
+    fn place<'a>(
+        &'a self,
+        _job: &'a ManagedJob,
+        _ask: &'a PlacementAsk,
+    ) -> BoxFuture<'a, PlacementDecision> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// One turn of the loop, and what the machine then reports.
+async fn turn(world: &World, link: &Machine, seen: &mut Seen) {
+    let pass = pass_with_pool(&world.authority, link, seen, None);
+    let ended = tokio::time::timeout(Duration::from_secs(30), pass).await;
+    ended.expect("the pass waits for a stop");
+    for _ in 0..5 {
+        task::yield_now().await;
+    }
+    let stopped = std::mem::take(&mut link.power.lock().unwrap().stopped);
+    for token in stopped {
+        let exited = Observation::Exited {
+            attempt: token.attempt,
+            generation: token.generation,
+            outcome: ExitOutcome::Cancelled,
+        };
+        let _ = world.authority.observe_authority(token.job, exited).await;
+    }
+    seen.answer = seen.stops.try_join_next_with_id();
+}
+
+/// Plays `order` for one job per variant and returns how many it played.
+async fn play(order: [Turn; 5], variants: impl Iterator<Item = usize>) -> usize {
+    let world = World::new();
+    let mut played = 0;
+    for variant in variants {
+        let flag = |bit: usize| variant >> bit & 1 == 1;
+        let (started, between, refuses, mute) = (flag(0), flag(1), flag(2), flag(3));
+        let job = world.created(&format!("{variant}")).await;
+        let attempt = world.granted(job, REMOTE).await;
+        let link = Machine::default();
+        link.change(|p| (p.refuses, p.mute) = (refuses, mute));
+        let mut seen = Seen::default();
+        if started {
+            turn(&world, &link, &mut seen).await;
+            world.started(job, attempt).await;
+        }
+        for event in order {
+            match event {
+                Turn::Cancel => drop(cancel(&world, job).await),
+                Turn::Sleep => link.change(|p| p.asleep = true),
+                Turn::Wake => link.change(|p| p.asleep = false),
+                Turn::Crash => link.change(|p| {
+                    p.asleep = false;
+                    p.boots += 1;
+                    p.running.clear();
+                }),
+                Turn::Restart => seen = Seen::default(),
+            }
+            if between {
+                turn(&world, &link, &mut seen).await;
+            }
+        }
+        let case = format!("{order:?} {variant:04b}");
+        for left in (0..6).rev() {
+            turn(&world, &link, &mut seen).await;
+            let state = world.state(job).await;
+            if state.job.state == JobState::Cancelled {
+                assert_eq!(link.power.lock().unwrap().running.len(), 0, "{case}");
+                assert_eq!(state.attempts.len(), 1, "{case}");
+                break;
+            }
+            assert!(left > 0, "the cancel is open: {case}");
+        }
+        played += 1;
+    }
+    played
+}
+
+/// One in this many of the 960 cases below, for the time they take.
+const SHARE: usize = 4;
+
+/// Every order of a cancel, a sleep and its end, a crash of the machine and
+/// a restart of the manager, from a grant and from a running job, with and
+/// without a pass between two of them, with a sleeping machine that holds or
+/// refuses requests, and with the first answer lost or not. Once both
+/// machines are up again nothing of the job runs and the job is cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_order_of_failures_leaves_a_cancelled_job_running() {
+    let mut orders = JoinSet::new();
+    for n in 0..5_usize.pow(5) {
+        let order = [n, n / 5, n / 25, n / 125, n / 625].map(|n| TURNS[n % 5]);
+        let at = |turn| order.iter().position(|&t| t == turn);
+        if TURNS.iter().all(|&t| at(t).is_some()) && at(Turn::Sleep) < at(Turn::Wake) {
+            let first = orders.len() % SHARE;
+            orders.spawn(play(order, (first..16).step_by(SHARE)));
+        }
+    }
+    let mut played = 0;
+    while let Some(order) = orders.join_next().await {
+        played += order.unwrap();
+    }
+    assert_eq!(played, 960 / SHARE);
+}
