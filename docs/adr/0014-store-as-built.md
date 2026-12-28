@@ -31,6 +31,8 @@ store/
 
 `Store::open` and `Store::create` take an exclusive `flock` on `<store>/lock` and fail with `StoreError::Locked { path }` when another process holds it. They wait at most one second: a child that another thread forks shares the lock's open file until it execs, so a lock this process has just released can look held for that instant. The parallel test suite hit this when a test reopened its store. The data-directory lock, the node socket and the split of work between the node and the CLI in ADR 0004 are the job crate's; it opens the store under its own lock, so the two never race.
 
+Amended 2026-12-28: `fabric accept` reads objects beside the node, without this lock. It asks for them by hash, checks every one against that hash, touches neither the catalog nor `tmp/`, and writes nothing into the store. An object that a gc removed meanwhile reads as missing, and the accept then asks the node for the whole trees as before (`changed_files.rs`).
+
 ### Objects
 
 - `ChunkParams` is built only by `ChunkParams::new`, which keeps FastCDC's rules (`64 <= min <= avg <= max`, average from 256 bytes to 4 MiB) and bounds `max_size` and `whole_file_limit` by `MAX_OBJECT_LEN`, 8 MiB. No object is larger than the bulk frame of ADR 0005: `put` refuses longer bytes with `TooLarge`, which matters for a caller that stores bytes a peer sent, and `read` sizes its buffer from that bound, never from a frame header alone.
