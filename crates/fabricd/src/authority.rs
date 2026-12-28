@@ -56,6 +56,7 @@ use crate::paths::StateDir;
 
 mod drain;
 mod fair;
+mod open_jobs;
 pub(crate) mod preemption;
 mod presence;
 
@@ -1413,25 +1414,22 @@ fn serve(
                 let _ = reply.send(list(&holder));
             }
             Call::Pending(fair_dispatch, reply) => {
-                let _ = reply.send(match &holder {
-                    Holder::Absent => Ok(Vec::new()),
-                    Holder::Open(journal) => take_next(journal, fair_dispatch),
-                    Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
-                });
+                let _ = reply.send((|| {
+                    if let Holder::Open(journal) = &holder
+                        && !journal.has_accepted_operations()?
+                    {
+                        return Ok(Vec::new());
+                    }
+                    let mut jobs = open_jobs::list(&holder, fair_dispatch)?;
+                    if fair_dispatch && let Holder::Open(journal) = &holder {
+                        fair::order(journal, &mut jobs)?;
+                    }
+                    fair::restricted_first(&mut jobs);
+                    Ok(pending(&jobs))
+                })());
             }
         }
     }
-}
-
-/// What dispatch takes next, in its order. Only the jobs that can change
-/// it are loaded, so an answer costs the open work and not the history.
-fn take_next(journal: &Journal, fair_dispatch: bool) -> Result<Vec<PendingEffect>, AuthorityError> {
-    let mut jobs = job_states(journal, journal.jobs_to_dispatch()?)?;
-    if fair_dispatch {
-        fair::order(journal, &mut jobs)?;
-    }
-    fair::restricted_first(&mut jobs);
-    Ok(pending(&jobs))
 }
 
 /// The accepted effects of `jobs`: grants that may still be dispatched

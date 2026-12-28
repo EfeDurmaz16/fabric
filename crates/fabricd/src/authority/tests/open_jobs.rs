@@ -1,11 +1,8 @@
-//! What dispatch takes next is read from the open jobs alone. The answer
-//! is the one the state of every job gives, in the same order, and a job
-//! that ended is not read for it.
-
-use std::collections::HashMap;
+//! What dispatch takes next is read from the open jobs alone, unless fair
+//! dispatch is on. The answer is the one the state of every job gives, in
+//! the same order, and a job that ended is not read for it.
 
 use fabric_core::id::ChunkId;
-use fabric_core::managed::placement::PlacementKind;
 use fabric_core::managed::{AllowedFidelity, AttemptId, ExitOutcome, TaskClass, TaskOutcome};
 
 use super::*;
@@ -15,53 +12,10 @@ use crate::launch::fixture::{OTHER, OWN, REMOTE, World};
 fn from_every_job(journal: &Journal, fair: bool) -> Result<Vec<PendingEffect>, AuthorityError> {
     let mut jobs = job_states(journal, journal.jobs()?)?;
     if fair {
-        jobs = in_turns(journal, &jobs)?;
+        fair::order(journal, &mut jobs)?;
     }
     fair::restricted_first(&mut jobs);
     Ok(pending(&jobs))
-}
-
-/// The oracle's round robin. An actor's newest initial grant and the turn
-/// a create joined at come from the events of every job, ended or not.
-fn in_turns(journal: &Journal, jobs: &[ManagedState]) -> Result<Vec<ManagedState>, AuthorityError> {
-    let mut actors = HashMap::<_, (u64, Vec<(u64, usize)>)>::new();
-    for (index, job) in jobs.iter().enumerate() {
-        let create = &job.operations[0];
-        let actor = create
-            .key
-            .as_str()
-            .strip_prefix("facade:")
-            .and_then(|rest| rest.split_once(':'))
-            .map(|(actor, _)| actor);
-        let events = journal.events(job.job.id, None, u32::MAX)?;
-        let grant = events.iter().find(|stored| {
-            matches!(&stored.frame.event, ManagedEvent::PlacementDecided { decision, .. }
-                if decision.kind == PlacementKind::Initial && decision.chosen.is_some())
-        });
-        let (last, ready) = actors.entry(actor).or_default();
-        if let Some(grant) = grant {
-            *last = (*last).max(grant.seq.get());
-        } else if create.status == OperationStatus::Accepted
-            && !matches!(job.job.source, SourceBinding::Repository { .. })
-        {
-            ready.push((events[0].seq.get(), index));
-        }
-    }
-    let mut turns = Vec::new();
-    for (last, mut ready) in actors.into_values() {
-        ready.sort_unstable();
-        for (round, &(_, index)) in ready.iter().enumerate() {
-            turns.push((round, last.max(ready[0].0), index));
-        }
-    }
-    turns.sort_unstable();
-    let mut places: Vec<_> = turns.iter().map(|&(_, _, index)| index).collect();
-    places.sort_unstable();
-    let mut ordered = jobs.to_vec();
-    for (to, (_, _, from)) in places.into_iter().zip(turns) {
-        ordered[to] = jobs[from].clone();
-    }
-    Ok(ordered)
 }
 
 /// Checks the authority's answer against the oracle, in journal order and
