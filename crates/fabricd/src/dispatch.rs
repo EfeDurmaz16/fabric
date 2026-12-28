@@ -12,11 +12,9 @@
 //! node's report. Two instructions are safe to send again and are: a
 //! cancel's stop that did not reach its node or found it busy (a node
 //! takes one stop per attempt, and a restart sends each unsettled stop
-//! once more), and a spawn its node answered busy or frozen. A stop is
-//! sent beside the loop, so a silent node holds up no other job (`stops`).
-//! A stop its node answers `NotRunning` ends the attempt cancelled, since
-//! nothing of it runs there, and a grant with a cancel pending is never
-//! launched. A grant is launched by sending its plan again after a
+//! once more), and a spawn its node answered busy or frozen. A stop its
+//! node answers `NotRunning` ends the attempt cancelled, since nothing of
+//! it runs there, and a grant with a cancel pending is never launched. A grant is launched by sending its plan again after a
 //! restart: the node answers a launch of an attempt it already runs
 //! `AlreadyLaunched`, so nothing runs twice and the authority keeps no
 //! "launch sent" fact. A launch the node refuses for any other reason
@@ -26,12 +24,11 @@
 //! its grant is the CLI's to start.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::task::{self, JoinSet};
 use tokio::time::Instant;
 
 use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
@@ -50,6 +47,7 @@ use fabric_core::managed::{
 
 use crate::authority::{Authority, AuthorityError, PendingEffect};
 use crate::capsule_pool::Pool;
+use crate::error::NodeError;
 use crate::launch::{Link, NodeLink, PlanError, plan, token_of};
 use crate::node::Node;
 use crate::package::build_for_continue;
@@ -57,9 +55,8 @@ use crate::placement::PlacementAsk;
 
 pub(crate) mod batch;
 mod policy;
-mod stops;
-
-use stops::{Stop, Stops};
+#[cfg(test)]
+mod stop_tests;
 
 /// How long the loop waits before it tries a launch again whose node
 /// could not be reached, when no commit wakes it first.
@@ -67,6 +64,11 @@ const RETRY: Duration = Duration::from_secs(2);
 /// How soon a placement refused under a load threshold is probed again.
 /// The one minute average moves slowly and a cooler host commits nothing.
 const LOAD_RETRY: Duration = Duration::from_secs(10);
+
+/// The attempt an instruction is for, with its grant.
+type Token = fabric_core::managed::launch::GrantToken;
+/// What came of a stop sent beside the loop.
+type StopAnswer = Result<(task::Id, Result<InstructAnswer, NodeError>), task::JoinError>;
 
 /// What this process did already, so it does each at most once until
 /// the journal moves; a restart starts with none.
@@ -80,12 +82,16 @@ pub(crate) struct Seen {
     launched: HashSet<AttemptId>,
     /// Skip the second scan of this pass after a temporary refusal.
     deferred: HashSet<AttemptId>,
-    /// Cancels whose stop did not reach its node, sent again on the next
-    /// pass. The wait between two tries is over by then (`stops`).
+    /// Cancels whose stop its node took, or answered for good.
+    stopped: HashSet<(JobId, OperationId)>,
+    /// Cancels whose stop did not reach its node or found it busy.
     unreached: HashSet<(JobId, OperationId)>,
-    /// Cancels whose stop found its node busy: sent again after the next
-    /// commit, or at this time when none comes first.
-    busy: HashMap<(JobId, OperationId), Instant>,
+    /// The stops on their way. Dropped with the loop, which ends them.
+    stops: JoinSet<Result<InstructAnswer, NodeError>>,
+    /// The cancel, the node and the attempt of each stop on its way.
+    stopping: HashMap<task::Id, ((JobId, OperationId), NodeId, Token)>,
+    /// The answer to a stop that woke the loop.
+    answer: Option<StopAnswer>,
     /// Whether this process swept the journal once for the stops a
     /// previous one left unsettled.
     swept: bool,
@@ -109,29 +115,10 @@ pub(crate) struct Seen {
 /// without a thread of its own while the authority has none, so a node
 /// with no managed job starts no authority thread for it.
 pub(crate) async fn run(node: Arc<Node>) {
-    let Some(commits) = node.authority.started().await else {
+    let Some(mut commits) = node.authority.started().await else {
         return;
     };
     let link = NodeLink(Arc::clone(&node));
-    run_over(&node, &link, commits).await;
-}
-
-/// The loop, and its stops on their way beside it. Both are polled here and
-/// end together, so no stop outlives the authority's thread.
-async fn run_over(node: &Arc<Node>, link: &dyn Link, commits: watch::Receiver<u64>) {
-    let (mut stops, carrier) = stops::channel();
-    tokio::select! {
-        () = dispatch(node, link, commits, &mut stops) => {}
-        () = carrier.carry(&node.authority, link) => {}
-    }
-}
-
-async fn dispatch(
-    node: &Arc<Node>,
-    link: &dyn Link,
-    mut commits: watch::Receiver<u64>,
-    stops: &mut Stops,
-) {
     let mut seen = Seen::default();
     let pool = node.capsule_pool.as_ref();
     loop {
@@ -146,22 +133,15 @@ async fn dispatch(
                     .retain(|(job, _), _| !released.contains(job));
             }
         }
-        one_pass(&node.authority, link, &mut seen, stops, pool).await;
+        pass_with_pool(&node.authority, &link, &mut seen, pool).await;
         let next = next_wake(&mut seen, pool.is_some_and(Pool::has_leases));
-        let answered = tokio::select! {
+        tokio::select! {
             biased;
-            () = async { if let Some(pool) = pool { pool.wait_for_exit().await; } }, if pool.is_some() => None,
-            changed = commits.changed() => {
-                if changed.is_err() { return }
-                seen.journal_moved();
-                None
-            }
-            () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => None,
-            Some(answered) = stops.answered() => Some(answered),
-            () = backfill(node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => None,
-        };
-        if let Some(answered) = answered {
-            stops::settle(&node.authority, &mut seen, answered).await;
+            () = async { if let Some(pool) = pool { pool.wait_for_exit().await; } }, if pool.is_some() => {}
+            changed = commits.changed() => if changed.is_err() { return },
+            () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {}
+            () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}
+            Some(answer) = seen.stops.join_next_with_id() => seen.answer = Some(answer),
         }
     }
 }
@@ -174,7 +154,6 @@ fn next_wake(seen: &mut Seen, leases: bool) -> Option<Instant> {
     seen.probe_again
         .values()
         .copied()
-        .chain(seen.busy.values().copied())
         .chain(seen.overflow_wait.wake)
         .chain(wake)
         .chain(cooler)
@@ -263,42 +242,26 @@ async fn admit_backfill(
     Ok(true)
 }
 
-/// One pass, and every stop it handed over answered and settled.
+/// One pass over the journal: grants are launched first, so an
+/// instruction for an attempt finds it on its node, then each accepted
+/// effect is dispatched, then each continue whose cut has come is
+/// placed, and the grants those made are launched.
 #[cfg(test)]
 async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
     pass_with_pool(authority, link, seen, None).await;
+    while let Some(answer) = seen.stops.join_next_with_id().await {
+        stop_answered(authority, seen, answer).await;
+    }
 }
 
-#[cfg(test)]
 async fn pass_with_pool(
     authority: &Authority,
     link: &dyn Link,
     seen: &mut Seen,
     pool: Option<&Pool>,
 ) {
-    let (stops, carrier) = stops::channel();
-    tokio::join!(carrier.carry(authority, link), async {
-        let mut handed = stops;
-        one_pass(authority, link, seen, &mut handed, pool).await;
-        handed.finish(authority, seen).await;
-    });
-}
-
-/// One pass over the journal: grants are launched first, so an
-/// instruction for an attempt finds it on its node, then the stops of
-/// cancels are handed over, then each other accepted effect is
-/// dispatched, then each continue whose cut has come is placed, and the
-/// grants those made are launched.
-async fn one_pass(
-    authority: &Authority,
-    link: &dyn Link,
-    seen: &mut Seen,
-    stops: &mut Stops,
-    pool: Option<&Pool>,
-) {
     seen.deferred.clear();
     launch_grants(authority, link, seen).await;
-    stops.catch_up(authority, seen).await;
     resend(authority, link, seen).await;
     match authority.pending().await {
         Ok(effects) => {
@@ -310,8 +273,7 @@ async fn one_pass(
             // and wakes a new pass, even if it happens during this one.
             let mut full_pins = HashSet::new();
             let mut slots = batch::Slots::default();
-            for effect in stops.in_order(effects) {
-                stops.look(authority, link, seen).await;
+            for effect in effects {
                 let outcome = match effect.kind {
                     CommandKind::CreateJob | CommandKind::Recover => {
                         let key = (effect.job, effect.operation);
@@ -384,7 +346,7 @@ async fn one_pass(
                     | CommandKind::CancelJob
                     | CommandKind::CancelTask
                     | CommandKind::RegisterTask => {
-                        dispatch_effect(authority, link, seen, stops, &effect).await
+                        dispatch_effect(authority, link, seen, &effect).await
                     }
                     _ => Ok(()),
                 };
@@ -403,14 +365,6 @@ async fn one_pass(
 }
 
 impl Seen {
-    /// What kept a node busy may be over: its stops are due now.
-    fn journal_moved(&mut self) {
-        let now = Instant::now();
-        for at in self.busy.values_mut() {
-            *at = now;
-        }
-    }
-
     fn back_off_pending_read(&mut self) {
         // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
         let next = Instant::now() + RETRY;
@@ -1453,8 +1407,7 @@ fn instruction_for(
 }
 
 /// Dispatches one accepted M5 command: marks it `Dispatched`, then sends
-/// its instruction to the node of the attempt it is for. A cancel's stop
-/// is handed over and sent beside the loop (`stops`). A continue with
+/// its instruction to the node of the attempt it is for. A continue with
 /// no live attempt is placed instead; an effect whose attempt has ended
 /// since fails. A refusal fails the command; a node that could not be
 /// reached leaves it `Unknown`, since the node may have taken it.
@@ -1462,21 +1415,15 @@ async fn dispatch_effect(
     authority: &Authority,
     link: &dyn Link,
     seen: &mut Seen,
-    stops: &Stops,
     effect: &PendingEffect,
 ) -> Result<(), AuthorityError> {
+    // A node hears of a stop first, then of what came after it.
+    if seen.stopping.values().any(|(key, ..)| key.0 == effect.job) {
+        return Ok(());
+    }
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(());
     };
-    if stops::is_cancel(effect.kind)
-        && state
-            .operation(effect.operation)
-            .is_none_or(|op| op.status != OperationStatus::Accepted)
-    {
-        // `Stops::look` handed it over since the pass read its effects. A
-        // second stop in line could outlive the cancel and meet a launch.
-        return Ok(());
-    }
     let Some(request) = state.request(effect.operation).cloned() else {
         return Ok(());
     };
@@ -1525,15 +1472,6 @@ async fn dispatch_effect(
     authority
         .mark_authority(effect.job, effect.operation, OperationMark::Dispatched)
         .await?;
-    if matches!(instruction, Instruction::Stop { .. }) {
-        stops.send(Stop {
-            key: (effect.job, effect.operation),
-            node: target,
-            token,
-            instruction,
-        });
-        return Ok(());
-    }
     instruct(
         authority,
         link,
@@ -1547,29 +1485,102 @@ async fn dispatch_effect(
 }
 
 /// Sends `instruction` for the dispatched operation `key` and acts on the
-/// answer. A spawn is settled by it, except a node that is preparing the
-/// root or quiescing (`Busy`, `Frozen`): it is sent again later. Any
-/// other refusal fails the command, and a checkpoint that did not reach
-/// its node is `Unknown`, since the node may have taken it. A stop never
-/// comes here: it is carried beside the loop (`stops`).
+/// answer. A stop is sent beside the loop, so a node that does not answer
+/// holds up no other job, and `stop_answered` takes its answer.
 async fn instruct(
     authority: &Authority,
     link: &dyn Link,
     seen: &mut Seen,
     key: (JobId, OperationId),
     request: &EffectRequest,
-    (target, token): (
-        fabric_core::id::NodeId,
-        fabric_core::managed::launch::GrantToken,
-    ),
+    (target, token): (NodeId, Token),
     instruction: Instruction,
 ) -> Result<(), AuthorityError> {
-    let (job, operation) = key;
     let spawn = matches!(request, EffectRequest::Spawn { .. });
-    let mark = match link.instruct(target, token, instruction).await {
+    let sent = link.instruct(target, token, instruction);
+    if matches!(
+        request,
+        EffectRequest::CancelJob { .. } | EffectRequest::CancelTask { .. }
+    ) {
+        seen.unreached.remove(&key);
+        let task = seen.stops.spawn(sent).id();
+        seen.stopping.insert(task, (key, target, token));
+        return Ok(());
+    }
+    answered(authority, seen, key, (spawn, false), token, sent.await).await
+}
+
+/// Acts on the answer to a stop. A send that panicked did not reach the node.
+async fn stop_answered(authority: &Authority, seen: &mut Seen, answer: StopAnswer) {
+    let (task, answer) = match answer {
+        Ok((task, answer)) => (task, Ok(answer)),
+        Err(panicked) => (panicked.id(), Err(panicked.to_string())),
+    };
+    let Some((key, peer, token)) = seen.stopping.remove(&task) else {
+        return;
+    };
+    let answer = answer.unwrap_or_else(|reason| Err(NodeError::Unreachable { peer, reason }));
+    if let Err(e) = answered(authority, seen, key, (false, true), token, answer).await {
+        tracing::warn!(job = %key.0, operation = %key.1, error = %e, "the answer to a stop was not recorded");
+    }
+}
+
+/// Acts on what its node answered to the instruction of `key`. A spawn is
+/// settled by the answer, except a node that is preparing the
+/// root or quiescing (`Busy`, `Frozen`): it is sent again later. A stop
+/// is settled by the attempt's end; one that did not reach its node, or
+/// that its node answered `Busy`, is sent again, which is safe since a
+/// node takes one stop per attempt; one its node answers `NotRunning`
+/// ends the attempt cancelled here, since nothing of it runs there. Any
+/// other refusal fails the command, and a checkpoint that did not reach
+/// its node is `Unknown`, since the node may have taken it.
+async fn answered(
+    authority: &Authority,
+    seen: &mut Seen,
+    key: (JobId, OperationId),
+    (spawn, stop): (bool, bool),
+    token: Token,
+    answer: Result<InstructAnswer, NodeError>,
+) -> Result<(), AuthorityError> {
+    let (job, operation) = key;
+    let mark = match answer {
         Ok(InstructAnswer::Accepted) => {
             seen.respawn.remove(&key);
+            seen.unreached.remove(&key);
+            if stop {
+                seen.stopped.insert(key);
+            }
             spawn.then_some(OperationMark::Succeeded)
+        }
+        Ok(InstructAnswer::Refused {
+            reason: InstructRefusal::NotRunning,
+        }) if stop => {
+            seen.stopped.insert(key);
+            seen.unreached.remove(&key);
+            tracing::info!(%job, %operation, attempt = %token.attempt, "the node runs nothing of the attempt; it ends cancelled");
+            let ended = authority
+                .observe_authority(
+                    job,
+                    Observation::Exited {
+                        attempt: token.attempt,
+                        generation: token.generation,
+                        outcome: ExitOutcome::Cancelled,
+                    },
+                )
+                .await;
+            if let Err(e) = ended {
+                // The attempt ended by another way since; its end settled
+                // the cancel.
+                tracing::info!(%job, %operation, error = %e, "the attempt was not ended here");
+            }
+            None
+        }
+        Ok(InstructAnswer::Refused {
+            reason: InstructRefusal::Busy { .. },
+        }) if stop => {
+            seen.unreached.insert(key);
+            seen.retry = true;
+            None
         }
         Ok(InstructAnswer::Refused {
             reason: InstructRefusal::Busy { .. } | InstructRefusal::Frozen,
@@ -1581,7 +1592,17 @@ async fn instruct(
         Ok(InstructAnswer::Refused { reason }) => {
             tracing::info!(%job, %operation, %reason, "the node refused the instruction");
             seen.respawn.remove(&key);
+            seen.unreached.remove(&key);
+            if stop {
+                seen.stopped.insert(key);
+            }
             Some(OperationMark::Failed)
+        }
+        Err(e) if stop => {
+            tracing::warn!(%job, %operation, error = %e, "the stop did not reach its node; it is sent again");
+            seen.unreached.insert(key);
+            seen.retry = true;
+            None
         }
         Err(e) => {
             tracing::warn!(%job, %operation, error = %e, "the instruction did not reach its node");
@@ -1595,11 +1616,29 @@ async fn instruct(
     Ok(())
 }
 
-/// Sends again every spawn its node answered busy or frozen; one whose
-/// attempt has ended since fails, so its task rides in the next launch. A
-/// pass with none of these reads nothing.
+/// Sends again every stop of a cancel in flight that did not reach its
+/// node or found it busy, every unsettled stop once after a restart (the
+/// first pass of a process), and every spawn its node answered busy or
+/// frozen; a spawn whose attempt has ended since fails, so its task rides
+/// in the next launch. A pass with none of these reads nothing.
 async fn resend(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
-    if seen.respawn.is_empty() {
+    let woken = seen.answer.is_some();
+    while let Some(answer) = seen
+        .answer
+        .take()
+        .or_else(|| seen.stops.try_join_next_with_id())
+    {
+        stop_answered(authority, seen, answer).await;
+    }
+    if woken {
+        // What failed waits for a commit or `RETRY`, not for an answer.
+        seen.retry |= !seen.unreached.is_empty() || !seen.respawn.is_empty();
+        return;
+    }
+    // Nothing to send again reads nothing: a pass after the first one
+    // costs no journal read unless a stop or a spawn waits.
+    let sweep = !std::mem::replace(&mut seen.swept, true);
+    if !sweep && seen.unreached.is_empty() && seen.respawn.is_empty() {
         return;
     }
     let jobs = match authority.list().await {
@@ -1617,57 +1656,65 @@ async fn resend(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
                 OperationStatus::Dispatched | OperationStatus::Unknown
             ) {
                 // Settled since: nothing waits on it any more.
+                seen.unreached.remove(&key);
                 seen.respawn.remove(&key);
                 continue;
             }
-            if op.kind != CommandKind::RegisterTask
-                || op.status != OperationStatus::Dispatched
-                || !seen.respawn.contains(&key)
-            {
+            let again = match op.kind {
+                CommandKind::CancelJob | CommandKind::CancelTask => {
+                    matches!(
+                        op.status,
+                        OperationStatus::Dispatched | OperationStatus::Unknown
+                    ) && !seen.stopped.contains(&key)
+                        && (sweep || seen.unreached.contains(&key))
+                }
+                CommandKind::RegisterTask => {
+                    op.status == OperationStatus::Dispatched && seen.respawn.contains(&key)
+                }
+                _ => false,
+            };
+            if !again {
                 continue;
             }
             let Some(request) = state.request(op.id) else {
                 continue;
             };
-            let outcome = if let Some((node, token, instruction)) = addressed(&state, op.id) {
-                instruct(
-                    authority,
-                    link,
-                    seen,
-                    key,
-                    request,
-                    (node, token),
-                    instruction,
-                )
-                .await
-            } else {
-                seen.respawn.remove(&key);
-                authority
-                    .mark_authority(state.job.id, op.id, OperationMark::Failed)
+            let target =
+                instruction_for(&state, op.id, request).and_then(|(attempt, instruction)| {
+                    let token = token_of(&state, attempt)?;
+                    let ResourceRef::Node { node } = state.attempt(attempt)?.resource;
+                    Some((node, token, instruction))
+                });
+            let outcome = match target {
+                Some((node, token, instruction)) => {
+                    instruct(
+                        authority,
+                        link,
+                        seen,
+                        key,
+                        request,
+                        (node, token),
+                        instruction,
+                    )
                     .await
-                    .map(|_| ())
+                }
+                None if op.kind == CommandKind::RegisterTask => {
+                    seen.respawn.remove(&key);
+                    authority
+                        .mark_authority(state.job.id, op.id, OperationMark::Failed)
+                        .await
+                        .map(|_| ())
+                }
+                None => {
+                    seen.unreached.remove(&key);
+                    Ok(())
+                }
             };
             if let Err(e) = outcome {
                 tracing::warn!(job = %state.job.id, operation = %op.id, error = %e, "an instruction was not sent again");
             }
         }
     }
-}
-
-/// What `operation` tells which node now, and under which grant; `None`
-/// when the attempt it is for has ended.
-fn addressed(
-    state: &ManagedState,
-    operation: OperationId,
-) -> Option<(
-    NodeId,
-    fabric_core::managed::launch::GrantToken,
-    Instruction,
-)> {
-    let (attempt, instruction) = instruction_for(state, operation, state.request(operation)?)?;
-    let token = token_of(state, attempt)?;
-    let ResourceRef::Node { node } = state.attempt(attempt)?.resource;
-    Some((node, token, instruction))
 }
 
 /// Whether a cancel of the job, or of `task`, is accepted and not settled.
@@ -1701,20 +1748,6 @@ fn launchable(state: &ManagedState) -> Option<&Attempt> {
 }
 
 const MAX_LAUNCH_PEERS: usize = 8;
-
-/// The first of `running` to end, taken out of it; none ends when it is empty.
-async fn first_done<F: Future>(running: &mut Vec<Pin<Box<F>>>) -> F::Output {
-    std::future::poll_fn(|cx| {
-        for (index, send) in running.iter_mut().enumerate() {
-            if let Poll::Ready(done) = send.as_mut().poll(cx) {
-                drop(running.swap_remove(index));
-                return Poll::Ready(done);
-            }
-        }
-        Poll::Pending
-    })
-    .await
-}
 
 /// One FIFO per peer, so a backlog on one link takes just one slot.
 /// Refill on each completion and drain all sends before instructions or
@@ -1772,7 +1805,16 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
         }
         // Poll only the bounded set. The link and job snapshots are borrowed
         // from this pass, and only this loop updates the deduplication sets.
-        let (node, state, attempt, result) = first_done(&mut running).await;
+        let (node, state, attempt, result) = std::future::poll_fn(|cx| {
+            for (index, send) in running.iter_mut().enumerate() {
+                if let Poll::Ready(done) = send.as_mut().poll(cx) {
+                    drop(running.swap_remove(index));
+                    return Poll::Ready(done);
+                }
+            }
+            Poll::Pending
+        })
+        .await;
         if queues.get(&node).is_some_and(|queue| !queue.is_empty()) {
             ready.push_back(node);
         }
@@ -2674,9 +2716,9 @@ mod tests {
     }
 
     /// A cancel whose stop did not reach the node stays dispatched and its
-    /// stop is sent again on the pass after the wait, so the attempt does
-    /// not run on while the heartbeat keeps saying `Live`.
-    #[tokio::test(start_paused = true)]
+    /// stop is sent again on the next pass, so the attempt does not run on
+    /// while the heartbeat keeps saying `Live`.
+    #[tokio::test]
     async fn a_stop_that_did_not_reach_its_node_is_sent_again() {
         let world = World::new();
         let link = FakeLink::new();
@@ -2696,14 +2738,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let sent = Instant::now();
         pass(&world.authority, &link, &mut seen).await;
         assert_eq!(
             world.state(job).await.operation(cancel).unwrap().status,
             OperationStatus::Dispatched
         );
-        assert!(sent.elapsed() >= RETRY, "the wait was cut short");
-        assert_eq!(seen.unreached, HashSet::from([(job, cancel)]));
+        assert!(seen.retry, "an unreached stop asks for another pass");
         pass(&world.authority, &link, &mut seen).await;
         pass(&world.authority, &link, &mut seen).await;
         let stops = link

@@ -273,12 +273,7 @@ pub(crate) trait Link: Send + Sync {
         target: NodeId,
         token: GrantToken,
         instruction: Instruction,
-    ) -> BoxFuture<'_, Result<InstructAnswer, NodeError>>;
-    /// Ends when `target` opens a session after this call. A link that
-    /// cannot tell never ends it.
-    fn returned(&self, _target: NodeId) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::pending())
-    }
+    ) -> BoxFuture<'static, Result<InstructAnswer, NodeError>>;
     /// One probe round and the decision for `job` (ADR 0026).
     fn place<'a>(
         &'a self,
@@ -339,9 +334,9 @@ impl Link for NodeLink {
         target: NodeId,
         token: GrantToken,
         instruction: Instruction,
-    ) -> BoxFuture<'_, Result<InstructAnswer, NodeError>> {
+    ) -> BoxFuture<'static, Result<InstructAnswer, NodeError>> {
+        let node = Arc::clone(&self.0);
         Box::pin(async move {
-            let node = &self.0;
             if target == node.id {
                 return Service::instruct(node.as_ref(), node.id, token, instruction)
                     .await
@@ -353,10 +348,6 @@ impl Link for NodeLink {
             })
             .await
         })
-    }
-
-    fn returned(&self, target: NodeId) -> BoxFuture<'_, ()> {
-        Box::pin(self.0.returned(target))
     }
 
     fn place<'a>(
@@ -381,29 +372,6 @@ impl Link for NodeLink {
 mod tests {
     use super::fixture::{REMOTE, World};
     use super::*;
-    use crate::ops::tests::{node, paired};
-
-    /// Neither a session this node dials nor one of another peer is the
-    /// return of a peer.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_peer_has_returned_when_it_opens_a_session_itself() {
-        let ((_dir_a, a), (_dir_b, b), (_dir_c, c)) = (node(), node(), node());
-        paired(&a, &b).await;
-        paired(&a, &c).await;
-        let link = NodeLink(Arc::clone(&a));
-        let (dialed, returned) = (link.returned(c.id), link.returned(b.id));
-        tokio::pin!(dialed, returned);
-        a.session(c.id).await.unwrap();
-        let either = async {
-            tokio::select! { () = &mut dialed => {}, () = &mut returned => {} }
-        };
-        let waited = tokio::time::timeout(Duration::from_millis(100), either).await;
-        waited.expect_err("a session this node dialed counted as a return");
-        b.session(a.id).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), returned)
-            .await
-            .expect("the session of the awaited peer was missed");
-    }
 
     /// A launch names the open build and test tasks with a program, and
     /// leaves to its spawn a task registered while the attempt was live.
@@ -829,7 +797,7 @@ pub(crate) mod fixture {
             target: NodeId,
             token: GrantToken,
             instruction: Instruction,
-        ) -> BoxFuture<'_, Result<InstructAnswer, NodeError>> {
+        ) -> BoxFuture<'static, Result<InstructAnswer, NodeError>> {
             self.asked
                 .lock()
                 .unwrap()

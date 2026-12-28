@@ -200,7 +200,6 @@ enum Call {
     /// The authority's acceptance of a checkpoint it fetched and verified.
     Acknowledge(JobId, CheckpointAck, Reply<Transition>),
     PlanLaunch(JobId, AttemptId, Reply<crate::dispatch::CurrentLaunch>),
-    StopWaits(JobId, OperationId, Reply<bool>),
     RefusedCapacity(NodeId, GrantToken, Reply<()>),
     /// A heartbeat from an executor node: never a journal write by itself.
     Heartbeat(NodeId, Heartbeat, Reply<HeartbeatAnswer>),
@@ -867,18 +866,6 @@ impl Authority {
             .await
     }
 
-    /// Whether the cancel `operation` still waits for its attempt to end.
-    /// Asked right before its stop is sent, as `plan_launch` is before a
-    /// launch: it may have waited in line behind a node that did not answer.
-    pub(crate) async fn stop_waits(
-        &self,
-        job: JobId,
-        operation: OperationId,
-    ) -> Result<bool, AuthorityError> {
-        self.call(|reply| Call::StopWaits(job, operation, reply))
-            .await
-    }
-
     /// Only the authenticated launch RPC can report this refusal.
     pub(crate) async fn refused_capacity(
         &self,
@@ -1368,20 +1355,6 @@ fn serve(
                 }
                 let _ = reply.send(answer);
             }
-            Call::StopWaits(job, operation, reply) => {
-                // `open` and not a read: only who may write these jobs may
-                // stop them.
-                let _ = reply.send(open(&mut holder, job).and_then(|journal| {
-                    Ok(journal.job(job)?.is_some_and(|state| {
-                        state.operation(operation).is_some_and(|op| {
-                            matches!(
-                                op.status,
-                                OperationStatus::Dispatched | OperationStatus::Unknown
-                            )
-                        })
-                    }))
-                }));
-            }
             Call::RefusedCapacity(from, token, reply) => {
                 let answer = open(&mut holder, token.job).and_then(|journal| {
                     let state = journal.job(token.job)?;
@@ -1460,7 +1433,7 @@ fn serve(
 
 /// The accepted effects of `jobs`: grants that may still be dispatched
 /// and M5 commands still `accepted`.
-pub(crate) fn pending(jobs: &[ManagedState]) -> Vec<PendingEffect> {
+fn pending(jobs: &[ManagedState]) -> Vec<PendingEffect> {
     let mut priority = preemption::Priority::default();
     let mut out = Vec::new();
     for state in jobs {
