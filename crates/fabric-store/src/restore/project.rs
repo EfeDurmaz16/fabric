@@ -1,17 +1,20 @@
 //! Copy a source selection without exposing the Git runner or tree writer.
 
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use fabric_core::id::ChunkId;
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::Mode;
 
 use super::{TreeMode, cat_file_batch, io_err, parse_tree};
 use crate::capture::LARGE_UNTRACKED_LIMIT;
 use crate::git::Git;
+use crate::objects::map_blocks;
 use crate::policy::{FABRICIGNORE, IgnorePolicy};
-use crate::writer::{TreeWriter, WriteError};
+use crate::writer::{TreeReader, TreeWriter, WriteError};
 
 fn refuse(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -46,6 +49,17 @@ fn allowed(path: &RelPath, policy: &IgnorePolicy) -> bool {
         && !policy.denies_anywhere(path)
 }
 
+fn check_size(path: &RelPath, size: u64) -> io::Result<()> {
+    if size > LARGE_UNTRACKED_LIMIT {
+        return Err(refuse(format!("{path} exceeds the 64 MiB staging limit")));
+    }
+    Ok(())
+}
+
+fn changed_size(path: &RelPath) -> io::Error {
+    refuse(format!("{path} changed size during staging"))
+}
+
 fn copy_file(
     output: &TreeWriter,
     path: &RelPath,
@@ -53,13 +67,11 @@ fn copy_file(
     size: u64,
     body: impl Read,
 ) -> io::Result<()> {
-    if size > LARGE_UNTRACKED_LIMIT {
-        return Err(refuse(format!("{path} exceeds the 64 MiB staging limit")));
-    }
+    check_size(path, size)?;
     let mode = Mode::from_masked(if executable { 0o755 } else { 0o644 });
     let mut file = output.create_file(path, mode).map_err(io::Error::other)?;
     if io::copy(&mut body.take(size + 1), &mut file)? != size {
-        return Err(refuse(format!("{path} changed size during staging")));
+        return Err(changed_size(path));
     }
     Ok(())
 }
@@ -118,6 +130,33 @@ fn from_head(
         .collect())
 }
 
+fn checkout_policy(input: &TreeWriter) -> io::Result<IgnorePolicy> {
+    let mut policy = IgnorePolicy::default();
+    match input.open_file(&RelPath::parse(FABRICIGNORE).map_err(io::Error::other)?) {
+        Ok(file) => excludes(&mut policy, file)?,
+        Err(WriteError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io::Error::other(error)),
+    }
+    Ok(policy)
+}
+
+// A named input is refused for the same reasons whether it is copied or read.
+fn open_named<'a>(
+    input: &mut TreeReader<'a>,
+    path: &'a RelPath,
+    policy: &IgnorePolicy,
+) -> io::Result<(File, Metadata)> {
+    if !allowed(path, policy) {
+        return Err(refuse("requested path excluded by Fabric policy"));
+    }
+    let file = input.open_file(path).map_err(io::Error::other)?;
+    let meta = file.metadata()?;
+    if meta.nlink() != 1 {
+        return Err(refuse(format!("refusing hard linked input {path}")));
+    }
+    Ok((file, meta))
+}
+
 /// Copy committed regular files or **only** the explicitly named local
 /// files to a fresh private scratch directory. Never follows input links.
 /// Returns the relative paths that were copied. The caller owns scratch
@@ -125,27 +164,148 @@ fn from_head(
 pub fn stage_project(root: &Path, target: &Path, include: &[RelPath]) -> io::Result<Vec<String>> {
     let input = TreeWriter::open(root).map_err(io::Error::other)?;
     let output = TreeWriter::open(target).map_err(io::Error::other)?;
-    let mut policy = IgnorePolicy::default();
-    match input.open_file(&RelPath::parse(FABRICIGNORE).map_err(io::Error::other)?) {
-        Ok(file) => excludes(&mut policy, file)?,
-        Err(WriteError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io::Error::other(error)),
-    }
+    let mut policy = checkout_policy(&input)?;
     if include.is_empty() {
         return from_head(root, &output, &mut policy);
     }
     let mut files = Vec::with_capacity(include.len());
+    let mut reader = input.reader();
     for path in include {
-        if !allowed(path, &policy) {
-            return Err(refuse("requested path excluded by Fabric policy"));
-        }
-        let file = input.open_file(path).map_err(io::Error::other)?;
-        let meta = file.metadata()?;
-        if meta.nlink() != 1 {
-            return Err(refuse(format!("refusing hard linked input {path}")));
-        }
+        let (file, meta) = open_named(&mut reader, path, &policy)?;
         copy_file(&output, path, meta.mode() & 0o100 != 0, meta.len(), file)?;
         files.push(path.as_str().to_owned());
     }
     Ok(files)
+}
+
+/// One file as [`stage_project`] would have copied it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashedFile {
+    /// Whether the owner may execute it.
+    pub executable: bool,
+    /// The hash of all its bytes.
+    pub hash: ChunkId,
+}
+
+/// Read every named local file where it is, with the checks and refusals of
+/// [`stage_project`] and without its copy. Returns the files in the order
+/// asked, and the exclusions of `.fabricignore` when it is one of them,
+/// parsed from the bytes that were hashed.
+pub fn hash_project(
+    root: &Path,
+    include: &[RelPath],
+) -> io::Result<(Vec<HashedFile>, IgnorePolicy)> {
+    let input = TreeWriter::open(root).map_err(io::Error::other)?;
+    let policy = checkout_policy(&input)?;
+    let hash = |part: &[RelPath]| -> io::Result<(Vec<HashedFile>, Option<Vec<u8>>)> {
+        let mut reader = input.reader();
+        let mut files = Vec::with_capacity(part.len());
+        let mut listed = None;
+        let mut bytes = Vec::new();
+        for path in part {
+            let (file, meta) = open_named(&mut reader, path, &policy)?;
+            check_size(path, meta.len())?;
+            bytes.clear();
+            bytes.reserve(usize::try_from(meta.len()).map_err(io::Error::other)? + 1);
+            file.take(meta.len() + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != meta.len() {
+                return Err(changed_size(path));
+            }
+            files.push(HashedFile {
+                executable: meta.mode() & 0o100 != 0,
+                hash: ChunkId::of(&bytes),
+            });
+            if path.as_str() == FABRICIGNORE {
+                listed = Some(bytes.clone());
+            }
+        }
+        Ok((files, listed))
+    };
+    let mut files = Vec::with_capacity(include.len());
+    let mut own = IgnorePolicy::default();
+    // Blocks come back in the order asked, so the first refusal is the one
+    // a copy would have stopped at.
+    for block in map_blocks(include, 32, hash) {
+        let (part, listed) = block?;
+        files.extend(part);
+        if let Some(bytes) = listed {
+            excludes(&mut own, bytes.as_slice())?;
+        }
+    }
+    Ok((files, own))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    fn paths(names: &[String]) -> Vec<RelPath> {
+        names.iter().map(|n| RelPath::parse(n).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_file_read_in_place_is_refused_exactly_like_a_copied_one() -> io::Result<()> {
+        let outside = tempfile::tempdir()?;
+        fs::write(outside.path().join("secret"), "outside")?;
+        let project = tempfile::tempdir()?;
+        let root = project.path();
+        // More than one block, in two directories, so readers run together.
+        let mut names = (0..80)
+            .map(|i| format!("{}/{i:02}", if i % 2 == 0 { "even" } else { "odd" }))
+            .collect::<Vec<_>>();
+        names.push("top".into());
+        names.sort_unstable();
+        for name in &names {
+            fs::create_dir_all(root.join(name).parent().unwrap())?;
+            fs::write(root.join(name), name)?;
+        }
+        fs::set_permissions(root.join("odd/33"), fs::Permissions::from_mode(0o755))?;
+        let (files, _) = hash_project(root, &paths(&names))?;
+        for (name, file) in names.iter().zip(&files) {
+            assert_eq!(file.hash, ChunkId::of(name.as_bytes()), "{name}");
+            assert_eq!(file.executable, name == "odd/33", "{name}");
+        }
+        assert_eq!(files.len(), names.len());
+
+        fs::write(root.join(".fabricignore"), "excluded\n")?;
+        for name in ["excluded", ".env", "twin"] {
+            fs::write(root.join(name), "local")?;
+        }
+        fs::hard_link(root.join("twin"), root.join("other-name"))?;
+        symlink(outside.path().join("secret"), root.join("link"))?;
+        symlink(outside.path(), root.join("linked-dir"))?;
+        fs::File::create(root.join("large"))?.set_len(LARGE_UNTRACKED_LIMIT + 1)?;
+        let refusal = |names: &[String]| {
+            let copy = tempfile::tempdir().unwrap();
+            let copied = stage_project(root, copy.path(), &paths(names)).unwrap_err();
+            let hashed = hash_project(root, &paths(names)).unwrap_err();
+            assert_eq!(hashed.to_string(), copied.to_string());
+            hashed.to_string()
+        };
+        let bad = [
+            "excluded",
+            ".env",
+            "twin",
+            "link",
+            "linked-dir/secret",
+            "large",
+            "missing",
+            "even",
+        ];
+        for name in bad {
+            let expected = refusal(&[name.to_owned()]);
+            // The first refusal in the order asked wins, whichever thread
+            // meets its own first.
+            let mut listed = names.clone();
+            listed.insert(40, name.to_owned());
+            listed.extend(bad.map(str::to_owned));
+            assert_eq!(refusal(&listed), expected, "{name}");
+        }
+        fs::write(root.join(".fabricignore"), "[bad]\n")?;
+        assert!(refusal(&names).contains("invalid .fabricignore line 1"));
+        Ok(())
+    }
 }

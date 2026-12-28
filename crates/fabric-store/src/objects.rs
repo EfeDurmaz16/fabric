@@ -22,7 +22,7 @@ use rustix::io::Errno;
 use crate::durable::{self, Published};
 
 mod lengths;
-pub(crate) use lengths::read_siblings;
+pub(crate) use lengths::{map_blocks, read_siblings};
 
 /// Why an object could not be written or read.
 #[derive(Debug, thiserror::Error)]

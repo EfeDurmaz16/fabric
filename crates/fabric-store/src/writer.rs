@@ -289,9 +289,13 @@ impl TreeWriter {
     /// descriptor, so a file replaced by a FIFO or a device is refused, not read.
     pub fn open_file(&self, rel: &RelPath) -> Result<File, WriteError> {
         let (parent, name) = self.parent_of(rel, false)?;
+        Self::open_in(&parent, name, rel)
+    }
+
+    fn open_in(parent: &OwnedFd, name: &str, rel: &RelPath) -> Result<File, WriteError> {
         let path = Path::new(rel.as_str());
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let fd = fs::openat(&parent, name, flags, Mode::empty()).map_err(|e| map(e, path))?;
+        let fd = fs::openat(parent, name, flags, Mode::empty()).map_err(|e| map(e, path))?;
         let stat = fs::fstat(&fd).map_err(|e| map(e, path))?;
         if !FileType::from_raw_mode(stat.st_mode).is_file() {
             return Err(WriteError::NotRegular {
@@ -299,6 +303,36 @@ impl TreeWriter {
             });
         }
         Ok(File::from(fd))
+    }
+
+    /// A reader for many files of this tree.
+    pub fn reader(&self) -> TreeReader<'_> {
+        TreeReader {
+            tree: self,
+            dir: None,
+        }
+    }
+}
+
+/// Opens files like [`TreeWriter::open_file`] and keeps the directory of the
+/// last one open, so neighbors in path order do not walk to it again.
+///
+/// The kept handle was resolved component by component like any other, so a
+/// link put in its place later is not followed either.
+pub(crate) struct TreeReader<'a> {
+    tree: &'a TreeWriter,
+    dir: Option<(&'a str, OwnedFd)>,
+}
+
+impl<'a> TreeReader<'a> {
+    pub fn open_file(&mut self, rel: &'a RelPath) -> Result<File, WriteError> {
+        let (parent, name) = rel.as_str().rsplit_once('/').unwrap_or(("", rel.as_str()));
+        let dir = match self.dir.take() {
+            Some((held, dir)) if held == parent => dir,
+            _ => self.tree.parent_of(rel, false)?.0,
+        };
+        let (_, dir) = self.dir.insert((parent, dir));
+        TreeWriter::open_in(dir, name, rel)
     }
 }
 

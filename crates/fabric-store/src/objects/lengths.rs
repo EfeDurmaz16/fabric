@@ -96,7 +96,8 @@ pub(crate) fn read_siblings<T: Sync, R: Send>(
     map_blocks(items, 1, |part| read(&part[0]))
 }
 
-fn map_blocks<T: Sync, R: Send>(
+/// Run `verify` over blocks of `items` on a few threads, results in order.
+pub(crate) fn map_blocks<T: Sync, R: Send>(
     items: &[T],
     width: usize,
     verify: impl Fn(&[T]) -> R + Sync,
