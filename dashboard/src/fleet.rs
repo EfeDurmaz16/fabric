@@ -187,10 +187,10 @@ fn titles(listing: &Value) -> Titles {
     .collect()
 }
 
-/// Names each job. A job's goal never changes and a listing holds every job, so
-/// one is read only for a job that no listing was read for yet. Answers at the
-/// same time wait here and share it. A job without a name is still shown, so a
-/// failed listing is no error: the next answer tries again.
+/// Names each job. A job's goal never changes, so the jobs are listed only when
+/// there is one that was not looked for yet. Answers at the same time wait here
+/// and share the listing. A job without a name is still shown, so a failed
+/// listing is no error: the next answer tries again.
 async fn name_jobs(
     fleet: &mut Value,
     known: &Mutex<Titles>,
