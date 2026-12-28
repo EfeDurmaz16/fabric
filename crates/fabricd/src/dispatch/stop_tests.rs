@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use fabric_core::BoxFuture;
 use fabric_core::managed::launch::LaunchRequest;
-use fabric_core::managed::{Command, JobState, ManagedJob};
+use fabric_core::managed::{Command, JobState, ManagedJob, UNAVAILABLE_AFTER_MS};
 use tokio::sync::Semaphore;
 
 use super::*;
@@ -360,7 +360,9 @@ async fn the_loop_takes_the_answer_of_a_peer() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    let ended = tokio::time::timeout(Duration::from_secs(30), ended).await;
+    // Later the clock calls the attempt unavailable, which wakes the loop too.
+    let clock = Duration::from_millis(UNAVAILABLE_AFTER_MS * 2 / 3);
+    let ended = tokio::time::timeout(clock, ended).await;
     ended.expect("the peer runs nothing of the job, and the cancel is open");
 }
 
