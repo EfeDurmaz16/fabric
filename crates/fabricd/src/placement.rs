@@ -354,7 +354,7 @@ impl Node {
             asks.push((peer, self.peer_probe(peer, ask.clone(), peer_scope)));
         }
         let (probes, decided_at_ms) = if indexed {
-            self.indexed_probes(job, placement, &book, asks).await
+            self.indexed_probes(job, ask, placement, &book, asks).await
         } else {
             ProbeWindow::start().run(asks).await
         };

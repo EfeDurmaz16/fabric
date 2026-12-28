@@ -104,10 +104,13 @@ pub(crate) async fn run(node: Arc<Node>) {
         return;
     };
     let link = NodeLink(Arc::clone(&node));
+    let silences = node.capacity_index.silences();
+    let mut ended = silences.ended();
     let mut seen = Seen::default();
     let pool = node.capsule_pool.as_ref();
     loop {
         commits.borrow_and_update();
+        ended.borrow_and_update();
         // Sessions registered before this point are visible in the regular
         // probe. A connection racing that probe must still wake a waiter.
         let arrival = node.arrivals.notified();
@@ -118,12 +121,18 @@ pub(crate) async fn run(node: Arc<Node>) {
                     .retain(|(job, _), _| !released.contains(job));
             }
         }
+        // Asks in the background go on only for these creates.
+        silences.work_waits(true);
         pass_with_pool(&node.authority, &link, &mut seen, pool).await;
+        silences.work_waits(!seen.capacity_waiters.is_empty());
         let next = next_wake(&mut seen, pool.is_some_and(Pool::has_leases));
         tokio::select! {
             biased;
             () = async { if let Some(pool) = pool { pool.wait_for_exit().await; } }, if pool.is_some() => {}
             changed = commits.changed() => if changed.is_err() { return },
+            // A silent machine is back. A full pass asks it again; a backfill
+            // would only use sessions that are already open.
+            _ = ended.changed(), if !seen.capacity_waiters.is_empty() => {}
             () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {}
             () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}
         }

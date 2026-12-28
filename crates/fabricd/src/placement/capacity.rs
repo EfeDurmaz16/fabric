@@ -1,14 +1,19 @@
-//! Short-lived negative hints across jobs on one authority. The index cannot
-//! produce a Probe. Every candidate sent to the journal still answered this
-//! placement, or is recorded as having failed to answer it.
+//! Short-lived negative hints across jobs on one authority, and which
+//! machines are silent (`silence`). The index cannot produce a Probe. Every
+//! candidate sent to the journal still answered this placement, or is
+//! recorded as having failed to answer it. A machine that a placement did
+//! not ask is not a candidate of it.
+
+mod silence;
 
 use std::sync::{Mutex, Weak};
 
+use fabric_core::managed::RecoveryPolicy;
 use fabric_core::managed::launch::{HEARTBEAT_MS, HeartbeatAnswer};
 use fabric_core::managed::place::eligible_nodes;
 use fabric_core::managed::placement::PlacementInput;
 use fabric_net::peers::{HostPort, PeerBook};
-use fabric_net::rpc::Session;
+use fabric_net::rpc::{Advertise, Session};
 use tokio::time::Instant;
 
 use super::{
@@ -16,9 +21,10 @@ use super::{
     PendingProbe, PlacementAsk, Platform, Probe, ProbeWindow, now_ms,
 };
 use crate::node::lock;
+use silence::{Outcome, Silences};
 
 #[derive(Default)]
-pub(crate) struct CapacityIndex(Mutex<BTreeMap<NodeId, Observation>>);
+pub(crate) struct CapacityIndex(Mutex<BTreeMap<NodeId, Observation>>, Silences);
 
 /// Session identity without keeping a disconnected peer alive. An updated
 /// dial address or a new session makes a past failure irrelevant immediately.
@@ -83,6 +89,11 @@ fn adapter(kind: &HarnessKind) -> HarnessKind {
 }
 
 impl CapacityIndex {
+    /// The machines no placement waits for while another one answers.
+    pub(crate) fn silences(&self) -> &Silences {
+        &self.1
+    }
+
     /// A heartbeat can undo an older silence or suggest deferring a full
     /// runner. It cannot populate the index or refresh any measured fact.
     pub(crate) fn observe_running(
@@ -222,23 +233,39 @@ impl Node {
     /// Defer only after the normal authority, lease, pin and candidate
     /// filters. A slow first batch must still leave time for a recovered
     /// peer to respond, so start the rest at half the shared deadline.
+    ///
+    /// A machine that was silent is asked in line only when no eligible
+    /// machine answered. An eligible one takes the job or leaves it waiting
+    /// for a slot, so the silence never decides more than the wait.
     pub(super) async fn indexed_probes(
-        &self,
+        self: &Arc<Self>,
         job: &ManagedJob,
+        advertise: &Advertise,
         ask: &PlacementAsk,
         book: &PeerBook,
         requests: Vec<PendingProbe>,
     ) -> (Vec<Probe>, u64) {
-        let mut endpoints = BTreeMap::new();
         let mut deferred = Vec::new();
         let mut saturated = Vec::new();
+        let mut silent = Vec::new();
         let mut first = Vec::new();
+        let mut endpoints = BTreeMap::new();
+        // The two overflow routes need this policy, and a paid worker must
+        // not start because a silence hid a machine that is back.
+        let may_pay = self.capsule_pool.is_some()
+            && job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged;
         let window = ProbeWindow::start();
         for (peer, pending) in requests {
             if peer != self.id
                 && let Some(entry) = book.get(peer)
             {
                 let endpoint = Endpoint::new(entry.addrs(), self.open_session(peer).as_ref());
+                let silences = self.capacity_index.silences();
+                if !may_pay && silences.holds(peer, entry.addrs(), &job.intent.harness) {
+                    endpoints.insert(peer, endpoint);
+                    silent.push((peer, pending));
+                    continue;
+                }
                 let defer = self
                     .capacity_index
                     .defer(peer, &endpoint, job, window.started);
@@ -258,20 +285,74 @@ impl Node {
             }
             first.push((peer, pending));
         }
-        let (probes, decided_at_ms) = if deferred.is_empty() {
-            window.run(first).await
+        let (mut probes, mut decided_at_ms, hurried) = if deferred.is_empty() {
+            let (probes, at) = window.run(first).await;
+            (probes, at, Vec::new())
         } else {
             self.probe_in_batches(job, ask, window, first, deferred, saturated)
                 .await
         };
-        for probe in &probes {
-            if let Some(endpoint) = endpoints.remove(&probe.node) {
-                let received = window.started + Duration::from_millis(u64::from(probe.probe_ms));
-                self.capacity_index
-                    .record(probe, &job.intent.harness, endpoint, received);
+        self.remember(advertise, window, &probes, &hurried, &mut endpoints);
+        if silent.is_empty() {
+            return (probes, decided_at_ms);
+        }
+        let input = placement_input(job, ask, probes, decided_at_ms);
+        let alone = self.eligible(&input).is_empty();
+        probes = input.candidates;
+        if alone {
+            // As if nothing was remembered. Each gets a whole bound.
+            let window = ProbeWindow::start();
+            let (answers, at) = window.run(std::mem::take(&mut silent)).await;
+            self.remember(advertise, window, &answers, &[], &mut endpoints);
+            // More silence must not make the answers of the first round stale.
+            if answers.iter().any(|probe| probe.advert.is_some()) {
+                decided_at_ms = at;
             }
+            probes.extend(answers);
+            probes.sort_by_key(|p| (p.node != self.id, p.node));
+        } else {
+            tracing::debug!(
+                silent = silent.len(),
+                "did not wait for silent placement peers"
+            );
+        }
+        for (peer, _) in silent {
+            self.watch_silent(peer, advertise);
         }
         (probes, decided_at_ms)
+    }
+
+    /// Record what each peer did with its ask. One that let it run out is
+    /// watched from now on. `hurried` peers got only half the bound, so
+    /// their silence can be slowness.
+    fn remember(
+        self: &Arc<Self>,
+        ask: &Advertise,
+        window: ProbeWindow,
+        probes: &[Probe],
+        hurried: &[NodeId],
+        endpoints: &mut BTreeMap<NodeId, Endpoint>,
+    ) {
+        for probe in probes {
+            let Some(endpoint) = endpoints.remove(&probe.node) else {
+                continue;
+            };
+            let after = Duration::from_millis(u64::from(probe.probe_ms));
+            let outcome = Outcome::of(probe.advert.is_some(), after);
+            if outcome == Outcome::Answered || !hurried.contains(&probe.node) {
+                self.capacity_index.silences().note(
+                    probe.node,
+                    &endpoint.addresses,
+                    &ask.harness,
+                    outcome,
+                );
+            }
+            self.capacity_index
+                .record(probe, &ask.harness, endpoint, window.started + after);
+            if outcome == Outcome::Silent {
+                self.watch_silent(probe.node, ask);
+            }
+        }
     }
 
     async fn probe_in_batches(
@@ -282,23 +363,16 @@ impl Node {
         first: Vec<PendingProbe>,
         deferred: Vec<PendingProbe>,
         saturated: Vec<NodeId>,
-    ) -> (Vec<Probe>, u64) {
+    ) -> (Vec<Probe>, u64, Vec<NodeId>) {
         let cutoff = window.started + PROBE_BOUND / 2;
         let first = window.run(first);
         tokio::pin!(first);
+        let mut hurried = Vec::new();
         let ((mut probes, at), (additional, later)) =
             if let Ok(batch) = tokio::time::timeout_at(cutoff, &mut first).await {
                 // Keep ownership outside the timed future. If the journal read
                 // times out, the original probes still join the deferred batch.
-                let input = PlacementInput {
-                    job,
-                    task: ask.task,
-                    kind: ask.kind,
-                    required_layout: ask.required_layout.clone(),
-                    current: ask.current,
-                    candidates: batch.0,
-                    now_ms: now_ms(),
-                };
+                let input = placement_input(job, ask, batch.0, now_ms());
                 let ready = self.has_idle_candidate(&input, saturated);
                 if tokio::time::timeout_at(cutoff, ready)
                     .await
@@ -306,23 +380,31 @@ impl Node {
                 {
                     tracing::debug!(skipped = deferred.len(), "skipped unlikely placement peers");
                     // Count any wait for the advisory journal read against freshness.
-                    return (input.candidates, batch.1.max(now_ms()));
+                    return (input.candidates, batch.1.max(now_ms()), hurried);
                 }
                 ((input.candidates, batch.1), window.run(deferred).await)
             } else {
+                hurried.extend(deferred.iter().map(|(peer, _)| *peer));
                 tokio::join!(first, window.run(deferred))
             };
         probes.extend(additional);
         probes.sort_by_key(|p| (p.node != self.id, p.node));
-        (probes, at.max(later))
+        (probes, at.max(later), hurried)
+    }
+
+    /// The machines whose answer meets every fixed requirement of the job,
+    /// whether or not one of their slots is free now.
+    fn eligible(&self, input: &PlacementInput<'_>) -> Vec<NodeId> {
+        let mut eligible = eligible_nodes(input, self.authority.routing.as_deref());
+        eligible.retain(|&node| self.authority.empty_exclusion(node, input.job).is_none());
+        eligible
     }
 
     /// Check for a live, idle alternative before omitting any probe. A full
     /// or draining candidate must not hide a newly recovered peer. Commit
     /// still rechecks admission atomically, including adaptive limits.
     async fn has_idle_candidate(&self, input: &PlacementInput<'_>, saturated: Vec<NodeId>) -> bool {
-        let mut eligible = eligible_nodes(input, self.authority.routing.as_deref());
-        eligible.retain(|&node| self.authority.empty_exclusion(node, input.job).is_none());
+        let eligible = self.eligible(input);
         if eligible.is_empty() {
             return false;
         }
@@ -333,6 +415,23 @@ impl Node {
             })
             .await
             .unwrap_or(false)
+    }
+}
+
+fn placement_input<'a>(
+    job: &'a ManagedJob,
+    ask: &PlacementAsk,
+    candidates: Vec<Probe>,
+    now_ms: u64,
+) -> PlacementInput<'a> {
+    PlacementInput {
+        job,
+        task: ask.task,
+        kind: ask.kind,
+        required_layout: ask.required_layout.clone(),
+        current: ask.current,
+        candidates,
+        now_ms,
     }
 }
 
