@@ -122,6 +122,14 @@ def test(exe, home, project=None, environ=None, fab=None, capsule=False):
         _, data = request("/api/fleet", 200, auth)
         fleet = json.loads(data)
         assert fleet["error"] is None and fleet["writable"] == writable
+        if fab is None:
+            # The jobs are listed once for their names, not for every answer.
+            _, data = request("/api/fleet", 200, auth)
+            for answer in [fleet, json.loads(data)]:
+                assert [row["title"] for row in answer["fleet"]["outcomes"]] == ["Fix login"]
+            listings = home / "listings"
+            assert listings.read_text() == "read\n"
+            listings.unlink()
         if writable:
             assert fleet["project"] == project.name
             request("/api/fleet?batch=invalid", 400, auth)
@@ -380,7 +388,10 @@ if [ "$1" = run ]; then
   exit 0
 fi
 case "$*" in
-  "ps --json") echo '{"jobs":[],"outcomes":[],"left_out":0}' ;;
+  "ps --json") echo '{"jobs":["J"],"outcomes":[{"job":"J","state":"running","job_state":"active","harness":"codex"}],"left_out":0}' ;;
+  "managed ls --json")
+    echo read >> "$FABRIC_HOME/listings"
+    echo '{"jobs":[{"job":"J","goal":"Fix login"}]}' ;;
   "node id --json") echo '{"node":{"node":"PEER","listen":"private"}}' ;;
   "node ls --json") echo '{"peers":[{"node":"PEER","addrs":["private"],"connected":false,"name":"desk","version":"0.4.0","incompatible":true}]}' ;;
   "doctor --json") echo '{"report":{"kind":"facts","facts":[{"name":"home","value":"private"}]}}' ;;

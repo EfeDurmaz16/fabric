@@ -1,12 +1,28 @@
 use axum::{Json, extract::Query, http::StatusCode};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap, env, ffi::OsString, path::PathBuf, process::Stdio, time::Duration,
+    collections::{BTreeMap, HashMap},
+    env,
+    ffi::OsString,
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    sync::{Mutex, Semaphore},
+    time::timeout,
+};
 
 const LIMIT: u64 = 8 << 20;
 static READERS: Semaphore = Semaphore::const_new(4);
+
+/// The jobs that were looked for, each with the title a listing gave it.
+type Titles = BTreeMap<String, Option<String>>;
+static TITLES: Mutex<Titles> = Mutex::const_new(BTreeMap::new());
+/// More jobs than one listing can hold.
+const KEPT: usize = 1 << 16;
 
 pub fn batch_id(name: &str) -> bool {
     lower_hex(name, 64)
@@ -155,7 +171,7 @@ fn read_batches(home: PathBuf) -> HashMap<String, String> {
 
 /// The first line of each goal, to name a job by. The rest of a goal, like
 /// everything else the listing holds, stays here.
-fn titles(listing: &Value) -> HashMap<String, String> {
+fn titles(listing: &Value) -> Titles {
     let jobs = listing["jobs"].as_array().into_iter().flatten();
     jobs.filter_map(|job| {
         let line = job["goal"].as_str()?.lines().find(|l| !l.trim().is_empty())?;
@@ -166,15 +182,39 @@ fn titles(listing: &Value) -> HashMap<String, String> {
             .filter(|c| !c.is_control() && !matches!(*c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff))
             .take(160)
             .collect();
-        Some((job["job"].as_str()?.to_owned(), title))
+        Some((job["job"].as_str()?.to_owned(), Some(title)))
     })
     .collect()
 }
 
-fn name_jobs(fleet: &mut Value, titles: &HashMap<String, String>) {
-    for row in fleet["outcomes"].as_array_mut().into_iter().flatten() {
-        let title = row["job"].as_str().and_then(|job| titles.get(job));
-        row["title"] = json!(title);
+/// Names each job. A job's goal never changes and a listing holds every job, so
+/// one is read only for a job that no listing was read for yet. Answers at the
+/// same time wait here and share it. A job without a name is still shown, so a
+/// failed listing is no error: the next answer tries again.
+async fn name_jobs(
+    fleet: &mut Value,
+    known: &Mutex<Titles>,
+    listing: impl Future<Output = Option<Value>>,
+) {
+    let Some(rows) = fleet["outcomes"].as_array_mut() else {
+        return;
+    };
+    let mut known = known.lock().await;
+    let mut jobs = rows.iter().filter_map(|row| row["job"].as_str());
+    if jobs.any(|job| !known.contains_key(job))
+        && let Some(listing) = listing.await
+    {
+        if known.len() > KEPT {
+            known.clear();
+        }
+        // The listing leaves out the oldest jobs, which a batch can still show.
+        for job in rows.iter().filter_map(|row| row["job"].as_str()) {
+            known.entry(job.to_owned()).or_default();
+        }
+        known.extend(titles(&listing));
+    }
+    for row in rows {
+        row["title"] = json!(row["job"].as_str().and_then(|job| known.get(job)));
     }
 }
 
@@ -263,15 +303,12 @@ fn project_batch(ps: &Value, batch: &str) -> Option<Value> {
 async fn read_status(batch: Option<&str>) -> Value {
     // Ask for the exact batch even after it leaves the authority's list
     // window. A failed lookup must never fall back to unrelated jobs.
-    // A job without a name is still shown, so a failed listing is no error.
-    let listing = async { command(&["managed", "ls"]).await.unwrap_or_default() };
+    let listing = command(&["managed", "ls"]);
     if let Some(batch) = batch {
-        let args = ["ps", batch];
-        let (ps, listing) = tokio::join!(command(&args), listing);
-        if let Some(ps) = ps
+        if let Some(ps) = command(&["ps", batch]).await
             && let Some(mut fleet) = project_batch(&ps, batch)
         {
-            name_jobs(&mut fleet, &titles(&listing));
+            name_jobs(&mut fleet, &TITLES, listing).await;
             return json!({"fleet":fleet,"error":null});
         }
         return json!({"fleet":{"jobs":[],"outcomes":[],"left_out":0},"error":"Cannot read this batch. Check its ID and the Fabric home used by this dashboard."});
@@ -279,14 +316,13 @@ async fn read_status(batch: Option<&str>) -> Value {
     let home = env::var_os("FABRIC_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".fabric")));
-    let (ps, listing) = tokio::join!(command(&["ps"]), listing);
-    if let Some(ps) = ps {
+    if let Some(ps) = command(&["ps"]).await {
         let groups =
             tokio::task::spawn_blocking(move || home.map(read_batches).unwrap_or_default())
                 .await
                 .unwrap_or_default();
         if let Some(mut fleet) = project(&ps, &groups) {
-            name_jobs(&mut fleet, &titles(&listing));
+            name_jobs(&mut fleet, &TITLES, listing).await;
             return json!({"fleet":fleet,"error":null});
         }
     }
@@ -423,18 +459,66 @@ mod tests {
         assert!(fleet["outcomes"][0].get("activity").is_none());
     }
 
-    #[test]
-    fn a_job_is_named_by_the_first_line_of_its_goal() {
+    #[tokio::test]
+    async fn a_job_is_named_by_the_first_line_of_its_goal() {
         let listing = json!({"jobs":[
             {"job":"J","goal":"\n Fix \u{202e}login\u{7}\nprivate","tasks":["private"]},
             {"job":"K","goal":"x".repeat(500)},
         ]});
         let mut fleet = json!({"outcomes":[{"job":"J"},{"job":"K"},{"job":"L"}]});
-        name_jobs(&mut fleet, &titles(&listing));
+        name_jobs(&mut fleet, &Mutex::default(), async { Some(listing) }).await;
         assert_eq!(fleet["outcomes"][0]["title"], "Fix login");
         assert_eq!(fleet["outcomes"][1]["title"].as_str().unwrap().len(), 160);
         assert!(fleet["outcomes"][2]["title"].is_null());
         assert!(!fleet.to_string().contains("private"));
+    }
+
+    /// Names `jobs` from a listing of `listed`, or from one that fails.
+    /// Returns the titles and whether the jobs were listed.
+    async fn name(known: &Mutex<Titles>, jobs: &[&str], listed: Option<&[&str]>) -> (Value, bool) {
+        let rows = |key: &str, jobs: &[&str]| -> Vec<Value> {
+            jobs.iter().map(|job| json!({"job":job,key:job})).collect()
+        };
+        let mut fleet = json!({"outcomes":rows("state", jobs)});
+        let mut asked = false;
+        name_jobs(&mut fleet, known, async {
+            asked = true;
+            tokio::task::yield_now().await;
+            Some(json!({"jobs":rows("goal", listed?)}))
+        })
+        .await;
+        let titles = fleet["outcomes"].as_array().unwrap().iter();
+        (titles.map(|row| row["title"].clone()).collect(), asked)
+    }
+
+    #[tokio::test]
+    async fn jobs_are_listed_again_only_for_one_not_seen_before() {
+        let known = Mutex::default();
+        // A failed listing leaves a job without its name until the next answer.
+        assert_eq!(name(&known, &["A"], None).await, (json!([null]), true));
+        let window = Some(&["A", "B"][..]);
+        assert_eq!(name(&known, &["A"], window).await, (json!(["A"]), true));
+        // The listing leaves out OLD, which is not looked for again.
+        let named = (json!(["A", null]), true);
+        assert_eq!(name(&known, &["A", "OLD"], window).await, named);
+        let named = (json!(["A", null]), false);
+        assert_eq!(name(&known, &["A", "OLD"], None).await, named);
+        assert_eq!(name(&known, &["B"], None).await, (json!(["B"]), false));
+        // Two answers at the same time share one listing.
+        let two = tokio::join!(
+            name(&known, &["C"], Some(&["C"])),
+            name(&known, &["A", "C"], Some(&["C"])),
+        );
+        assert_eq!(two, ((json!(["C"]), true), (json!(["A", "C"]), false)));
+    }
+
+    #[tokio::test]
+    async fn names_of_jobs_that_are_gone_do_not_pile_up() {
+        let gone = (0..=KEPT).map(|n| (n.to_string(), None)).collect();
+        let known = Mutex::new(gone);
+        let named = name(&known, &["A", "OLD"], Some(&["A"])).await;
+        assert_eq!(named, (json!(["A", null]), true));
+        assert_eq!(known.lock().await.len(), 2);
     }
 
     #[test]
