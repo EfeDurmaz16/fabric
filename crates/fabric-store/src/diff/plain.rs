@@ -2,10 +2,10 @@
 
 use std::collections::{HashMap, HashSet, hash_map};
 
-use fabric_core::id::{ChunkHasher, ChunkId, SnapshotId};
+use fabric_core::id::{ChunkId, SnapshotId};
 use fabric_core::managed::AcceptedCheckpointPair;
 use fabric_core::managed::review_diff::{Change, Version, edit};
-use fabric_core::snapshot::{Entry, EntryKind, SnapshotManifest};
+use fabric_core::snapshot::{EntryKind, SnapshotManifest};
 
 use super::{
     CheckpointDiffError, PathVersion, compare_workspace_entries, verified_result, workspace_entries,
@@ -80,29 +80,6 @@ pub fn verified_batch_changes(
         }
     }
     Ok(Some(rows))
-}
-
-/// The checks [`verified_changes`] makes before it compares, for a caller
-/// that reads the changed files itself. Every object of all three snapshots
-/// is read and hashed. `false` asks for the full preview.
-pub(crate) fn verified(
-    store: &Store,
-    [base, target, result]: [&SnapshotManifest; 3],
-) -> Result<bool, CheckpointDiffError> {
-    if [base, target, result].iter().any(|m| m.git.is_some()) {
-        return Ok(false);
-    }
-    let mut batch = Batch::default();
-    let mut usable = true;
-    for (manifest, compared) in [(target, true), (result, true), (base, false)] {
-        usable &= batch.verify(store, manifest, compared)?;
-    }
-    Ok(usable)
-}
-
-/// A path as a reader of the restored tree would describe it.
-pub(crate) fn described(store: &Store, entry: &Entry) -> Result<Version, StoreError> {
-    Ok(describe(store, &HashMap::new(), entry.into(), false)?.0)
 }
 
 #[derive(Default)]
@@ -334,16 +311,6 @@ fn version(
     let Some(entry) = entry else {
         return Ok((None, Some(String::new())));
     };
-    let (version, text) = describe(store, excerpts, entry, excerpt)?;
-    Ok((Some(version), text))
-}
-
-fn describe(
-    store: &Store,
-    excerpts: &HashMap<ChunkId, Box<[u8]>>,
-    entry: PathVersion,
-    excerpt: bool,
-) -> Result<(Version, Option<String>), StoreError> {
     let mut mode = u32::from(entry.mode.bits());
     let mut text = None;
     let (kind, hash) = match entry.kind {
@@ -359,36 +326,29 @@ fn describe(
             {
                 *id
             } else {
-                // Only an excerpt, which is small, is held whole.
-                let mut hasher = ChunkHasher::default();
                 let mut bytes = Vec::new();
                 for id in chunks {
-                    let read;
-                    let data = if let Some(data) = excerpts.get(&id) {
-                        data
-                    } else {
-                        read = store.objects().review_bytes(id)?;
-                        read.as_slice()
-                    };
-                    hasher.update(data);
-                    if excerpt {
+                    if let Some(data) = excerpts.get(&id) {
                         bytes.extend_from_slice(data);
+                    } else {
+                        bytes.extend(store.objects().review_bytes(id)?);
                     }
                 }
+                let hash = ChunkId::of(&bytes);
                 if excerpt && !bytes.contains(&0) {
                     text = String::from_utf8(bytes).ok();
                 }
-                hasher.finish()
+                hash
             };
             ("file", Some(hash))
         }
     };
     Ok((
-        Version {
+        Some(Version {
             kind: kind.to_owned(),
             mode,
             blake3: hash.map(|id| id.to_string()),
-        },
+        }),
         text,
     ))
 }

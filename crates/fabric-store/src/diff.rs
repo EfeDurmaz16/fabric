@@ -10,7 +10,6 @@ use fabric_core::snapshot::{Entry, EntryKind, Mode, SnapshotManifest};
 pub mod git;
 mod plain;
 
-pub(crate) use plain::{described, verified};
 pub use plain::{verified_batch_changes, verified_changes};
 
 use crate::store::{Store, StoreError};
@@ -121,24 +120,17 @@ fn verified_result(
     expected: JobId,
 ) -> Result<SnapshotManifest, CheckpointDiffError> {
     let result = store.manifest(snapshot)?;
-    check_job(&result, expected)?;
-    Ok(result)
-}
-
-pub(crate) fn check_job(
-    result: &SnapshotManifest,
-    expected: JobId,
-) -> Result<(), CheckpointDiffError> {
     if result.job_id != expected {
         return Err(CheckpointDiffError::WrongResultJob {
             actual: result.job_id,
             expected,
         });
     }
-    Ok(())
+
+    Ok(result)
 }
 
-pub(crate) fn compare_workspace_entries(
+fn compare_workspace_entries(
     base: &SnapshotManifest,
     result: &SnapshotManifest,
 ) -> Vec<PathChange> {

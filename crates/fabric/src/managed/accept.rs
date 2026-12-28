@@ -14,7 +14,6 @@ use fabric_core::path::RelPath;
 use fabric_store::policy::IgnorePolicy;
 use serde_json::json;
 
-use super::changes::{self, Sides};
 use super::{diff, fleet, source};
 use crate::{Refused, contract};
 
@@ -104,11 +103,8 @@ fn clean_head(root: &Path) -> Result<String> {
 
 // Git represents only the executable bit. Review materialization strips write
 // permissions, so other mode bits must not become edits.
-pub(super) fn files(root: &Path) -> Result<diff::Tree> {
-    regular(diff::tree(root)?)
-}
-
-pub(super) fn regular(mut entries: diff::Tree) -> Result<diff::Tree> {
+fn files(root: &Path) -> Result<std::collections::BTreeMap<String, diff::Version>> {
+    let mut entries = diff::tree(root)?;
     entries.retain(|_, entry| entry.kind != "directory");
     for (name, entry) in &mut entries {
         RelPath::parse(name)?;
@@ -202,19 +198,17 @@ fn combine(
     Ok(())
 }
 
-pub(super) fn collect(
-    review: impl TryInto<Sides, Error: Into<anyhow::Error>>,
+fn collect(
+    review: &Path,
     project: &Path,
     stage: &Path,
     changed: &mut BTreeSet<String>,
     scope: Option<&[String]>,
-) -> Result<(diff::Tree, bool)> {
-    let Sides {
-        target: base,
-        child,
-        before,
-        after,
-    } = review.try_into().map_err(Into::into)?;
+) -> Result<(source::Staged, bool)> {
+    let base = review.join("target");
+    let child = review.join("child");
+    let before = files(&base)?;
+    let after = files(&child)?;
     if let Some(names) = scope {
         // Scopes list existing files only. Deletion is allowed, but a
         // newly created path can never be part of this approved input.
@@ -227,8 +221,16 @@ pub(super) fn collect(
             "output outside the approved goal scope"
         );
     }
-    ensure!(!before.is_empty(), "empty batch source");
-    let policy = changes::prove_checkout(project, &before)?;
+    let names = before.keys().map(PathBuf::from).collect::<Vec<_>>();
+    ensure!(!names.is_empty(), "empty batch source");
+    let local =
+        source::stage(project, &names).context("cannot verify checkout against batch source")?;
+    ensure!(
+        files(local.path())? == before,
+        "checkout differs from the batch source"
+    );
+    let mut policy = IgnorePolicy::default();
+    policy.load_fabricignore(local.path())?;
     for name in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
         if before.get(name) == after.get(name) {
             continue;
@@ -247,8 +249,7 @@ pub(super) fn collect(
             copy(&child.join(name), &stage.join("new").join(name), revised)?;
         }
     }
-    let edited = before != after;
-    Ok((before, edited))
+    Ok((local, before != after))
 }
 
 fn patch_directory() -> Result<tempfile::TempDir> {
@@ -545,13 +546,13 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         let request = diff::selection(client, job.parse()?, base, &args.batch, index)
             .await?
             .with_context(|| format!("job {job} has no verified output"))?;
-        let (source, edited) = changes::with_sides(client, request, |sides| {
-            collect(sides, &project, stage.path(), &mut files, scope)
+        let (local, edited) = diff::with_preview(client, request, |root| {
+            collect(root, &project, stage.path(), &mut files, scope)
         })
         .await?;
         ensure!(!args.all || edited, "job {job} has no edits");
         if args.verify.is_some() && checkout.is_none() {
-            checkout = Some(changes::copy_checkout(&project, &source)?);
+            checkout = Some(local);
         }
         requests.push((index, request));
     }

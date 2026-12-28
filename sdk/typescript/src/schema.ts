@@ -58,7 +58,6 @@ export const OPS = [
   "managed_consumer_plan",
   "managed_consumer_admit",
   "managed_review_preview",
-  "managed_review_changes",
   "managed_review_diff",
   "managed_review_batch_diff",
   "managed_review_approve",
@@ -1433,10 +1432,6 @@ export const Request = z.discriminatedUnion("op", [
     op: z.literal("managed_review_preview"),
     ...reviewSelection,
   }),
-  z.strictObject({
-    op: z.literal("managed_review_changes"),
-    ...reviewSelection,
-  }),
   z.object({
     op: z.literal("managed_review_diff"),
     request: z.strictObject(reviewSelection),
@@ -1748,11 +1743,6 @@ export const Reply = z.discriminatedUnion("kind", [
     conflict_paths: z.array(Path),
     directory: SystemPath,
     candidate: optional(ManagedReviewCandidate),
-  }),
-  z.object({
-    kind: z.literal("managed_review_changes"),
-    selection: z.object(reviewProvenance),
-    directory: SystemPath.nullable(),
   }),
   z.object({
     kind: z.literal("managed_review_diff"),

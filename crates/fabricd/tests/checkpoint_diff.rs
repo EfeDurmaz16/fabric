@@ -5,22 +5,19 @@
     reason = "a failed unwrap inside a test is the test failing"
 )]
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use fabric_core::git::GitOid;
 use fabric_core::harness::HarnessKind;
-use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
-use fabric_core::managed::review_diff::Version;
+use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
     AcceptedCheckpointPair, AttemptId, CheckpointAck, CheckpointPairError, Command, CommitId,
     CutDigest, Envelope, ExitOutcome, Generation, GitCheckpointProofError, GitUri, GrantToken,
     Intent, JobPolicy, ManagedState, NewIds, Observation, OperationId, OperationKey, ResourceRef,
     RestartPolicy, SourceBinding, StoredResult, TaskId,
 };
-use fabric_core::snapshot::EntryKind;
 use fabric_journal::{CheckpointSelection, CommitError, Journal};
 use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
 use fabric_store::diff::git::{
@@ -29,10 +26,7 @@ use fabric_store::diff::git::{
 use fabric_store::diff::{CheckpointDiff, CheckpointDiffError, checkpoint_diff};
 use fabric_store::objects::ChunkParams;
 use fabric_store::policy::IgnorePolicy;
-use fabric_store::review::{
-    CheckpointReview, CheckpointReviewError, ReviewDisposition, preview_checkpoint_review,
-};
-use fabric_store::review_changes::{ReviewChanges, prepare_review_changes};
+use fabric_store::review::{CheckpointReview, ReviewDisposition, preview_checkpoint_review};
 use fabric_store::review_git::{
     GitReviewError, GitReviewSide, GitReviewStatus, preview_git_checkpoint_review,
 };
@@ -921,206 +915,4 @@ fn assert_unavailable_pin(dir: &tempfile::TempDir, store: &Store, uri: GitUri, r
         state.accepted_git_checkpoint(token, result),
         Err(GitCheckpointProofError::ResumedSnapshot)
     );
-}
-
-/// The files under `root` with what a reader of the tree sees of each.
-fn tree(root: &Path) -> BTreeMap<String, Version> {
-    let mut found = BTreeMap::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            let version = Version {
-                kind: "file".into(),
-                mode: fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                blake3: Some(ChunkId::of(&fs::read(&path).unwrap()).to_string()),
-            };
-            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
-            found.insert(name.to_owned(), version);
-        }
-    }
-    found
-}
-
-/// A store, a target and an acknowledged result with every kind of change,
-/// and a retry base neither of them shares its content with.
-struct Accept {
-    dir: tempfile::TempDir,
-    store: Store,
-    pair: AcceptedCheckpointPair,
-    target: SnapshotId,
-}
-
-impl Accept {
-    fn new(prepare: impl FnOnce(&Path)) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let target_root = dir.path().join("original-target");
-        let child_root = dir.path().join("original-child");
-        let base_root = dir.path().join("original-base");
-        write_files(&base_root, &[("retry-only", "intermediate")]);
-        let several_chunks = "0123456789".repeat(20_000);
-        for root in [&target_root, &child_root] {
-            write_files(
-                root,
-                &[
-                    ("kept/large", &several_chunks),
-                    ("kept/empty", ""),
-                    ("kept/tool", "tool"),
-                    ("edited/large", &several_chunks),
-                    ("edited/mode", "script"),
-                    ("edited/emptied", "text"),
-                    ("deleted", "gone"),
-                ],
-            );
-            let tool = fs::Permissions::from_mode(0o755);
-            fs::set_permissions(root.join("kept/tool"), tool).unwrap();
-        }
-        let script = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(child_root.join("edited/mode"), script).unwrap();
-        let edited = several_chunks + "tail";
-        write_files(
-            &child_root,
-            &[
-                ("edited/large", &edited),
-                ("edited/emptied", ""),
-                ("new/file", "new"),
-                ("new/empty", ""),
-            ],
-        );
-        fs::remove_file(child_root.join("deleted")).unwrap();
-        prepare(&child_root);
-        let mut store = Store::create(
-            &dir.path().join("store"),
-            ChunkParams::new(64 << 10, 4 << 10, 16 << 10, 64 << 10, 3).unwrap(),
-        )
-        .unwrap();
-        let base = snapshot(&mut store, &base_root, JobId::from_bytes([2; 16]));
-        let target = snapshot(&mut store, &target_root, JobId::from_bytes([3; 16]));
-        let mut journal = Journal::create(&dir.path().join("authority.sqlite"), NODE, 0).unwrap();
-        let token = start_at(&mut journal, base, 1);
-        let pair = acknowledged_pair(&mut journal, &mut store, token, base, &child_root);
-        fs::create_dir(dir.path().join("scratch")).unwrap();
-        Self {
-            dir,
-            store,
-            pair,
-            target,
-        }
-    }
-
-    fn scratch(&self) -> PathBuf {
-        self.dir.path().join("scratch")
-    }
-
-    fn prepare(&self) -> Result<Option<ReviewChanges>, CheckpointReviewError> {
-        let [base, target, result] = [self.pair.base(), self.target, self.pair.result()]
-            .map(|id| self.store.manifest(id).unwrap());
-        prepare_review_changes(
-            &self.store,
-            &self.pair,
-            [&base, &target, &result],
-            &self.scratch(),
-        )
-    }
-}
-
-#[test]
-fn an_accept_writes_only_files_that_differ_and_lists_what_the_full_preview_holds() {
-    let accept = Accept::new(|_| {});
-    let full = preview_checkpoint_review(
-        &accept.store,
-        &accept.pair,
-        accept.target,
-        &accept.scratch(),
-    )
-    .unwrap();
-    let full = [&full.target.workspace, &full.child.workspace].map(|root| tree(root));
-    let changes = accept.prepare().unwrap().unwrap();
-    let mode = fs::metadata(&changes.root).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
-    // The full preview strips write permission. Accept reads only the
-    // owner's executable bit of either.
-    let seen = |files: &BTreeMap<String, Version>| {
-        let mut files = files.clone();
-        for version in files.values_mut() {
-            version.mode &= 0o100;
-        }
-        files
-    };
-    assert_eq!(seen(&changes.listing.target), seen(&full[0]));
-    assert_eq!(seen(&changes.listing.child), seen(&full[1]));
-    let written = ["target", "child"].map(|side| seen(&tree(&changes.root.join(side))));
-    for (files, side) in written.iter().zip(&full) {
-        for (name, version) in files {
-            assert_eq!(seen(side)[name], *version, "{name}");
-        }
-    }
-    let names = written.map(|files| files.into_keys().collect::<Vec<_>>());
-    assert_eq!(
-        names[0],
-        ["deleted", "edited/emptied", "edited/large", "edited/mode"]
-    );
-    assert_eq!(
-        names[1],
-        [
-            "edited/emptied",
-            "edited/large",
-            "edited/mode",
-            "new/empty",
-            "new/file"
-        ]
-    );
-}
-
-#[test]
-fn an_accept_refuses_a_corrupt_object_in_any_file_of_the_three_snapshots() {
-    for (path, side) in [
-        ("new/file", "child"),
-        ("deleted", "target"),
-        ("kept/tool", "target"),
-        ("retry-only", "base"),
-    ] {
-        let accept = Accept::new(|_| {});
-        let snapshot = match side {
-            "base" => accept.pair.base(),
-            "target" => accept.target,
-            _ => accept.pair.result(),
-        };
-        let manifest = accept.store.manifest(snapshot).unwrap();
-        let entry = manifest
-            .files
-            .iter()
-            .find(|entry| entry.rel_path.as_str() == path)
-            .unwrap();
-        let EntryKind::File { chunks, .. } = &entry.kind else {
-            panic!("{path} is not a file");
-        };
-        let id = chunks[0].to_string();
-        let shard = accept.dir.path().join("store/objects").join(&id[..2]);
-        fs::write(shard.join(id), "broken").unwrap();
-        assert!(accept.prepare().is_err(), "{path}");
-        assert_eq!(fs::read_dir(accept.scratch()).unwrap().count(), 0, "{path}");
-    }
-}
-
-#[test]
-fn a_directory_that_may_be_an_existing_one_needs_the_full_preview() {
-    for (name, needs_full) in [
-        ("KEPT/file", true),
-        ("k\u{e9}pt/file", true),
-        ("other/file", false),
-    ] {
-        let accept = Accept::new(|child| {
-            // A filesystem that folds case cannot hold both spellings.
-            if name == "KEPT/file" {
-                fs::remove_dir_all(child.join("kept")).unwrap();
-            }
-            write_files(child, &[(name, "added")]);
-        });
-        assert_eq!(accept.prepare().unwrap().is_none(), needs_full, "{name}");
-    }
 }

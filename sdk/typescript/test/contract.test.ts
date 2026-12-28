@@ -246,8 +246,7 @@ function launched(message: unknown, pointer: string): boolean {
   const op = isRecord(message) ? message["op"] : undefined;
   const consumer = (op === "managed_consumer_plan" || op === "managed_consumer_admit")
     && ["", "/plan", "/inputs/0", "/inputs/1"].includes(pointer);
-  const review = (op === "managed_review_preview" || op === "managed_review_changes")
-    && ["", "/input"].includes(pointer);
+  const review = op === "managed_review_preview" && ["", "/input"].includes(pointer);
   const approval = op === "managed_review_approve" && ["", "/preview", "/preview/input"].includes(pointer);
   return (
     consumer || review || approval ||
@@ -575,12 +574,6 @@ describe("the shared fixtures", () => {
     const reply = readJson(`${FIXTURES}reply/managed_review_batch_diff_fallback.json`);
     expect(Reply.safeParse(reply).success).toBe(true);
     expect(Reply.safeParse(without(reply, "/changes")).success).toBe(false);
-  });
-
-  test("a review changes fallback requires an explicit null", () => {
-    const reply = readJson(`${FIXTURES}reply/managed_review_changes_fallback.json`);
-    expect(Reply.safeParse(reply).success).toBe(true);
-    expect(Reply.safeParse(without(reply, "/directory")).success).toBe(false);
   });
 
   test("every invalid message is refused at the boundary", () => {

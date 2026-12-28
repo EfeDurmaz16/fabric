@@ -232,10 +232,6 @@ The approval binds the destination, HEAD and patch. No commit or staging
 occurs. Check new files with git status because git diff omits untracked
 files. Avoid concurrent edits during application.
 
-Each step reads every source file in the checkout and compares its bytes and
-executable bit with the approved source. An edit that `git status` hides, such
-as one to an ignored or assume-unchanged file, stops it too.
-
 ## Check the edits together
 
 An optional owner supplied check runs the selected edits together on a

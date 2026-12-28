@@ -1,11 +1,6 @@
 //! Read-only plain workspace comparisons shared by the daemon and legacy preview reader.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
-
-/// Name of the [`Listing`] beside the changed files of a review.
-pub const LISTING: &str = "listing.json";
 
 /// Maximum combined excerpt size across all jobs in one CLI comparison.
 pub const EDIT_BUDGET: usize = 1024 * 1024;
@@ -19,18 +14,6 @@ pub struct Version {
     pub mode: u32,
     /// Whole-file or symlink target digest, absent for directories.
     pub blake3: Option<String>,
-}
-
-/// Every file and link of both sides by path, when only the changed files
-/// are on disk. A field this version does not know is an error: a reader
-/// proves a checkout against this list and must not skip part of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Listing {
-    /// The files the child is compared against.
-    pub target: BTreeMap<String, Version>,
-    /// The files of the acknowledged result.
-    pub child: BTreeMap<String, Version>,
 }
 
 /// A single changed path in workspace order.

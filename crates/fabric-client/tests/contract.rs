@@ -1031,10 +1031,7 @@ fn consumer_launch(message: &Value, pointer: &str) -> bool {
             && pointer
                 .strip_prefix("/jobs/")
                 .is_some_and(|n| n.parse::<usize>().is_ok()))
-        || (matches!(
-            op,
-            Some("managed_review_preview" | "managed_review_changes")
-        ) && matches!(pointer, "" | "/input"))
+        || (op == Some("managed_review_preview") && matches!(pointer, "" | "/input"))
         || (op == Some("managed_review_diff") && matches!(pointer, "/request" | "/request/input"))
         || (op == Some("managed_review_batch_diff")
             && pointer.strip_prefix("/requests/").is_some_and(|path| {
@@ -1090,17 +1087,6 @@ fn a_batch_review_fallback_requires_an_explicit_null() {
     .unwrap();
     assert!(parse_as("reply", &reply).is_ok());
     reply.as_object_mut().unwrap().remove("changes");
-    assert!(parse_as("reply", &reply).is_err());
-}
-
-#[test]
-fn a_review_changes_fallback_requires_an_explicit_null() {
-    let mut reply: Value = serde_json::from_str(include_str!(
-        "../../../protocol/fixtures/reply/managed_review_changes_fallback.json"
-    ))
-    .unwrap();
-    assert!(parse_as("reply", &reply).is_ok());
-    reply.as_object_mut().unwrap().remove("directory");
     assert!(parse_as("reply", &reply).is_err());
 }
 

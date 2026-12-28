@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -104,7 +104,7 @@ fn select(
     }))
 }
 
-pub(super) type Tree = BTreeMap<String, Version>;
+type Tree = BTreeMap<String, Version>;
 
 pub(super) fn file_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -337,13 +337,26 @@ pub(super) async fn selection(
     select(&report.inspection.job, &report.evidence, base)
 }
 
-/// Where the authority on this machine creates review directories.
-pub(super) fn review_parent() -> Result<PathBuf> {
-    Ok(crate::state_dir(&crate::home()?)?.root().canonicalize()?)
-}
-
-// Delete only a fresh review directory inside this authority's private state.
-pub(super) fn check_directory(root: &Path, parent: &Path, ext: &str) -> Result<()> {
+pub(super) async fn with_preview<T>(
+    client: &Client,
+    expected: ManagedReviewPreviewRequest,
+    read: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let parent = crate::state_dir(&crate::home()?)?.root().canonicalize()?;
+    let request = Request::ManagedReviewPreview(Box::new(expected));
+    let Reply::ManagedReviewPreview(reply) = client
+        .call(&request, |_| {})
+        .await
+        .map_err(Refused::from_client)?
+    else {
+        bail!("review reply missing");
+    };
+    let root = reply.directory.as_path();
+    // Delete only a fresh review directory inside this authority's private state.
+    let ext = match reply.format {
+        ManagedReviewFormat::Plain => "review",
+        ManagedReviewFormat::Git => "git-review",
+    };
     let stem = root
         .file_stem()
         .and_then(|s| s.to_str())
@@ -354,41 +367,12 @@ pub(super) fn check_directory(root: &Path, parent: &Path, ext: &str) -> Result<(
             .next()
             .is_some_and(|value| value.parse::<u64>().is_ok()))
             && parts.next().is_none()
-            && root.parent() == Some(parent)
+            && root.parent() == Some(parent.as_path())
             && root.extension().is_some_and(|v| v == ext)
             && root.symlink_metadata()?.is_dir()
             && root.canonicalize()? == root,
         "invalid review directory"
     );
-    Ok(())
-}
-
-pub(super) fn discard(root: &Path) -> Result<()> {
-    fabric_store::restore::open_up(root)?;
-    fs::remove_dir_all(root)?;
-    Ok(())
-}
-
-pub(super) async fn with_preview<T>(
-    client: &Client,
-    expected: ManagedReviewPreviewRequest,
-    read: impl FnOnce(&Path) -> Result<T>,
-) -> Result<T> {
-    let parent = review_parent()?;
-    let request = Request::ManagedReviewPreview(Box::new(expected));
-    let Reply::ManagedReviewPreview(reply) = client
-        .call(&request, |_| {})
-        .await
-        .map_err(Refused::from_client)?
-    else {
-        bail!("review reply missing");
-    };
-    let root = reply.directory.as_path();
-    let ext = match reply.format {
-        ManagedReviewFormat::Plain => "review",
-        ManagedReviewFormat::Git => "git-review",
-    };
-    check_directory(root, &parent, ext)?;
     ensure!(
         reply.input == expected.input.into()
             && reply.base == expected.base
@@ -401,7 +385,8 @@ pub(super) async fn with_preview<T>(
             "use managed review-preview for native Git checkpoints"
         )),
     };
-    discard(root)?;
+    fabric_store::restore::open_up(root)?;
+    fs::remove_dir_all(root)?;
     result
 }
 

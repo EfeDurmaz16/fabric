@@ -169,8 +169,6 @@ pub enum Op {
     ManagedConsumerAdmit,
     /// Preview an accepted result on the local owner node.
     ManagedReviewPreview,
-    /// Prepare only the changed files of one acknowledged child on the owner node.
-    ManagedReviewChanges,
     /// Compare an acknowledged child with its target on the local owner node.
     ManagedReviewDiff,
     /// Compare multiple exact selections on the local owner node.
@@ -203,7 +201,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 51] = [
+    pub const ALL: [Op; 50] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -240,7 +238,6 @@ impl Op {
         Op::ManagedConsumerPlan,
         Op::ManagedConsumerAdmit,
         Op::ManagedReviewPreview,
-        Op::ManagedReviewChanges,
         Op::ManagedReviewDiff,
         Op::ManagedReviewBatchDiff,
         Op::ManagedReviewApprove,
@@ -297,7 +294,6 @@ impl Op {
             Op::ManagedConsumerPlan => "managed_consumer_plan",
             Op::ManagedConsumerAdmit => "managed_consumer_admit",
             Op::ManagedReviewPreview => "managed_review_preview",
-            Op::ManagedReviewChanges => "managed_review_changes",
             Op::ManagedReviewDiff => "managed_review_diff",
             Op::ManagedReviewBatchDiff => "managed_review_batch_diff",
             Op::ManagedReviewApprove => "managed_review_approve",
@@ -1275,9 +1271,6 @@ pub enum Request {
     ManagedConsumerAdmit(Box<ManagedConsumerAdmitRequest>),
     /// Materialize a local preview of one acknowledged child result.
     ManagedReviewPreview(Box<ManagedReviewPreviewRequest>),
-    /// Materialize only the files that differ between the target and one
-    /// acknowledged child result, with a list of every file of both.
-    ManagedReviewChanges(Box<ManagedReviewPreviewRequest>),
     /// Compare plain snapshots without materializing a review directory.
     ManagedReviewDiff {
         /// Exact selection checked by the local authority.
@@ -1561,7 +1554,6 @@ impl Request {
             | Request::ManagedConsumerPlan(_)
             | Request::ManagedConsumerAdmit(_)
             | Request::ManagedReviewPreview(_)
-            | Request::ManagedReviewChanges(_)
             | Request::ManagedReviewDiff { .. }
             | Request::ManagedReviewBatchDiff { .. }
             | Request::ManagedReviewApprove(_)
@@ -1632,7 +1624,6 @@ impl Request {
             Request::ManagedConsumerPlan(_) => Op::ManagedConsumerPlan,
             Request::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Request::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
-            Request::ManagedReviewChanges(_) => Op::ManagedReviewChanges,
             Request::ManagedReviewDiff { .. } => Op::ManagedReviewDiff,
             Request::ManagedReviewBatchDiff { .. } => Op::ManagedReviewBatchDiff,
             Request::ManagedReviewApprove(_) => Op::ManagedReviewApprove,
@@ -2043,16 +2034,6 @@ pub enum Reply {
     ManagedConsumerAdmit(Box<ManagedOperation>),
     /// The local review's provenance, status and path.
     ManagedReviewPreview(Box<ManagedReviewPreviewResult>),
-    /// Where the changed files of the target and the acknowledged child are.
-    ManagedReviewChanges {
-        /// The exact selection the authority prepared.
-        selection: ManagedReviewApprovalPreview,
-        /// A private directory with `target`, `child` and `listing.json`, or
-        /// explicit null when the caller needs the full preview. An omitted
-        /// field is a malformed response, never a fallback.
-        #[serde(deserialize_with = "Deserialize::deserialize")]
-        directory: Option<SystemPath>,
-    },
     /// Owner-only comparison of the target and acknowledged child.
     ManagedReviewDiff {
         /// The exact selection the authority compared.
@@ -2134,7 +2115,6 @@ impl Reply {
             Reply::ManagedConsumerPlan => Op::ManagedConsumerPlan,
             Reply::ManagedConsumerAdmit(_) => Op::ManagedConsumerAdmit,
             Reply::ManagedReviewPreview(_) => Op::ManagedReviewPreview,
-            Reply::ManagedReviewChanges { .. } => Op::ManagedReviewChanges,
             Reply::ManagedReviewDiff { .. } => Op::ManagedReviewDiff,
             Reply::ManagedReviewBatchDiff { .. } => Op::ManagedReviewBatchDiff,
             Reply::ManagedReviewApprove(_) => Op::ManagedReviewApprove,

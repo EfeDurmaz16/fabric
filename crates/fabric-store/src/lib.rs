@@ -30,7 +30,6 @@ pub mod objects;
 pub mod policy;
 pub mod restore;
 pub mod review;
-pub mod review_changes;
 pub mod review_git;
 pub mod stage_inputs;
 pub mod store;
