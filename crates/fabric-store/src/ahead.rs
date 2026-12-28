@@ -162,7 +162,14 @@ mod tests {
     fn a_failure_ends_the_head_start_and_keeps_what_came_before_it() {
         let items: Vec<usize> = (0..10_000).collect();
         let helpers = Helpers(AtomicUsize::new(3));
-        let done = on_threads(&helpers, 4, &items, |item| (*item != 50).then_some(*item));
+        // The items after the failure take 1 ms each, over 3 s for all of them,
+        // so the other threads are not done before they can see it.
+        let done = on_threads(&helpers, 4, &items, |item| {
+            if *item > 50 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            (*item != 50).then_some(*item)
+        });
         assert!((0..50).all(|i| done[i] == Some(i)));
         assert_eq!(done[50], None);
         assert_eq!(done[9_999], None);
