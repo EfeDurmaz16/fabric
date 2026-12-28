@@ -177,6 +177,18 @@ impl Node {
                 )
                 .await?,
             ),
+            Request::ManagedWait {
+                jobs,
+                seen,
+                wait_ms,
+            } => {
+                let limit = Duration::from_millis(u64::from(wait_ms));
+                let (mark, changed) = self.authority.changes().wait(&jobs, seen, limit).await;
+                Reply::ManagedWait(fabric_client::api::Waited {
+                    changes: mark,
+                    changed,
+                })
+            }
             Request::ManagedDrain { node, action } => {
                 Reply::ManagedDrain(self.managed_drain(node, action).await?)
             }
@@ -307,6 +319,8 @@ impl Node {
                 | Request::NodeList
                 | Request::NodePing { .. }
                 | Request::Doctor { .. }
+                // Reads only the marks in memory, and must end in time.
+                | Request::ManagedWait { .. }
         );
         if reads && !self.is_recovered() {
             out.emit(Event::CatchingUp);

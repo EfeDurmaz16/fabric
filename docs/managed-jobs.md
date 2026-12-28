@@ -1026,6 +1026,28 @@ The owner socket advertises `managed_drain`. Rust exposes
 `Client::managed_drain` and TypeScript exposes `client.managedDrain`.
 The remote job facade cannot change maintenance state.
 
+### Wait for a job to change
+
+`fabric run --follow` and `fabric ps BATCH --watch` ask the node to tell them
+when one of their jobs changed, and then read the job. Without that they
+would see an end only at their next look, up to 5 seconds later.
+
+The request is `managed_wait` on the owner socket: `jobs`, an optional mark
+`seen`, and `wait_ms`. The answer is a new mark `changes`, and `changed`.
+Ask once without `seen`, read the jobs, then wait with the mark. A change
+between the read and the wait is then not missed. After a restart of the
+node every older mark counts as changed.
+
+A wait never lasts longer than 10 seconds and ends when its client leaves.
+At most 64 clients wait at once. One more gets its answer at once, with
+`changed` false, and looks at the old intervals. The same happens with a
+node that does not list `managed_wait`. The answer says only that a job may
+have changed. An agent's activity is not part of the journal and does not
+end a wait, so followers also keep their regular looks.
+
+Rust exposes `Client::managed_wait` and TypeScript exposes
+`client.managedWait`. The remote job facade has its own `watch`.
+
 ### Preview runner placement
 
 Run this on the managed job's authority to see which registered runners could start its primary task under the current initial-placement policy.
@@ -1913,6 +1935,7 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `managed_continue` | `operation_key`, `job`, optional `expected_revision`, optional `fidelity`, optional `pin` | `ManagedOperation` |
 | `managed_continue_with_harness` | The same fields as `managed_continue` and required `target_harness` (`{"kind":"claude_code"}` or `{"kind":"codex"}`) | `ManagedOperation` |
 | `managed_inspect` | `job` | `Inspection`: the `ManagedJob` of M2 with each task's `class` and last receipt, `placements`, `continuations`, `provider_operations`, `blockers`, `residuals`, `notes`, `parked: bool`; the read writes nothing and sends nothing to a worker (ADR 0022, selection 6) |
+| `managed_wait` | `jobs` (empty is every job), optional `seen`, `wait_ms` | `{ changes, changed }`: answers when one of the jobs changed after the mark `seen`; reads and writes nothing |
 | `managed_import` | `path`, optional `export_allowlist` | `{ snapshot }` |
 | `facade_mint` | `actor`, `jobs`, `resources`, `expires_ms` | `{ token_id, bearer }`; the bearer is shown once and never stored |
 | `facade_revoke` | `token_id` | `{ revoked }` |

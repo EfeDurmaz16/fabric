@@ -25,7 +25,7 @@ use crate::api::{
     ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired, PeerList,
     PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered, Repaired,
     Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Suspended, SystemPath,
-    Welcome,
+    Waited, Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -799,6 +799,26 @@ impl Client {
         {
             Reply::ManagedInspect(reply) => Ok(*reply),
             other => Err(unexpected(Op::ManagedInspect, &other)),
+        }
+    }
+
+    /// Waits until one of `jobs` changed after the mark `seen`, for
+    /// `wait_ms` and the node's own limit at most. An older node answers
+    /// [`ClientError::Unsupported`]: poll then.
+    pub async fn managed_wait(
+        &self,
+        jobs: &[JobId],
+        seen: Option<u64>,
+        wait_ms: u32,
+    ) -> Result<Waited, ClientError> {
+        let request = Request::ManagedWait {
+            jobs: jobs.to_vec(),
+            seen,
+            wait_ms,
+        };
+        match self.call(&request, |_| {}).await? {
+            Reply::ManagedWait(waited) => Ok(waited),
+            other => Err(unexpected(Op::ManagedWait, &other)),
         }
     }
 

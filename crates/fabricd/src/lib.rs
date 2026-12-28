@@ -18,6 +18,7 @@ mod capsule_pool;
 mod capturer;
 mod carry;
 mod catchup;
+mod changes;
 mod checkpoint_consumer;
 mod checkpoint_review;
 pub mod clock;
