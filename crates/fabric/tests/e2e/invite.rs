@@ -7,6 +7,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use fabric_net::invite::{InviteCode, Secret};
+use fabric_net::transport::{IDLE_TIMEOUT, KEEP_ALIVE};
 use serde_json::Value;
 
 use crate::init::User;
@@ -114,14 +115,7 @@ fn a_second_machine_joins_with_one_command_and_stays_paired() -> Fallible {
     // host, which has no address for the guest, can use it again.
     host.reboot()?;
     host.ok(&["init", "--json"])?;
-    // A killed host says nothing: a quiet connection sends its keep-alive
-    // after up to 10 s, ends 30 s later, and the guest looks every 2 s.
-    let began = Instant::now();
-    while let Err(e) = said(&host, &["node", "ping", &guest_id]) {
-        assert!(began.elapsed() < Duration::from_mins(1), "{e}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Ok(())
+    eventually(&host, &["node", "ping", &guest_id])
 }
 
 #[test]
@@ -310,10 +304,14 @@ fn an_invite_finds_this_machines_addresses() -> Fallible {
     Ok(())
 }
 
+/// Repeats a command until a lost connection is back. A node notices the loss
+/// after `IDLE_TIMEOUT` without a word, counted again from the keep-alive it
+/// sends into the silence. Then it looks and dials.
 fn eventually(machine: &User, args: &[&str]) -> Fallible {
+    let limit = IDLE_TIMEOUT + KEEP_ALIVE + Duration::from_secs(20);
     let began = Instant::now();
     while let Err(e) = said(machine, args) {
-        if began.elapsed() > Duration::from_secs(45) {
+        if began.elapsed() > limit {
             return Err(e);
         }
         std::thread::sleep(Duration::from_millis(200));
