@@ -1286,46 +1286,47 @@ fn push_stash_entry(git: &Git, oid: &GitOid) -> Result<(), RestoreError> {
     Ok(())
 }
 
-/// From this many tags on, a restore writes them as one `packed-refs` file.
+/// From this many tags and remote branches on, a restore writes them as one
+/// `packed-refs` file.
 ///
 /// Below it the file, its flushes and the `for-each-ref` that checks it cost
-/// about as much as the loose tags they save.
-const PACK_TAGS_FROM: usize = 32;
+/// about as much as the loose refs they save.
+const PACK_REFS_FROM: usize = 32;
 
-/// The refs of `git_state` under `refs/tags/`, sorted by name as `refs` is.
-fn tags(git_state: &GitState) -> &[(RefName, GitOid)] {
-    let refs = &git_state.refs;
-    let start = refs.partition_point(|(name, _)| name.as_str() < "refs/tags/");
-    let tags = &refs[start..];
-    &tags[..tags.partition_point(|(name, _)| name.as_str().starts_with("refs/tags/"))]
+/// Whether `name` is a tag or a remote branch, the refs `git clone` packs.
+/// It leaves the `HEAD` of a remote loose, also when the snapshot has that by its id.
+fn packs(name: &RefName) -> bool {
+    let name = name.as_str();
+    name.starts_with("refs/tags/") || name.starts_with("refs/remotes/") && !name.ends_with("/HEAD")
 }
 
-/// Writes the tags of `git_state` into the new repository `root` as one
-/// `packed-refs` file, and returns whether it did; when it did not, no tag
-/// is set and `update-ref` must set them.
+/// Writes the tags and remote branches of `git_state` into the new
+/// repository `root` as one `packed-refs` file, and returns whether it did;
+/// when it did not, none is set and `update-ref` must set them.
 ///
 /// `update-ref` makes a loose file for each ref, and under `PowerLoss` git
 /// empties the drive cache after each one, so a job of a repository with
 /// 2,000 tags waited for 2,000 flushes when it moved to another machine.
-/// Only tags are packed: git keeps no reflog for them, so the repository
-/// ends in the state `update-ref` leaves, while a packed branch would lack
-/// its reflog.
+/// The repository ends as `git clone` leaves one: a remote branch has no
+/// reflog until the first fetch that moves it. `update-ref` made one up, a
+/// single entry with the time of the restore; a snapshot carries no reflog,
+/// so no recorded entry is lost. Local branches keep theirs and stay loose.
 ///
-/// git reads the file back, and opens the object of every tag, before the
-/// restore relies on it. A tag that is missing, that names a missing object,
-/// or that has the name of another ref's directory leaves the tags to
+/// git reads the file back, and opens the object of every ref, before the
+/// restore relies on it. A ref that is missing, that names a missing object,
+/// or that has the name of another ref's directory leaves all of them to
 /// `update-ref`, which sets them or fails with git's own words. A repository
 /// in the reftable format has no `packed-refs`. Under `PowerLoss` the file
 /// and its name are on the drive, past its cache, at return.
-fn pack_tags(
+fn pack_refs(
     git: &Git,
     root: &Path,
     git_state: &GitState,
     power_loss: bool,
 ) -> Result<bool, RestoreError> {
-    let tags = tags(git_state);
+    let refs: Vec<_> = git_state.refs.iter().filter(|(n, _)| packs(n)).collect();
     let git_dir = git_dir(root);
-    if tags.len() < PACK_TAGS_FROM || git_dir.join("reftable").exists() {
+    if refs.len() < PACK_REFS_FROM || git_dir.join("reftable").exists() {
         return Ok(false);
     }
     // `update-ref` refuses `refs/tags/a` beside `refs/tags/a/b`; git would
@@ -1335,11 +1336,11 @@ fn pack_tags(
         refs.binary_search_by(|(n, _)| n.as_str().cmp(name)).is_ok()
     };
     let under_a_ref = |name: &str| name.match_indices('/').any(|(at, _)| is_ref(&name[..at]));
-    if tags.iter().any(|(name, _)| under_a_ref(name.as_str())) {
+    if refs.iter().any(|(name, _)| under_a_ref(name.as_str())) {
         return Ok(false);
     }
     let mut lines = String::new();
-    for (name, oid) in tags {
+    for (name, oid) in &refs {
         lines.extend([oid.as_str(), " ", name.as_str(), "\n"]);
     }
     let path = git_dir.join("packed-refs");
@@ -1352,6 +1353,7 @@ fn pack_tags(
     let read = git.run_text(&[
         "for-each-ref",
         "--format=%(objectname) %(refname)%(if)%(objecttype)%(then)%(end)",
+        "refs/remotes/",
         "refs/tags/",
     ]);
     if !read.is_ok_and(|read| read == lines.trim_end()) {
@@ -1367,7 +1369,7 @@ fn pack_tags(
 
 /// Sets every ref, every symbolic ref and `HEAD` exactly as `git_state` records them.
 ///
-/// Many tags go into one `packed-refs` file first (`pack_tags`).
+/// Many tags and remote branches go into one `packed-refs` file first (`pack_refs`).
 /// One `update-ref --no-deref --stdin` transaction sets every other ref but
 /// `refs/stash` and points each symbolic ref at its target with
 /// `symref-update`, so `refs/remotes/origin/HEAD` follows the remote's
@@ -1387,13 +1389,13 @@ fn set_refs(
     job_id: JobId,
     power_loss: bool,
 ) -> Result<(), RestoreError> {
-    let packed = pack_tags(git, root, git_state, power_loss)?;
+    let packed = pack_refs(git, root, git_state, power_loss)?;
     let mut direct = String::new();
     let mut stash = None;
     for (name, oid) in &git_state.refs {
         if name.as_str() == "refs/stash" {
             stash = Some(oid);
-        } else if !(packed && name.as_str().starts_with("refs/tags/")) {
+        } else if !(packed && packs(name)) {
             direct.extend(["update ", name.as_str(), " ", oid.as_str(), "\n"]);
         }
     }
@@ -2394,6 +2396,24 @@ mod tests {
         git
     }
 
+    /// Sets the refs of `state` as before `pack_refs`: `update-ref` alone sets each.
+    fn set_loose(git: &Git, root: &Path, state: &GitState) {
+        let (packed, rest): (Vec<_>, Vec<_>) = state
+            .refs
+            .iter()
+            .cloned()
+            .partition(|(name, _)| packs(name));
+        for (name, id) in &packed {
+            git.run(&["update-ref", name.as_str(), id.as_str()])
+                .unwrap();
+        }
+        let rest = GitState {
+            refs: rest,
+            ..state.clone()
+        };
+        set_refs(git, root, &rest, TAGS_JOB, true).unwrap();
+    }
+
     /// The files under `dir` with their bytes, named from `dir`.
     fn files_under(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut found = BTreeMap::new();
@@ -2432,7 +2452,8 @@ mod tests {
                 .into_iter()
                 .enumerate()
             {
-                let mut state = state_with(&ids, PACK_TAGS_FROM, &[], head);
+                let by_id = [("refs/remotes/origin/HEAD", &ids.0)];
+                let mut state = state_with(&ids, PACK_REFS_FROM, &by_id, head);
                 state.symbolic_refs = vec![(
                     RefName::parse("refs/remotes/origin/latest").unwrap(),
                     RefName::parse("refs/tags/v0").unwrap(),
@@ -2443,30 +2464,115 @@ mod tests {
 
                 let loose = dir.path().join(format!("loose-{n}"));
                 let by_git = new_repo(&loose, &source, &state);
-                for (name, id) in tags(&state) {
-                    by_git
-                        .run(&["update-ref", name.as_str(), id.as_str()])
-                        .unwrap();
-                }
-                let without_tags = GitState {
-                    refs: state.refs[..2].to_vec(),
-                    ..state.clone()
-                };
-                set_refs(&by_git, &loose, &without_tags, TAGS_JOB, true).unwrap();
+                set_loose(&by_git, &loose, &state);
 
                 assert_eq!(refs_git_reads(&by_file), refs_git_reads(&by_git));
-                assert_eq!(
-                    files_under(&git_dir(&packed).join("logs")),
-                    files_under(&git_dir(&loose).join("logs"))
-                );
+                // Only the entry `update-ref` makes up for the remote branch is gone.
+                let mut logs = files_under(&git_dir(&loose).join("logs"));
+                logs.remove(Path::new("refs/remotes/origin/main")).unwrap();
+                assert_eq!(files_under(&git_dir(&packed).join("logs")), logs);
                 // A lookup by name searches the file; the listing above reads it in order.
-                for (name, id) in tags(&state) {
+                for (name, id) in state.refs.iter().filter(|(n, _)| packs(n)) {
                     let args = ["show-ref", "--verify", "--hash", name.as_str()];
                     assert_eq!(by_file.run_text(&args).unwrap(), id.as_str());
                 }
-                assert!(files_under(&git_dir(&packed).join("refs/tags")).is_empty());
+                let loose_refs = files_under(&git_dir(&packed).join("refs"));
+                let loose_refs: Vec<_> = loose_refs.keys().map(|p| p.to_str().unwrap()).collect();
+                assert!(
+                    loose_refs.contains(&"remotes/origin/HEAD"),
+                    "{loose_refs:?}"
+                );
+                assert!(
+                    !loose_refs.contains(&"remotes/origin/main")
+                        && !loose_refs.iter().any(|p| p.starts_with("tags/")),
+                    "{loose_refs:?}"
+                );
             }
         }
+    }
+
+    /// The remote moves, drops and rewrites branches after the restore. A
+    /// rebase without arguments reads the upstream's reflog for the fork
+    /// point, which must still drop the commit the remote rewrote.
+    #[test]
+    fn packed_remote_branches_fetch_prune_and_rebase_as_loose_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let ids = tagged_commit(&source, "--object-format=sha1");
+        let remote = Git::new(&source).with_date(1_760_000_000_000);
+        remote.run(&["branch", "-M", "main"]).unwrap();
+        let commit = |git: &Git, message: &str| {
+            git.run(&["commit", "-q", "--allow-empty", "-m", message])
+                .unwrap();
+        };
+        commit(&remote, "rewritten");
+        let tip = oid(&remote.run_text(&["rev-parse", "HEAD"]).unwrap());
+        let names: Vec<_> = (0..PACK_REFS_FROM).map(|n| format!("b{n}")).collect();
+        for name in &names {
+            remote.run(&["branch", name, &ids.0.to_string()]).unwrap();
+        }
+        let refs: Vec<_> = names
+            .iter()
+            .map(|n| (format!("refs/remotes/origin/{n}"), &ids.0))
+            .collect();
+        let refs: Vec<_> = refs.iter().map(|(n, id)| (n.as_str(), *id)).collect();
+        let mut state = state_with(&ids, 0, &refs, on_main());
+        for (_, id) in state
+            .refs
+            .iter_mut()
+            .filter(|(n, _)| n.as_str().ends_with("/main"))
+        {
+            id.clone_from(&tip);
+        }
+        let mut restored = vec![];
+        for case in ["packed", "loose"] {
+            let root = dir.path().join(case);
+            let git = new_repo(&root, &source, &state);
+            if case == "packed" {
+                set_refs(&git, &root, &state, TAGS_JOB, false).unwrap();
+            } else {
+                set_loose(&git, &root, &state);
+            }
+            assert_eq!(
+                git_dir(&root).join("packed-refs").exists(),
+                case == "packed"
+            );
+            for (name, value) in [
+                ("user.name", "t"),
+                ("user.email", "t@localhost"),
+                ("remote.origin.url", source.to_str().unwrap()),
+                ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+                ("branch.main.remote", "origin"),
+                ("branch.main.merge", "refs/heads/main"),
+            ] {
+                git.run(&["config", name, value]).unwrap();
+            }
+            commit(&git, "mine");
+            restored.push(git);
+        }
+        remote.run(&["reset", "-q", "--hard", "HEAD~1"]).unwrap();
+        commit(&remote, "instead");
+        remote.run(&["branch", "-f", "b1", "main"]).unwrap();
+        remote.run(&["branch", "-D", "b2"]).unwrap();
+
+        let seen: Vec<_> = restored
+            .iter()
+            .map(|git| {
+                git.run(&["fetch", "-q"]).unwrap();
+                let fetched = git.run_text(&["branch", "-r"]).unwrap();
+                git.run(&["fetch", "-q", "--prune"]).unwrap();
+                let pruned = git.run_text(&["branch", "-r"]).unwrap();
+                git.run(&["rebase", "-q"]).unwrap();
+                git.run(&["fsck"]).unwrap();
+                let log = git.run_text(&["log", "--format=%s"]).unwrap();
+                (fetched, pruned, log, refs_git_reads(git))
+            })
+            .collect();
+        assert_eq!(seen[0], seen[1]);
+        let (fetched, pruned, log, _) = &seen[0];
+        let b2 = |list: &str| list.lines().any(|line| line.trim() == "origin/b2");
+        assert!(b2(fetched) && !b2(pruned), "{fetched}\n{pruned}");
+        assert_eq!(log, "mine\ninstead\none");
     }
 
     #[test]
@@ -2474,7 +2580,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let ids = tagged_commit(&source, "--object-format=sha1");
-        for (case, tags) in [("few", PACK_TAGS_FROM - 1), ("reftable", PACK_TAGS_FROM)] {
+        // The state has one remote branch besides, which counts too.
+        for (case, tags) in [("few", PACK_REFS_FROM - 2), ("reftable", PACK_REFS_FROM)] {
             let state = state_with(&ids, tags, &[], on_main());
             let root = dir.path().join(case);
             let git = new_repo(&root, &source, &state);
@@ -2482,7 +2589,7 @@ mod tests {
                 // `git init --ref-format=reftable` (git 2.45) makes this directory.
                 fs::create_dir(git_dir(&root).join("reftable")).unwrap();
             }
-            assert!(!pack_tags(&git, &root, &state, false).unwrap(), "{case}");
+            assert!(!pack_refs(&git, &root, &state, false).unwrap(), "{case}");
             assert!(!git_dir(&root).join("packed-refs").exists(), "{case}");
         }
     }
@@ -2494,7 +2601,7 @@ mod tests {
         let source = dir.path().join("source");
         let ids = tagged_commit(&source, "--object-format=sha1");
         let nested = [("refs/tags/v1/x", &ids.0)];
-        let state = state_with(&ids, PACK_TAGS_FROM, &nested, on_main());
+        let state = state_with(&ids, PACK_REFS_FROM, &nested, on_main());
         let root = dir.path().join("restored");
         let git = new_repo(&root, &source, &state);
         let error = set_refs(&git, &root, &state, TAGS_JOB, false).unwrap_err();
@@ -2509,7 +2616,7 @@ mod tests {
         let source = dir.path().join("source");
         let ids = tagged_commit(&source, "--object-format=sha1");
         let absent = oid(&"1".repeat(40));
-        let state = state_with(&ids, PACK_TAGS_FROM, &[("refs/tags/w", &absent)], on_main());
+        let state = state_with(&ids, PACK_REFS_FROM, &[("refs/tags/w", &absent)], on_main());
         let root = dir.path().join("restored");
         let git = new_repo(&root, &source, &state);
         let error = set_refs(&git, &root, &state, TAGS_JOB, false).unwrap_err();
