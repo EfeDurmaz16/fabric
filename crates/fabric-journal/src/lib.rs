@@ -1701,6 +1701,22 @@ impl Journal {
             .query_row([], |row| row.get(0))?)
     }
 
+    /// The jobs with a cancel accepted and not dispatched yet, in the same
+    /// order as `jobs`.
+    #[doc(hidden)]
+    pub fn jobs_with_accepted_cancels(&self) -> Result<Vec<JobId>, CommitError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT j.job_id FROM jobs j WHERE j.job_id IN
+               (SELECT job_id FROM operations
+                WHERE status = 'accepted' AND kind IN ('cancel_job', 'cancel_task'))
+             ORDER BY j.created_ms, j.job_id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+        Ok(rows
+            .map(|r| r.map(JobId::from_bytes))
+            .collect::<Result<_, _>>()?)
+    }
+
     /// Every managed job, oldest first.
     pub fn jobs(&self) -> Result<Vec<JobId>, CommitError> {
         let mut stmt = self
