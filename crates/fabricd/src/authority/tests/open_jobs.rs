@@ -2,8 +2,15 @@
 //! dispatch is on. The answer is the one the state of every job gives, in
 //! the same order, and a job that ended is not read for it.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
 use fabric_core::id::ChunkId;
-use fabric_core::managed::{AllowedFidelity, AttemptId, ExitOutcome, TaskClass, TaskOutcome};
+use fabric_core::managed::placement::PlacementKind;
+use fabric_core::managed::{
+    AllowedFidelity, AttemptId, CheckpointCut, CoveredPath, ExitOutcome, Fidelity, HandoffBlocker,
+    JobState, Note, ReceiptStatus, TaskClass, TaskOutcome, TaskReceipt, TaskState,
+};
 
 use super::*;
 use crate::launch::fixture::{OTHER, OWN, REMOTE, World};
@@ -238,4 +245,376 @@ async fn a_job_that_ended_is_not_loaded_for_what_dispatch_takes_next() {
     let mut open = [source, urgent];
     open.sort_unstable();
     assert_eq!((every, chosen.as_slice()), (6, open.as_slice()));
+}
+
+/// Every name of an enum, and the name of a value. A variant added later
+/// does not build here until it is listed, and then the test below fails
+/// until a journal reaches it.
+macro_rules! names {
+    ($all:ident, $name:ident, $type:ident: $($variant:ident)*) => {
+        const $all: &[&str] =
+            &[$(concat!(stringify!($type), "::", stringify!($variant))),*];
+
+        fn $name(value: &$type) -> &'static str {
+            match value {
+                $($type::$variant { .. } =>
+                    concat!(stringify!($type), "::", stringify!($variant)),)*
+            }
+        }
+    };
+}
+
+names!(JOB_STATES, job_state, JobState: Active Finished Cancelled);
+names!(TASK_STATES, task_state, TaskState: Open Succeeded Failed Cancelled);
+names!(ATTEMPT_STATES, attempt_state, AttemptStatus:
+    Granted Running Succeeded Failed Cancelled Checkpointed Lost Unknown Superseded);
+names!(OPERATION_STATES, operation_state, OperationStatus:
+    Accepted Dispatched Succeeded Failed Cancelled Rejected Unknown);
+names!(COMMANDS, command, CommandKind:
+    CreateJob StartAttempt RegisterTask FinishTask CancelJob CancelTask
+    RecordNote Checkpoint Continue Supersede Recover);
+names!(EVENTS, event, ManagedEvent:
+    CommandAccepted JobCreated TaskRegistered AttemptGranted AttemptObserved
+    TaskFinished JobCancelled StaleObservationRefused OperationMarked
+    NoteRecorded ReceiptsRecorded CheckpointCutRecorded HandoffBlocked
+    PlacementDecided ContinuationRecorded EffectRequested CheckpointCaptured
+    CheckpointAcknowledged CoveredWriteRefused AttemptUnavailable
+    AttemptReachable GrantSuperseded RecoveryBlocked PortableCutPrepared
+    PortableCutApproved);
+
+/// The key of the one command a tour has refused.
+const REFUSED: &str = "refused";
+
+/// A world whose steps are compared, and what its jobs held in at least one
+/// comparison: the states they were in and the events behind them.
+struct Tour {
+    world: World,
+    seen: RefCell<BTreeSet<&'static str>>,
+}
+
+impl Tour {
+    async fn compare(&self, step: &str) {
+        agree(&self.world, step).await;
+        let read = |journal: Option<&Journal>| {
+            let journal = journal.unwrap();
+            let mut names = BTreeSet::new();
+            for state in job_states(journal, journal.jobs()?)? {
+                names.insert(job_state(&state.job.state));
+                names.extend(state.tasks.iter().map(|t| task_state(&t.state)));
+                names.extend(state.attempts.iter().map(|a| attempt_state(&a.status)));
+                for op in &state.operations {
+                    names.insert(operation_state(&op.status));
+                    // A command that can wait counts while it waits.
+                    if op.status == OperationStatus::Accepted || !op.kind.has_effect() {
+                        names.insert(command(&op.kind));
+                    }
+                }
+                let events = journal.events(state.job.id, None, u32::MAX)?;
+                names.extend(events.iter().map(|e| event(&e.frame.event)));
+            }
+            // A refused command is no part of its job's state.
+            let refused = journal.operation(&OperationKey::parse(REFUSED).unwrap())?;
+            names.extend(refused.map(|op| operation_state(&op.status)));
+            Ok(names)
+        };
+        let names = self.world.authority.read_journal(read).await.unwrap();
+        self.seen.borrow_mut().extend(names);
+    }
+
+    async fn submit(&self, job: JobId, step: &str, body: Command) -> OperationId {
+        let key = format!("{step}-{job}");
+        let operation = self.world.submit(job, &key, body).await.unwrap();
+        self.compare(step).await;
+        operation
+    }
+
+    async fn mark(&self, job: JobId, operation: OperationId, mark: OperationMark) {
+        let marked = self.world.authority.mark_authority(job, operation, mark);
+        marked.await.unwrap();
+        self.compare(&format!("{mark:?}")).await;
+    }
+
+    async fn observe(&self, job: JobId, observation: Observation) {
+        let step = format!("{observation:?}");
+        let observed = self.world.authority.observe_authority(job, observation);
+        observed.await.unwrap();
+        self.compare(&step).await;
+    }
+
+    async fn token(&self, job: JobId, attempt: AttemptId) -> GrantToken {
+        let state = self.world.state(job).await;
+        GrantToken {
+            job,
+            attempt,
+            generation: state.attempt(attempt).unwrap().generation,
+        }
+    }
+
+    /// `token`'s runner holds a checkpoint and the authority fetches it.
+    async fn acknowledge(&self, token: GrantToken, snapshot: SnapshotId, cut: CutDigest) {
+        let ack = CheckpointAck {
+            attempt: token.attempt,
+            generation: token.generation,
+            snapshot,
+            cut,
+            manifests: 1,
+            chunks: 1,
+            bytes: 1,
+            fetched_from: REMOTE,
+        };
+        let acknowledged = self.world.authority.acknowledge(token.job, ack);
+        acknowledged.await.unwrap();
+        self.compare("acknowledged").await;
+    }
+
+    async fn captured(&self, token: GrantToken) -> SnapshotId {
+        let snapshot = SnapshotId::of(b"a checkpoint");
+        let cut = CutDigest::from_bytes([1; 32]);
+        let captured = Observation::Captured {
+            attempt: token.attempt,
+            generation: token.generation,
+            snapshot,
+            cut,
+        };
+        self.observe(token.job, captured).await;
+        self.acknowledge(token, snapshot, cut).await;
+        snapshot
+    }
+
+    async fn tick(&self, now: u64) {
+        self.world.authority.tick(now).await.unwrap();
+        self.compare("a tick").await;
+    }
+
+    /// Commands of a running job and of its child, each way they can end.
+    async fn commands(&self) {
+        let (job, attempt) = running(&self.world, "commands", OWN).await;
+        let primary = self.world.state(job).await.job.primary;
+        let generation = self.token(job, attempt).await.generation;
+        let text = "which port?".into();
+        let note = Note::Question { text };
+        self.submit(job, "note", Command::RecordNote { note }).await;
+        let attempt_of_no_job = AttemptId::from_bytes([1; 16]);
+        let body = Command::Checkpoint {
+            attempt: attempt_of_no_job,
+        };
+        self.world.submit(job, REFUSED, body).await.unwrap_err();
+        self.compare("a command was refused").await;
+
+        let argv = ["cargo", "test"];
+        let child = self.world.register(job, "test", TaskClass::Test, &argv);
+        let task = child.await;
+        self.compare("a child task is accepted").await;
+        let spawn = self.world.state(job).await.operations.last().unwrap().id;
+        self.mark(job, spawn, OperationMark::Dispatched).await;
+        self.mark(job, spawn, OperationMark::Cancelled).await;
+        let reason = String::from("not needed");
+        let body = Command::CancelTask { task, reason };
+        self.submit(job, "cancel-child", body).await;
+
+        let receipts = Observation::Receipts {
+            attempt,
+            generation,
+            receipts: Vec::new(),
+        };
+        self.observe(job, receipts).await;
+        let body = Command::Checkpoint { attempt };
+        let checkpoint = self.submit(job, "checkpoint", body).await;
+        self.mark(job, checkpoint, OperationMark::Dispatched).await;
+        let blocked = Observation::HandoffBlocked {
+            attempt,
+            generation,
+            blockers: vec![HandoffBlocker::Opaque { task: primary }],
+        };
+        self.observe(job, blocked).await;
+
+        let reason = String::from("enough");
+        let task = primary;
+        let body = Command::CancelTask { task, reason };
+        let cancel = self.submit(job, "cancel-primary", body).await;
+        self.mark(job, cancel, OperationMark::Dispatched).await;
+        self.mark(job, cancel, OperationMark::Unknown).await;
+        exited(&self.world, job, attempt, ExitOutcome::Cancelled).await;
+        self.compare("the primary task was cancelled").await;
+    }
+
+    async fn ends(&self) {
+        let (job, attempt) = running(&self.world, "fails", OWN).await;
+        exited(
+            &self.world,
+            job,
+            attempt,
+            ExitOutcome::Failed { code: None },
+        )
+        .await;
+        let body = Command::FinishTask {
+            task: self.world.state(job).await.job.primary,
+            outcome: TaskOutcome::Failed,
+        };
+        self.submit(job, "finish", body).await;
+        let (job, attempt) = running(&self.world, "stops", OWN).await;
+        let reason = String::from("enough");
+        let stop = self
+            .submit(job, "stop", Command::CancelJob { reason })
+            .await;
+        self.mark(job, stop, OperationMark::Dispatched).await;
+        exited(&self.world, job, attempt, ExitOutcome::Cancelled).await;
+        self.compare("a job was stopped").await;
+        let (job, attempt) = running(&self.world, "lost", OWN).await;
+        let generation = self.token(job, attempt).await.generation;
+        let lost = Observation::Lost {
+            attempt,
+            generation,
+        };
+        self.observe(job, lost).await;
+    }
+
+    /// Two attempts go silent. One job is given up, the other recovers.
+    async fn silence(&self) {
+        let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
+        policy.recovery = RecoveryPolicy::RestartFromAcknowledged;
+        let given_up = self.world.created_with_policy("given-up", policy).await;
+        let attempt = self.world.granted(given_up, REMOTE).await;
+        self.world.started(given_up, attempt).await;
+        let old = self.token(given_up, attempt).await;
+        let (recovers, attempt) = running(&self.world, "recovers", REMOTE).await;
+        let lost = self.token(recovers, attempt).await;
+        let from = self.captured(lost).await;
+        let now = mono_ms();
+        self.tick(now + UNAVAILABLE_AFTER_MS).await;
+        let back = self.world.authority.heartbeat(REMOTE, beat(old)).await;
+        back.unwrap();
+        self.compare("a runner is back").await;
+        self.tick(now + 2 * UNAVAILABLE_AFTER_MS).await;
+        // No checkpoint to restart from: the restart is blocked.
+        self.tick(now + 3 * UNAVAILABLE_AFTER_MS).await;
+
+        let reason = String::from("the runner is gone");
+        let attempt = old.attempt;
+        let body = Command::Supersede { attempt, reason };
+        self.submit(given_up, "supersede", body).await;
+        let path = CoveredPath::LedgerAppend;
+        let authority = &self.world.authority;
+        let write = authority.fenced_write(old, path, Some(REMOTE), || ());
+        write.await.unwrap().unwrap_err();
+        self.compare("a late write was refused").await;
+
+        let body = Command::Recover {
+            attempt: lost.attempt,
+            from,
+            reason: "the runner is gone".into(),
+        };
+        let operation = self.submit(recovers, "recover", body).await;
+        let placed = Observation::Placed {
+            operation,
+            task: self.world.state(recovers).await.job.primary,
+            decision: World::decision(PlacementKind::Failover, OTHER),
+        };
+        self.observe(recovers, placed).await;
+        let late = Observation::Exited {
+            attempt: lost.attempt,
+            generation: lost.generation,
+            outcome: ExitOutcome::Succeeded,
+        };
+        self.observe(recovers, late).await;
+    }
+
+    /// A job moves to another node, and one to the other harness.
+    async fn handoffs(&self) {
+        let (job, from) = running(&self.world, "moves", REMOTE).await;
+        self.world.cut(job, from, REMOTE).await;
+        self.compare("a job was cut").await;
+        let attempt = self.world.continued_to(job, OTHER).await;
+        self.compare("a job continues on another node").await;
+        self.world.started(job, attempt).await;
+        let continued = Observation::Continued {
+            attempt,
+            generation: self.token(job, attempt).await.generation,
+            from,
+            achieved: Fidelity::NativeSession,
+            package: None,
+        };
+        self.observe(job, continued).await;
+
+        let job = job_of(&self.world.authority.submit(create("switch")).await.unwrap());
+        self.compare("a create waits for an explicit grant").await;
+        let task = self.world.state(job).await.job.primary;
+        let body = Command::StartAttempt {
+            task,
+            resource: ResourceRef::Node { node: REMOTE },
+            initial_checkpoint: None,
+        };
+        let start = self.submit(job, "start", body).await;
+        self.mark(job, start, OperationMark::Dispatched).await;
+        let attempt = self.world.state(job).await.attempts[0].id;
+        self.world.started(job, attempt).await;
+        let body = Command::ContinueWithHarness {
+            task,
+            fidelity: AllowedFidelity::PACKAGE_ONLY,
+            pin: None,
+            target_harness: HarnessKind::ClaudeCode,
+        };
+        let operation = self.submit(job, "switch", body).await;
+        self.mark(job, operation, OperationMark::Dispatched).await;
+        let snapshot = SnapshotId::of(b"the portable cut");
+        let cut = CheckpointCut {
+            snapshot,
+            receipts: vec![TaskReceipt {
+                task,
+                class: TaskClass::Harness,
+                status: ReceiptStatus::Checkpointed { snapshot },
+                exit: None,
+                interrupted: true,
+                workspace: None,
+            }],
+            facts: Vec::new(),
+            evidence: Vec::new(),
+        };
+        let token = self.token(job, attempt).await;
+        let digest = cut.digest();
+        let prepared = Observation::PortableCutPrepared {
+            attempt,
+            generation: token.generation,
+            operation,
+            cut,
+        };
+        self.observe(job, prepared).await;
+        self.acknowledge(token, snapshot, digest).await;
+        let state = self.world.state(job).await;
+        let build = move |journal: Option<&Journal>| {
+            let start = Some(snapshot);
+            let built =
+                crate::package::build_for_continue(journal.unwrap(), &state, attempt, start);
+            Ok(Box::new(built.unwrap()))
+        };
+        let package = self.world.authority.read_journal(build).await.unwrap();
+        self.observe(job, Observation::PortableCutApproved { operation, package })
+            .await;
+    }
+}
+
+/// An open job the query does not see would never start. So every state a
+/// job, a task, an attempt or a command can have, every kind of command and
+/// every event is behind at least one comparison.
+#[tokio::test]
+async fn no_state_or_event_hides_an_open_job() {
+    let tour = Tour {
+        world: World::new(),
+        seen: RefCell::default(),
+    };
+    history(&tour.world).await;
+    tour.commands().await;
+    tour.ends().await;
+    tour.silence().await;
+    tour.handoffs().await;
+    let every = [
+        JOB_STATES,
+        TASK_STATES,
+        ATTEMPT_STATES,
+        OPERATION_STATES,
+        COMMANDS,
+        EVENTS,
+    ];
+    let every: BTreeSet<_> = every.concat().into_iter().collect();
+    assert_eq!(tour.seen.into_inner(), every);
 }
