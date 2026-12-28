@@ -100,7 +100,7 @@ impl HarnessPlan {
     fn managed_adapter(
         &self,
         harness_env: &crate::harnesses::HarnessEnv,
-        recent: &activity::Recent,
+        runner: &Arc<Runner>,
         launch_start: Instant,
     ) -> Result<Box<dyn fabric_harness::Harness>, String> {
         let token = self.token;
@@ -111,10 +111,12 @@ impl HarnessPlan {
                 acp = acp.with_v2_preview();
             }
             if std::env::var("FABRIC_ACP_APPROVAL").as_deref() == Ok("1") {
-                let store = recent.clone();
+                let runner = Arc::downgrade(runner);
                 acp = acp.with_approval_handler(Arc::new(move |request| {
-                    let store = store.clone();
-                    Box::pin(async move { store.ask(token, launch_start, request.kind).await })
+                    let runner = runner.clone();
+                    Box::pin(async move {
+                        heartbeat::ask_owner(&runner, token, launch_start, request.kind).await
+                    })
                 }));
             }
             Box::new(acp)
@@ -1857,7 +1859,7 @@ impl Host for NodeHost {
             let harness_env = node.harness_env(&tool_env).map_err(|e| e.to_string())?;
             let token = plan.token;
             let recent = node.runner.first_activity.clone();
-            let adapter = plan.managed_adapter(&harness_env, &recent, launch_start)?;
+            let adapter = plan.managed_adapter(&harness_env, &node.runner, launch_start)?;
             let env = HarnessPlan::environment(plan.env);
             let launch = fabric_harness::Launch::Headless {
                 resume: plan.resume,
@@ -2936,6 +2938,73 @@ mod tests {
         assert!(tokio::time::Instant::now() >= deadline);
         assert_eq!(b.host.beats.lock().unwrap().len(), 2);
         assert_eq!(b.runner.counters().heartbeats, 1);
+    }
+
+    /// Opens a question of grant 1, on a runner whose regular beats never
+    /// come due, so each beat is one of the question.
+    fn asking(b: &mut Bench) -> (Arc<heartbeat::Grant>, tokio::task::JoinHandle<bool>) {
+        Arc::get_mut(&mut b.runner).unwrap().heartbeat = Duration::from_hours(1);
+        let (tx, _) = watch::channel(None);
+        let grant = b.runner.monitor_grant(None, token(1), tx, Arc::default());
+        let runner = Arc::downgrade(&b.runner);
+        let asked = tokio::spawn(async move {
+            heartbeat::ask_owner(&runner, token(1), Instant::now(), "read").await
+        });
+        (grant, asked)
+    }
+
+    #[tokio::test]
+    async fn an_open_question_beats_at_once_and_again_until_its_answer() {
+        let mut b = bench(Script::default());
+        let (_grant, asked) = asking(&mut b);
+        let _other = b
+            .runner
+            .monitor_grant(None, token(2), watch::channel(None).0, Arc::default());
+        let beats = || b.host.beats.lock().unwrap().len();
+        // The timers fire in order, also on a machine that stalls.
+        tokio::time::sleep(awareness::ASK_AGAIN / 2).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(beats() > 0, "the owner sees the question at once");
+        until("the next beats", || beats() > 2).await;
+        let mut request = String::new();
+        for (_, beat) in b.host.beats.lock().unwrap().iter() {
+            assert_eq!(beat.attempts, [token(1)]);
+            let permission = beat.activity.as_ref().unwrap().permission.as_ref();
+            request.clone_from(&permission.unwrap().request);
+        }
+        let decision = fabric_core::managed::launch::AgentDecision {
+            request,
+            allow: true,
+        };
+        b.runner.first_activity.answer(token(1), &decision);
+        assert!(asked.await.unwrap());
+        let last = beats();
+        tokio::time::sleep(3 * awareness::ASK_AGAIN).await;
+        assert_eq!(beats(), last, "an answered question beats no more");
+    }
+
+    #[tokio::test]
+    async fn a_question_has_one_beat_on_its_way_and_waits_for_a_live_authority() {
+        for stalled in [true, false] {
+            let mut b = bench(Script {
+                omitted: (!stalled).then_some(token(1).attempt),
+                ..Script::default()
+            });
+            b.host.stall_beat.store(stalled, Ordering::Relaxed);
+            let (_grant, _asked) = asking(&mut b);
+            let beats = || b.host.beats.lock().unwrap().len();
+            tokio::time::sleep(4 * awareness::ASK_AGAIN).await;
+            assert_eq!(beats(), 1, "stalled: {stalled}");
+            if !stalled {
+                // The next regular beat finds the authority back.
+                b.host.script.lock().unwrap().omitted = None;
+                let deadline = tokio::time::Instant::now() + LINK_DEADLINE;
+                assert!(b.runner.beat_due(None, deadline));
+                until("the beats of the question", || beats() > 3).await;
+            }
+        }
     }
 
     /// Every fence verdict that ends the grant stops the attempt: the
