@@ -140,6 +140,19 @@ export function machineName(
   return `${kind} ${node.slice(4, 9)}`
 }
 
+/// Calls `ask` after `ms`. Nobody looks at a hidden tab, so a call that comes
+/// due there waits until the tab is shown. Returns what calls it off.
+function later(ask: () => void, ms: number) {
+  const timer = window.setTimeout(() => {
+    if (!document.hidden) return ask()
+    document.addEventListener("visibilitychange", ask, { once: true })
+  }, ms)
+  return () => {
+    clearTimeout(timer)
+    document.removeEventListener("visibilitychange", ask)
+  }
+}
+
 /// Reads a path again and again while it is shown. An answer for another
 /// path is never kept.
 export function usePoll<T>(path: string | null, every: number) {
@@ -148,7 +161,7 @@ export function usePoll<T>(path: string | null, every: number) {
   useEffect(() => {
     if (!path) return
     let live = true
-    let timer = 0
+    let stop = () => {}
     async function tick() {
       try {
         const data = await api<T>(path!)
@@ -162,13 +175,13 @@ export function usePoll<T>(path: string | null, every: number) {
             error,
           }))
       } finally {
-        if (live) timer = window.setTimeout(tick, every)
+        if (live) stop = later(tick, every)
       }
     }
     void tick()
     return () => {
       live = false
-      clearTimeout(timer)
+      stop()
     }
   }, [path, every, turn])
   const refresh = useCallback(() => bump((n) => n + 1), [])
@@ -188,7 +201,7 @@ export function useDetails(machines: Machine[], shown: boolean) {
   useEffect(() => {
     if (!shown || !ids) return
     let live = true
-    let timer = 0
+    let stop = () => {}
     async function tick() {
       await Promise.all(
         ids.split(" ").map(async (id) => {
@@ -200,12 +213,12 @@ export function useDetails(machines: Machine[], shown: boolean) {
           if (live) set((old) => ({ ...old, [node]: detail }))
         }),
       )
-      if (live) timer = window.setTimeout(tick, 60_000)
+      if (live) stop = later(tick, 60_000)
     }
     void tick()
     return () => {
       live = false
-      clearTimeout(timer)
+      stop()
     }
   }, [ids, shown, turn])
   const recheck = useCallback(() => {

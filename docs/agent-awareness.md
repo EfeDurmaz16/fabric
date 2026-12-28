@@ -3,8 +3,8 @@
 Start with a [two job batch](start/first-fleet.md). On the submitting node
 run `fabric ps "$BATCH" --json`. During execution, look at
 `outcomes[].activity`. The dashboard reads this same projection every
-three seconds. Use [Rex](agent-rex.md) to reconnect a terminal watcher
-without starting another job.
+three seconds while its tab is visible. Use [Rex](agent-rex.md) to reconnect
+a terminal watcher without starting another job.
 
 | Observation | Source | Limit |
 | --- | --- | --- |

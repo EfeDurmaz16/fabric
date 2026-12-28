@@ -317,7 +317,8 @@ leaving submitted jobs with the daemon.
 * **Overview** starts with what waits for you: a job with a question, or an
   agent that is signed out. Then come the running jobs and your machines.
 * **Jobs** shows recent jobs across the local node, including other projects.
-  It polls every three seconds. Open a job for its progress and **Stop**.
+  It polls every three seconds, but not while its tab is hidden. Open a job
+  for its progress and **Stop**.
   An agent's request for permission is
   [decided in the terminal](agent-permission.md).
 * **New run** previews a plan. **Approve and run** submits it.
