@@ -75,8 +75,10 @@ pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 use project::{NewOperation, get_u64, load_state, sql_u64, write_transition};
 
 /// Durable queue positions for one accepted create, in authority event order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateSequence {
+    /// The key of the command, which names the actor whose turn it takes.
+    pub key: String,
     /// First event of the accepted command.
     pub accepted: u64,
     /// Sequence of the initial placement committed with its grant, if any.
@@ -1717,7 +1719,7 @@ impl Journal {
     /// This read uses committed journal order, independent of wall clock skew.
     pub fn create_sequences(&self) -> Result<HashMap<JobId, CreateSequence>, CommitError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT o.job_id, o.first_seq, p.seq
+            "SELECT o.job_id, o.first_seq, p.seq, o.op_key
              FROM operations o LEFT JOIN placements p
                ON p.job_id = o.job_id AND p.kind = 'initial' AND p.chosen IS NOT NULL
              WHERE o.kind = 'create_job' AND o.accepted_rev IS NOT NULL",
@@ -1726,6 +1728,7 @@ impl Journal {
             Ok((
                 JobId::from_bytes(r.get(0)?),
                 CreateSequence {
+                    key: r.get(3)?,
                     accepted: get_u64(r, 1)?,
                     grant: match r.get_ref(2)? {
                         rusqlite::types::ValueRef::Null => None,

@@ -24,25 +24,25 @@ fn waiting(state: &ManagedState) -> bool {
 
 /// Move a job together with its commands so a cancellation never jumps
 /// ahead of its own create. Leave all other jobs at their original indices.
+/// `jobs` needs only the waiting ones: the turns an actor already took
+/// come from the journal, which also has them for jobs that ended.
 pub(super) fn order(journal: &Journal, jobs: &mut [ManagedState]) -> Result<(), CommitError> {
     if jobs.iter().filter(|job| waiting(job)).take(2).count() < 2 {
         return Ok(());
     }
     let sequences = journal.create_sequences()?;
-    let mut queues = HashMap::new();
-    for (index, job) in jobs.iter().enumerate() {
-        let Some(create) = job.operations.first() else {
-            continue;
-        };
-        let Some(seq) = sequences.get(&job.job.id) else {
-            continue;
-        };
-        let (last, ready) = queues
-            .entry(actor(create.key.as_str()))
-            .or_insert((0, Vec::new()));
+    let mut queues = HashMap::<_, (u64, Vec<_>)>::new();
+    for seq in sequences.values() {
         if let Some(grant) = seq.grant {
+            let (last, _) = queues.entry(actor(&seq.key)).or_default();
             *last = (*last).max(grant);
-        } else if waiting(job) {
+        }
+    }
+    for (index, job) in jobs.iter().enumerate().filter(|(_, job)| waiting(job)) {
+        if let Some(seq) = sequences.get(&job.job.id)
+            && seq.grant.is_none()
+        {
+            let (_, ready) = queues.entry(actor(&seq.key)).or_default();
             ready.push((seq.accepted, index));
         }
     }
