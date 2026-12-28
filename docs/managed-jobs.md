@@ -1360,8 +1360,12 @@ A worker checks all active attempts in this daemon together before accepting
 a launch. A busy worker leaves no launch record. The dispatcher retries the
 same grant on the same worker on a later pass, subject to the existing grant
 lifetime. A duplicate that already has a record still gets `AlreadyLaunched`.
-A request larger than the whole budget fails immediately. These reservations
-last until the local attempt loop exits. They do not account for other
+A request larger than the whole budget fails immediately. A reservation
+ends once the attempt's process groups are gone and its exit is about to be
+reported, so the next job does not wait while the worker closes its records.
+At most one such attempt per slot is left out, and one whose groups are not
+proven gone counts until its local loop exits. A process that moved to a
+group of its own is not seen. Reservations do not account for other
 processes or survive a daemon restart. Workers without a local entry keep
 their existing behavior.
 
