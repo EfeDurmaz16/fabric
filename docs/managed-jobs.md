@@ -1051,18 +1051,16 @@ even if the first is still running. Only this round's probes enter the
 decision. A skipped peer has no candidate entry. The journal still checks
 capacity when granting the attempt.
 
-A peer that let an ask run out stays silent for this harness until it
-answers one, or until its addresses change. Later placements do not wait for
-it while another eligible peer answers. That peer can be full: the create
-then waits for a slot, as it does with every peer awake. If no other eligible
-peer answers, the authority asks the silent one and waits for the deadline.
-A create that may start a paid overflow worker always asks it.
-
-While a create waits for a slot, the authority asks silent peers again in the
-background, one ask at a time per peer, with pauses that grow from 250 ms to
-one second. An answer starts a dispatch pass, which asks the peer again for
-the waiting creates. With no create waiting, a placement that skips a peer
-asks it once in the background if the last ask is more than five seconds old.
+A peer that let an ask run out for five seconds is silent for this harness
+until it answers, opens a new session or changes its address. A placement
+asks it beside the others, at most once in five seconds, and gives it 100 ms
+to answer or to open a session. After that the placement goes on without it
+if another eligible peer answered. That peer can be full: the create then
+waits for a slot, as it does with every peer awake. The ask goes on in the
+background, and an answer offers the peer to a waiting create. While a create
+waits, the authority repeats the ask. If no other eligible peer answers, the
+placement waits for the silent one until the deadline. A create that may
+start a paid overflow worker always waits for it.
 
 Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
 
