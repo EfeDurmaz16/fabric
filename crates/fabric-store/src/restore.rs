@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread;
 
-use fabric_core::git::{GitConfigKey, GitConfigValue, GitOid};
+use fabric_core::git::{GitConfigKey, GitConfigValue, GitOid, RefName};
 use fabric_core::id::{ChunkId, JobId, SnapshotId};
 use fabric_core::path::{PathError, RelPath};
 use fabric_core::snapshot::{
@@ -1286,9 +1286,89 @@ fn push_stash_entry(git: &Git, oid: &GitOid) -> Result<(), RestoreError> {
     Ok(())
 }
 
+/// From this many tags on, a restore writes them as one `packed-refs` file.
+///
+/// Below it the file, its flushes and the `for-each-ref` that checks it cost
+/// about as much as the loose tags they save.
+const PACK_TAGS_FROM: usize = 32;
+
+/// The refs of `git_state` under `refs/tags/`, sorted by name as `refs` is.
+fn tags(git_state: &GitState) -> &[(RefName, GitOid)] {
+    let refs = &git_state.refs;
+    let start = refs.partition_point(|(name, _)| name.as_str() < "refs/tags/");
+    let tags = &refs[start..];
+    &tags[..tags.partition_point(|(name, _)| name.as_str().starts_with("refs/tags/"))]
+}
+
+/// Writes the tags of `git_state` into the new repository `root` as one
+/// `packed-refs` file, and returns whether it did; when it did not, no tag
+/// is set and `update-ref` must set them.
+///
+/// `update-ref` makes a loose file for each ref, and under `PowerLoss` git
+/// empties the drive cache after each one, so a job of a repository with
+/// 2,000 tags waited for 2,000 flushes when it moved to another machine.
+/// Only tags are packed: git keeps no reflog for them, so the repository
+/// ends in the state `update-ref` leaves, while a packed branch would lack
+/// its reflog.
+///
+/// git reads the file back, and opens the object of every tag, before the
+/// restore relies on it. A tag that is missing, that names a missing object,
+/// or that has the name of another ref's directory leaves the tags to
+/// `update-ref`, which sets them or fails with git's own words. A repository
+/// in the reftable format has no `packed-refs`. Under `PowerLoss` the file
+/// and its name are on the drive, past its cache, at return.
+fn pack_tags(
+    git: &Git,
+    root: &Path,
+    git_state: &GitState,
+    power_loss: bool,
+) -> Result<bool, RestoreError> {
+    let tags = tags(git_state);
+    let git_dir = git_dir(root);
+    if tags.len() < PACK_TAGS_FROM || git_dir.join("reftable").exists() {
+        return Ok(false);
+    }
+    // `update-ref` refuses `refs/tags/a` beside `refs/tags/a/b`; git would
+    // read both from the file without a word.
+    let is_ref = |name: &str| {
+        let refs = &git_state.refs;
+        refs.binary_search_by(|(n, _)| n.as_str().cmp(name)).is_ok()
+    };
+    let under_a_ref = |name: &str| name.match_indices('/').any(|(at, _)| is_ref(&name[..at]));
+    if tags.iter().any(|(name, _)| under_a_ref(name.as_str())) {
+        return Ok(false);
+    }
+    let mut lines = String::new();
+    for (name, oid) in tags {
+        lines.extend([oid.as_str(), " ", name.as_str(), "\n"]);
+    }
+    let path = git_dir.join("packed-refs");
+    let mut file = fs::File::create_new(&path).map_err(|e| io_err(&path, e))?;
+    // git searches a file that says it is sorted, and it must be by bytes.
+    file.write_all(b"# pack-refs with: sorted \n")
+        .and_then(|()| file.write_all(lines.as_bytes()))
+        .map_err(|e| io_err(&path, e))?;
+    // `%(objecttype)` makes git open each object.
+    let read = git.run_text(&[
+        "for-each-ref",
+        "--format=%(objectname) %(refname)%(if)%(objecttype)%(then)%(end)",
+        "refs/tags/",
+    ]);
+    if !read.is_ok_and(|read| read == lines.trim_end()) {
+        fs::remove_file(&path).map_err(|e| io_err(&path, e))?;
+        return Ok(false);
+    }
+    if power_loss {
+        durable::full_fsync(&file).map_err(|e| io_err(&path, e))?;
+        durable::fsync_dir(&git_dir).map_err(|e| io_err(&git_dir, e))?;
+    }
+    Ok(true)
+}
+
 /// Sets every ref, every symbolic ref and `HEAD` exactly as `git_state` records them.
 ///
-/// One `update-ref --no-deref --stdin` transaction sets every ref but
+/// Many tags go into one `packed-refs` file first (`pack_tags`).
+/// One `update-ref --no-deref --stdin` transaction sets every other ref but
 /// `refs/stash` and points each symbolic ref at its target with
 /// `symref-update`, so `refs/remotes/origin/HEAD` follows the remote's
 /// default branch again instead of naming a frozen commit (M2-06). `HEAD`
@@ -1300,13 +1380,20 @@ fn push_stash_entry(git: &Git, oid: &GitOid) -> Result<(), RestoreError> {
 /// as before. The stash list is then rebuilt oldest first from the refs
 /// capture pinned under the job's stash prefix, then `refs/stash` itself,
 /// so every entry comes back at its index.
-fn set_refs(git: &Git, git_state: &GitState, job_id: JobId) -> Result<(), RestoreError> {
+fn set_refs(
+    git: &Git,
+    root: &Path,
+    git_state: &GitState,
+    job_id: JobId,
+    power_loss: bool,
+) -> Result<(), RestoreError> {
+    let packed = pack_tags(git, root, git_state, power_loss)?;
     let mut direct = String::new();
     let mut stash = None;
     for (name, oid) in &git_state.refs {
         if name.as_str() == "refs/stash" {
             stash = Some(oid);
-        } else {
+        } else if !(packed && name.as_str().starts_with("refs/tags/")) {
             direct.extend(["update ", name.as_str(), " ", oid.as_str(), "\n"]);
         }
     }
@@ -1551,7 +1638,7 @@ fn restore_git(
         durability,
         report,
     )?;
-    set_refs(&git, git_state, manifest.job_id)?;
+    set_refs(&git, staging, git_state, manifest.job_id, power_loss)?;
     let (items, mut counted) = restore_index_and_list_trees(&git, git_state)?;
     let mtimes: HashMap<&RelPath, u64> = git_state
         .worktree_mtimes
@@ -2175,10 +2262,13 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    use fabric_core::git::BranchName;
 
     use super::*;
 
@@ -2228,6 +2318,203 @@ mod tests {
             fs::read_to_string(git_dir(&by_git).join("config")).unwrap(),
             fs::read_to_string(git_dir(&written).join("config")).unwrap(),
         )
+    }
+
+    const TAGS_JOB: JobId = JobId::from_bytes([5; 16]);
+
+    fn oid(text: &str) -> GitOid {
+        GitOid::parse(text).unwrap()
+    }
+
+    fn on_main() -> GitHead {
+        GitHead::Branch(BranchName::parse("main").unwrap())
+    }
+
+    /// A repository of one commit and one annotated tag, made with `format`, and the ids of both.
+    fn tagged_commit(root: &Path, format: &str) -> (GitOid, GitOid) {
+        fs::create_dir(root).unwrap();
+        let git = Git::new(root).with_date(1_760_000_000_000);
+        git.run(&["init", "-q", format]).unwrap();
+        for (name, value) in [("user.name", "t"), ("user.email", "t@localhost")] {
+            git.run(&["config", name, value]).unwrap();
+        }
+        git.run(&["commit", "-q", "--allow-empty", "-m", "one"])
+            .unwrap();
+        git.run(&["tag", "-a", "-m", "release", "annotated"])
+            .unwrap();
+        let id = |name: &str| oid(&git.run_text(&["rev-parse", name]).unwrap());
+        (id("HEAD"), id("refs/tags/annotated"))
+    }
+
+    /// A branch, a remote branch, `tags` tags, every third one annotated, and `more`.
+    fn state_with(
+        (commit, annotated): &(GitOid, GitOid),
+        tags: usize,
+        more: &[(&str, &GitOid)],
+        head: GitHead,
+    ) -> GitState {
+        let name = |text: &str| RefName::parse(text).unwrap();
+        let mut refs = vec![
+            (name("refs/heads/main"), commit.clone()),
+            (name("refs/remotes/origin/main"), commit.clone()),
+        ];
+        refs.extend((0..tags).map(|n| {
+            let id = if n % 3 == 0 { annotated } else { commit };
+            (name(&format!("refs/tags/v{n}")), id.clone())
+        }));
+        refs.extend(more.iter().map(|(text, id)| (name(text), (*id).clone())));
+        refs.sort();
+        GitState {
+            bundle: vec![],
+            bundle_base: None,
+            refs,
+            symbolic_refs: vec![],
+            head,
+            index_commit: commit.clone(),
+            worktree_commit: commit.clone(),
+            worktree_mtimes: vec![],
+            worktree_modes: vec![],
+            config: vec![],
+            exclude: None,
+        }
+    }
+
+    /// The new repository of a restore of `state`, which borrows the objects of `source`.
+    fn new_repo(root: &Path, source: &Path, state: &GitState) -> Git {
+        fs::create_dir(root).unwrap();
+        let git = Git::new(root).with_date(1_760_000_000_000);
+        let initial = format!("--initial-branch={}", initial_branch(state));
+        git.run(&["init", "-q", git_object_format(state), &initial])
+            .unwrap();
+        fs::write(
+            git_dir(root).join("objects/info/alternates"),
+            format!("{}\n", git_dir(source).join("objects").display()),
+        )
+        .unwrap();
+        git
+    }
+
+    /// The files under `dir` with their bytes, named from `dir`.
+    fn files_under(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut todo = vec![dir.to_owned()];
+        while let Some(next) = todo.pop() {
+            for entry in fs::read_dir(&next).into_iter().flatten() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                } else {
+                    let name = path.strip_prefix(dir).unwrap().to_owned();
+                    found.insert(name, fs::read(&path).unwrap());
+                }
+            }
+        }
+        found
+    }
+
+    /// Every ref git reads with what it points at, and `HEAD`.
+    fn refs_git_reads(git: &Git) -> (String, Option<String>, String) {
+        let format = "--format=%(refname) %(objectname) %(symref) %(*objectname)";
+        (
+            git.run_text(&["for-each-ref", format]).unwrap(),
+            git.run_text(&["symbolic-ref", "-q", "HEAD"]).ok(),
+            git.run_text(&["rev-parse", "HEAD"]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn many_tags_in_one_file_leave_the_state_update_ref_leaves() {
+        for format in ["--object-format=sha1", "--object-format=sha256"] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source");
+            let ids = tagged_commit(&source, format);
+            for (n, head) in [on_main(), GitHead::Detached(ids.0.clone())]
+                .into_iter()
+                .enumerate()
+            {
+                let mut state = state_with(&ids, PACK_TAGS_FROM, &[], head);
+                state.symbolic_refs = vec![(
+                    RefName::parse("refs/remotes/origin/latest").unwrap(),
+                    RefName::parse("refs/tags/v0").unwrap(),
+                )];
+                let packed = dir.path().join(format!("packed-{n}"));
+                let by_file = new_repo(&packed, &source, &state);
+                set_refs(&by_file, &packed, &state, TAGS_JOB, true).unwrap();
+
+                let loose = dir.path().join(format!("loose-{n}"));
+                let by_git = new_repo(&loose, &source, &state);
+                for (name, id) in tags(&state) {
+                    by_git
+                        .run(&["update-ref", name.as_str(), id.as_str()])
+                        .unwrap();
+                }
+                let without_tags = GitState {
+                    refs: state.refs[..2].to_vec(),
+                    ..state.clone()
+                };
+                set_refs(&by_git, &loose, &without_tags, TAGS_JOB, true).unwrap();
+
+                assert_eq!(refs_git_reads(&by_file), refs_git_reads(&by_git));
+                assert_eq!(
+                    files_under(&git_dir(&packed).join("logs")),
+                    files_under(&git_dir(&loose).join("logs"))
+                );
+                // A lookup by name searches the file; the listing above reads it in order.
+                for (name, id) in tags(&state) {
+                    let args = ["show-ref", "--verify", "--hash", name.as_str()];
+                    assert_eq!(by_file.run_text(&args).unwrap(), id.as_str());
+                }
+                assert!(files_under(&git_dir(&packed).join("refs/tags")).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn few_tags_and_a_reftable_repository_keep_update_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let ids = tagged_commit(&source, "--object-format=sha1");
+        for (case, tags) in [("few", PACK_TAGS_FROM - 1), ("reftable", PACK_TAGS_FROM)] {
+            let state = state_with(&ids, tags, &[], on_main());
+            let root = dir.path().join(case);
+            let git = new_repo(&root, &source, &state);
+            if case == "reftable" {
+                // `git init --ref-format=reftable` (git 2.45) makes this directory.
+                fs::create_dir(git_dir(&root).join("reftable")).unwrap();
+            }
+            assert!(!pack_tags(&git, &root, &state, false).unwrap(), "{case}");
+            assert!(!git_dir(&root).join("packed-refs").exists(), "{case}");
+        }
+    }
+
+    /// git would read `v1` and `v1/x` from one file, so the file is not written.
+    #[test]
+    fn a_tag_under_another_tag_fails_as_update_ref_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let ids = tagged_commit(&source, "--object-format=sha1");
+        let nested = [("refs/tags/v1/x", &ids.0)];
+        let state = state_with(&ids, PACK_TAGS_FROM, &nested, on_main());
+        let root = dir.path().join("restored");
+        let git = new_repo(&root, &source, &state);
+        let error = set_refs(&git, &root, &state, TAGS_JOB, false).unwrap_err();
+        assert!(error.to_string().contains("refs/tags/v1"), "{error}");
+    }
+
+    /// The check that reads the file back finds the tag, removes the file,
+    /// and `update-ref` gives git's own error.
+    #[test]
+    fn a_tag_without_its_object_falls_back_to_update_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let ids = tagged_commit(&source, "--object-format=sha1");
+        let absent = oid(&"1".repeat(40));
+        let state = state_with(&ids, PACK_TAGS_FROM, &[("refs/tags/w", &absent)], on_main());
+        let root = dir.path().join("restored");
+        let git = new_repo(&root, &source, &state);
+        let error = set_refs(&git, &root, &state, TAGS_JOB, false).unwrap_err();
+        assert!(error.to_string().contains("nonexistent object"), "{error}");
+        assert!(!git_dir(&root).join("packed-refs").exists());
     }
 
     fn key(text: &str) -> GitConfigKey {
