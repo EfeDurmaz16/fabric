@@ -925,6 +925,10 @@ async fn a_replaced_authority_reads_its_list_and_writes_nothing() {
             authority.submit(create("another")).await,
             Err(AuthorityError::HandedOver(RUNNER))
         ));
+        assert!(matches!(
+            authority.write_quietly(|_| Ok(())).await,
+            Err(AuthorityError::HandedOver(RUNNER))
+        ));
         assert_eq!(
             authority
                 .heartbeat(RUNNER, beat(token))
@@ -1649,7 +1653,7 @@ async fn a_writing_journal_call_moves_the_counter_before_it_answers() {
     running_on_runner(&authority, RecoveryPolicy::Block).await;
     let moved = moved_before_the_answer(&authority, |probe| Call::With {
         create: false,
-        writes: true,
+        how: Use::Write,
         work: Box::new(move |journal| {
             assert!(journal.is_ok());
             probe

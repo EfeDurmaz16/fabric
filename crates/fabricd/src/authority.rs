@@ -189,6 +189,17 @@ struct LossEvidence {
     node: NodeId,
 }
 
+/// What work does with the journal it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// Also when another machine manages the jobs.
+    Read,
+    /// The commit counter moves, so watchers and dispatch look again.
+    Write,
+    /// A write that changes nothing they look at.
+    WriteQuietly,
+}
+
 enum Call {
     Submit(Envelope<Command>, Reply<Answer>),
     SubmitGroup(Vec<Envelope<Command>>, Reply<Vec<Answer>>),
@@ -238,12 +249,10 @@ enum Call {
     /// B, M5): the closure returns its caller's answer, sent after the
     /// counter moved. `create` makes the
     /// journal when there is none yet, as a first `CreateJob` does, for a
-    /// token minted before any job. `writes` says whether the work may
-    /// change the journal; only then is the commit counter moved, so a
-    /// read wakes no watcher (one tick per call that changed the journal).
+    /// token minted before any job.
     With {
         create: bool,
-        writes: bool,
+        how: Use,
         work: JournalWork,
     },
     /// A command whose body is derived from the job's state, deduplicated
@@ -513,7 +522,7 @@ impl Authority {
         create: bool,
         work: impl FnOnce(&mut Journal) -> Result<T, AuthorityError> + Send + 'static,
     ) -> Result<T, AuthorityError> {
-        self.journal_call(create, false, work).await
+        self.journal_call(create, Use::Read, work).await
     }
 
     /// As [`Authority::with_journal`], for work that writes (a token
@@ -524,7 +533,16 @@ impl Authority {
         create: bool,
         work: impl FnOnce(&mut Journal) -> Result<T, AuthorityError> + Send + 'static,
     ) -> Result<T, AuthorityError> {
-        self.journal_call(create, true, work).await
+        self.journal_call(create, Use::Write, work).await
+    }
+
+    /// As [`Authority::write_journal`], for a write that no watch and no
+    /// dispatch waits for.
+    pub(crate) async fn write_quietly<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Journal) -> Result<T, AuthorityError> + Send + 'static,
+    ) -> Result<T, AuthorityError> {
+        self.journal_call(false, Use::WriteQuietly, work).await
     }
 
     /// Runs `work` on the journal inside the authority's thread, after
@@ -557,12 +575,12 @@ impl Authority {
     async fn journal_call<T: Send + 'static>(
         &self,
         create: bool,
-        writes: bool,
+        how: Use,
         work: impl FnOnce(&mut Journal) -> Result<T, AuthorityError> + Send + 'static,
     ) -> Result<T, AuthorityError> {
         self.call(|reply: Reply<T>| Call::With {
             create,
-            writes,
+            how,
             work: Box::new(move |journal| deliver(reply, journal.and_then(work))),
         })
         .await
@@ -1148,7 +1166,7 @@ impl fabric_bridge::Hand<Journal> for Turn {
     fn hand(self: Box<Self>, call: fabric_bridge::Handed<Journal>) {
         self.0.send(Call::With {
             create: false,
-            writes: true,
+            how: Use::Write,
             work: Box::new(move |journal| {
                 call(journal.map_err(|e| fabric_bridge::LogError::Storage(e.to_string())))
             }),
@@ -1337,11 +1355,7 @@ fn serve(
     }
     while let Some(call) = queue.blocking_recv() {
         match call {
-            Call::With {
-                create,
-                writes,
-                work,
-            } => {
+            Call::With { create, how, work } => {
                 if create && matches!(holder, Holder::Absent) {
                     match self::create(place) {
                         Ok(journal) => holder = Holder::Open(journal),
@@ -1351,11 +1365,11 @@ fn serve(
                         }
                     }
                 }
-                let answer = work(holder.lent(writes).and_then(|journal| {
+                let answer = work(holder.lent(how != Use::Read).and_then(|journal| {
                     journal
                         .ok_or_else(|| AuthorityError::Unavailable("no managed journal yet".into()))
                 }));
-                if writes {
+                if how == Use::Write {
                     bump();
                 }
                 answer();
