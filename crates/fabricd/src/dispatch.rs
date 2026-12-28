@@ -54,6 +54,10 @@ use crate::placement::PlacementAsk;
 pub(crate) mod batch;
 mod policy;
 
+/// The least pause before silent peers are asked again for a waiting create.
+/// Commits that come faster start a pass, which asks them.
+const SILENT_PAUSE: Duration = Duration::from_secs(1);
+
 /// How long the loop waits before it tries a launch again whose node
 /// could not be reached, when no commit wakes it first.
 const RETRY: Duration = Duration::from_secs(2);
@@ -104,13 +108,10 @@ pub(crate) async fn run(node: Arc<Node>) {
         return;
     };
     let link = NodeLink(Arc::clone(&node));
-    let silences = node.capacity_index.silences();
-    let mut ended = silences.ended();
     let mut seen = Seen::default();
     let pool = node.capsule_pool.as_ref();
     loop {
         commits.borrow_and_update();
-        ended.borrow_and_update();
         // Sessions registered before this point are visible in the regular
         // probe. A connection racing that probe must still wake a waiter.
         let arrival = node.arrivals.notified();
@@ -121,18 +122,12 @@ pub(crate) async fn run(node: Arc<Node>) {
                     .retain(|(job, _), _| !released.contains(job));
             }
         }
-        // Asks in the background go on only for these creates.
-        silences.work_waits(true);
         pass_with_pool(&node.authority, &link, &mut seen, pool).await;
-        silences.work_waits(!seen.capacity_waiters.is_empty());
         let next = next_wake(&mut seen, pool.is_some_and(Pool::has_leases));
         tokio::select! {
             biased;
             () = async { if let Some(pool) = pool { pool.wait_for_exit().await; } }, if pool.is_some() => {}
             changed = commits.changed() => if changed.is_err() { return },
-            // A silent machine is back. A full pass asks it again; a backfill
-            // would only use sessions that are already open.
-            _ = ended.changed(), if !seen.capacity_waiters.is_empty() => {}
             () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {}
             () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}
         }
@@ -164,7 +159,10 @@ async fn backfill<'a>(
     waiting: &[(JobId, OperationId)],
 ) {
     loop {
-        arrival.await;
+        tokio::select! {
+            () = arrival => {}
+            () = ask_silent_peers(node, waiting) => {}
+        }
         arrival = node.arrivals.notified();
         for &(job, operation) in waiting {
             match take_waiter(node, job, operation).await {
@@ -179,6 +177,23 @@ async fn backfill<'a>(
         // Coalesce reconnect storms. No polling while the queue is quiet.
         tokio::time::sleep(RETRY).await;
     }
+}
+
+/// Repeats the placement round of a waiting create without its decision.
+/// The round asks the silent peers again, and one that answers counts as an
+/// arrival. The pin of the create is left out, since others can wait too.
+async fn ask_silent_peers(node: &Arc<Node>, waiting: &[(JobId, OperationId)]) {
+    if let Some(&(job, _)) = waiting.first()
+        && let Ok(Some(mut state)) = node.authority.job(job).await
+        && let Some(ask) = PlacementAsk::initial(&state.job)
+    {
+        state.job.policy.placement.pin = None;
+        while let Some(due) = node.silent_peer_due(&state.job.intent.harness) {
+            tokio::time::sleep_until(due.max(Instant::now() + SILENT_PAUSE)).await;
+            node.place_job(&state.job, &ask).await;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 async fn take_waiter(

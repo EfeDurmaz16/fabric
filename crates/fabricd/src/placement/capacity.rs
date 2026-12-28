@@ -1,8 +1,7 @@
-//! Short-lived negative hints across jobs on one authority, and which
-//! machines are silent (`silence`). The index cannot produce a Probe. Every
-//! candidate sent to the journal still answered this placement, or is
-//! recorded as having failed to answer it. A machine that a placement did
-//! not ask is not a candidate of it.
+//! Short-lived negative hints across jobs on one authority, and the peers
+//! no placement waits for (`silence`). The index cannot produce a Probe.
+//! Every candidate sent to the journal still answered this placement, or is
+//! recorded as having failed to answer it.
 
 mod silence;
 
@@ -13,7 +12,7 @@ use fabric_core::managed::launch::{HEARTBEAT_MS, HeartbeatAnswer};
 use fabric_core::managed::place::eligible_nodes;
 use fabric_core::managed::placement::PlacementInput;
 use fabric_net::peers::{HostPort, PeerBook};
-use fabric_net::rpc::{Advertise, Session};
+use fabric_net::rpc::Session;
 use tokio::time::Instant;
 
 use super::{
@@ -21,13 +20,14 @@ use super::{
     PendingProbe, PlacementAsk, Platform, Probe, ProbeWindow, now_ms,
 };
 use crate::node::lock;
-use silence::{Outcome, Silences};
+use silence::{SIGN, Silences};
 
 #[derive(Default)]
 pub(crate) struct CapacityIndex(Mutex<BTreeMap<NodeId, Observation>>, Silences);
 
 /// Session identity without keeping a disconnected peer alive. An updated
 /// dial address or a new session makes a past failure irrelevant immediately.
+#[derive(Clone)]
 pub(super) struct Endpoint {
     addresses: Vec<HostPort>,
     session: Option<Weak<Session>>,
@@ -89,11 +89,6 @@ fn adapter(kind: &HarnessKind) -> HarnessKind {
 }
 
 impl CapacityIndex {
-    /// The machines no placement waits for while another one answers.
-    pub(crate) fn silences(&self) -> &Silences {
-        &self.1
-    }
-
     /// A heartbeat can undo an older silence or suggest deferring a full
     /// runner. It cannot populate the index or refresh any measured fact.
     pub(crate) fn observe_running(
@@ -180,6 +175,23 @@ impl CapacityIndex {
         }
     }
 
+    /// Takes in what one ask came to. Only a peer that had the whole bound
+    /// can be silent: half of one can be too short for a slow peer.
+    fn learn(
+        &self,
+        probe: &Probe,
+        harness: &HarnessKind,
+        endpoint: Endpoint,
+        asked: Instant,
+        whole: bool,
+    ) {
+        if whole || probe.advert.is_some() {
+            self.1.note(probe, harness, &endpoint, asked);
+        }
+        let received = asked + Duration::from_millis(u64::from(probe.probe_ms));
+        self.record(probe, harness, endpoint, received);
+    }
+
     pub(super) fn record(
         &self,
         probe: &Probe,
@@ -234,24 +246,25 @@ impl Node {
     /// filters. A slow first batch must still leave time for a recovered
     /// peer to respond, so start the rest at half the shared deadline.
     ///
-    /// A machine that was silent is asked in line only when no eligible
-    /// machine answered. An eligible one takes the job or leaves it waiting
-    /// for a slot, so the silence never decides more than the wait.
+    /// A silent peer is asked beside the others, and waited for only when it
+    /// shows that it is back or no eligible peer answered. An eligible one
+    /// takes the job or leaves it waiting for a slot, so a silence decides
+    /// how long the round lasts and never whether the job can run.
     pub(super) async fn indexed_probes(
         self: &Arc<Self>,
         job: &ManagedJob,
-        advertise: &Advertise,
         ask: &PlacementAsk,
         book: &PeerBook,
         requests: Vec<PendingProbe>,
     ) -> (Vec<Probe>, u64) {
+        let (harness, silences) = (&job.intent.harness, &self.capacity_index.1);
+        let mut endpoints = BTreeMap::new();
         let mut deferred = Vec::new();
         let mut saturated = Vec::new();
-        let mut silent = Vec::new();
         let mut first = Vec::new();
-        let mut endpoints = BTreeMap::new();
-        // The two overflow routes need this policy, and a paid worker must
-        // not start because a silence hid a machine that is back.
+        let (mut asked, mut resting) = (Vec::new(), Vec::new());
+        // Both overflow routes need this policy. A paid worker must not start
+        // because a silence hid a machine that is back.
         let may_pay = self.capsule_pool.is_some()
             && job.policy.recovery == RecoveryPolicy::RestartFromAcknowledged;
         let window = ProbeWindow::start();
@@ -260,10 +273,13 @@ impl Node {
                 && let Some(entry) = book.get(peer)
             {
                 let endpoint = Endpoint::new(entry.addrs(), self.open_session(peer).as_ref());
-                let silences = self.capacity_index.silences();
-                if !may_pay && silences.holds(peer, entry.addrs(), &job.intent.harness) {
-                    endpoints.insert(peer, endpoint);
-                    silent.push((peer, pending));
+                if !may_pay && silences.holds(peer, &endpoint, harness) {
+                    if silences.rested(peer, window.started, PROBE_BOUND * 2) {
+                        let ask = self.ask_silent(window, (peer, pending), endpoint, harness);
+                        asked.push((peer, ask));
+                    } else {
+                        resting.push(((peer, pending), endpoint));
+                    }
                     continue;
                 }
                 let defer = self
@@ -285,74 +301,57 @@ impl Node {
             }
             first.push((peer, pending));
         }
-        let (mut probes, mut decided_at_ms, hurried) = if deferred.is_empty() {
+        let (probes, decided_at_ms, hurried) = if deferred.is_empty() {
             let (probes, at) = window.run(first).await;
             (probes, at, Vec::new())
         } else {
             self.probe_in_batches(job, ask, window, first, deferred, saturated)
                 .await
         };
-        self.remember(advertise, window, &probes, &hurried, &mut endpoints);
-        if silent.is_empty() {
+        for probe in &probes {
+            if let Some(endpoint) = endpoints.remove(&probe.node) {
+                let whole = !hurried.contains(&probe.node);
+                self.capacity_index
+                    .learn(probe, harness, endpoint, window.started, whole);
+            }
+        }
+        if asked.is_empty() && resting.is_empty() {
             return (probes, decided_at_ms);
         }
         let input = placement_input(job, ask, probes, decided_at_ms);
         let alone = self.eligible(&input).is_empty();
-        probes = input.candidates;
-        if alone {
-            // As if nothing was remembered. Each gets a whole bound.
-            let window = ProbeWindow::start();
-            let (answers, at) = window.run(std::mem::take(&mut silent)).await;
-            self.remember(advertise, window, &answers, &[], &mut endpoints);
-            // More silence must not make the answers of the first round stale.
-            if answers.iter().any(|probe| probe.advert.is_some()) {
-                decided_at_ms = at;
+        let again = ProbeWindow::start();
+        resting.retain(|(ask, _)| alone || silences.rested(ask.0, again.started, PROBE_BOUND));
+        if !resting.is_empty() && !self.has_idle_candidate(&input, Vec::new()).await {
+            // The job will wait, for these peers too. With no eligible peer
+            // it waits here, a whole bound, as if nothing was remembered.
+            for (ask, endpoint) in resting {
+                let peer = ask.0;
+                let ask = self.ask_silent(again, ask, endpoint, harness);
+                if alone {
+                    asked.push((peer, ask));
+                }
             }
-            probes.extend(answers);
-            probes.sort_by_key(|p| (p.node != self.id, p.node));
-        } else {
-            tracing::debug!(
-                silent = silent.len(),
-                "did not wait for silent placement peers"
-            );
         }
-        for (peer, _) in silent {
-            self.watch_silent(peer, advertise);
-        }
-        (probes, decided_at_ms)
-    }
-
-    /// Record what each peer did with its ask. One that let it run out is
-    /// watched from now on. `hurried` peers got only half the bound, so
-    /// their silence can be slowness.
-    fn remember(
-        self: &Arc<Self>,
-        ask: &Advertise,
-        window: ProbeWindow,
-        probes: &[Probe],
-        hurried: &[NodeId],
-        endpoints: &mut BTreeMap<NodeId, Endpoint>,
-    ) {
-        for probe in probes {
-            let Some(endpoint) = endpoints.remove(&probe.node) else {
-                continue;
+        let mut round = (input.candidates, decided_at_ms);
+        for (peer, mut ask) in asked {
+            let answered = match tokio::time::timeout_at(window.started + SIGN, &mut ask).await {
+                Ok(answered) => answered,
+                // It is back, or it is the only one left to ask: wait for it
+                // as for any other peer.
+                Err(_) if alone || !self.is_silent(peer, book, harness) => ask.await,
+                Err(_) => continue,
             };
-            let after = Duration::from_millis(u64::from(probe.probe_ms));
-            let outcome = Outcome::of(probe.advert.is_some(), after);
-            if outcome == Outcome::Answered || !hurried.contains(&probe.node) {
-                self.capacity_index.silences().note(
-                    probe.node,
-                    &endpoint.addresses,
-                    &ask.harness,
-                    outcome,
-                );
-            }
-            self.capacity_index
-                .record(probe, &ask.harness, endpoint, window.started + after);
-            if outcome == Outcome::Silent {
-                self.watch_silent(probe.node, ask);
+            if let Ok((probes, at)) = answered {
+                // More silence must not make the first answers stale.
+                if probes.iter().any(|probe| probe.advert.is_some()) {
+                    round.1 = round.1.max(at);
+                }
+                round.0.extend(probes);
             }
         }
+        round.0.sort_by_key(|p| (p.node != self.id, p.node));
+        round
     }
 
     async fn probe_in_batches(
@@ -392,7 +391,7 @@ impl Node {
         (probes, at.max(later), hurried)
     }
 
-    /// The machines whose answer meets every fixed requirement of the job,
+    /// The peers whose answer meets every fixed requirement of the job,
     /// whether or not one of their slots is free now.
     fn eligible(&self, input: &PlacementInput<'_>) -> Vec<NodeId> {
         let mut eligible = eligible_nodes(input, self.authority.routing.as_deref());
