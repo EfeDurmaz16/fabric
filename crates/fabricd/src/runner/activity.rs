@@ -15,7 +15,7 @@ const MAX_EVENTS: u16 = 128;
 const MAX_LINE: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
-pub(super) struct Recent(
+pub(crate) struct Recent(
     Arc<Mutex<VecDeque<(GrantToken, FirstActivity)>>>,
     pub(super) super::awareness::Latest,
 );
@@ -33,6 +33,18 @@ impl Recent {
 
 impl super::Runner {
     pub(crate) fn annotate_activity(&self, node: NodeId, job: &mut ManagedJob) {
+        self.first_activity.annotate(node, job);
+    }
+
+    /// The activity alone, for a read on the authority's thread: a node or
+    /// a runner dropped there last would wait for that thread's own end.
+    pub(crate) fn activity(&self) -> Recent {
+        self.first_activity.clone()
+    }
+}
+
+impl Recent {
+    pub(crate) fn annotate(&self, node: NodeId, job: &mut ManagedJob) {
         if let Some(primary) = job
             .attempts
             .iter_mut()
@@ -49,10 +61,10 @@ impl super::Runner {
                 generation: primary.generation,
             };
             if primary.assigned_runner == Some(node) {
-                primary.first_activity = self.first_activity.get(token);
+                primary.first_activity = self.get(token);
             }
             if primary.status == "running" {
-                primary.activity = self.first_activity.current(&token);
+                primary.activity = self.current(&token);
             }
         }
     }
