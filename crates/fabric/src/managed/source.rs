@@ -7,17 +7,43 @@ use anyhow::{Context, Result, ensure};
 use fabric_core::path::RelPath;
 use tempfile::TempDir;
 
+use super::known::Known;
+
 pub(crate) struct Staged {
     scratch: TempDir,
     pub(crate) files: Vec<String>,
+    /// Set when `path` may lack files that an earlier run saw.
+    pub(super) known: Option<Known>,
 }
 
 impl Staged {
+    pub(super) fn new(
+        scratch: TempDir,
+        mut files: Vec<String>,
+        known: Option<Known>,
+    ) -> Result<Self> {
+        ensure!(!files.is_empty(), "no files selected for this fleet");
+        files.sort_unstable();
+        Ok(Self {
+            scratch,
+            files,
+            known,
+        })
+    }
+
     pub(crate) fn path(&self) -> &Path {
         self.scratch.path()
     }
 }
 
+pub(super) fn scratch() -> Result<TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("fabric-source-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?)
+}
+
+/// Copies every selected file.
 pub(crate) fn stage(repo: &Path, include: &[PathBuf]) -> Result<Staged> {
     let selected = include
         .iter()
@@ -27,14 +53,9 @@ pub(crate) fn stage(repo: &Path, include: &[PathBuf]) -> Result<Staged> {
             )?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let scratch = tempfile::Builder::new()
-        .prefix("fabric-source-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    let mut files = fabric_store::restore::stage_project(repo, scratch.path(), &selected)?;
-    ensure!(!files.is_empty(), "no files selected for this fleet");
-    files.sort_unstable();
-    Ok(Staged { scratch, files })
+    let scratch = scratch()?;
+    let files = fabric_store::restore::stage_project(repo, scratch.path(), &selected)?;
+    Staged::new(scratch, files, None)
 }
 
 #[cfg(test)]

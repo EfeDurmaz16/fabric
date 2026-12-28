@@ -20,6 +20,7 @@ pub(crate) mod batch;
 pub(crate) mod diff;
 pub(crate) mod fleet;
 pub(crate) mod follow;
+mod known;
 pub(crate) mod permission;
 pub(crate) mod planner;
 pub(crate) mod ps;

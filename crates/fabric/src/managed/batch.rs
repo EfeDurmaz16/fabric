@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
-    AdmissionFailure, PolicyArgs, Submitted,
+    AdmissionFailure, PolicyArgs, Submitted, known,
     scope::{self, Scope},
     source, submit_ready,
 };
@@ -401,7 +401,11 @@ fn persist(path: &Path, index: &Index) -> Result<()> {
     Ok(())
 }
 
-fn entries(staged: &source::Staged) -> Result<Vec<(&String, bool, String)>> {
+pub(super) fn entries(staged: &source::Staged) -> Result<Vec<(&String, bool, String)>> {
+    if let Some(known) = &staged.known {
+        let entries = known.entries.iter();
+        return Ok(entries.map(|(n, x, d)| (n, *x, d.clone())).collect());
+    }
     let mut entries = Vec::new();
     for name in &staged.files {
         let path = staged.path().join(name);
@@ -590,8 +594,9 @@ pub(crate) async fn direct(
         .as_deref()
         .unwrap_or(Path::new("."))
         .canonicalize()?;
-    let staged = source::stage(&root, &args.include)?;
+    let staged = known::stage(&root, &args.include)?;
     let scope = scope::policy(&root, args.goals.len(), false, &staged)?;
+    let staged = known::for_scope(staged, scope.as_ref())?;
     ensure!(
         scope.is_none() || args.include.is_empty(),
         "use Git HEAD with a scope policy"
@@ -737,6 +742,13 @@ fn capsule_policy(pin: Option<NodeId>) -> Option<ManagedPolicy> {
 }
 
 async fn import(client: &Client, staged: &source::Staged) -> Result<SnapshotId> {
+    match &staged.known {
+        Some(known) => known.import(client, staged).await,
+        None => import_copied(client, staged).await,
+    }
+}
+
+pub(super) async fn import_copied(client: &Client, staged: &source::Staged) -> Result<SnapshotId> {
     Ok(client
         .managed_import(
             crate::system_path(&staged.path().canonicalize()?)?,

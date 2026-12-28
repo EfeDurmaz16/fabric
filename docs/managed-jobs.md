@@ -76,6 +76,33 @@ the authority checks capacity on each write even when consecutive placements
 share a recent slot count. Runner heartbeats share a timer and travel in
 groups of up to 64 attempts per authority.
 
+### Import only what changed
+
+`fabric run --goal` copies the files of Git HEAD and imports the copy. In
+`sources/` of the state directory it remembers the last snapshot of each
+repository, with the Git blob ID and the content digest of its files up to
+1 MiB. The next run copies the other files only, writes the path, executable
+bit and digest of every file to `.fabric/list` in the copy, and names the
+snapshot in `known`. The node applies its exclusions and secret patterns to
+every listed path. It takes a digest from that snapshot or hashes the copied
+file. When the list matches the snapshot, the import returns that snapshot.
+Batches of one commit then share a base, whose file times are those of its
+first import.
+
+Both paths check that each object is present, has a readable header and holds
+the recorded length. The new path also compares the stored length, so it finds
+an object that was cut short. Any mismatch, an older daemon or a damaged memory
+leads to an ordinary import of every file. `FABRIC_LOG=debug` shows the reason.
+The memory holds no file names and no contents. It covers 32 repositories and
+131072 files each. Deleting `sources/` costs one ordinary import.
+
+Every file is copied on each run with `--include`, under a scope policy, with
+replaced Git objects, with a name outside ASCII, or with two names that differ
+only by case.
+
+Nothing deletes a shared base snapshot today. A cleanup that does must expect
+the next run to import again.
+
 ## Local authority standby
 
 Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:
@@ -1913,7 +1940,7 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `managed_continue` | `operation_key`, `job`, optional `expected_revision`, optional `fidelity`, optional `pin` | `ManagedOperation` |
 | `managed_continue_with_harness` | The same fields as `managed_continue` and required `target_harness` (`{"kind":"claude_code"}` or `{"kind":"codex"}`) | `ManagedOperation` |
 | `managed_inspect` | `job` | `Inspection`: the `ManagedJob` of M2 with each task's `class` and last receipt, `placements`, `continuations`, `provider_operations`, `blockers`, `residuals`, `notes`, `parked: bool`; the read writes nothing and sends nothing to a worker (ADR 0022, selection 6) |
-| `managed_import` | `path`, optional `export_allowlist` | `{ snapshot }` |
+| `managed_import` | `path`, optional `export_allowlist`, optional `known` (a snapshot; the directory then holds `.fabric/list` and only the files that snapshot may lack, "Import only what changed") | `{ snapshot }` |
 | `facade_mint` | `actor`, `jobs`, `resources`, `expires_ms` | `{ token_id, bearer }`; the bearer is shown once and never stored |
 | `facade_revoke` | `token_id` | `{ revoked }` |
 | `facade_call` | `authority` (a node id; this node's own is allowed), `message` (one facade request as docs/facade-protocol.md defines it) | `{ message }`: the authority's answer, unchanged |

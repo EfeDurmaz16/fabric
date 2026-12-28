@@ -1,8 +1,13 @@
 //! Direct submissions survive CLI exit and keep conflicting edits independent.
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use fabric_core::id::ChunkId;
 
 use crate::placement::answer;
-use crate::world::{Env, Fallible, Node, Wire};
+use crate::world::{Env, Fallible, Node, Wire, finish, git};
 
 #[test]
 fn direct_batch_reconnects_and_compares_without_publishing() -> Fallible {
@@ -97,6 +102,97 @@ exec fixture-codex "$@"
             .len(),
         2
     );
+    Ok(())
+}
+
+fn commit(project: &Path) -> Fallible {
+    git(project, &["add", "-A", "."])?;
+    git(project, &["commit", "-q", "-m", "next"])
+}
+
+/// The base of a run that made it again is another snapshot, so an equal one
+/// shows that nothing was imported. Whatever stands in the way of that ends in
+/// an ordinary import, and the run says nothing about it.
+#[test]
+fn a_commit_that_was_seen_is_not_imported_again() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    env.install_fake_codex()?;
+    node.start(None)?;
+    let project = env.root.join("source");
+    fs::create_dir(&project)?;
+    git(&project, &["init", "-q", "-b", "main"])?;
+    for name in ["kept", "edited", "deleted"] {
+        fs::write(project.join(name), format!("{name}\n"))?;
+    }
+    commit(&project)?;
+    let path = project.to_str().ok_or("path")?;
+    let args = |goal| ["run", "--repo", path, "--goal", goal, "--json"];
+    let run = |goal| answer(&node.ok(&args(goal))?);
+    let succeeds = |run: &serde_json::Value| -> Fallible {
+        let batch = run["batch"].as_str().ok_or("batch")?;
+        let ended = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+        assert_eq!(ended["succeeded"], 1, "{ended}");
+        Ok(())
+    };
+    let first = run("first")?;
+    let second = run("second")?;
+    assert_eq!(second["base"], first["base"]);
+
+    fs::write(project.join("edited"), "after\n")?;
+    fs::remove_file(project.join("deleted"))?;
+    commit(&project)?;
+    let changed = run("third")?;
+    assert_ne!(changed["base"], first["base"]);
+    let fourth = run("fourth")?;
+    assert_eq!(fourth["base"], changed["base"]);
+    // The last capture of a job would store the object removed below again.
+    for run in [&first, &second, &changed, &fourth] {
+        succeeds(run)?;
+    }
+    let work = env.work(changed["jobs"][0].as_str().ok_or("job")?);
+    assert_eq!(fs::read_to_string(work.join("kept"))?, "kept\n");
+    assert_eq!(fs::read_to_string(work.join("edited"))?, "after\n");
+    assert!(!work.join("deleted").exists());
+
+    // An object the snapshot needs is gone. The import writes it again.
+    let id = ChunkId::of(b"kept\n").to_string();
+    let object = node.state().join("store/objects").join(&id[..2]).join(&id);
+    fs::remove_file(&object)?;
+    let healed = run("fifth")?;
+    assert_ne!(healed["base"], changed["base"]);
+    assert!(object.is_file());
+
+    // Two runs at once, of a commit neither has seen.
+    fs::write(project.join("edited"), "again\n")?;
+    commit(&project)?;
+    let both = [node.spawn(&args("sixth"))?, node.spawn(&args("seventh"))?];
+    for child in both {
+        let output = finish(child, Duration::from_mins(1))?;
+        assert!(output.status.success(), "{output:?}");
+    }
+    let last = run("eighth")?;
+    assert_eq!(run("ninth")?["base"], last["base"]);
+
+    // What was learned cannot be written, as on a full disk.
+    let sources = node.state().join("sources");
+    fs::set_permissions(&sources, fs::Permissions::from_mode(0o500))?;
+    fs::write(project.join("edited"), "at last\n")?;
+    commit(&project)?;
+    let output = finish(node.spawn(&args("tenth"))?, Duration::from_mins(1))?;
+    fs::set_permissions(&sources, fs::Permissions::from_mode(0o700))?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    // A scope takes each goal's files out of the whole selection.
+    let scope = project.join(".git/fabric-scope.json");
+    fs::write(&scope, r#"{"goals":[["kept"]]}"#)?;
+    fs::set_permissions(&scope, fs::Permissions::from_mode(0o600))?;
+    let scoped = run("eleventh")?;
+    succeeds(&scoped)?;
+    let work = env.work(scoped["jobs"][0].as_str().ok_or("job")?);
+    assert_eq!(fs::read_to_string(work.join("kept"))?, "kept\n");
+    assert!(!work.join("edited").exists());
     Ok(())
 }
 
