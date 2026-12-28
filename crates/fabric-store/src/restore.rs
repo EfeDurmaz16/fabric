@@ -14,7 +14,7 @@
 //! (docs/concepts/residuals.md).
 
 mod project;
-pub use project::stage_project;
+pub use project::{Head, stage_project};
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
