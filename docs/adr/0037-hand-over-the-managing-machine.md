@@ -33,7 +33,13 @@ The highest succession wins on every machine, by term and then by manager. A mac
 
 Choosing a backup signs the next step in advance. So the laptop does not have to be there when desk takes over. It also means that desk can hold that signature after another backup was chosen, or none, while desk was away. So with each such change the laptop first goes on under a new term of its own, above every one it signed for. A desk that did not hear of it can still take over while it reaches nobody. As soon as it meets any machine that did hear, it stops, and the laptop stays the manager. Jobs given on desk in between do not go on. If the owner chose or ended a backup on desk in between, desk may hold the higher term, and then the laptop is the one that stops.
 
-A machine tells what it knows about hand-overs at the start of every session, and to every machine it is connected to when it learns something new. So the laptop hears that it was replaced from the first machine it reaches that heard of it, whichever that is. A laptop that starts with a backup chosen asks it first, for up to 20 seconds, before it sends anything out.
+A machine tells what it knows about hand-overs at the start of every session, and to every machine it is connected to when it learns something new. So the laptop hears that it was replaced from the first machine it reaches that heard of it, whichever that is. A laptop that starts with a backup chosen asks it first, once and for up to 20 seconds, before it gives out any job.
+
+A job given to a laptop that does not know yet would be in a list that nobody goes on with. A desk that is there asks for the next copy at least every 20 seconds, except in the minute after a large one. So a laptop that has not heard from desk for 25 seconds may have been replaced. It may also have been after any sleep, however short, and after a start. Then it asks desk who manages the jobs. The first command that changes the list, or that chooses or ends a backup, waits up to 10 seconds for the answer. If desk manages the jobs, the command changes nothing. Reading the list never waits.
+
+If desk does not answer in that time, the laptop takes the command, and the ones after it do not wait. It goes on asking until desk answers, so a network that comes back late does not hide the takeover. After another sleep the first command waits again. Only an answer ends the silence: a request from desk may have been sent before a sleep and read after it.
+
+One gap stays. A laptop that is awake, but cut off for less than 25 seconds, does not ask, and one that cannot reach desk takes commands. If desk took over in the meantime, those jobs do not go on.
 
 Until then the laptop can run agents for jobs that desk gave out again. No machine that heard of the takeover takes its results. This costs usage and no work.
 
@@ -90,8 +96,10 @@ Schema version 10 is needed for this. The journal is copied to `journal.sqlite.v
 - Protocol version 6 does not work with 5, so all machines are updated together. In practice a version 5 machine has no session with either manager.
 - Jobs whose placement is automatic over Capsule workers, and jobs with the recovery policy `block`, wait for a person after a takeover.
 - Provider operations that were in flight are not repeated.
+- A laptop that cannot reach desk still takes jobs. If desk had taken over, those jobs do not go on once the laptop hears of it. Refusing them would stop the laptop whenever its backup is off.
+- While desk is off, the first command after each start and each sleep takes up to 10 seconds longer.
 - A list of more than 512 MiB is not copied. `fabric backup` then shows no new copy, and the log of the backup says why.
 - The backup cannot reach servers that were added over SSH, until they are paired with it. `fabric backup` names them.
 - There is no second backup, and after a takeover there is none at all until one is chosen. If desk is lost right after the laptop stopped for it, the laptop has the list and may not go on with it: only the manager can name the next one, and that is desk.
 
-The tests are `crates/fabric/tests/e2e/takeover.rs`: a manager that answers, one that is frozen and woken after the takeover, one that lost its list, and a backup that is replaced or ended. Three nodes run on one host. Nothing here was tried on two physical machines yet.
+The tests are `crates/fabric/tests/e2e/takeover.rs`: a manager that answers, one that is frozen and woken after the takeover, one that gets a job right after it started or woke, one that lost its list, and a backup that is off, replaced or ended. A backup behind an SSH connection is in `add.rs` there. Three nodes run on one host. Nothing here was tried on two physical machines yet.

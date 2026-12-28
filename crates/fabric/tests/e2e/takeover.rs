@@ -16,6 +16,8 @@ use crate::world::{Env, Fallible, Node, pair};
 
 /// A silent machine is given up after 20 seconds, and starts take some more.
 const WITHIN: Duration = Duration::from_mins(2);
+/// Longer than a backup that is there says nothing.
+const SLEEP: Duration = Duration::from_secs(26);
 
 struct Fleet {
     env: Arc<Env>,
@@ -83,6 +85,12 @@ impl Fleet {
         }
         let admission = json_of(on, &args)?;
         Ok(admission["batch"].as_str().ok_or("batch")?.to_owned())
+    }
+
+    /// What `on` says when it does not take a job.
+    fn refused(&self, on: &Node, goal: &str) -> Fallible<String> {
+        let project = self.project.to_str().ok_or("project")?;
+        on.fails(&["run", "--repo", project, "--goal", goal])
     }
 
     fn git(&self, args: &[&str]) -> Fallible {
@@ -194,10 +202,7 @@ fn a_manager_that_answers_hands_over_every_job() -> Fallible {
     let taken = json_of(&fleet.desk, &["takeover", "--yes"])?;
     assert_eq!(taken["takeover"]["how"], "planned", "{taken}");
     assert_eq!(taken["takeover"]["unfinished"], 4, "{taken}");
-    let project = fleet.project.to_str().ok_or("project")?;
-    let said = fleet
-        .laptop
-        .fails(&["run", "--repo", project, "--goal", "too late"])?;
+    let said = fleet.refused(&fleet.laptop, "too late")?;
     assert!(said.contains(&fleet.desk.id), "{said}");
     let said = json_of(&fleet.laptop, &["backup"])?;
     assert_eq!(said["backup"]["managed_by"], json!(fleet.desk.id));
@@ -282,6 +287,137 @@ fn a_manager_that_wakes_up_after_a_takeover_stops() -> Fallible {
         all_jobs(said, "succeeded")
     })?;
     drop(fleet.cloud);
+    Ok(())
+}
+
+/// laptop is off while desk takes over. Its person gives a job as soon as it
+/// is on again, and desk needs a moment to answer: the job is refused with
+/// the name of desk, and not taken by a list that nobody goes on with.
+#[test]
+fn a_job_given_right_after_the_start_waits_for_the_backup() -> Fallible {
+    let mut fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    fleet.copied(0)?;
+    fleet.laptop.kill()?;
+    let taken = json_of(&fleet.desk, &["takeover", "--yes"])?;
+    assert_eq!(taken["takeover"]["how"], "lost", "{taken}");
+
+    signal(&fleet.desk, Signal::STOP)?;
+    fleet.laptop.start(None)?;
+    let said = std::thread::scope(|scope| {
+        let desk = scope.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            signal(&fleet.desk, Signal::CONT).map_err(|e| e.to_string())
+        });
+        let said = fleet.refused(&fleet.laptop, "too late");
+        desk.join().map_err(|_| "desk was not let go")??;
+        said
+    })?;
+    assert!(said.contains(&fleet.desk.id), "{said}");
+    Ok(())
+}
+
+/// laptop sleeps with no job running, so nothing tells it at once that desk
+/// took over. The first job given after it woke is refused.
+#[test]
+fn a_job_given_right_after_the_wake_waits_for_the_backup() -> Fallible {
+    let fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    fleet.copied(0)?;
+    signal(&fleet.laptop, Signal::STOP)?;
+    let slept = Instant::now();
+    let taken = json_of(&fleet.desk, &["takeover", "--yes"])?;
+    assert_eq!(taken["takeover"]["how"], "lost", "{taken}");
+    std::thread::sleep(SLEEP.saturating_sub(slept.elapsed()));
+    signal(&fleet.laptop, Signal::CONT)?;
+    let said = fleet.refused(&fleet.laptop, "too late")?;
+    assert!(said.contains(&fleet.desk.id), "{said}");
+    Ok(())
+}
+
+/// laptop is off while desk takes over. Choosing or ending a backup there
+/// would take the jobs back from desk, so desk is asked before that too.
+#[test]
+fn a_replaced_manager_does_not_take_the_jobs_back_by_its_backup() -> Fallible {
+    let mut fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    fleet.copied(0)?;
+    fleet.laptop.kill()?;
+    json_of(&fleet.desk, &["takeover", "--yes"])?;
+
+    signal(&fleet.desk, Signal::STOP)?;
+    fleet.laptop.start(None)?;
+    std::thread::scope(|scope| {
+        let desk = scope.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            signal(&fleet.desk, Signal::CONT).map_err(|e| e.to_string())
+        });
+        let said = fleet.laptop.ok(&["backup", "--off"]);
+        desk.join().map_err(|_| "desk was not let go")??;
+        said
+    })?;
+    for node in [&fleet.laptop, &fleet.desk] {
+        let said = json_of(node, &["backup"])?;
+        let by = &said["backup"]["managed_by"];
+        let elsewhere = node.id != fleet.desk.id;
+        assert_eq!(*by == json!(fleet.desk.id), elsewhere, "{said}");
+    }
+    fleet.run(&fleet.desk, &["desk still manages"])?;
+    Ok(())
+}
+
+/// desk took over and is off when laptop wakes, and so is every machine that
+/// heard of it. laptop takes one job, and asks on until desk tells it.
+#[test]
+fn a_backup_that_comes_back_late_is_still_heard() -> Fallible {
+    let mut fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    fleet.copied(0)?;
+    signal(&fleet.laptop, Signal::STOP)?;
+    let slept = Instant::now();
+    json_of(&fleet.desk, &["takeover", "--yes"])?;
+    fleet.desk.kill()?;
+    fleet.cloud.kill()?;
+    std::thread::sleep(SLEEP.saturating_sub(slept.elapsed()));
+    signal(&fleet.laptop, Signal::CONT)?;
+    fleet.run(&fleet.laptop, &["taken while desk is away"])?;
+    fleet.desk.start(None)?;
+
+    until(&fleet.laptop, &["backup"], "laptop hears of it", |said| {
+        said["backup"]["managed_by"] == json!(fleet.desk.id)
+    })?;
+    let said = fleet.refused(&fleet.laptop, "too late")?;
+    assert!(said.contains(&fleet.desk.id), "{said}");
+    Ok(())
+}
+
+/// desk is off when laptop starts. The first job waits for it a few seconds
+/// and is then taken, the next one does not wait, and what only reads never
+/// does.
+#[test]
+fn a_backup_that_is_off_holds_up_one_job_for_a_moment() -> Fallible {
+    let mut fleet = fleet()?;
+    json_of(&fleet.laptop, &["backup", &fleet.desk.id])?;
+    fleet.copied(0)?;
+    fleet.laptop.kill()?;
+    // Frozen and not ended: a machine that is off refuses nothing, and so
+    // every try to reach it takes as long as it may.
+    signal(&fleet.desk, Signal::STOP)?;
+    fleet.laptop.start(None)?;
+    let timed = |args: &dyn Fn() -> Fallible| -> Fallible<Duration> {
+        let started = Instant::now();
+        args()?;
+        Ok(started.elapsed())
+    };
+    let read = timed(&|| json_of(&fleet.laptop, &["ps"]).map(drop))?;
+    let first = timed(&|| fleet.run(&fleet.laptop, &["first"]).map(drop))?;
+    let next = timed(&|| fleet.run(&fleet.laptop, &["next"]).map(drop))?;
+    signal(&fleet.desk, Signal::CONT)?;
+    let waits = Duration::from_secs(10);
+    assert!(read < waits, "a read waited for {read:?}");
+    assert!(first >= waits, "the first job did not wait: {first:?}");
+    assert!(first < waits * 3, "the first job waited for {first:?}");
+    assert!(next < waits, "the next job waited for {next:?}");
     Ok(())
 }
 

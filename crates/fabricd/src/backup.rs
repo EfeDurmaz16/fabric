@@ -29,6 +29,7 @@ use crate::authority::AuthorityError;
 use crate::batches;
 use crate::clock::now_ms;
 use crate::error::NodeError;
+use crate::last_word::{LastWord, Moment};
 use crate::local;
 use crate::managed::refused;
 use crate::node::{Node, lock};
@@ -43,14 +44,14 @@ const REST: Duration = Duration::from_secs(3);
 const REST_FACTOR: u32 = 5;
 const REST_MAX: Duration = Duration::from_mins(1);
 /// How long a request waits for the list to change.
-const WAIT: Duration = Duration::from_secs(20);
+pub(crate) const WAIT: Duration = Duration::from_secs(20);
 /// What an answer may take beyond that.
 pub(crate) const ANSWER: Duration = Duration::from_secs(20);
 /// How much smaller than the largest copy a list must be before its manager
 /// stops: what it still commits until then has to fit as well.
 const HAND_OVER_ROOM: u64 = 16 * 1024 * 1024;
 /// How long after a failure the backup asks again, at most.
-const RETRY_MAX: Duration = Duration::from_secs(30);
+pub(crate) const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// What this machine keeps for another one.
 #[derive(Debug, Clone)]
@@ -134,6 +135,8 @@ pub(crate) struct Backup {
     /// The batches of the list this machine manages.
     pub(crate) batches: PathBuf,
     pub(crate) kept: watch::Sender<Option<Arc<Kept>>>,
+    /// When the backup of this machine was heard last.
+    pub(crate) last_word: LastWord,
     /// Held while the copy on disk changes.
     pub(crate) changing: tokio::sync::Mutex<()>,
     served: Arc<Mutex<Served>>,
@@ -179,6 +182,7 @@ impl Backup {
             dir,
             batches: batches::dir(root),
             kept: watch::Sender::new(kept),
+            last_word: LastWord::default(),
             changing: tokio::sync::Mutex::new(()),
             served: Arc::default(),
             copying: tokio::sync::Mutex::new(()),
@@ -188,6 +192,10 @@ impl Backup {
 
     pub(crate) fn bind(&self, node: Weak<Node>) {
         let _ = self.node.set(node);
+    }
+
+    pub(crate) fn node(&self) -> Option<Weak<Node>> {
+        self.node.get().cloned()
     }
 
     pub(crate) fn kept(&self) -> Option<Arc<Kept>> {
@@ -292,8 +300,10 @@ impl Node {
             })
             .await?;
         lock(&self.backup.served).asked = Some(to);
+        let asked = Moment::now();
         let answer = self.ask(to, BackupAsk::Keep(by.clone()), ANSWER).await;
         if matches!(answer, Ok(BackupAnswer::Keeps)) {
+            self.backup.last_word.answered(asked);
             let kept = self
                 .authority
                 .write_journal(true, move |journal| Ok(journal.set_backup(&by)?))
@@ -614,12 +624,17 @@ impl Node {
             return Ok(BackupAnswer::NotTheBackup);
         }
         let mut commits = self.authority.commits()?;
+        // It speaks once and may be gone while this waits.
+        let mut spoke = Some(Moment::now());
         loop {
             commits.borrow_and_update();
             let (copy, bytes) = match self.take_copy(heard.by, list).await? {
                 Ok(found) => found,
                 Err(answer) => return Ok(answer),
             };
+            if let Some(at) = spoke.take() {
+                self.backup.last_word.heard(at);
+            }
             let digest = copy.digest();
             {
                 let mut served = lock(&self.backup.served);
@@ -669,6 +684,8 @@ impl Node {
             Some(given) if given.to == peer && given.digest == copy => Arc::clone(&given.bytes),
             _ => return BackupAnswer::Gone,
         };
+        // A large copy takes longer to move than a backup is ever silent.
+        self.backup.last_word.heard(Moment::now());
         let all = bytes.chunks(BLOCK_LEN);
         let blocks: Option<Vec<_>> = at
             .iter()

@@ -36,10 +36,6 @@ const REACH: Duration = Duration::from_secs(10);
 const OPEN_ANSWERS: Duration = Duration::from_secs(4);
 /// How often a copy that changed while it was read is asked for again.
 const TRIES: usize = 5;
-/// How long a manager with a backup waits for it when it starts: if the
-/// backup took over in the meantime, this machine hears it before it
-/// starts anything.
-const HEAR_FIRST: Duration = Duration::from_secs(20);
 
 impl Node {
     /// Chooses or ends the backup of this machine, and says how it stands.
@@ -269,17 +265,8 @@ impl Node {
     /// Whether `machine` answers now. A connection can be dead for a while
     /// before it says so, so only a new one settles that it does not.
     async fn answers(self: &Arc<Self>, machine: NodeId) -> bool {
-        // There may be one from each side.
-        for _ in 0..2 {
-            let Some(session) = self.open_session(machine) else {
-                break;
-            };
-            if session.ping(OPEN_ANSWERS).await.is_ok() {
-                return true;
-            }
-            self.forget(machine, &session);
-        }
-        self.cannot_reach([machine]).await.is_empty()
+        self.open_answers(machine, OPEN_ANSWERS).await
+            || self.cannot_reach([machine]).await.is_empty()
     }
 
     /// Whether the machine this one is the backup of answers. When it does,
@@ -508,14 +495,9 @@ impl Node {
     pub(crate) async fn before_dispatch(self: &Arc<Self>) {
         let read = self
             .authority
-            .read_journal(|journal| {
-                let Some(journal) = journal else {
-                    return Ok(None);
-                };
-                Ok(Some((journal.succession()?, journal.backup()?)))
-            })
+            .read_journal(|journal| Ok(journal.map(Journal::succession).transpose()?))
             .await;
-        let Ok(Some((now, backup))) = read else {
+        let Ok(Some(now)) = read else {
             return;
         };
         if now.handed_over() {
@@ -527,21 +509,7 @@ impl Node {
                 tracing::warn!(%error, "a takeover is not finished; fabric takeover tries again");
             }
         }
-        if let Some(backup) = backup.filter(|_| now.manager() == self.id) {
-            let ask = BackupAsk::Manager(now.lineage());
-            let answer = self.ask(backup.manager(), ask, HEAR_FIRST);
-            match tokio::time::timeout(HEAR_FIRST, answer).await {
-                Ok(Ok(BackupAnswer::Manager(Some(now)))) => {
-                    if let Err(error) = self.runner.hear(&now).await {
-                        tracing::warn!(%error, "what the backup says about who manages the jobs does not hold");
-                    }
-                }
-                Ok(Ok(BackupAnswer::Manager(None))) => {}
-                _ => {
-                    tracing::info!(backup = %backup.manager(), "the backup does not answer; this machine goes on with its jobs");
-                }
-            }
-        }
+        self.hear_backup_once().await;
     }
 }
 

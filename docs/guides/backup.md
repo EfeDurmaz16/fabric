@@ -48,6 +48,8 @@ A job that starts again gets the files it started from, or its last checkpoint. 
 
 It hears of the takeover from the first of your machines it reaches that knows of it, stops its own runs of those jobs and takes no new ones. Until then it can work on jobs that desk gave out again. That costs model usage. Its results are not used.
 
+The first job you give the laptop after it was off or asleep waits until desk says who manages the jobs. If desk took over, the job is refused and the message names desk. If desk does not answer within 10 seconds, the laptop takes the job and keeps asking. Should desk have taken over, that job does not go on, and you give it again on desk.
+
 To give it the jobs back:
 
 ```sh
