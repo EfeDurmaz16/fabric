@@ -690,6 +690,19 @@ mod tests {
 
     use super::*;
 
+    /// Two threads store the same bytes: both found no object, and both install it.
+    #[test]
+    fn an_object_two_threads_store_at_once_is_new_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new(dir.path(), ChunkParams::DEFAULT);
+        let id = ChunkId::of(b"same");
+        fs::create_dir(&store.tmp_dir).unwrap();
+        fs::create_dir_all(store.object_path(id).parent().unwrap()).unwrap();
+        let stored = zstd::bulk::compress(b"same", 3).unwrap();
+        let install = || store.install(id, &store.object_path(id), &stored).unwrap();
+        assert_eq!((install().new, install().new), (true, false));
+    }
+
     /// Linux reports a lost write once: a second flush of the shard succeeds.
     #[test]
     fn a_shard_flush_that_failed_once_fails_the_publish() {

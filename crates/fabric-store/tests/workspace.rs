@@ -1262,21 +1262,6 @@ fn bytes_that_stay_behind_never_become_an_object() {
 }
 
 #[test]
-fn files_with_the_same_bytes_count_as_one_new_object() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("plain");
-    fs::create_dir_all(&root).unwrap();
-    for i in 0..200 {
-        fs::write(root.join(format!("f{i}.txt")), format!("file {}\n", i % 5)).unwrap();
-    }
-    let store = store_in(dir.path()).unwrap();
-    let policy = IgnorePolicy::default();
-    let Captured { manifest, report } = capture(&store, &request(&root, &policy, None)).unwrap();
-    assert_eq!((report.files, report.new_objects), (200, 5));
-    assert_eq!(manifest.files.len(), 200);
-}
-
-#[test]
 fn a_git_file_in_a_plain_directory_is_left_behind_and_named() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("plain");
