@@ -22,6 +22,7 @@ mod checkpoint_consumer;
 mod checkpoint_review;
 pub mod clock;
 mod control;
+mod copies;
 mod dispatch;
 mod doctor;
 pub mod durable;

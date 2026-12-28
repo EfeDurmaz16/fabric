@@ -116,6 +116,11 @@ pub struct Node {
     /// Peers whose session began while start-up recovery ran; recovery
     /// catches up with each of them once it is done.
     pub(crate) waiting_catch_up: Mutex<BTreeSet<NodeId>>,
+    /// Told when a call waits for a dial to a peer that is under way, so a
+    /// background dial makes way for it (`copies`).
+    pub(crate) wanted: tokio::sync::Notify,
+    /// The suspended jobs each peer has not acknowledged (`copies`).
+    pub(crate) owed: Mutex<BTreeMap<NodeId, crate::copies::Owed>>,
     /// The environment the last local client sent, which the node uses
     /// for work no client asks for (ADR 0018, The client's environment).
     client_env: Mutex<Option<ClientEnv>>,
@@ -237,6 +242,8 @@ impl Node {
             endpoint,
             sessions: Mutex::new(HashMap::new()),
             arrivals: tokio::sync::Notify::new(),
+            wanted: tokio::sync::Notify::new(),
+            owed: Mutex::new(BTreeMap::new()),
             capacity_index: crate::placement::CapacityIndex::default(),
             placement_versions: crate::placement::Versions::default(),
             serve_limits: ServeLimits::new(),
@@ -493,7 +500,12 @@ impl Node {
             return Ok(session);
         }
         let gate = Arc::clone(lock(&self.dialing).entry(peer).or_default());
-        let _dialing = gate.lock().await;
+        let _dialing = if let Ok(free) = gate.try_lock() {
+            free
+        } else {
+            self.wanted.notify_waiters();
+            gate.lock().await
+        };
         if let Some(session) = self.open_session(peer) {
             return Ok(session);
         }

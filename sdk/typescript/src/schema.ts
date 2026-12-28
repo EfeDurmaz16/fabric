@@ -1662,11 +1662,14 @@ export const Reply = z.discriminatedUnion("kind", [
     workspace_unreadable: optional(UnicodeText),
     process: Process,
     records: count,
+    /** The paired nodes that have not acknowledged a copy of the owner's last suspend; absent when there is none. */
+    no_copy_on: optional(z.array(NodeId)),
   }),
   z.object({ kind: z.literal("job_log"), left_out: nullAsAbsent(count.default(0)), records: z.array(LogRecord) }),
   z.strictObject({ kind: z.literal("job_run"), ...runPlan }),
   z.strictObject({ kind: z.literal("job_resume"), ...runPlan }),
-  z.object({ kind: z.literal("job_suspend"), snapshot: SnapshotId }),
+  /** `no_copy_on` names the paired nodes without a copy yet, and the node goes on copying; absent when each has one. */
+  z.object({ kind: z.literal("job_suspend"), snapshot: SnapshotId, no_copy_on: optional(z.array(NodeId)) }),
   z.object({ kind: z.literal("job_move"), ...lease }),
   z.object({ kind: z.literal("job_steal"), ...lease }),
   z.object({ kind: z.literal("job_decide"), text: UnicodeText }),
