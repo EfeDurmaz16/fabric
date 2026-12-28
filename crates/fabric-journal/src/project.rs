@@ -7,6 +7,8 @@
 //! the projection is never anything but the replay of the events written
 //! beside it.
 
+use std::collections::HashSet;
+
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
     Attempt, AttemptId, AttemptStatus, Checkpoint, CommandKind, CutDigest, EffectRequest,
@@ -212,6 +214,139 @@ fn read_operation(job: JobId, r: &Row<'_>) -> Result<OperationProgress, CommitEr
         status: progress_status(&status)
             .ok_or_else(|| corrupt(job, format!("operation status {status}")))?,
     })
+}
+
+/// Whether the loads of all jobs would read every operation and event they
+/// ask for. It reads each table once, in the order it is stored. It may say
+/// no of a row that no load asks for, but never yes of a row that a load
+/// refuses.
+pub(crate) fn rest_reads(conn: &Connection) -> Result<bool, CommitError> {
+    let mut operations = conn.prepare_cached(
+        "SELECT operation_id, op_key, request_digest, kind, accepted_rev, status, job_id
+         FROM operations WHERE status != 'rejected'",
+    )?;
+    let mut rows = operations.query([])?;
+    while let Some(row) = rows.next()? {
+        read_operation(JobId::from_bytes(row.get(6)?), row)?;
+    }
+    // Newest first, so an event that needs an earlier one waits for it here
+    // and the sets hold only the few that still wait.
+    let mut events = conn.prepare_cached(
+        "SELECT seq, body, kind, job_id FROM events
+         WHERE kind IN ('effect_requested', 'portable_cut_prepared', 'portable_cut_approved',
+                        'checkpoint_captured', 'checkpoint_acknowledged',
+                        'checkpoint_cut_recorded')
+         ORDER BY seq DESC",
+    )?;
+    let mut rows = events.query([])?;
+    let (mut acknowledged, mut approved) = (HashSet::new(), HashSet::new());
+    while let Some(row) = rows.next()? {
+        get_u64(row, 0)?;
+        let body = row.get_ref(1)?.as_blob().unwrap_or_default();
+        let Ok(EventFrame { event, .. }) = EventFrame::decode(body) else {
+            return Ok(false);
+        };
+        if row.get_ref(2)?.as_str() != Ok(event.name()) {
+            return Ok(false);
+        }
+        let job: [u8; 16] = row.get(3)?;
+        match event {
+            ManagedEvent::CheckpointAcknowledged { ack } => {
+                acknowledged.insert((job, ack.attempt, ack.snapshot));
+            }
+            ManagedEvent::CheckpointCaptured {
+                attempt, snapshot, ..
+            } => {
+                acknowledged.remove(&(job, attempt, snapshot));
+            }
+            ManagedEvent::PortableCutApproved { operation, .. } => {
+                approved.insert((job, operation));
+            }
+            ManagedEvent::PortableCutPrepared { prepared } => {
+                approved.remove(&(job, prepared.operation));
+            }
+            _ => {}
+        }
+    }
+    Ok(acknowledged.is_empty() && approved.is_empty())
+}
+
+/// A job with its tasks and attempts: what a list shows, without the
+/// job's operations and events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRows {
+    /// When the job was created, in Unix milliseconds. [`Journal::jobs`]
+    /// puts the jobs in the order of this and then of their ids.
+    ///
+    /// [`Journal::jobs`]: crate::Journal::jobs
+    pub created_ms: i64,
+    /// The job.
+    pub job: ManagedJob,
+    /// Its tasks, in the order they were registered.
+    pub tasks: Vec<Task>,
+    /// Its attempts, in the order they were granted.
+    pub attempts: Vec<Attempt>,
+}
+
+/// Hands `each` every job, the highest id first. The three reads walk
+/// their indexes back side by side, so none sorts and only one job is
+/// held. A row whose job is not in `jobs` is passed over, as a read by job
+/// id never meets it.
+pub(crate) fn each_job(
+    conn: &Connection,
+    mut each: impl FnMut(JobRows),
+) -> Result<(), CommitError> {
+    let mut jobs = conn.prepare_cached(
+        "SELECT revision, generation, state, primary_task, intent, source, policy,
+                job_id, created_ms
+         FROM jobs ORDER BY job_id DESC",
+    )?;
+    let mut tasks = conn.prepare_cached(
+        "SELECT task_id, parent_id, kind_body, restart, state, class, program, job_id
+         FROM tasks ORDER BY job_id DESC, created_rev DESC, rowid DESC",
+    )?;
+    let mut attempts = conn.prepare_cached(
+        "SELECT attempt_id, task_id, generation, resource, initial_checkpoint, granted_by,
+                status_body, unavailable_since_ms, job_id
+         FROM attempts ORDER BY job_id DESC, generation DESC",
+    )?;
+    let (mut jobs, mut tasks, mut attempts) =
+        (jobs.query([])?, tasks.query([])?, attempts.query([])?);
+    let (mut task, mut attempt) = (tasks.next()?, attempts.next()?);
+    while let Some(row) = jobs.next()? {
+        let id: [u8; 16] = row.get(7)?;
+        let job = JobId::from_bytes(id);
+        let mut rows = JobRows {
+            created_ms: row.get(8)?,
+            job: read_job(job, row)?,
+            tasks: Vec::new(),
+            attempts: Vec::new(),
+        };
+        while let Some(row) = task {
+            let of: [u8; 16] = row.get(7)?;
+            if of < id {
+                break;
+            }
+            if of == id {
+                rows.tasks.push(read_task(job, row)?);
+            }
+            task = tasks.next()?;
+        }
+        while let Some(row) = attempt {
+            let of: [u8; 16] = row.get(8)?;
+            if of < id {
+                break;
+            }
+            if of == id {
+                rows.attempts.push(read_attempt(job, row)?);
+            }
+            attempt = attempts.next()?;
+        }
+        rows.tasks.reverse();
+        rows.attempts.reverse();
+        each(rows);
+    }
+    Ok(())
 }
 
 /// Reads a job's projection, or `None` when the journal has no such job.

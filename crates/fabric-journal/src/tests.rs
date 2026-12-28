@@ -16,6 +16,8 @@ use rusqlite::Connection;
 
 use super::*;
 
+mod list;
+
 pub(crate) const NODE: NodeId = NodeId::from_bytes([4; 32]);
 
 /// A fresh journal in a temp directory.
