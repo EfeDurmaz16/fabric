@@ -2567,12 +2567,12 @@ impl Node {
             return Ok(());
         }
         let session = self.session(peer).await?;
-        match fetch_snapshot(&self.store, &session, snapshot).await {
+        match fetch_snapshot(&self.turns, &self.store, &session, snapshot).await {
             Ok(()) => Ok(()),
             Err(first) => {
                 self.forget(peer, &session);
                 let session = self.session(peer).await.map_err(|_| first)?;
-                fetch_snapshot(&self.store, &session, snapshot).await
+                fetch_snapshot(&self.turns, &self.store, &session, snapshot).await
             }
         }
     }

@@ -124,7 +124,7 @@ impl Node {
             let start = Instant::now();
             let result = tokio::time::timeout(SEED_BUDGET, async {
                 let session = self.session(route.seed).await?;
-                fetch_snapshot(&self.store, &session, snapshot).await
+                fetch_snapshot(&self.turns, &self.store, &session, snapshot).await
             })
             .await;
             let (outcome, complete) = match result {
@@ -141,10 +141,17 @@ impl Node {
             let start = Instant::now();
             let session = self.session(origin).await?;
             log_transfer_phase(Some(request.token), "checkpoint_session", start);
-            return fetch_recovery_snapshot(&self.store, &session, snapshot, request.token).await;
+            return fetch_recovery_snapshot(
+                &self.turns,
+                &self.store,
+                &session,
+                snapshot,
+                request.token,
+            )
+            .await;
         }
         let session = self.session(origin).await?;
-        fetch_snapshot(&self.store, &session, snapshot).await
+        fetch_snapshot(&self.turns, &self.store, &session, snapshot).await
     }
 }
 
