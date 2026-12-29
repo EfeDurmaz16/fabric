@@ -1,0 +1,8 @@
+{
+  "op": "managed_wait",
+  "jobs": [
+    "01JABCDEFGHJKMNPQRSTVWXYZ0"
+  ],
+  "seen": "1798460000000123",
+  "wait_ms": 5000
+}

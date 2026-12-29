@@ -62,6 +62,7 @@ mod secrets;
 mod streams;
 mod sync_bench;
 mod terminal;
+mod waits;
 mod world;
 
 use std::fs;

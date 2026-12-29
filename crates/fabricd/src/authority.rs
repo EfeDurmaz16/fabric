@@ -51,6 +51,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use ulid::Ulid;
 
 use crate::authority_config::RunnerLimits;
+use crate::changes::Changes;
 use crate::clock::{mono_ms, now_ms};
 use crate::paths::StateDir;
 
@@ -304,6 +305,8 @@ pub(crate) struct Authority {
     spawned: Arc<std::sync::atomic::AtomicUsize>,
     /// Where its command and observation spans go (ADR 0031).
     trace: crate::otel::Tracer,
+    /// Which jobs changed, for the followers that wait.
+    changes: Changes,
 }
 
 /// The authority's thread, or where it would work.
@@ -379,6 +382,7 @@ impl Authority {
             #[cfg(test)]
             spawned: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             trace,
+            changes: Changes::new(now_ms()),
         };
         if journal {
             authority.running()?;
@@ -414,9 +418,10 @@ impl Authority {
         let (calls, queue) = mpsc::channel(QUEUE);
         let (publish, ids) = watch::channel(Ids::Loading);
         let (committed, commits) = watch::channel(0_u64);
+        let changes = self.changes.clone();
         let thread = std::thread::Builder::new()
             .name("fabric-authority".into())
-            .spawn(move || serve(&place, queue, &publish, &committed))?;
+            .spawn(move || serve(&place, queue, &publish, &committed, &changes))?;
         #[cfg(test)]
         self.spawned
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -442,6 +447,12 @@ impl Authority {
                 "its thread did not start".into(),
             )),
         }
+    }
+
+    /// Which jobs changed, for a client that waits for the next change.
+    /// Waiting starts no thread.
+    pub(crate) fn changes(&self) -> &Changes {
+        &self.changes
     }
 
     /// The commit counter, once the thread runs: waits without starting
@@ -1158,9 +1169,14 @@ fn serve(
     mut queue: mpsc::Receiver<Call>,
     ids: &watch::Sender<Ids>,
     committed: &watch::Sender<u64>,
+    changes: &Changes,
 ) {
     let mut holder = open_existing(place, ids);
-    let bump = || committed.send_modify(|n| *n = n.wrapping_add(1));
+    // Names the job that changed, or none when it can be any.
+    let bump = |job: Option<JobId>| {
+        changes.mark(job);
+        committed.send_modify(|n| *n = n.wrapping_add(1));
+    };
     let mut presence = Presence::default();
     if let Holder::Open(journal) = &holder {
         track_live(place, journal, &mut presence, mono_ms());
@@ -1189,13 +1205,13 @@ fn serve(
                     Holder::Stopped(reason) => Err(AuthorityError::Unavailable(reason.clone())),
                 });
                 if writes {
-                    bump();
+                    bump(None);
                 }
                 answer();
             }
             Call::Derived(work) => {
                 let answer = work(place, &mut holder, &mut presence);
-                bump();
+                bump(None);
                 answer();
             }
             Call::Read(work) => work(match &holder {
@@ -1235,7 +1251,7 @@ fn serve(
                             set.insert(accepted.job);
                         }
                     });
-                    bump();
+                    bump(Some(accepted.job));
                 }
                 let _ = reply.send(answer);
             }
@@ -1257,14 +1273,20 @@ fn serve(
                         }
                     }
                     if answers.iter().any(|a| !a.replayed) {
-                        bump();
+                        bump(None);
                     }
                 }
                 let _ = reply.send(result);
             }
             Call::Submit(envelope, reply) => {
                 let answer = submit(place, &mut holder, &envelope);
-                bump();
+                bump(match &answer {
+                    Ok(Answer {
+                        result: StoredResult::Accepted(accepted),
+                        ..
+                    }) => Some(accepted.job),
+                    _ => None,
+                });
                 // Published before the answer, so no caller that saw the
                 // job made can look its id up and miss it.
                 if let Ok(Answer {
@@ -1303,14 +1325,14 @@ fn serve(
                         || error.runner_probe_deferred()
                         || error.no_runner_grant()
                 }) {
-                    bump();
+                    bump(Some(job));
                 }
                 let _ = reply.send(answer);
             }
             Call::Mark(job, operation, mark, reply) => {
                 let answer = open(&mut holder, job)
                     .and_then(|j| Ok(j.mark_authority(job, operation, mark, now_ms())?));
-                bump();
+                bump(Some(job));
                 let _ = reply.send(answer);
             }
             Call::Report(token, from, observation, reply) => {
@@ -1325,7 +1347,7 @@ fn serve(
                 if let Ok(Ok(t)) = &answer {
                     note(place, &mut presence, token.job, &t.events, mono_ms());
                 }
-                bump();
+                bump(Some(token.job));
                 let _ = reply.send(answer);
             }
             Call::Fenced(token, path, from, write) => {
@@ -1339,13 +1361,13 @@ fn serve(
                 };
                 // The write runs here, before the next call is taken.
                 let answer = write(fenced);
-                bump();
+                bump(Some(token.job));
                 answer();
             }
             Call::Acknowledge(job, ack, reply) => {
                 let answer =
                     open(&mut holder, job).and_then(|j| Ok(j.acknowledge(job, &ack, now_ms())?));
-                bump();
+                bump(Some(job));
                 let _ = reply.send(answer);
             }
             Call::PlanLaunch(job, attempt, reply) => {
@@ -1380,7 +1402,7 @@ fn serve(
                 let mut wrote = false;
                 let answer = heartbeat(place, &mut holder, &mut presence, from, &beat, &mut wrote);
                 if wrote {
-                    bump();
+                    bump(None);
                 }
                 let _ = reply.send(answer);
             }
@@ -1388,18 +1410,19 @@ fn serve(
                 let mut wrote = false;
                 let answer = tick(place, &mut holder, &mut presence, now, &mut wrote);
                 if wrote {
-                    bump();
+                    bump(None);
                 }
                 let _ = reply.send(answer);
             }
             Call::RecoverAfterProof(evidence, proof, reply) => {
-                let answer = open(&mut holder, evidence.job).and_then(|journal| {
+                let job = evidence.job;
+                let answer = open(&mut holder, job).and_then(|journal| {
                     recover_after_proof(place, journal, &mut presence, evidence, proof)
                 });
                 // The proof may already be durable if later recovery work
                 // failed. Wake dispatch on that path as well.
                 if !matches!(answer, Ok(false)) {
-                    bump();
+                    bump(Some(job));
                 }
                 let _ = reply.send(answer);
             }

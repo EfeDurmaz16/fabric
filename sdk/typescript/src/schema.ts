@@ -51,6 +51,7 @@ export const OPS = [
   "managed_checkpoint",
   "managed_continue",
   "managed_inspect",
+  "managed_wait",
   "managed_drain",
   "managed_placement_plan",
   "managed_submit",
@@ -1394,6 +1395,12 @@ export const Request = z.discriminatedUnion("op", [
   }),
   z.object({ op: z.literal("managed_inspect"), job: JobId }),
   z.object({
+    op: z.literal("managed_wait"),
+    jobs: z.array(JobId),
+    seen: optional(Counter),
+    wait_ms: z.number().int().min(0).max(U32_MAX),
+  }),
+  z.object({
     op: z.literal("managed_drain"),
     node: NodeId,
     action: z.discriminatedUnion("kind", [
@@ -1708,6 +1715,7 @@ export const Reply = z.discriminatedUnion("kind", [
       }),
     ),
   }),
+  z.object({ kind: z.literal("managed_wait"), changes: Counter, changed: z.boolean() }),
   z.object({
     kind: z.literal("managed_drain"),
     node: NodeId,

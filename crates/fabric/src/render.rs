@@ -312,6 +312,7 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
         | Reply::JobMove(_)
         | Reply::JobSteal(_)
         | Reply::HarnessExited
+        | Reply::ManagedWait(_)
         | Reply::LaunchCheck => Vec::new(),
     }
 }
@@ -1098,6 +1099,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         | Reply::ManagedStatus(_)
         | Reply::ManagedList(_)
         | Reply::ManagedInspect(_)
+        | Reply::ManagedWait(_)
         | Reply::ManagedDrain(_)
         | Reply::ManagedPlacementPlan(_)
         | Reply::Inspect(_)
@@ -1229,6 +1231,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         | Reply::HarnessStarted(_)
         | Reply::HarnessSession(_)
         | Reply::HarnessExited
+        | Reply::ManagedWait(_)
         | Reply::LaunchCheck => fields,
     }
 }

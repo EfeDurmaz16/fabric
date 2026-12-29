@@ -550,6 +550,39 @@ async fn a_heartbeat_or_a_tick_that_writes_nothing_wakes_no_watch() {
     assert!(commits.has_changed().unwrap());
 }
 
+/// A follower of one job sleeps through what other jobs do. The mark moves
+/// before the answer, so whoever saw the answer sees the mark.
+#[tokio::test]
+async fn a_change_ends_the_waits_for_its_own_job_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state(dir.path());
+    let authority = Authority::start(&state, NODE).unwrap();
+    let (first, token) = running_on_runner(&authority, RecoveryPolicy::Block).await;
+    let second = JobId::from_bytes([9; 16]);
+    let look = async |job, seen| {
+        authority
+            .changes()
+            .wait(&[job], seen, std::time::Duration::ZERO)
+            .await
+    };
+    let (seen, _) = look(first, None).await;
+    authority
+        .report(
+            token,
+            Some(RUNNER),
+            Observation::Exited {
+                attempt: token.attempt,
+                generation: token.generation,
+                outcome: fabric_core::managed::ExitOutcome::Succeeded,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(look(first, Some(seen)).await.1);
+    assert!(!look(second, Some(seen)).await.1);
+}
+
 /// The runner captures a checkpoint and the authority acknowledges it
 /// after its own fetch (the fetch is M5's executor path; the
 /// acknowledgement is what recovery reads).

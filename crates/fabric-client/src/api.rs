@@ -156,6 +156,8 @@ pub enum Op {
     ManagedContinue,
     /// [`Request::ManagedInspect`].
     ManagedInspect,
+    /// [`Request::ManagedWait`].
+    ManagedWait,
     /// [`Request::ManagedDrain`].
     ManagedDrain,
     /// [`Request::ManagedPlacementPlan`].
@@ -202,7 +204,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 50] = [
+    pub const ALL: [Op; 51] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -232,6 +234,7 @@ impl Op {
         Op::ManagedCheckpoint,
         Op::ManagedContinue,
         Op::ManagedInspect,
+        Op::ManagedWait,
         Op::ManagedDrain,
         Op::ManagedPlacementPlan,
         Op::ManagedSubmit,
@@ -288,6 +291,7 @@ impl Op {
             Op::ManagedCheckpoint => "managed_checkpoint",
             Op::ManagedContinue => "managed_continue",
             Op::ManagedInspect => "managed_inspect",
+            Op::ManagedWait => "managed_wait",
             Op::ManagedDrain => "managed_drain",
             Op::ManagedPlacementPlan => "managed_placement_plan",
             Op::ManagedSubmit => "managed_submit",
@@ -1257,6 +1261,26 @@ pub enum Request {
         #[serde(with = "text")]
         job: JobId,
     },
+    /// Wait until one of `jobs` changed in the journal, then answer. Reads
+    /// and writes nothing: the client reads what changed itself. The node
+    /// ends the wait after 10 s at most, and answers at once when too many
+    /// clients wait already.
+    ManagedWait {
+        /// The jobs to wait for. Empty means every job.
+        #[serde(with = "text::list")]
+        jobs: Vec<JobId>,
+        /// `changes` of an earlier answer. A change after it ends the wait,
+        /// also one from before this request. Without it the node answers
+        /// at once, so a client asks once, reads its jobs, then waits.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        seen: Option<u64>,
+        /// How long to wait, in milliseconds.
+        wait_ms: u32,
+    },
     /// Change or read the local authority's admission barrier on a runner.
     ManagedDrain {
         /// The runner under maintenance.
@@ -1589,6 +1613,7 @@ impl Request {
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }
+            | Request::ManagedWait { .. }
             | Request::ManagedDrain { .. }
             | Request::ManagedPlacementPlan { .. }
             | Request::ManagedImport { .. }
@@ -1640,6 +1665,7 @@ impl Request {
             Request::ManagedSupersede { .. } => Op::ManagedSupersede,
             Request::ManagedRecover { .. } => Op::ManagedRecover,
             Request::ManagedInspect { .. } => Op::ManagedInspect,
+            Request::ManagedWait { .. } => Op::ManagedWait,
             Request::ManagedDrain { .. } => Op::ManagedDrain,
             Request::ManagedPlacementPlan { .. } => Op::ManagedPlacementPlan,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
@@ -2040,6 +2066,8 @@ pub enum Reply {
     ManagedRecover(Box<ManagedOperation>),
     /// For [`Request::ManagedInspect`].
     ManagedInspect(Box<Inspection>),
+    /// For [`Request::ManagedWait`].
+    ManagedWait(Waited),
     /// For [`Request::ManagedDrain`].
     ManagedDrain(DrainReport),
     /// For [`Request::ManagedPlacementPlan`].
@@ -2146,6 +2174,7 @@ impl Reply {
             Reply::ManagedSupersede(_) => Op::ManagedSupersede,
             Reply::ManagedRecover(_) => Op::ManagedRecover,
             Reply::ManagedInspect(_) => Op::ManagedInspect,
+            Reply::ManagedWait(_) => Op::ManagedWait,
             Reply::ManagedDrain(_) => Op::ManagedDrain,
             Reply::ManagedPlacementPlan(_) => Op::ManagedPlacementPlan,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
@@ -2412,6 +2441,18 @@ pub struct DrainBlocker {
     pub attempt: AttemptId,
     /// Its state or why an automatic handoff was skipped.
     pub reason: String,
+}
+
+/// How a [`Request::ManagedWait`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waited {
+    /// The mark to pass as `seen` next time. It means nothing by itself.
+    #[serde(with = "text")]
+    pub changes: u64,
+    /// Whether one of the jobs may have changed. `false` when the time is
+    /// over, for the first request without `seen`, and when the node has no
+    /// place for one more waiting client.
+    pub changed: bool,
 }
 
 /// A single authority's view, never proof a host is empty globally.

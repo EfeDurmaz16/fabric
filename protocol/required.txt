@@ -441,6 +441,11 @@ hello_answer/welcome_with_managed_jobs.json /capabilities
 hello_answer/welcome_with_managed_jobs.json /node
 hello_answer/welcome_with_managed_jobs.json /node_version
 hello_answer/welcome_with_managed_jobs.json /type
+hello_answer/welcome_with_managed_wait.json /api
+hello_answer/welcome_with_managed_wait.json /capabilities
+hello_answer/welcome_with_managed_wait.json /node
+hello_answer/welcome_with_managed_wait.json /node_version
+hello_answer/welcome_with_managed_wait.json /type
 hello_answer/welcome_with_placement_and_facade.json /api
 hello_answer/welcome_with_placement_and_facade.json /capabilities
 hello_answer/welcome_with_placement_and_facade.json /node
@@ -2397,6 +2402,9 @@ reply/managed_supersede.json /kind
 reply/managed_supersede.json /operation
 reply/managed_supersede.json /operation_key
 reply/managed_supersede.json /replayed
+reply/managed_wait.json /changed
+reply/managed_wait.json /changes
+reply/managed_wait.json /kind
 reply/node_add.json /kind
 reply/node_add.json /node
 reply/node_add_without_address.json /kind
@@ -2830,6 +2838,12 @@ request/managed_supersede.json /job
 request/managed_supersede.json /op
 request/managed_supersede.json /operation_key
 request/managed_supersede.json /reason
+request/managed_wait.json /jobs
+request/managed_wait.json /op
+request/managed_wait.json /wait_ms
+request/managed_wait_first.json /jobs
+request/managed_wait_first.json /op
+request/managed_wait_first.json /wait_ms
 request/node_add.json /node
 request/node_add.json /op
 request/node_add_without_address.json /node
