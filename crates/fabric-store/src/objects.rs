@@ -19,6 +19,7 @@ use fastcdc::v2020::{AVERAGE_MAX, AVERAGE_MIN, FastCDC, MAXIMUM_MAX, MINIMUM_MIN
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
+use crate::ahead::{self, Helpers, ahead};
 use crate::durable::{self, Published};
 
 mod lengths;
@@ -243,6 +244,14 @@ pub struct ObjectStore {
     params: ChunkParams,
     pending: Mutex<Pending>,
     lengths: Mutex<lengths::Lengths>,
+    /// For files and objects. A node has one store, so all its jobs share
+    /// these, and jobs that end together do not multiply the threads and the
+    /// bytes they hold.
+    pub(crate) file_helpers: Helpers,
+    /// For the shard directories. A publish flushes every shard that is owed,
+    /// also those a large capture writes to meanwhile, and that capture has
+    /// all of `file_helpers`. One publish runs at a time.
+    shard_helpers: Helpers,
 }
 
 /// What the next `flush_shards` owes, behind one lock, so an object is
@@ -263,6 +272,8 @@ impl ObjectStore {
             params,
             pending: Mutex::new(Pending::default()),
             lengths: Mutex::default(),
+            file_helpers: Helpers::new(),
+            shard_helpers: Helpers::new(),
         }
     }
 
@@ -351,6 +362,24 @@ impl ObjectStore {
             return self.put(&bytes);
         }
         self.install(id, &self.object_path(id), stored)
+    }
+
+    /// Imports the small ones of a peer's objects as `put_stored` does, on a
+    /// few threads where each one waits for the device. The caller imports
+    /// every object that is `None` here.
+    pub fn put_stored_ahead(&self, objects: &[(ChunkId, Vec<u8>)]) -> Vec<Option<StoredChunk>> {
+        let small = |stored: &[u8]| {
+            let len = zstd::zstd_safe::get_frame_content_size(stored);
+            matches!(len, Ok(Some(len)) if len <= ahead::SMALL)
+        };
+        let ready = ahead(&self.file_helpers, objects, |(id, stored)| {
+            if small(stored) {
+                self.put_stored(*id, stored).ok().map(Some)
+            } else {
+                Some(None)
+            }
+        });
+        ready.into_iter().map(Option::flatten).collect()
     }
 
     fn install(
@@ -572,20 +601,18 @@ impl ObjectStore {
     /// them. Until then none is, so a failure leaves all of them owed.
     fn flush_shards_with(
         &self,
-        plain: impl Fn(&Path) -> io::Result<()>,
+        plain: impl Fn(&Path) -> io::Result<()> + Sync,
         full: impl Fn(&Path) -> io::Result<()>,
     ) -> Result<(), ObjectError> {
         let taken = std::mem::take(&mut *self.pending());
-        let flushed = (|| {
-            for shard in &taken.dirty {
-                let dir = self.objects_dir.join(format!("{shard:02x}"));
-                plain(&dir).map_err(|e| io_err(&dir, e))?;
-            }
-            if cfg!(target_vendor = "apple") && !taken.dirty.is_empty() {
-                full(&self.objects_dir).map_err(|e| io_err(&self.objects_dir, e))?;
-            }
-            Ok(())
-        })();
+        let shards: Vec<u8> = taken.dirty.iter().copied().collect();
+        let shard_dir = |shard: u8| self.objects_dir.join(format!("{shard:02x}"));
+        let mut flushed = self
+            .flush_each(&shards, |shard| plain(&shard_dir(shard)))
+            .map_err(|(index, e)| io_err(&shard_dir(shards[index]), e));
+        if flushed.is_ok() && cfg!(target_vendor = "apple") && !shards.is_empty() {
+            flushed = full(&self.objects_dir).map_err(|e| io_err(&self.objects_dir, e));
+        }
         if flushed.is_err() {
             // The shards stay owed a flush, and the objects taken stay fresh.
             let mut pending = self.pending();
@@ -593,6 +620,22 @@ impl ObjectStore {
             pending.fresh.extend(taken.fresh);
         }
         flushed
+    }
+
+    /// Flushes each shard once, and names the first one that failed.
+    ///
+    /// A flush that failed is not tried again here: Linux reports a lost write
+    /// once, so the next flush of the same directory can succeed without it.
+    fn flush_each(
+        &self,
+        shards: &[u8],
+        flush: impl Fn(u8) -> io::Result<()> + Sync,
+    ) -> Result<(), (usize, io::Error)> {
+        let flushed = ahead(&self.shard_helpers, shards, |shard| Some(flush(*shard)));
+        for (index, (shard, flushed)) in shards.iter().zip(flushed).enumerate() {
+            (flushed.unwrap_or_else(|| flush(*shard))).map_err(|e| (index, e))?;
+        }
+        Ok(())
     }
 
     /// Removes an object file; a missing file is not an error.
@@ -706,5 +749,84 @@ mod tests {
         assert_eq!(store.pending().dirty, ids.map(shard_of).into());
         store.flush_shards_with(|_| Ok(()), |_| Ok(())).unwrap();
         assert!(store.pending().dirty.is_empty());
+    }
+
+    /// Two threads store the same bytes: both found no object, and both install it.
+    #[test]
+    fn an_object_two_threads_store_at_once_is_new_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new(dir.path(), ChunkParams::DEFAULT);
+        let id = ChunkId::of(b"same");
+        fs::create_dir(&store.tmp_dir).unwrap();
+        fs::create_dir_all(store.object_path(id).parent().unwrap()).unwrap();
+        let stored = zstd::bulk::compress(b"same", 3).unwrap();
+        let install = || store.install(id, &store.object_path(id), &stored).unwrap();
+        assert_eq!((install().new, install().new), (true, false));
+    }
+
+    /// Linux reports a lost write once: a second flush of the shard succeeds.
+    #[test]
+    fn a_shard_flush_that_failed_once_fails_the_publish() {
+        let shards: Vec<u8> = (0..=255).collect();
+        let flushed = Mutex::new(vec![0; 256]);
+        let store = ObjectStore::new(Path::new("unused"), ChunkParams::DEFAULT);
+        let result = store.flush_each(&shards, |shard| {
+            let mut flushed = flushed.lock().unwrap();
+            flushed[usize::from(shard)] += 1;
+            if matches!(shard, 7 | 200) && flushed[usize::from(shard)] == 1 {
+                return Err(io::Error::other(format!("shard {shard}")));
+            }
+            Ok(())
+        });
+        let (index, e) = result.unwrap_err();
+        assert_eq!((index, e.to_string()), (7, "shard 7".to_owned()));
+        let flushed = flushed.into_inner().unwrap();
+        assert_eq!(flushed[..=7], [1; 8]);
+        assert!(flushed.iter().all(|count| *count <= 1));
+    }
+
+    /// A small publish beside a large capture flushes the shards of both.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shards_are_flushed_together_while_a_capture_has_every_file_helper() {
+        let store = ObjectStore::new(Path::new("unused"), ChunkParams::DEFAULT);
+        let _capture = store.file_helpers.take(usize::MAX);
+        let (waiting, both_here) = (Mutex::new(0), std::sync::Condvar::new());
+        let result = store.flush_each(&[1, 2], |_| {
+            let mut count = waiting.lock().unwrap();
+            *count += 1;
+            both_here.notify_all();
+            let limit = std::time::Duration::from_secs(20);
+            let waited = both_here.wait_timeout_while(count, limit, |count| *count < 2);
+            if waited.unwrap().1.timed_out() {
+                return Err(io::Error::other("one after another"));
+            }
+            Ok(())
+        });
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn a_failed_publish_owes_the_flush_and_the_next_one_pays_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObjectStore::new(dir.path(), ChunkParams::DEFAULT);
+        store.create_dirs().unwrap();
+        let ids: Vec<ChunkId> = (0..40_u8)
+            .map(|i| store.put_bytes(&[i; 9]).unwrap().chunks[0])
+            .collect();
+        let last = ids.iter().max().unwrap();
+        let shard = dir
+            .path()
+            .join("objects")
+            .join(format!("{:02x}", shard_of(*last)));
+        let aside = dir.path().join("aside");
+        fs::rename(&shard, &aside).unwrap();
+        assert!(store.flush_shards().is_err());
+        assert!(store.pending().dirty.contains(&shard_of(*last)));
+        assert!(ids.iter().all(|id| store.is_fresh(*id)));
+        fs::rename(&aside, &shard).unwrap();
+        store.flush_shards().unwrap();
+        assert!(store.pending().dirty.is_empty());
+        assert!(!store.is_fresh(*last));
     }
 }

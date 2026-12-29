@@ -19,6 +19,7 @@
 //! capture and records the snapshot in the ledger afterwards, so the ledger
 //! stays the commit point (ADR 0002).
 
+mod ahead;
 mod bundle_cache;
 pub mod capture;
 pub mod catalog;

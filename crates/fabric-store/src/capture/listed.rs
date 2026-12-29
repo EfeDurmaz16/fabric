@@ -24,8 +24,7 @@ use fabric_core::snapshot::{
 };
 
 use super::{
-    CaptureError, CaptureReport, CaptureRequest, Capturer, add_parents, is_native_addon, list_tree,
-    root_meta,
+    CaptureError, CaptureRequest, Capturer, add_parents, is_native_addon, list_tree, root_meta,
 };
 use crate::store::{Store, StoreError};
 use crate::writer::TreeWriter;
@@ -126,11 +125,7 @@ pub fn import_listed(
         policy: &policy,
         ..*req
     };
-    let mut capturer = Capturer {
-        store,
-        req: &copied,
-        report: CaptureReport::default(),
-    };
+    let mut capturer = Capturer::new(store, &copied);
     let found = list_tree(req.root)?.found;
     let (copied, _) = capturer.classify_and_store(req.root, found, &[])?;
     let manifest = SnapshotManifest {

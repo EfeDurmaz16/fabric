@@ -32,6 +32,7 @@ use fabric_core::snapshot::{
     SnapshotManifest,
 };
 
+use crate::ahead::{self, ahead};
 use crate::durable::TempFile;
 use crate::git::{Git, GitError};
 use crate::objects::{ObjectError, StoredFile};
@@ -988,9 +989,46 @@ struct Capturer<'a> {
     store: &'a Store,
     req: &'a CaptureRequest<'a>,
     report: CaptureReport,
+    /// Files `store_ahead` has stored and `entry_for` has not taken yet.
+    ahead: HashMap<RelPath, StoredFile>,
 }
 
-impl Capturer<'_> {
+impl<'a> Capturer<'a> {
+    fn new(store: &'a Store, req: &'a CaptureRequest<'a>) -> Capturer<'a> {
+        Capturer {
+            store,
+            req,
+            report: CaptureReport::default(),
+            ahead: HashMap::new(),
+        }
+    }
+
+    /// Stores the small files of `found` that `carried` keeps, on a few
+    /// threads where each one waits for the device. `entry_for` stores any
+    /// file this leaves out, one that failed among them.
+    fn store_ahead(
+        &mut self,
+        base: &Path,
+        found: &[Found],
+        mut carried: impl FnMut(&RelPath) -> bool,
+    ) {
+        if ahead::WRITERS < 2 {
+            return;
+        }
+        let small: Vec<&Found> = found
+            .iter()
+            .filter(|item| item.kind == FoundKind::File && item.meta.len() <= ahead::SMALL)
+            .filter(|item| carried(&item.rel))
+            .collect();
+        let store = self.store;
+        let stored = ahead(&store.objects().file_helpers, &small, |item| {
+            store_listed(store, base, item).ok()
+        });
+        self.ahead = (small.iter().zip(stored))
+            .filter_map(|(item, stored)| Some((item.rel.clone(), stored?)))
+            .collect();
+    }
+
     /// Turns a found path into an entry, writing its bytes into the store.
     fn entry_for(&mut self, base: &Path, found: &Found) -> Result<Entry, CaptureError> {
         let meta = &found.meta;
@@ -1005,7 +1043,10 @@ impl Capturer<'_> {
             }
             FoundKind::Dir => EntryKind::Dir,
             FoundKind::File => {
-                let stored = store_listed(self.store, base, found)?;
+                let stored = match self.ahead.remove(&found.rel) {
+                    Some(stored) => stored,
+                    None => store_listed(self.store, base, found)?,
+                };
                 self.report.files += 1;
                 self.report.bytes += stored.size;
                 self.report.new_objects += stored.new_objects;
@@ -1042,6 +1083,9 @@ impl Capturer<'_> {
             root: base,
             seen: HashMap::new(),
         };
+        self.store_ahead(base, &found, |rel| {
+            policy.classify(rel, &mut markers).carried()
+        });
         for item in found {
             let class = policy.classify(&item.rel, &mut markers);
             if let Some(root) = class.cache_root() {
@@ -1183,6 +1227,8 @@ impl Capturer<'_> {
         let census = Census::of(&listing.found, listing.special.iter(), &mut |_| true);
         self.report.nested_harness.extend(listing.nested);
         self.report.special_harness.extend(listing.special);
+        let policy = self.req.policy;
+        self.store_ahead(base, &listing.found, |rel| !policy.is_secret(rel));
         let mut entries = Vec::with_capacity(listing.found.len());
         for item in &listing.found {
             if self.req.policy.is_secret(&item.rel) {
@@ -3096,11 +3142,7 @@ fn workspace_root(req: &CaptureRequest<'_>) -> Result<AbsPath, CaptureError> {
 pub fn capture(store: &Store, req: &CaptureRequest<'_>) -> Result<Captured, CaptureError> {
     let root = workspace_root(req)?;
     let parent_manifest = parent_manifest(store, req)?;
-    let mut capturer = Capturer {
-        store,
-        req,
-        report: CaptureReport::default(),
-    };
+    let mut capturer = Capturer::new(store, req);
     let mut worktree_dirs = Vec::new();
     let mut left_out: Vec<&RelPath> = req.carry_keys.left_out().iter().collect();
     let mut carried;
@@ -3706,6 +3748,67 @@ mod tests {
             store_listed(&store, dir.path(), &found),
             Err(CaptureError::WorkspaceChanged { .. })
         ));
+    }
+
+    fn plain_request<'a>(root: &'a Path, policy: &'a IgnorePolicy) -> CaptureRequest<'a> {
+        CaptureRequest {
+            root,
+            job_id: JobId::from_bytes([1; 16]),
+            created_by: NodeId::from_bytes([2; 32]),
+            created_at: 0,
+            parent: None,
+            policy,
+            carry_keys: &UnmeasuredKeys,
+            harness_state: None,
+            env_spec: None,
+            allow_large_untracked: false,
+        }
+    }
+
+    /// Files stored at once fail as files stored one after another do.
+    #[test]
+    fn of_several_changed_files_the_first_one_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(&dir.path().join("store"), ChunkParams::DEFAULT).unwrap();
+        let base = dir.path().join("work");
+        fs::create_dir(&base).unwrap();
+        for i in 0..40 {
+            fs::write(base.join(format!("f{i:02}")), format!("file {i}")).unwrap();
+        }
+        let found = list_tree(&base).unwrap().found;
+        for changed in ["f35", "f07", "f21"] {
+            fs::write(base.join(changed), "written after the listing").unwrap();
+        }
+        let policy = IgnorePolicy::default();
+        let req = plain_request(&base, &policy);
+        assert!(matches!(
+            Capturer::new(&store, &req).classify_and_store(&base, found, &[]),
+            Err(CaptureError::WorkspaceChanged { path }) if path.as_str() == "f07"
+        ));
+    }
+
+    /// A thread holds its file whole, so a large file waits for the loop.
+    #[test]
+    fn the_threads_take_small_files_and_only_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(&dir.path().join("store"), ChunkParams::DEFAULT).unwrap();
+        let base = dir.path().join("work");
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("a"), "small").unwrap();
+        fs::write(base.join("b"), vec![1; 256 << 10]).unwrap();
+        fs::write(base.join("c"), vec![1; (256 << 10) + 1]).unwrap();
+        let policy = IgnorePolicy::default();
+        let req = plain_request(&base, &policy);
+        let mut capturer = Capturer::new(&store, &req);
+        capturer.store_ahead(&base, &list_tree(&base).unwrap().found, |_| true);
+        let mut taken: Vec<_> = capturer.ahead.keys().map(RelPath::as_str).collect();
+        taken.sort_unstable();
+        let expected: &[&str] = if cfg!(target_os = "linux") {
+            &["a", "b"]
+        } else {
+            &[]
+        };
+        assert_eq!(taken, expected);
     }
 
     /// A file written after `W` was built fails capture instead of travelling with its old bytes.
