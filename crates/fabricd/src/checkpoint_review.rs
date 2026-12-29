@@ -9,7 +9,7 @@ use fabric_client::api::{
     ManagedReviewStatus, Reason, SystemPath,
 };
 use fabric_core::id::SnapshotId;
-use fabric_core::managed::review_diff::{Change, EDIT_BUDGET};
+use fabric_core::managed::review_diff::{Change, EDIT_BUDGET, LeftOut};
 use fabric_core::managed::{
     AcceptedCheckpointPair, GitReviewCandidate, OperationId, ReviewSelection,
 };
@@ -292,18 +292,20 @@ impl Node {
         &self,
         request: ManagedReviewPreviewRequest,
         edit_budget: u32,
-    ) -> Result<Option<Vec<Change>>, NodeError> {
-        Ok(self
-            .review_batch_diff(&[request], edit_budget)
-            .await?
-            .and_then(|mut changes| changes.pop()))
+    ) -> Result<(Option<Vec<Change>>, LeftOut), NodeError> {
+        let (changes, mut left_out) = self.review_batch_diff(&[request], edit_budget).await?;
+        Ok((
+            changes.and_then(|mut changes| changes.pop()),
+            left_out.pop().unwrap_or_default(),
+        ))
     }
 
+    // Without changes the left out folders cover only the results read so far.
     pub(crate) async fn review_batch_diff(
         &self,
         requests: &[ManagedReviewPreviewRequest],
         edit_budget: u32,
-    ) -> Result<Option<Vec<Vec<Change>>>, NodeError> {
+    ) -> Result<(Option<Vec<Vec<Change>>>, Vec<LeftOut>), NodeError> {
         if requests.is_empty() || requests.len() > fabric_client::api::MAX_REVIEW_BATCH {
             return Err(refused("invalid review batch size"));
         }
@@ -311,23 +313,31 @@ impl Node {
             return Err(refused("review excerpt budget exceeds 1 MiB"));
         }
         let pairs = self.read_review_pairs(requests.to_vec()).await?;
-        let changes = with_store(&self.store, move |store| {
-            let changes = fabric_store::diff::verified_batch_changes(store, &pairs, edit_budget)
-                .map_err(refused)?;
+        let compared = with_store(&self.store, move |store| {
+            let mut left_out = Vec::new();
+            let changes = fabric_store::diff::verified_batch_changes(
+                store,
+                &pairs,
+                edit_budget,
+                &mut left_out,
+            )
+            .map_err(refused)?;
             // Reserve envelope space and a conservative bound for each
             // fixed-width selection. Never return a truncated comparison.
             let overhead = 4096 + pairs.len() * 1024;
             if let Some(rows) = &changes
-                && serde_json::to_vec(rows).map_err(refused)?.len()
+                && serde_json::to_vec(&(rows, &left_out))
+                    .map_err(refused)?
+                    .len()
                     > fabric_client::frame::MAX_FRAME - overhead
             {
-                return Ok(None);
+                return Ok((None, left_out));
             }
-            Ok(changes)
+            Ok((changes, left_out))
         })
         .await?;
         self.read_review_pairs(requests.to_vec()).await?;
-        Ok(changes)
+        Ok(compared)
     }
 
     pub(crate) async fn review_checkpoint(

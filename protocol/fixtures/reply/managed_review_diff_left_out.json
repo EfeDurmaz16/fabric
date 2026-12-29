@@ -1,0 +1,27 @@
+{
+  "kind": "managed_review_diff",
+  "selection": {
+    "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "target": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "input": {
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+      "attempt": "01JABCDEFGHJKMNPQRSTVWXYZ2",
+      "generation": "1",
+      "result": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "changes": [],
+  "left_out": {
+    "total": 2,
+    "folders": [
+      {
+        "path": "node_modules",
+        "reason": "setup"
+      },
+      {
+        "path": "target",
+        "reason": "next_build"
+      }
+    ]
+  }
+}

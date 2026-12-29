@@ -153,19 +153,28 @@ impl Node {
                 requests,
                 edit_budget,
             } => {
-                let changes = self.review_batch_diff(&requests, edit_budget).await?;
+                let (changes, mut left_out) =
+                    self.review_batch_diff(&requests, edit_budget).await?;
+                if changes.is_none() {
+                    left_out.clear(); // The individual comparisons name them.
+                }
                 Ok(Reply::ManagedReviewBatchDiff {
                     selections: requests.into_iter().map(Into::into).collect(),
                     changes,
+                    left_out,
                 })
             }
             Request::ManagedReviewDiff {
                 request,
                 edit_budget,
-            } => Ok(Reply::ManagedReviewDiff {
-                selection: (*request).into(),
-                changes: self.review_diff(*request, edit_budget).await?,
-            }),
+            } => {
+                let (changes, left_out) = self.review_diff(*request, edit_budget).await?;
+                Ok(Reply::ManagedReviewDiff {
+                    selection: (*request).into(),
+                    changes,
+                    left_out,
+                })
+            }
             Request::ManagedCancel {
                 operation_key,
                 job,

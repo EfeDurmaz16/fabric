@@ -22,6 +22,7 @@ use fabric_core::harness::HarnessKind;
 use fabric_core::id::{
     EnvSpecId, Epoch, EventId, JobId, MoveId, NodeId, RecordHash, ReviewCandidateId, SnapshotId,
 };
+use fabric_core::managed::review_diff::LeftOut;
 use fabric_core::managed::{
     AttemptId, AttemptStatus, EventSeq, Generation, JobState, ManagedState, OperationId,
     OperationKey, TaskId, TaskKind, TaskState, WorkRevision,
@@ -360,6 +361,11 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// Whether every result of a batch holds every folder it names.
+fn none_left_out(results: &[LeftOut]) -> bool {
+    results.iter().all(LeftOut::is_empty)
 }
 
 /// Whether a count is zero, for a count written only when it is not.
@@ -2040,6 +2046,14 @@ pub enum Reply {
         selection: ManagedReviewApprovalPreview,
         /// All changed paths, or none when the caller needs a materialized preview.
         changes: Option<Vec<fabric_core::managed::review_diff::Change>>,
+        /// Folders the result names but does not hold, also without `changes`.
+        /// Absent when there are none, and from a node before this field.
+        #[serde(
+            default,
+            skip_serializing_if = "LeftOut::is_empty",
+            deserialize_with = "null_as_default"
+        )]
+        left_out: LeftOut,
     },
     /// Owner-only comparisons with shared object verification.
     ManagedReviewBatchDiff {
@@ -2049,6 +2063,13 @@ pub enum Reply {
         /// An omitted field is a malformed response, never a fallback.
         #[serde(deserialize_with = "Deserialize::deserialize")]
         changes: Option<Vec<Vec<fabric_core::managed::review_diff::Change>>>,
+        /// One entry per selection, or absent as in [`Reply::ManagedReviewDiff`].
+        #[serde(
+            default,
+            skip_serializing_if = "none_left_out",
+            deserialize_with = "null_as_default"
+        )]
+        left_out: Vec<LeftOut>,
     },
     /// The locally recorded approval or its exact replay.
     ManagedReviewApprove(Box<ManagedReviewApproval>),

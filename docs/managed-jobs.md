@@ -2654,6 +2654,9 @@ needs a materialized preview, for example for native Git checkpoints or an
 oversized reply. Clients can also use the preview when the capability is
 absent. A refusal is an error and must not trigger a retry via preview.
 See [Compare two agent outputs](fleet-diff.md) for the change fields.
+An optional `left_out` names cache folders the result does not hold, also
+when `changes` is null. A batch reply has one entry per selection. It is
+absent when nothing was left out.
 
 #### Compare a group of plain snapshots
 

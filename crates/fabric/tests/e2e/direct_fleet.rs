@@ -243,3 +243,78 @@ fn check_activity_filter(node: &Node, outcome: &serde_json::Value) -> Fallible {
     );
     Ok(())
 }
+
+/// The first job changes no file and is compared from the snapshots. The
+/// link of the second needs the preview on a Mac, and alone each job takes
+/// the single comparison; each way names the folder.
+#[test]
+fn a_diff_names_the_folder_a_finished_job_left_out() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    env.install_fake_codex()?;
+    fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
+    env.install(
+        "codex",
+        r#"#!/bin/sh
+if [ "$1" = exec ]; then
+    for arg do last=$arg; done
+    case $last in
+        install*) mkdir -p node_modules/dep; echo x > node_modules/dep/index.js ;;
+    esac
+    case $last in *link) ln -s package.json link ;; esac
+fi
+exec fixture-codex "$@"
+"#,
+    )?;
+    node.start(None)?;
+    let project = env.root.join("source");
+    fs::create_dir(&project)?;
+    for (name, text) in [
+        (".gitignore", "node_modules/\n"),
+        ("package.json", "{\"name\":\"app\",\"version\":\"1.0.0\"}\n"),
+        ("package-lock.json", "{}\n"),
+    ] {
+        fs::write(project.join(name), text)?;
+    }
+    let submit = |goals: &[&str]| -> Fallible<serde_json::Value> {
+        let mut args = vec!["run", "--repo", project.to_str().ok_or("path")?];
+        for name in [".gitignore", "package.json", "package-lock.json"] {
+            args.extend(["--include", name]);
+        }
+        for goal in goals {
+            args.extend(["--goal", goal]);
+        }
+        args.push("--json");
+        let made = answer(&node.ok(&args)?)?;
+        let batch = made["batch"].as_str().ok_or("batch")?;
+        let ended = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+        assert_eq!(ended["succeeded"], goals.len(), "{ended}");
+        let text = node.ok(&["diff", batch])?;
+        let named =
+            text.matches("  left out, not deleted: \"node_modules\" (an install makes it again)\n");
+        let installs = goals.iter().filter(|goal| goal.starts_with("install"));
+        assert_eq!(named.count(), installs.count(), "{text}");
+        answer(&node.ok(&["diff", batch, "--json"])?)
+    };
+    let named = serde_json::json!({
+        "total": 1, "folders": [{ "path": "node_modules", "reason": "setup" }]
+    });
+    for goals in [
+        &["install", "nothing"][..],
+        &["install and link", "install"],
+        &["install alone"],
+        &["install alone and link"],
+    ] {
+        let diff = submit(goals)?;
+        for (goal, row) in goals
+            .iter()
+            .zip(diff["alternatives"].as_array().ok_or("rows")?)
+        {
+            let expected = goal.starts_with("install").then_some(&named);
+            assert_eq!(row.get("left_out"), expected, "{diff}");
+            let changed = row["changes"].as_array().ok_or("changes")?;
+            assert_eq!(changed.is_empty(), !goal.ends_with("link"), "{diff}");
+        }
+    }
+    Ok(())
+}

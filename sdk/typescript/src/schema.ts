@@ -1292,6 +1292,11 @@ const ReviewChange = z.object({
   after: ReviewVersion.nullish(),
   edit: z.object({ line: count, removed: UnicodeText, added: UnicodeText }).nullish(),
 });
+// Folders the result names but does not hold; `total` counts also those past the listed ones.
+const ReviewLeftOut = z.object({
+  total: count,
+  folders: z.array(z.object({ path: Path, reason: UnicodeText })),
+});
 
 export const Request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("node_id") }),
@@ -1748,11 +1753,13 @@ export const Reply = z.discriminatedUnion("kind", [
     kind: z.literal("managed_review_diff"),
     selection: z.object(reviewProvenance),
     changes: z.array(ReviewChange).nullish(),
+    left_out: optional(ReviewLeftOut),
   }),
   z.object({
     kind: z.literal("managed_review_batch_diff"),
     selections: z.array(z.object(reviewProvenance)),
     changes: z.array(z.array(ReviewChange)).nullable(),
+    left_out: optional(z.array(ReviewLeftOut)),
   }),
   z.object({
     kind: z.literal("managed_review_approve"),
