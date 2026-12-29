@@ -84,6 +84,11 @@ Use repeated `--job` for a subset. See [combined checks](../fleet-console.md#che
 and the [ten task example](https://github.com/EfeDurmaz16/fabric/tree/main/examples/capsule-fleet).
 [Compare edits](../fleet-diff.md) before accepting anything. Conflicts stop the preview. A successful exit alone cannot supply a diff.
 
+A result does not hold a `node_modules`, `.venv` or root `target` that git
+ignores and that a lockfile or the next build makes again. A job continued
+from the result installs and builds again. Other ignored files are kept, except
+secrets and what `.fabricignore` names.
+
 Repeating the same command with identical selected files, harness, model selection
 and ordered goals recovers the same job IDs. For a fresh run add a new
 `--operation-key`. Reusing an explicit key with different inputs fails.
