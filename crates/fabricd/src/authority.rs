@@ -56,6 +56,7 @@ use crate::paths::StateDir;
 
 mod drain;
 mod fair;
+mod open_jobs;
 pub(crate) mod preemption;
 mod presence;
 
@@ -1419,7 +1420,7 @@ fn serve(
                     {
                         return Ok(Vec::new());
                     }
-                    let mut jobs = list(&holder)?;
+                    let mut jobs = open_jobs::list(&holder, fair_dispatch)?;
                     if fair_dispatch && let Holder::Open(journal) = &holder {
                         fair::order(journal, &mut jobs)?;
                     }

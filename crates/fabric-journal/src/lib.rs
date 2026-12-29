@@ -1687,6 +1687,24 @@ impl Journal {
             .query_row([], |row| row.get(0))?)
     }
 
+    /// The jobs with a command that is not settled, in the order of `jobs`:
+    /// only these can change what dispatch takes next. The query names the
+    /// settled states, so a state added later counts as open until it is
+    /// named here too.
+    #[doc(hidden)]
+    pub fn jobs_to_dispatch(&self) -> Result<Vec<JobId>, CommitError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT job_id FROM jobs WHERE job_id IN (
+                 SELECT job_id FROM operations WHERE status NOT IN
+                 ('succeeded', 'failed', 'cancelled', 'rejected', 'unknown'))
+             ORDER BY created_ms, job_id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+        Ok(rows
+            .map(|r| r.map(JobId::from_bytes))
+            .collect::<Result<_, _>>()?)
+    }
+
     /// A continue with a grant has already passed handoff placement.
     #[doc(hidden)]
     pub fn has_unplaced_continues(&self) -> Result<bool, CommitError> {

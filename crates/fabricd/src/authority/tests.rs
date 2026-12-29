@@ -21,6 +21,8 @@ use fabric_journal::Answer;
 
 use super::*;
 
+mod open_jobs;
+
 const NODE: NodeId = NodeId::from_bytes([5; 32]);
 
 /// The legacy fixture of commit 176622e (crates/fabricd/tests/fixtures).
