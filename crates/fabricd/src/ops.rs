@@ -4414,10 +4414,11 @@ fn ledger_event(kind: &EventKind) -> LedgerEvent {
 /// The client API's name for the wire a session runs on.
 fn wire(kind: fabric_net::transport::TransportKind) -> Wire {
     match kind {
-        fabric_net::transport::TransportKind::Quic => Wire::Quic,
         fabric_net::transport::TransportKind::TcpTls => Wire::TcpTls,
         // TRIAL: iroh is QUIC; the client API has no name of its own for it.
-        fabric_net::transport::TransportKind::Iroh => Wire::Quic,
+        fabric_net::transport::TransportKind::Quic | fabric_net::transport::TransportKind::Iroh => {
+            Wire::Quic
+        }
     }
 }
 

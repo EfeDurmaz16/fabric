@@ -119,6 +119,9 @@ async fn watch(connection: &dyn Connection, iroh: Option<&IrohConnection>, secon
     );
 }
 
+/// The one connection a dial made: by iroh, or by one of the wires of today.
+type Dialed = (Option<IrohConnection>, Option<Box<dyn Connection>>);
+
 async fn dial(
     transport: &dyn Transport,
     iroh: Option<&IrohTransport>,
@@ -130,20 +133,23 @@ async fn dial(
         .unwrap_or_default();
     let rounds: usize = arg("rounds").map_or(Ok(1), |r| r.parse())?;
     let mut connects = Vec::new();
-    let mut kept: Option<(Option<IrohConnection>, Option<Box<dyn Connection>>)> = None;
+    let mut kept: Option<Dialed> = None;
     for _ in 0..rounds {
         if let Some((a, b)) = kept.take() {
-            a.iter().for_each(|c| c.close());
-            b.iter().for_each(|c| c.close());
+            if let Some(c) = a {
+                c.close();
+            }
+            if let Some(c) = b {
+                c.close();
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let started = Instant::now();
-        let pair = match iroh {
-            Some(iroh) => (Some(iroh.dial_iroh(peer, &addrs).await?), None),
-            None => {
-                let addr = *addrs.first().ok_or("--addr is missing")?;
-                (None, Some(transport.connect(peer, addr).await?))
-            }
+        let pair = if let Some(iroh) = iroh {
+            (Some(iroh.dial_iroh(peer, &addrs).await?), None)
+        } else {
+            let addr = *addrs.first().ok_or("--addr is missing")?;
+            (None, Some(transport.connect(peer, addr).await?))
         };
         let connection: &dyn Connection = match &pair {
             (Some(c), _) => c,

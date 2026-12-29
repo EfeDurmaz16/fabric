@@ -4,6 +4,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use fabric_core::id::NodeId;
 use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRequest, QuicConfig, RelayConfig, Server,
     ServerConfig, TlsConfig,
@@ -13,11 +14,11 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 /// Admits the ids given with `--allow id,id`, or everyone, and prints what it learns.
 #[derive(Debug)]
-struct Allow(Option<Vec<String>>);
+struct Allow(Option<Vec<NodeId>>);
 
 impl AccessControl for Allow {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
-        let id = request.endpoint_id().to_string();
+        let id = NodeId::from_bytes(*request.endpoint_id().as_bytes());
         let allowed = self.0.as_ref().is_none_or(|ids| ids.contains(&id));
         println!("relay: connect id={id} allowed={allowed}");
         if allowed {
@@ -62,7 +63,9 @@ async fn main() -> Result<(), AnyError> {
         },
     ));
     relay.access = Arc::new(Allow(
-        arg("allow").map(|a| a.split(',').map(str::to_owned).collect()),
+        arg("allow")
+            .map(|a| a.split(',').map(str::parse).collect::<Result<_, _>>())
+            .transpose()?,
     ));
     let mut config = ServerConfig::default();
     config.relay = Some(relay);

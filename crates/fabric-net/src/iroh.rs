@@ -307,7 +307,7 @@ impl IrohConnection {
         self.inner
             .paths()
             .iter()
-            .find(|path| path.is_selected())
+            .find(iroh::endpoint::Path::is_selected)
             .map_or_else(
                 || ("none".to_owned(), Duration::ZERO),
                 |path| match path.remote_addr() {
@@ -331,7 +331,7 @@ impl Connection for IrohConnection {
         self.inner
             .paths()
             .iter()
-            .find(|path| path.is_selected())
+            .find(iroh::endpoint::Path::is_selected)
             .and_then(|path| match path.remote_addr() {
                 iroh::TransportAddr::Ip(addr) => Some(*addr),
                 _ => None,
