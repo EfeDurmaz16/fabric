@@ -46,3 +46,4 @@ How to write one is in [CONTRIBUTING, Decisions](../../CONTRIBUTING.md#decisions
 | [0035](0035-add-a-machine-over-ssh.md) | Add a machine over SSH | proposed, 2026-12-27 |
 | [0036](0036-github-issues-to-one-draft-pull-request.md) | GitHub issues to one draft pull request | proposed, 2026-12-27 |
 | [0037](0037-hand-over-the-managing-machine.md) | Hand over the machine that manages the jobs | proposed, 2026-12-27 |
+| [0038](0038-take-over-without-a-person.md) | Take over without a person | proposed, 2026-12-29 |
