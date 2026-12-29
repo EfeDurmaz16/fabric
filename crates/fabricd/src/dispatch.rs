@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use tokio::task::{self, JoinSet};
 use tokio::time::Instant;
 
 use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
@@ -46,6 +47,7 @@ use fabric_core::managed::{
 
 use crate::authority::{Authority, AuthorityError, PendingEffect};
 use crate::capsule_pool::Pool;
+use crate::error::NodeError;
 use crate::launch::{Link, NodeLink, PlanError, plan, token_of};
 use crate::node::Node;
 use crate::package::build_for_continue;
@@ -53,6 +55,8 @@ use crate::placement::PlacementAsk;
 
 pub(crate) mod batch;
 mod policy;
+#[cfg(test)]
+mod stop_tests;
 
 /// How long the loop waits before it tries a launch again whose node
 /// could not be reached, when no commit wakes it first.
@@ -60,6 +64,11 @@ const RETRY: Duration = Duration::from_secs(2);
 /// How soon a placement refused under a load threshold is probed again.
 /// The one minute average moves slowly and a cooler host commits nothing.
 const LOAD_RETRY: Duration = Duration::from_secs(10);
+
+/// The attempt an instruction is for, with its grant.
+type Token = fabric_core::managed::launch::GrantToken;
+/// What came of a stop sent beside the loop.
+type StopAnswer = Result<(task::Id, Result<InstructAnswer, NodeError>), task::JoinError>;
 
 /// What this process did already, so it does each at most once until
 /// the journal moves; a restart starts with none.
@@ -77,6 +86,12 @@ pub(crate) struct Seen {
     stopped: HashSet<(JobId, OperationId)>,
     /// Cancels whose stop did not reach its node or found it busy.
     unreached: HashSet<(JobId, OperationId)>,
+    /// The stops on their way. Dropped with the loop, which ends them.
+    stops: JoinSet<Result<InstructAnswer, NodeError>>,
+    /// The cancel, the node and the attempt of each stop on its way.
+    stopping: HashMap<task::Id, ((JobId, OperationId), NodeId, Token)>,
+    /// The answer to a stop that woke the loop.
+    answer: Option<StopAnswer>,
     /// Whether this process swept the journal once for the stops a
     /// previous one left unsettled.
     swept: bool,
@@ -126,6 +141,7 @@ pub(crate) async fn run(node: Arc<Node>) {
             changed = commits.changed() => if changed.is_err() { return },
             () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {}
             () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}
+            Some(answer) = seen.stops.join_next_with_id() => seen.answer = Some(answer),
         }
     }
 }
@@ -233,6 +249,9 @@ async fn admit_backfill(
 #[cfg(test)]
 async fn pass(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
     pass_with_pool(authority, link, seen, None).await;
+    while let Some(answer) = seen.stops.join_next_with_id().await {
+        stop_answered(authority, seen, answer).await;
+    }
 }
 
 async fn pass_with_pool(
@@ -1398,6 +1417,10 @@ async fn dispatch_effect(
     seen: &mut Seen,
     effect: &PendingEffect,
 ) -> Result<(), AuthorityError> {
+    // A node hears of a stop first, then of what came after it.
+    if seen.stopping.values().any(|(key, ..)| key.0 == effect.job) {
+        return Ok(());
+    }
     let Some(state) = authority.job(effect.job).await? else {
         return Ok(());
     };
@@ -1462,7 +1485,48 @@ async fn dispatch_effect(
 }
 
 /// Sends `instruction` for the dispatched operation `key` and acts on the
-/// answer. A spawn is settled by it, except a node that is preparing the
+/// answer. A stop is sent beside the loop, so a node that does not answer
+/// holds up no other job, and `stop_answered` takes its answer.
+async fn instruct(
+    authority: &Authority,
+    link: &dyn Link,
+    seen: &mut Seen,
+    key: (JobId, OperationId),
+    request: &EffectRequest,
+    (target, token): (NodeId, Token),
+    instruction: Instruction,
+) -> Result<(), AuthorityError> {
+    let spawn = matches!(request, EffectRequest::Spawn { .. });
+    let sent = link.instruct(target, token, instruction);
+    if matches!(
+        request,
+        EffectRequest::CancelJob { .. } | EffectRequest::CancelTask { .. }
+    ) {
+        seen.unreached.remove(&key);
+        let task = seen.stops.spawn(sent).id();
+        seen.stopping.insert(task, (key, target, token));
+        return Ok(());
+    }
+    answered(authority, seen, key, (spawn, false), token, sent.await).await
+}
+
+/// Acts on the answer to a stop. A send that panicked did not reach the node.
+async fn stop_answered(authority: &Authority, seen: &mut Seen, answer: StopAnswer) {
+    let (task, answer) = match answer {
+        Ok((task, answer)) => (task, Ok(answer)),
+        Err(panicked) => (panicked.id(), Err(panicked.to_string())),
+    };
+    let Some((key, peer, token)) = seen.stopping.remove(&task) else {
+        return;
+    };
+    let answer = answer.unwrap_or_else(|reason| Err(NodeError::Unreachable { peer, reason }));
+    if let Err(e) = answered(authority, seen, key, (false, true), token, answer).await {
+        tracing::warn!(job = %key.0, operation = %key.1, error = %e, "the answer to a stop was not recorded");
+    }
+}
+
+/// Acts on what its node answered to the instruction of `key`. A spawn is
+/// settled by the answer, except a node that is preparing the
 /// root or quiescing (`Busy`, `Frozen`): it is sent again later. A stop
 /// is settled by the attempt's end; one that did not reach its node, or
 /// that its node answered `Busy`, is sent again, which is safe since a
@@ -1470,25 +1534,16 @@ async fn dispatch_effect(
 /// ends the attempt cancelled here, since nothing of it runs there. Any
 /// other refusal fails the command, and a checkpoint that did not reach
 /// its node is `Unknown`, since the node may have taken it.
-async fn instruct(
+async fn answered(
     authority: &Authority,
-    link: &dyn Link,
     seen: &mut Seen,
     key: (JobId, OperationId),
-    request: &EffectRequest,
-    (target, token): (
-        fabric_core::id::NodeId,
-        fabric_core::managed::launch::GrantToken,
-    ),
-    instruction: Instruction,
+    (spawn, stop): (bool, bool),
+    token: Token,
+    answer: Result<InstructAnswer, NodeError>,
 ) -> Result<(), AuthorityError> {
     let (job, operation) = key;
-    let spawn = matches!(request, EffectRequest::Spawn { .. });
-    let stop = matches!(
-        request,
-        EffectRequest::CancelJob { .. } | EffectRequest::CancelTask { .. }
-    );
-    let mark = match link.instruct(target, token, instruction).await {
+    let mark = match answer {
         Ok(InstructAnswer::Accepted) => {
             seen.respawn.remove(&key);
             seen.unreached.remove(&key);
@@ -1567,6 +1622,19 @@ async fn instruct(
 /// frozen; a spawn whose attempt has ended since fails, so its task rides
 /// in the next launch. A pass with none of these reads nothing.
 async fn resend(authority: &Authority, link: &dyn Link, seen: &mut Seen) {
+    let woken = seen.answer.is_some();
+    while let Some(answer) = seen
+        .answer
+        .take()
+        .or_else(|| seen.stops.try_join_next_with_id())
+    {
+        stop_answered(authority, seen, answer).await;
+    }
+    if woken {
+        // What failed waits for a commit or `RETRY`, not for an answer.
+        seen.retry |= !seen.unreached.is_empty() || !seen.respawn.is_empty();
+        return;
+    }
     // Nothing to send again reads nothing: a pass after the first one
     // costs no journal read unless a stop or a spawn waits.
     let sweep = !std::mem::replace(&mut seen.swept, true);

@@ -2172,6 +2172,7 @@ pub(crate) async fn run(node: Arc<Node>);
 //                                    Refused Busy or Frozen: sent again on a later pass, any other refusal: Failed
 //   a cancel's Stop that did not reach its node or was answered Busy is sent again until its node takes it (a restart
 //     sends each unsettled one once more); NotRunning ends the attempt Exited { Cancelled } here, which settles the cancel
+//   a Stop is sent beside the loop, so only the next instruction of its own job waits for the answer
 //   a grant with a cancel pending is not launched; its Stop ends it unlaunched
 //   every attempt `granted` on a remote node -> launch::plan then launch::send; Accepted and AlreadyLaunched record nothing
 //     (Started comes by report). Superseded records nothing. AtCapacity defers until another dispatch pass.
