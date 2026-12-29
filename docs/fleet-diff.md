@@ -34,6 +34,12 @@ without reviewing it.
   An absent side is null. A null edit means the hash and metadata are the
   available comparison. Binaries, files above 128 KiB and changed spans above
   16 KiB have no excerpt. Total excerpt bytes are capped at 1 MiB.
+* `alternatives[].left_out` names cache folders the result does not hold.
+  They are not deletions. `total` counts all of them and `folders` lists up
+  to 32, each with its `path` and a `reason`: `setup` (an install makes it
+  again), `next_build` (the next build makes it again) or `excluded`
+  (`.fabricignore` or a secret rule kept all of it out). The field is absent
+  when nothing was left out, and with a daemon from before this field.
 * `overlaps` lists paths changed by more than one job. Two jobs editing
   different lines of the same file appear here too. This is a review hint.
   Use [the acceptance preview](fleet-console.md#apply-a-selection) to see whether Git can combine separate edits.

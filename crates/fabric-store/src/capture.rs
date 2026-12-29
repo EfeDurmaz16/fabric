@@ -52,6 +52,13 @@ pub trait CarryKeys {
 
     /// Returns what makes the cache at `path` again on a node that does not write its bytes.
     fn remake(&self, class: CacheClass, path: &RelPath) -> Remake;
+
+    /// Returns the cache paths whose bytes this capture leaves on this
+    /// node: each keeps its row, `NotCarried`, whose `remake` says what
+    /// makes it again. None by default: a capture carries every cache.
+    fn left_out(&self) -> &[RelPath] {
+        &[]
+    }
 }
 
 /// Carry keys for a node that measured nothing: every key is
@@ -820,13 +827,24 @@ struct Census(BTreeMap<RelPath, Option<Stamp>>);
 type Carried<'a> = dyn FnMut(&RelPath) -> bool + 'a;
 
 /// Answers whether the snapshot carries a workspace path under `policy`:
-/// one a secret pattern denies or `.fabricignore` excludes never travels.
-fn carried_by<'a>(policy: &'a IgnorePolicy, root: &'a Path) -> impl FnMut(&RelPath) -> bool + 'a {
+/// one a secret pattern denies, `.fabricignore` excludes or a cache in
+/// `left_out` holds never travels.
+fn carried_by<'a>(
+    policy: &'a IgnorePolicy,
+    root: &'a Path,
+    left_out: Vec<&'a RelPath>,
+) -> impl FnMut(&RelPath) -> bool + 'a {
     let mut markers = DirMarkers {
         root,
         seen: HashMap::new(),
     };
-    move |rel| policy.classify(rel, &mut markers).carried()
+    move |rel| {
+        let class = policy.classify(rel, &mut markers);
+        class.carried()
+            && !class
+                .cache_root()
+                .is_some_and(|c| left_out.contains(&&c.path))
+    }
 }
 
 /// Every directory that holds a tracked path, ASCII case folded, as the
@@ -952,6 +970,18 @@ struct CacheSeen {
     native: u64,
 }
 
+impl CacheSeen {
+    const fn new(class: CacheClass) -> Self {
+        CacheSeen {
+            class,
+            carried: 0,
+            denied: 0,
+            excluded: 0,
+            native: 0,
+        }
+    }
+}
+
 struct Capturer<'a> {
     store: &'a Store,
     req: &'a CaptureRequest<'a>,
@@ -993,10 +1023,13 @@ impl Capturer<'_> {
     }
 
     /// Classifies `found` paths, stores the carried ones and returns the entries and cache rows.
+    ///
+    /// Of a cache in `left_out` nothing is stored; its row says so.
     fn classify_and_store(
         &mut self,
         base: &Path,
         found: Vec<Found>,
+        left_out: &[&RelPath],
     ) -> Result<(Vec<Entry>, Vec<CacheEntry>), CaptureError> {
         let policy = self.req.policy;
         let mut caches: BTreeMap<RelPath, CacheSeen> = BTreeMap::new();
@@ -1012,13 +1045,12 @@ impl Capturer<'_> {
             if let Some(root) = class.cache_root() {
                 // A cache that holds only directories still gets its row, so
                 // restore can ask the target about it like any other.
-                caches.entry(root.path.clone()).or_insert(CacheSeen {
-                    class: root.class,
-                    carried: 0,
-                    denied: 0,
-                    excluded: 0,
-                    native: 0,
-                });
+                caches
+                    .entry(root.path.clone())
+                    .or_insert(CacheSeen::new(root.class));
+            }
+            if matches!(&class, Class::Cache(root) if left_out.contains(&&root.path)) {
+                continue;
             }
             if item.kind == FoundKind::Dir {
                 // A directory travels on its own when the walker listed it
@@ -1031,13 +1063,9 @@ impl Capturer<'_> {
                 continue;
             }
             let seen = class.cache_root().map(|root| {
-                caches.entry(root.path.clone()).or_insert(CacheSeen {
-                    class: root.class,
-                    carried: 0,
-                    denied: 0,
-                    excluded: 0,
-                    native: 0,
-                })
+                caches
+                    .entry(root.path.clone())
+                    .or_insert(CacheSeen::new(root.class))
             });
             match class {
                 Class::Secret { .. } => {
@@ -1083,7 +1111,9 @@ impl Capturer<'_> {
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let mut cache_entries = Vec::new();
         for (path, seen) in caches {
-            let carry = if seen.denied == 0 && seen.excluded == 0 {
+            let carry = if left_out.contains(&&path) {
+                CarryState::NotCarried
+            } else if seen.denied == 0 && seen.excluded == 0 {
                 CarryState::Carried
             } else if seen.carried == 0 {
                 CarryState::NotCarried
@@ -3045,6 +3075,16 @@ fn parent_manifest(
     Ok(Some((parent, manifest)))
 }
 
+/// The root as a manifest names it: an absolute path of UTF-8 text to a directory.
+fn workspace_root(req: &CaptureRequest<'_>) -> Result<AbsPath, CaptureError> {
+    (req.root.to_str())
+        .and_then(|text| AbsPath::parse(text).ok())
+        .filter(|_| req.root.is_dir())
+        .ok_or_else(|| CaptureError::BadRoot {
+            path: req.root.to_owned(),
+        })
+}
+
 /// Captures the workspace described by `req` into `store` and returns the manifest.
 ///
 /// The manifest is not yet published; the caller does that with
@@ -3052,15 +3092,7 @@ fn parent_manifest(
 /// runs no `Store::gc` in between, since gc may remove an object the
 /// manifest reuses.
 pub fn capture(store: &Store, req: &CaptureRequest<'_>) -> Result<Captured, CaptureError> {
-    let bad_root = || CaptureError::BadRoot {
-        path: req.root.to_owned(),
-    };
-    let root = (req.root.to_str())
-        .and_then(|text| AbsPath::parse(text).ok())
-        .ok_or_else(bad_root)?;
-    if !req.root.is_dir() {
-        return Err(bad_root());
-    }
+    let root = workspace_root(req)?;
     let parent_manifest = parent_manifest(store, req)?;
     let mut capturer = Capturer {
         store,
@@ -3068,7 +3100,8 @@ pub fn capture(store: &Store, req: &CaptureRequest<'_>) -> Result<Captured, Capt
         report: CaptureReport::default(),
     };
     let mut worktree_dirs = Vec::new();
-    let mut carried = carried_by(req.policy, req.root);
+    let mut left_out: Vec<&RelPath> = req.carry_keys.left_out().iter().collect();
+    let mut carried;
     let (git_state, found, settle) = if let Some(repo) = detect_git(req, store.objects().tmp_dir())?
     {
         let listing = repo.refuse_bad_states()?;
@@ -3085,6 +3118,14 @@ pub fn capture(store: &Store, req: &CaptureRequest<'_>) -> Result<Captured, Capt
         let (state, mut seen) = git_half?;
         let (mut found, listed) = ignored_listing?;
         worktree_dirs = std::mem::take(&mut seen.dirs);
+        // One that holds a tracked path is the project's own, not a cache
+        // (`untracked_carried_by`), so all of it is stored.
+        left_out.retain(|path| {
+            !seen
+                .tracked_dirs
+                .contains(&path.as_str().to_ascii_lowercase())
+        });
+        carried = carried_by(req.policy, req.root, left_out.clone());
         let names = listed
             .special_files
             .iter()
@@ -3108,12 +3149,13 @@ pub fn capture(store: &Store, req: &CaptureRequest<'_>) -> Result<Captured, Capt
         )
     } else {
         let listing = list_tree(req.root)?;
+        carried = carried_by(req.policy, req.root, left_out.clone());
         let census = Census::of(&listing.found, listing.special.iter(), &mut carried);
         capturer.report.nested_repositories.extend(listing.nested);
         capturer.report.special_files.extend(listing.special);
         (None, listing.found, Settle::Plain(census))
     };
-    let (mut files, caches) = capturer.classify_and_store(req.root, found)?;
+    let (mut files, caches) = capturer.classify_and_store(req.root, found, &left_out)?;
     // A directory of `W` that also holds a carried ignored file has its entry already.
     for dir in worktree_dirs {
         if let Err(at) = files.binary_search_by(|e| e.rel_path.cmp(&dir.rel_path)) {

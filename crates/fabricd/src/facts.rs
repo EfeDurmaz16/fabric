@@ -1298,12 +1298,14 @@ pub fn key_difference(source: &CarryKey, target: &CarryKey) -> String {
 
 /// What a capture records per cache: detection says each cache's
 /// ecosystem and what fills it, the facts give the strings.
+#[derive(Debug)]
 pub struct MeasuredKeys {
     facts: NodeFacts,
     detected: BTreeMap<RelPath, DetectedCache>,
 }
 
 /// What detection says about one cache.
+#[derive(Debug)]
 struct DetectedCache {
     ecosystem: Ecosystem,
     remake: Remake,
@@ -1468,6 +1470,79 @@ impl CarryKeys for MeasuredKeys {
                 CacheClass::Build | CacheClass::ToolCache => Remake::NextBuild,
             },
         }
+    }
+}
+
+/// The keys of the final capture of a finished job: a cache that can be
+/// made again stays on this node (ADR 0004), and every other row is as in
+/// any capture of a managed job, unmeasured and made again by nothing.
+///
+/// A cache is left out only when nothing speaks for keeping its bytes.
+/// Detection found it by a rule of its own and knows what makes it: setup
+/// steps, or the next build for a `target` that holds cargo's
+/// `CACHEDIR.TAG`, which tells it from a user's folder of that name. It is
+/// a directory and not a link, and the job's export list names nothing in
+/// it. A cache only the user declared, or one detection did not report,
+/// such as `dist` or a nested `node_modules`, is stored.
+#[derive(Debug)]
+pub(crate) struct FinalKeys {
+    measured: MeasuredKeys,
+    left_out: Vec<RelPath>,
+}
+
+impl FinalKeys {
+    /// Keys for the finished workspace at `root`, or `None` when all of it
+    /// is stored: detection failed, as on two lockfiles, or found no cache
+    /// to leave out.
+    pub(crate) fn of(root: &Path, export: &[RelPath]) -> Option<Self> {
+        let detection = fabric_env::detect::detect(root, &[])
+            .inspect_err(|error| tracing::debug!(%error, "every folder of the result is stored"))
+            .ok()?;
+        // No tool is asked for a key: a row without bytes is never compared.
+        let measured = MeasuredKeys::new(NodeFacts::default(), Some(&detection));
+        let left_out: Vec<RelPath> = detection
+            .caches()
+            .iter()
+            .filter(|cache| cache.origin == CacheOrigin::Detected)
+            .map(|cache| &cache.path)
+            .filter(|path| {
+                let dir = root.join(path.as_str());
+                std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+                    && match measured.detected.get(*path).map(|cache| &cache.remake) {
+                        Some(Remake::Setup { .. }) => true,
+                        Some(Remake::NextBuild) => dir.join("CACHEDIR.TAG").is_file(),
+                        Some(Remake::Nothing) | None => false,
+                    }
+            })
+            .filter(|path| !export.iter().any(|named| named.starts_with(path)))
+            .cloned()
+            .collect();
+        (!left_out.is_empty()).then_some(Self { measured, left_out })
+    }
+
+    /// Whether a target that restores `manifest` could make every cache
+    /// left out of it again: no file its steps read stayed on this node
+    /// (`MeasuredKeys::forget_lost_remakes`).
+    pub(crate) fn hold_for(&self, manifest: &mut SnapshotManifest) -> bool {
+        self.measured.forget_lost_remakes(manifest).is_empty()
+    }
+}
+
+impl CarryKeys for FinalKeys {
+    fn key(&self, _class: CacheClass, _path: &RelPath) -> CarryKey {
+        CarryKey::Unmeasured
+    }
+
+    fn remake(&self, class: CacheClass, path: &RelPath) -> Remake {
+        if self.left_out.contains(path) {
+            self.measured.remake(class, path)
+        } else {
+            Remake::Nothing
+        }
+    }
+
+    fn left_out(&self) -> &[RelPath] {
+        &self.left_out
     }
 }
 

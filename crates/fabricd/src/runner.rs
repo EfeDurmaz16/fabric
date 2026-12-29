@@ -1065,7 +1065,7 @@ impl Runner {
             receipts: receipts.to_owned(),
             blockers: Vec::new(),
         };
-        let snapshot = match self.executor.cut(attempt, &stopped).await {
+        let snapshot = match self.executor.final_cut(attempt, &stopped).await {
             Ok(cut) => cut.snapshot,
             Err(error) => {
                 tracing::warn!(%attempt, %error, "final workspace capture failed");
@@ -2228,6 +2228,12 @@ pub(crate) mod tests {
         fn capture(&self, attempt: AttemptId) -> BoxFuture<'_, Result<SnapshotId, String>> {
             Box::pin(async move { Ok(SnapshotId::of(&[attempt.to_bytes(), [1; 16]].concat())) })
         }
+        fn capture_finished(
+            &self,
+            attempt: AttemptId,
+        ) -> BoxFuture<'_, Result<SnapshotId, String>> {
+            Box::pin(async move { Ok(SnapshotId::of(&[attempt.to_bytes(), [2; 16]].concat())) })
+        }
         fn confirm_departure(&self, _attempt: AttemptId) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
@@ -3266,6 +3272,66 @@ pub(crate) mod tests {
             vec![true, false],
             "an end's cut is reported only once the harness is stopped"
         );
+    }
+
+    /// The result of a finished harness is the capture that leaves folders
+    /// out; the cut of a checkpoint that resumes, of one that ends the
+    /// attempt and of a portable switch is the capture that holds them all.
+    #[tokio::test]
+    async fn only_the_result_of_a_finished_harness_is_the_finished_capture() {
+        let of = |kind: u8| SnapshotId::of(&[token(1).attempt.to_bytes(), [kind; 16]].concat());
+        let b = bench(Script::default());
+        let mut req = request(1);
+        req.intent
+            .acceptance
+            .push(crate::launch::OUTPUT_CRITERION.to_owned());
+        assert_eq!(b.runner.launch(None, req).await, LaunchAnswer::Accepted);
+        ended(&b, 1).await;
+        let result = b.host.reports.lock().unwrap().iter().find_map(|o| match o {
+            Observation::Captured { snapshot, .. } => Some(*snapshot),
+            _ => None,
+        });
+        assert_eq!(result, Some(of(2)));
+
+        let operation = fabric_core::managed::OperationId::from_bytes([4; 16]);
+        for then in [
+            AfterCut::Resume,
+            AfterCut::End,
+            AfterCut::PreparePortable { operation },
+        ] {
+            let b = bench(Script {
+                harness_secs: 30,
+                ..Script::default()
+            });
+            assert_eq!(
+                b.runner.launch(None, request(1)).await,
+                LaunchAnswer::Accepted
+            );
+            until("started", || names(&b.host).contains(&"started")).await;
+            assert_eq!(
+                b.runner
+                    .instruct(None, token(1), Instruction::Checkpoint { then })
+                    .await,
+                InstructAnswer::Accepted
+            );
+            let cut = || {
+                b.host.reports.lock().unwrap().iter().find_map(|o| match o {
+                    Observation::Checkpointed { cut, .. }
+                    | Observation::PortableCutPrepared { cut, .. } => Some(cut.snapshot),
+                    _ => None,
+                })
+            };
+            until("the cut", || cut().is_some()).await;
+            assert_eq!(cut(), Some(of(1)), "{then:?}");
+            let _ = b
+                .runner
+                .executor
+                .stop(
+                    token(1).attempt,
+                    DrainBudget::new(DrainBudget::MIN_MS).unwrap(),
+                )
+                .await;
+        }
     }
 
     /// A task of the launch whose program does not start is reported

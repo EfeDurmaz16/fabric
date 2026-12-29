@@ -36,6 +36,7 @@ fn changed_paths(reply: &Reply, expected: ManagedReviewPreviewRequest) -> Option
     let Reply::ManagedReviewDiff {
         selection,
         changes: Some(rows),
+        ..
     } = reply
     else {
         return None;
@@ -120,6 +121,7 @@ mod tests {
         let reply = |of: ManagedReviewPreviewRequest, changes| Reply::ManagedReviewDiff {
             selection: of.into(),
             changes,
+            left_out: fabric_core::managed::review_diff::LeftOut::default(),
         };
         assert_eq!(
             changed_paths(&reply(expected, Some(rows.clone())), expected),
