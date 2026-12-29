@@ -29,6 +29,8 @@ pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
 
 /// Flushes a file's data and metadata to the device, through the drive cache on macOS.
 pub(crate) fn full_fsync(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    flushed::record(file)?;
     #[cfg(target_vendor = "apple")]
     {
         rustix::fs::fcntl_fullfsync(file).map_err(io::Error::from)
@@ -36,6 +38,36 @@ pub(crate) fn full_fsync(file: &File) -> io::Result<()> {
     #[cfg(not(target_vendor = "apple"))]
     {
         file.sync_all()
+    }
+}
+
+/// What `full_fsync` flushed on this thread, for tests: a flush leaves nothing else to see.
+#[cfg(test)]
+pub(crate) mod flushed {
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::fs::MetadataExt;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The inode and the length of `file`, which a later write would change.
+    pub(crate) fn id(file: &File) -> io::Result<(u64, u64)> {
+        let meta = file.metadata()?;
+        Ok((meta.ino(), if meta.is_dir() { 0 } else { meta.len() }))
+    }
+
+    pub(super) fn record(file: &File) -> io::Result<()> {
+        let id = id(file)?;
+        SEEN.with_borrow_mut(|seen| seen.push(id));
+        Ok(())
+    }
+
+    /// Everything flushed since the last call, in order.
+    pub(crate) fn take() -> Vec<(u64, u64)> {
+        SEEN.take()
     }
 }
 

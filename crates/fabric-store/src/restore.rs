@@ -1315,8 +1315,8 @@ fn packs(name: &RefName) -> bool {
 /// git reads the file back, and opens the object of every ref, before the
 /// restore relies on it. A ref that is missing, that names a missing object,
 /// or that has the name of another ref's directory leaves all of them to
-/// `update-ref`, which sets them or fails with git's own words. A repository
-/// in the reftable format has no `packed-refs`. Under `PowerLoss` the file
+/// `update-ref`, which sets them or fails with git's own words. So does a
+/// repository in the reftable format, where git does not read the file. Under `PowerLoss` the file
 /// and its name are on the drive, past its cache, at return.
 fn pack_refs(
     git: &Git,
@@ -1326,7 +1326,7 @@ fn pack_refs(
 ) -> Result<bool, RestoreError> {
     let refs: Vec<_> = git_state.refs.iter().filter(|(n, _)| packs(n)).collect();
     let git_dir = git_dir(root);
-    if refs.len() < PACK_REFS_FROM || git_dir.join("reftable").exists() {
+    if refs.len() < PACK_REFS_FROM {
         return Ok(false);
     }
     // `update-ref` refuses `refs/tags/a` beside `refs/tags/a/b`; git would
@@ -2576,22 +2576,69 @@ mod tests {
     }
 
     #[test]
-    fn few_tags_and_a_reftable_repository_keep_update_ref() {
+    fn packing_starts_at_exactly_32_refs() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         let ids = tagged_commit(&source, "--object-format=sha1");
-        // The state has one remote branch besides, which counts too.
-        for (case, tags) in [("few", PACK_REFS_FROM - 2), ("reftable", PACK_REFS_FROM)] {
+        // The state has one remote branch besides its tags, which counts too.
+        for (tags, packed) in [(30, false), (31, true), (32, true)] {
             let state = state_with(&ids, tags, &[], on_main());
-            let root = dir.path().join(case);
+            let root = dir.path().join(tags.to_string());
             let git = new_repo(&root, &source, &state);
-            if case == "reftable" {
-                // `git init --ref-format=reftable` (git 2.45) makes this directory.
-                fs::create_dir(git_dir(&root).join("reftable")).unwrap();
-            }
-            assert!(!pack_refs(&git, &root, &state, false).unwrap(), "{case}");
-            assert!(!git_dir(&root).join("packed-refs").exists(), "{case}");
+            set_refs(&git, &root, &state, TAGS_JOB, false).unwrap();
+            assert_eq!(
+                git_dir(&root).join("packed-refs").exists(),
+                packed,
+                "{tags}"
+            );
+            let read = git.run_text(&["for-each-ref", "refs/tags/"]).unwrap();
+            assert_eq!(read.lines().count(), tags);
         }
+    }
+
+    /// Under `PowerLoss` the next step runs only once the whole file, then
+    /// its name, are past the drive's cache.
+    #[test]
+    fn the_packed_file_and_then_its_folder_are_flushed_under_power_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let ids = tagged_commit(&source, "--object-format=sha1");
+        let state = state_with(&ids, PACK_REFS_FROM, &[], on_main());
+        for power_loss in [true, false] {
+            let root = dir.path().join(power_loss.to_string());
+            let git = new_repo(&root, &source, &state);
+            durable::flushed::take();
+            assert!(pack_refs(&git, &root, &state, power_loss).unwrap());
+            let seen = durable::flushed::take();
+            let id = |path: &Path| durable::flushed::id(&fs::File::open(path).unwrap()).unwrap();
+            let git_dir = git_dir(&root);
+            let both = vec![id(&git_dir.join("packed-refs")), id(&git_dir)];
+            assert_eq!(seen, if power_loss { both } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn a_reftable_repository_keeps_update_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let ids = tagged_commit(&source, "--object-format=sha1");
+        let state = state_with(&ids, PACK_REFS_FROM, &[], on_main());
+        let root = dir.path().join("restored");
+        let git = new_repo(&root, &source, &state);
+        let dot_git = git_dir(&root);
+        // git before 2.46 cannot turn the repository into that format, and
+        // a restore never makes one.
+        if git
+            .run(&["refs", "migrate", "--ref-format=reftable"])
+            .is_err()
+        {
+            return;
+        }
+        assert!(dot_git.join("reftable").exists());
+        set_refs(&git, &root, &state, TAGS_JOB, true).unwrap();
+        assert!(!dot_git.join("packed-refs").exists());
+        let read = git.run_text(&["for-each-ref", "refs/tags/"]).unwrap();
+        assert_eq!(read.lines().count(), PACK_REFS_FROM);
     }
 
     /// git would read `v1` and `v1/x` from one file, so the file is not written.
