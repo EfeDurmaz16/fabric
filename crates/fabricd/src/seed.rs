@@ -127,7 +127,7 @@ impl Node {
             let start = Instant::now();
             let result = tokio::time::timeout(SEED_BUDGET, async {
                 let session = self.session(route.seed).await?;
-                fetch_snapshot(&self.store, &session, snapshot).await
+                fetch_snapshot(&self.turns, &self.store, &session, snapshot).await
             })
             .await;
             let (outcome, complete) = match result {
@@ -175,9 +175,10 @@ impl Node {
         snapshot: SnapshotId,
         token: Option<GrantToken>,
     ) -> Result<(), NodeError> {
+        let (turns, store) = (&self.turns, &self.store);
         match token {
-            Some(token) => fetch_recovery_snapshot(&self.store, session, snapshot, token).await,
-            None => fetch_snapshot(&self.store, session, snapshot).await,
+            Some(token) => fetch_recovery_snapshot(turns, store, session, snapshot, token).await,
+            None => fetch_snapshot(turns, store, session, snapshot).await,
         }
     }
 }

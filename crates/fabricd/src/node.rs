@@ -87,6 +87,8 @@ pub struct Node {
     pub(crate) peers: Arc<Peers>,
     /// The store; each task works on a handle of its own (`with_store`).
     pub(crate) store: Store,
+    /// Which snapshots tasks of this node fetch now.
+    pub(crate) turns: crate::transfer::Turns,
     /// Compressed object payload served by this node, including manifests.
     #[cfg(test)]
     pub(crate) served_bytes: std::sync::atomic::AtomicU64,
@@ -232,6 +234,7 @@ impl Node {
             version,
             peers,
             store,
+            turns: crate::transfer::Turns::default(),
             #[cfg(test)]
             served_bytes: std::sync::atomic::AtomicU64::new(0),
             jobs: tokio::sync::Mutex::new(jobs),

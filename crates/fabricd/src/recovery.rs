@@ -153,7 +153,7 @@ pub(crate) async fn verify(
             .session(runner)
             .await
             .map_err(|_| VerifyError::Unreachable { node: runner })?;
-        fetch_snapshot(&node.store, &session, snapshot)
+        fetch_snapshot(&node.turns, &node.store, &session, snapshot)
             .await
             .map_err(|e| VerifyError::Corrupt {
                 snapshot,
