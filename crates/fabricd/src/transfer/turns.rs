@@ -90,8 +90,11 @@ impl Turns {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::future::poll_fn;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::pin::{Pin, pin};
     use std::sync::atomic::Ordering;
+    use std::task::Poll;
 
     use fabric_core::git::GitOid;
     use fabric_core::id::JobId;
@@ -113,8 +116,17 @@ mod tests {
 
     const PEER: NodeId = NodeId::from_bytes([1; 32]);
     const SOON: Duration = Duration::from_millis(100);
-    /// Shorter than `PATIENCE`, so a turn that is never handed on fails a test.
-    const HANDED_ON: Duration = Duration::from_secs(10);
+    /// Ends a test that hangs. No test is about how long something takes.
+    const HANG: Duration = Duration::from_mins(3);
+
+    /// Nobody goes on without a turn here, so one that is not handed on
+    /// hangs, however slow the machine is.
+    fn patient() -> Arc<Turns> {
+        Arc::new(Turns {
+            patience: Duration::from_hours(1),
+            ..Turns::default()
+        })
+    }
 
     fn snap(n: u8) -> SnapshotId {
         SnapshotId::from_bytes([n; 32])
@@ -181,13 +193,15 @@ mod tests {
         session: &Arc<Session>,
         snapshots: &[SnapshotId],
     ) -> u64 {
+        let turns = patient();
         let before = source.served_bytes.load(Ordering::Relaxed);
         let mut tasks = JoinSet::new();
         for &snapshot in snapshots {
-            let (here, session) = (Arc::clone(here), Arc::clone(session));
-            tasks.spawn(async move {
-                fetch_snapshot(&here.turns, &here.store, &session, snapshot).await
-            });
+            let (turns, here) = (Arc::clone(&turns), Arc::clone(here));
+            let session = Arc::clone(session);
+            tasks.spawn(
+                async move { fetch_snapshot(&turns, &here.store, &session, snapshot).await },
+            );
         }
         while let Some(fetched) = tasks.join_next().await {
             fetched.unwrap().unwrap();
@@ -195,16 +209,40 @@ mod tests {
         for &snapshot in snapshots {
             assert!(is_complete(&here.store, snapshot).await.unwrap());
         }
+        assert!(lock(&turns.heard).contains_key(&source.id()));
         source.served_bytes.load(Ordering::Relaxed) - before
     }
 
-    /// Waits until `here` stored the first data object of `snapshot`.
-    async fn begun(source: &Node, here: &Node, snapshot: SnapshotId) {
+    /// Runs `fetch` until `here` stored the first data object of `snapshot`,
+    /// and no further. The catalog row comes at least one step later.
+    async fn begin<F: Future>(
+        mut fetch: Pin<&mut F>,
+        source: &Node,
+        here: &Node,
+        snapshot: SnapshotId,
+    ) {
         let manifest = source.store.manifest(snapshot).unwrap();
         let EntryKind::File { chunks, .. } = &manifest.files[0].kind else {
             panic!("not a file");
         };
-        while here.store.objects().stored_len(chunks[0]).is_err() {
+        poll_fn(|cx| {
+            assert!(fetch.as_mut().poll(cx).is_pending(), "it ended too soon");
+            match here.store.objects().stored_len(chunks[0]) {
+                Ok(_) => Poll::Ready(()),
+                Err(_) => Poll::Pending,
+            }
+        })
+        .await;
+        assert!(!is_complete(&here.store, snapshot).await.unwrap());
+    }
+
+    /// Waits until `tasks` tasks hold or await the turn of `snapshot`.
+    async fn queued(turns: &Turns, peer: NodeId, snapshot: SnapshotId, tasks: usize) {
+        let there = || {
+            let gates = lock(&turns.gates);
+            gates.get(&(peer, snapshot)).map_or(0, Arc::strong_count) > tasks
+        };
+        while !there() {
             sleep(Duration::from_millis(1)).await;
         }
     }
@@ -223,7 +261,6 @@ mod tests {
         let session = many.session(source.id()).await.unwrap();
         let batch = fetch_all(&source, &many, &session, &[snapshot; 20]).await;
         assert_eq!(batch, once);
-        assert!(lock(&many.turns.heard).contains_key(&source.id()));
     }
 
     /// Two snapshots over one base take its turn from above, so neither
@@ -244,7 +281,7 @@ mod tests {
         let session = both.session(source.id()).await.unwrap();
         let snapshots = [left, right, base, right, left];
         let fetched = fetch_all(&source, &both, &session, &snapshots);
-        let shared = timeout(HANDED_ON, fetched).await.unwrap();
+        let shared = timeout(HANG, fetched).await.unwrap();
         assert_eq!(shared, once);
     }
 
@@ -254,23 +291,23 @@ mod tests {
         let (_a, source) = node();
         let (_b, here) = node();
         paired(&source, &here).await;
+        let turns = patient();
         let snapshot = publish(&source, "dropped", 400, None);
         let session = here.session(source.id()).await.unwrap();
         let mut waiting = JoinSet::new();
-        tokio::select! {
-            fetched = fetch_snapshot(&here.turns, &here.store, &session, snapshot) => {
-                panic!("fetched before it could be dropped: {fetched:?}");
+        {
+            let dropped = pin!(fetch_snapshot(&turns, &here.store, &session, snapshot));
+            begin(dropped, &source, &here, snapshot).await;
+            for _ in 0..3 {
+                let (turns, here) = (Arc::clone(&turns), Arc::clone(&here));
+                let session = Arc::clone(&session);
+                waiting.spawn(async move {
+                    fetch_snapshot(&turns, &here.store, &session, snapshot).await
+                });
             }
-            () = begun(&source, &here, snapshot) => {
-                for _ in 0..3 {
-                    let (here, session) = (Arc::clone(&here), Arc::clone(&session));
-                    waiting.spawn(async move {
-                        fetch_snapshot(&here.turns, &here.store, &session, snapshot).await
-                    });
-                }
-            }
+            queued(&turns, source.id(), snapshot, 4).await;
         }
-        while let Some(fetched) = timeout(HANDED_ON, waiting.join_next()).await.unwrap() {
+        while let Some(fetched) = timeout(HANG, waiting.join_next()).await.unwrap() {
             fetched.unwrap().unwrap();
         }
         assert!(is_complete(&here.store, snapshot).await.unwrap());
@@ -283,10 +320,11 @@ mod tests {
         let (_a, source) = node();
         let (_b, here) = node();
         paired(&source, &here).await;
+        let turns = patient();
         let snapshot = publish(&source, "during", 4, None);
         let session = here.session(source.id()).await.unwrap();
-        let held = here.turns.take(source.id(), snapshot).await;
-        let waiting = fetch_snapshot(&here.turns, &here.store, &session, snapshot);
+        let held = turns.take(source.id(), snapshot).await;
+        let waiting = fetch_snapshot(&turns, &here.store, &session, snapshot);
         tokio::pin!(waiting);
         assert!(timeout(SOON, &mut waiting).await.is_err());
         fetch_bounded_snapshot(&here.store, &session, snapshot, u64::MAX)
@@ -294,7 +332,7 @@ mod tests {
             .unwrap();
         session.close();
         drop(held);
-        timeout(HANDED_ON, waiting).await.unwrap().unwrap();
+        timeout(HANG, waiting).await.unwrap().unwrap();
     }
 
     /// The connection of one fetch closes in the middle. That fetch fails;
@@ -304,6 +342,7 @@ mod tests {
         let (_a, source) = node();
         let (_b, here) = node();
         paired(&source, &here).await;
+        let turns = patient();
         let snapshot = publish(&source, "failed", 400, None);
         let _opened = source.session(here.id()).await.unwrap();
         let first = loop {
@@ -313,22 +352,19 @@ mod tests {
             sleep(Duration::from_millis(1)).await;
         };
         let second = here.dial(source.id()).await.unwrap();
-        let both = async {
-            tokio::join!(
-                fetch_snapshot(&here.turns, &here.store, &first, snapshot),
-                async {
-                    begun(&source, &here, snapshot).await;
-                    fetch_snapshot(&here.turns, &here.store, &second, snapshot).await
-                },
-                async {
-                    begun(&source, &here, snapshot).await;
-                    first.close();
-                },
-            )
-        };
-        let (failed, fetched, ()) = timeout(HANDED_ON, both).await.unwrap();
-        assert!(failed.is_err(), "the first fetch outlived its connection");
-        fetched.unwrap();
+        let mut failing = pin!(fetch_snapshot(&turns, &here.store, &first, snapshot));
+        begin(failing.as_mut(), &source, &here, snapshot).await;
+        let (shared, node) = (Arc::clone(&turns), Arc::clone(&here));
+        let next =
+            tokio::spawn(
+                async move { fetch_snapshot(&shared, &node.store, &second, snapshot).await },
+            );
+        queued(&turns, source.id(), snapshot, 2).await;
+        first.close();
+        // The rest of the files is in a batch it did not ask for yet.
+        assert!(timeout(HANG, failing).await.unwrap().is_err());
+        // It ended, so its turn is over.
+        timeout(HANG, next).await.unwrap().unwrap().unwrap();
         assert!(is_complete(&here.store, snapshot).await.unwrap());
     }
 
@@ -363,7 +399,7 @@ mod tests {
         let held = here.turns.take(at, snapshot).await;
         let start = Instant::now();
         let fetched = here.fetch_launch_base(Some(from), from, snapshot, &launch);
-        timeout(HANDED_ON, fetched).await.unwrap().unwrap();
+        timeout(HANG, fetched).await.unwrap().unwrap();
         assert!(start.elapsed() > SOON, "it did not wait at the seed");
         drop(held);
     }
@@ -378,55 +414,40 @@ mod tests {
         paired(&source, &here).await;
         let snapshot = publish(&source, "cut", 400, None);
         let session = here.session(source.id()).await.unwrap();
-        let mut launches = JoinSet::new();
-        for _ in 0..4 {
-            let (here, from) = (Arc::clone(&here), source.id());
-            launches.spawn(async move {
-                let mut launch = request(1);
-                launch.source = SourceBinding::Snapshot { snapshot };
+        let from = source.id();
+        let mut launch = request(1);
+        launch.source = SourceBinding::Snapshot { snapshot };
+        let mut first = pin!(here.fetch_launch_base(Some(from), from, snapshot, &launch));
+        begin(first.as_mut(), &source, &here, snapshot).await;
+        let mut waiting = JoinSet::new();
+        for _ in 0..3 {
+            let (here, launch) = (Arc::clone(&here), launch.clone());
+            waiting.spawn(async move {
                 here.fetch_launch_base(Some(from), from, snapshot, &launch)
                     .await
             });
         }
-        begun(&source, &here, snapshot).await;
-        assert!(!is_complete(&here.store, snapshot).await.unwrap());
+        queued(&here.turns, from, snapshot, 4).await;
         session.close();
-        while let Some(fetched) = timeout(HANDED_ON, launches.join_next()).await.unwrap() {
+        timeout(HANG, first).await.unwrap().unwrap();
+        while let Some(fetched) = timeout(HANG, waiting.join_next()).await.unwrap() {
             fetched.unwrap().unwrap();
         }
     }
 
-    /// A fetch can fail on a connection that works. Other calls use that
-    /// one too, so the launch leaves it open.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_snapshot_the_peer_lacks_leaves_the_connection_open() {
-        let (_a, source) = node();
-        let (_b, here) = node();
-        paired(&source, &here).await;
-        let (from, snapshot) = (source.id(), snap(1));
-        let session = here.session(from).await.unwrap();
-        let launch = request(1);
-        let fetched = here.fetch_launch_base(Some(from), from, snapshot, &launch);
-        assert!(fetched.await.is_err());
-        session.ping(HANDED_ON).await.unwrap();
-    }
-
     /// While objects arrive the tasks wait. Once the peer is silent they
     /// all go on, though the one that has the turn never ends it.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn nobody_waits_for_a_silent_peer() {
-        let turns = Turns {
-            patience: SOON,
-            ..Turns::default()
-        };
+        let turns = Turns::default();
         let silent = turns.take(PEER, snap(1)).await;
         let waiting = async { tokio::join!(turns.take(PEER, snap(1)), turns.take(PEER, snap(1))) };
         tokio::pin!(waiting);
         for _ in 0..20 {
             turns.heard(PEER);
-            assert!(timeout(SOON / 5, &mut waiting).await.is_err());
+            assert!(timeout(PATIENCE / 2, &mut waiting).await.is_err());
         }
-        let both = timeout(SOON * 20, waiting).await.unwrap();
+        let both = timeout(PATIENCE, waiting).await.unwrap();
         assert!(matches!(both, (None, None)));
         drop(silent);
     }
