@@ -106,6 +106,8 @@ pub struct Node {
     opened: Mutex<HashMap<(NodeId, Side), Arc<Session>>>,
     /// One gate per peer that a dial to it holds.
     dialing: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
+    /// The peers a task dials because jobs still run there (`relink`).
+    pub(crate) relinking: Mutex<BTreeSet<NodeId>>,
     pub(crate) harness_config: HarnessConfig,
     control: Mutex<Option<UnixListener>>,
     model_gate: Mutex<Option<UnixListener>>,
@@ -242,6 +244,7 @@ impl Node {
             serve_limits: ServeLimits::new(),
             opened: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashMap::new()),
+            relinking: Mutex::default(),
             harness_config,
             control: Mutex::new(Some(control)),
             model_gate: Mutex::new(model_gate),
@@ -444,6 +447,8 @@ impl Node {
                 opened.remove(&(peer, side));
             }
             node.keep_another(&opened, peer, &session);
+            drop(opened);
+            node.relink(peer);
         });
     }
 

@@ -10,12 +10,15 @@ use std::time::{Duration, Instant};
 
 use fabric_core::id::{NodeId, SnapshotId};
 use fabric_core::managed::launch::LaunchRequest;
-use fabric_core::managed::{Generation, SourceBinding};
+use fabric_core::managed::{Generation, GrantToken, SourceBinding};
+use fabric_net::rpc::Session;
 use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
 
 use crate::error::NodeError;
 use crate::node::Node;
+use crate::ops::SHORT_DEADLINE;
+use crate::relink::LINK_WAIT;
 use crate::transfer::{fetch_recovery_snapshot, fetch_snapshot, log_transfer_phase};
 
 const MAX_BYTES: u64 = 64 * 1024;
@@ -137,14 +140,45 @@ impl Node {
                 return Ok(());
             }
         }
-        if request.initial_checkpoint == Some(snapshot) {
-            let start = Instant::now();
-            let session = self.session(origin).await?;
-            log_transfer_phase(Some(request.token), "checkpoint_session", start);
-            return fetch_recovery_snapshot(&self.store, &session, snapshot, request.token).await;
+        let token = (request.initial_checkpoint == Some(snapshot)).then_some(request.token);
+        let start = Instant::now();
+        let first = match self.session(origin).await {
+            Ok(session) => {
+                log_transfer_phase(token, "checkpoint_session", start);
+                let Err(error) = self.fetch_base(&session, snapshot, token).await else {
+                    return Ok(());
+                };
+                // A connection that answers is not at fault, and other
+                // calls may use it.
+                if session.ping(SHORT_DEADLINE).await.is_ok() {
+                    return Err(error);
+                }
+                self.forget(origin, &session);
+                error
+            }
+            Err(error) => error,
+        };
+        // The authority sent this launch over a connection that ended since.
+        // Where this node cannot dial it, it dials here again (`relink`).
+        if from != Some(origin) {
+            return Err(first);
         }
-        let session = self.session(origin).await?;
-        fetch_snapshot(&self.store, &session, snapshot).await
+        let Some(session) = self.linked(origin, LINK_WAIT).await else {
+            return Err(first);
+        };
+        self.fetch_base(&session, snapshot, token).await
+    }
+
+    async fn fetch_base(
+        &self,
+        session: &Session,
+        snapshot: SnapshotId,
+        token: Option<GrantToken>,
+    ) -> Result<(), NodeError> {
+        match token {
+            Some(token) => fetch_recovery_snapshot(&self.store, session, snapshot, token).await,
+            None => fetch_snapshot(&self.store, session, snapshot).await,
+        }
     }
 }
 
