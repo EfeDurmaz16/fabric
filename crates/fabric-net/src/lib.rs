@@ -22,6 +22,8 @@ pub mod endpoint;
 pub mod frame;
 pub mod identity;
 mod idle;
+#[cfg(feature = "iroh")]
+pub mod iroh;
 mod mux;
 pub mod peers;
 mod pipe;

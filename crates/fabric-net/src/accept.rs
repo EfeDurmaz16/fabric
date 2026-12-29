@@ -37,6 +37,7 @@ pub(crate) const MAX_PER_SOURCE: usize = 4;
 const QUEUE: usize = 16;
 
 /// The finished connections of one listener, in the order their handshakes ended.
+#[derive(Debug)]
 pub(crate) struct Inbox {
     queue: Mutex<mpsc::Receiver<Box<dyn Connection>>>,
     accept_loop: AbortHandle,

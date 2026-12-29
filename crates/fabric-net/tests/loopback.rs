@@ -46,6 +46,50 @@ type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 const DEADLINE: Duration = Duration::from_secs(5);
 const BOTH: [TransportKind; 2] = [TransportKind::Quic, TransportKind::TcpTls];
 
+/// The wires a test runs over: both, or iroh alone when `FABRIC_TRIAL_PATHS`
+/// names its paths (`direct`, `relay` or `all`). The last two need a relay,
+/// given as `FABRIC_TRIAL_RELAY` (`ip:port`) and `FABRIC_TRIAL_ROOT` (a DER file).
+fn kinds() -> Vec<TransportKind> {
+    if cfg!(feature = "iroh") && std::env::var_os("FABRIC_TRIAL_PATHS").is_some() {
+        vec![TransportKind::Iroh]
+    } else {
+        BOTH.to_vec()
+    }
+}
+
+#[cfg(feature = "iroh")]
+fn bind_iroh(
+    identity: &NodeIdentity,
+    trust: Arc<dyn Trust>,
+    addr: SocketAddr,
+) -> Result<Arc<dyn Transport>, TransportError> {
+    use fabric_net::iroh::{IrohTransport, Paths, Relay};
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    let mode = env("FABRIC_TRIAL_PATHS");
+    let relay = (mode != "direct").then(|| Relay {
+        url: format!("https://{}", env("FABRIC_TRIAL_RELAY")),
+        quic_port: env("FABRIC_TRIAL_RELAY")
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok()),
+        root: std::fs::read(env("FABRIC_TRIAL_ROOT")).ok(),
+    });
+    let paths = if mode == "relay" {
+        Paths::RelayOnly
+    } else {
+        Paths::All
+    };
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            let bound = IrohTransport::bind(identity, trust, addr, relay.as_ref(), paths).await?;
+            if relay.is_some() {
+                bound.online().await;
+            }
+            Ok(Arc::new(bound) as Arc<dyn Transport>)
+        })
+    })
+}
+
 #[derive(Debug)]
 struct Paired(Vec<NodeId>);
 
@@ -89,6 +133,10 @@ impl Node {
         Ok(match kind {
             TransportKind::Quic => Arc::new(QuicTransport::bind(&self.identity, trust, addr)?),
             TransportKind::TcpTls => Arc::new(TcpTlsTransport::bind(&self.identity, trust, addr)?),
+            #[cfg(feature = "iroh")]
+            TransportKind::Iroh => bind_iroh(&self.identity, trust, addr)?,
+            #[cfg(not(feature = "iroh"))]
+            TransportKind::Iroh => return Err(TransportError::EndpointClosed),
         })
     }
 }
@@ -265,7 +313,7 @@ async fn connect(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paired_nodes_exchange_hello_and_ping() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id()])?;
@@ -300,7 +348,7 @@ async fn paired_nodes_exchange_hello_and_ping() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dial_to_the_wrong_node_id_fails_inside_the_handshake() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b, c) = (Node::new()?, Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id(), c.id()])?;
@@ -378,7 +426,7 @@ async fn a_refused_dial_does_not_fall_back_to_tcp() -> TestResult {
 /// verifier inside it reads no file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pairing_written_after_bind_is_honoured_at_the_next_handshake() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let dir = tempfile::tempdir()?;
         let book = dir.path().join("peers");
@@ -398,7 +446,7 @@ async fn a_pairing_written_after_bind_is_honoured_at_the_next_handshake() -> Tes
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unpaired_dialer_is_refused_at_accept() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let server = b.bind(kind, &[])?;
         let client = a.bind(kind, &[b.id()])?;
@@ -434,7 +482,7 @@ async fn an_unpaired_dialer_is_refused_at_accept() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversized_frame_gets_no_answer_and_the_connection_survives() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id()])?;
@@ -468,7 +516,7 @@ async fn an_oversized_frame_gets_no_answer_and_the_connection_survives() -> Test
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_peer_trips_the_call_deadline() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id()])?;
@@ -557,7 +605,7 @@ async fn a_job_request_past_its_budget_still_runs_to_its_end() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hello_naming_another_node_is_refused_by_the_acceptor() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b, c) = (Node::new()?, Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id()])?;
@@ -594,7 +642,7 @@ fn chunk_set(count: usize) -> BTreeMap<ChunkId, Vec<u8>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chunk_transfer_resumes_after_the_connection_drops() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id()])?;
@@ -684,7 +732,7 @@ async fn a_chunk_transfer_resumes_after_the_connection_drops() -> TestResult {
 async fn concurrent_streams_do_not_cross_under_backpressure() -> TestResult {
     const STREAMS: u8 = 3;
     const LEN: usize = 3 << 20;
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id()])?;
@@ -751,7 +799,7 @@ async fn concurrent_streams_do_not_cross_under_backpressure() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_read_later_does_not_hold_up_the_one_read_now() -> TestResult {
     const LEN: usize = 4 << 20;
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id()])?;
@@ -839,7 +887,7 @@ async fn a_dial_whose_handshake_never_finishes_ends_at_the_dial_timeout() -> Tes
 /// connection open, as a QUIC stream does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_connection_handle_keeps_its_live_streams() -> TestResult {
-    for kind in BOTH {
+    for kind in kinds() {
         let (a, b) = (Node::new()?, Node::new()?);
         let server = b.bind(kind, &[a.id()])?;
         let client = a.bind(kind, &[b.id()])?;

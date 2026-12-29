@@ -179,7 +179,7 @@ async fn accept_loop(endpoint: quinn::Endpoint, handshakes: Handshakes) {
 
 /// The bytes a peer may send on one stream before this node reads them:
 /// quinn's default, named here so `CONNECTION_WINDOW` can count it.
-const STREAM_WINDOW: u32 = 1_250_000;
+pub(crate) const STREAM_WINDOW: u32 = 1_250_000;
 
 /// The bytes a peer may send on all the streams of one connection before
 /// this node reads them. quinn sets no such bound by default, so a paired

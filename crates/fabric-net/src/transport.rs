@@ -35,6 +35,8 @@ pub enum TransportKind {
     Quic,
     /// TLS over TCP with a stream multiplexer: the fallback when UDP is blocked.
     TcpTls,
+    /// QUIC of the iroh crate, through a relay or a hole punched in the NATs (trial).
+    Iroh,
 }
 
 impl fmt::Display for TransportKind {
@@ -42,6 +44,7 @@ impl fmt::Display for TransportKind {
         f.write_str(match self {
             TransportKind::Quic => "quic",
             TransportKind::TcpTls => "tcp+tls",
+            TransportKind::Iroh => "iroh",
         })
     }
 }
