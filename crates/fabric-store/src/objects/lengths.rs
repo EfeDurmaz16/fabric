@@ -59,6 +59,16 @@ impl ObjectStore {
         Ok(lengths)
     }
 
+    /// The length each object's frame header records, in request order. A
+    /// publish asks for them one at a time per store, so it takes no gate.
+    pub(crate) fn content_lens(&self, ids: &[ChunkId]) -> Result<Vec<u64>, ObjectError> {
+        let read = |part: &[ChunkId]| -> Result<Vec<u64>, ObjectError> {
+            part.iter().map(|&id| self.content_len(id)).collect()
+        };
+        let lens: Result<Vec<_>, _> = map_blocks(ids, BLOCK, read).into_iter().collect();
+        Ok(lens?.concat())
+    }
+
     fn verify_window(&self, ids: &[ChunkId], cache: &Lengths) -> Result<Vec<Proof>, ObjectError> {
         let verify = |part: &[ChunkId]| -> Result<Vec<Proof>, ObjectError> {
             part.iter()
