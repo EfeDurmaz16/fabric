@@ -18,10 +18,15 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
 use fabric_core::id::{ChunkId, SnapshotId};
-use fabric_core::path::RelPath;
-use fabric_core::snapshot::{CacheEntry, CarryState, Entry, EntryKind, Mode, SnapshotManifest};
+use fabric_core::path::{AbsPath, RelPath};
+use fabric_core::snapshot::{
+    CacheEntry, CarryState, Entry, EntryKind, HarnessState, Mode, Platform, SnapshotManifest,
+};
 
-use super::{CaptureError, CaptureRequest, add_parents, capture, is_native_addon};
+use super::{
+    CaptureError, CaptureReport, CaptureRequest, Capturer, add_parents, is_native_addon, list_tree,
+    root_meta,
+};
 use crate::store::{Store, StoreError};
 use crate::writer::TreeWriter;
 
@@ -121,10 +126,33 @@ pub fn import_listed(
         policy: &policy,
         ..*req
     };
-    let mut manifest = capture(store, &copied)?.manifest;
-    manifest.caches = cache_rows(req, &listed)?;
-    manifest.left_behind.clear();
-    manifest.files = entries(req, &listed, directory, manifest.files, &base)?;
+    let mut capturer = Capturer {
+        store,
+        req: &copied,
+        report: CaptureReport::default(),
+    };
+    let found = list_tree(req.root)?.found;
+    let (copied, _) = capturer.classify_and_store(req.root, found)?;
+    let manifest = SnapshotManifest {
+        job_id: req.job_id,
+        root: (req.root.to_str())
+            .and_then(|text| AbsPath::parse(text).ok())
+            .ok_or(ListedError::Unusable("not a normalized UTF-8 path"))?,
+        root_meta: Some(root_meta(req.root)?),
+        parent: None,
+        created_at: req.created_at,
+        created_by: req.created_by,
+        platform: Platform {
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+        },
+        git: None,
+        files: entries(req, &listed, directory, copied, &base)?,
+        harness_state: HarnessState::default(),
+        env_spec: None,
+        caches: cache_rows(req, &listed)?,
+        left_behind: Vec::new(),
+    };
     // This looks for every object, as for any other snapshot.
     Ok(store.publish(&manifest)?)
 }
@@ -226,7 +254,7 @@ mod tests {
     use fabric_core::id::{JobId, NodeId};
 
     use super::*;
-    use crate::capture::UnmeasuredKeys;
+    use crate::capture::{UnmeasuredKeys, capture};
     use crate::objects::ChunkParams;
     use crate::policy::IgnorePolicy;
 
@@ -287,10 +315,13 @@ mod tests {
 
         /// What a snapshot holds, apart from its times and origin.
         fn held(&self, id: SnapshotId) -> impl PartialEq + std::fmt::Debug + use<> {
-            let made = self.store.manifest(id).unwrap();
-            let files = made.files.into_iter().map(|e| (e.rel_path, e.kind, e.mode));
-            let root = made.root_meta.map(|meta| meta.mode);
-            (files.collect::<Vec<_>>(), made.caches, root)
+            let mut made = self.store.manifest(id).unwrap();
+            for entry in &mut made.files {
+                entry.mtime_ns = 0;
+            }
+            made.root_meta.as_mut().unwrap().mtime_ns = 0;
+            made.root = AbsPath::parse("/").unwrap();
+            made
         }
     }
 
