@@ -6,15 +6,16 @@ use std::path::{Path, PathBuf};
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
-    AttemptStatus, CheckpointAck, Command, CoveredPath, CutDigest, DomainError, Envelope,
-    FenceVerdict, Generation, GrantToken, Intent, JobPolicy, ManagedEvent, NewIds, Observation,
-    OperationKey, OperationMark, OperationStatus, ResourceRef, RestartPolicy, SourceBinding,
-    StoredResult, TaskState, WorkRevision,
+    AttemptId, AttemptStatus, CheckpointAck, Command, CoveredPath, CutDigest, DomainError,
+    Envelope, FenceVerdict, Generation, GrantToken, Intent, JobPolicy, ManagedEvent, NewIds,
+    Observation, OperationKey, OperationMark, OperationStatus, ResourceRef, RestartPolicy,
+    SourceBinding, StoredResult, TaskId, TaskState, WorkRevision,
 };
 use fabric_core::path::AbsPath;
 use rusqlite::Connection;
 
 use super::*;
+use crate::audit::EVIDENCE_OF_JOB;
 
 pub(crate) const NODE: NodeId = NodeId::from_bytes([4; 32]);
 
@@ -1213,6 +1214,193 @@ fn the_receipts_read_searches_one_jobs_events() {
         !plan.iter().any(|step| step.starts_with("SCAN events")),
         "{plan:?}"
     );
+}
+
+/// Starts `task`'s next attempt under `key` and reports it running.
+fn next_running(f: &mut Fixture, key: &str, job: JobId, task: TaskId) -> GrantToken {
+    let grant = accepted(&f.submit(key, Some(job), start(task))).operation;
+    f.journal
+        .mark_authority(job, grant, OperationMark::Dispatched, 3_000)
+        .unwrap();
+    let state = f.journal.job(job).unwrap().unwrap();
+    let attempt = state.attempts.last().unwrap();
+    let (attempt, generation) = (attempt.id, attempt.generation);
+    f.journal
+        .observe_authority(
+            job,
+            &Observation::Started {
+                attempt,
+                generation,
+            },
+            3_001,
+        )
+        .unwrap();
+    GrantToken {
+        job,
+        attempt,
+        generation,
+    }
+}
+
+/// Two jobs with their evidence interleaved. The first has every kind of
+/// it over two attempts: one captured, acknowledged and checkpointed with
+/// a cut, one that exited.
+fn two_jobs_with_evidence(f: &mut Fixture) -> [GrantToken; 3] {
+    let (job, first) = running(f);
+    let (other, other_task) = second_capacity_job(f, "create-2");
+    let neighbor = next_running(f, "start-other", other, other_task);
+    let (snapshot, cut) = captured(f, &first, 1);
+    captured(f, &neighbor, 2);
+    f.journal
+        .acknowledge(job, &ack(&first, snapshot, cut), 3_002)
+        .unwrap();
+    let state = f.journal.job(job).unwrap().unwrap();
+    let left = SnapshotId::of(b"left");
+    f.journal
+        .observe_authority(
+            job,
+            &Observation::Checkpointed {
+                attempt: first.attempt,
+                generation: first.generation,
+                snapshot: left,
+                cut: fabric_core::managed::CheckpointCut {
+                    snapshot: left,
+                    receipts: vec![fabric_core::managed::TaskReceipt {
+                        task: state.job.primary,
+                        class: fabric_core::managed::TaskClass::Harness,
+                        status: fabric_core::managed::ReceiptStatus::Checkpointed {
+                            snapshot: left,
+                        },
+                        exit: None,
+                        interrupted: false,
+                        workspace: None,
+                    }],
+                    facts: Vec::new(),
+                    evidence: Vec::new(),
+                },
+            },
+            3_003,
+        )
+        .unwrap();
+    captured(f, &neighbor, 3);
+    let second = next_running(f, "start-2", job, state.job.primary);
+    f.journal
+        .observe_authority(
+            job,
+            &Observation::Exited {
+                attempt: second.attempt,
+                generation: second.generation,
+                outcome: fabric_core::managed::ExitOutcome::Succeeded,
+            },
+            3_004,
+        )
+        .unwrap();
+    [first, second, neighbor]
+}
+
+/// `evidence_rows` finds a job's rows through its events, not by the
+/// `job_id` column. What it returns is what a filter on that column holds:
+/// every kind of evidence, no other job's, and the count of a cut page.
+#[test]
+fn evidence_rows_are_those_a_filter_on_the_job_finds() {
+    let mut f = Fixture::new();
+    let [first, second, neighbor] = two_jobs_with_evidence(&mut f);
+    assert_eq!(
+        rows(
+            &f.path(),
+            "SELECT DISTINCT e.kind || ' ' || v.kind FROM evidence v JOIN events e USING (seq) ORDER BY 1"
+        ),
+        vec![
+            "attempt_observed checkpoint",
+            "attempt_observed exit",
+            "checkpoint_acknowledged checkpoint_ack",
+            "checkpoint_captured checkpoint",
+            "checkpoint_cut_recorded checkpoint",
+        ]
+    );
+    let conn = Connection::open(f.path()).unwrap();
+    for (job, attempt) in [
+        (first.job, None),
+        (first.job, Some(first.attempt)),
+        (first.job, Some(second.attempt)),
+        (first.job, Some(neighbor.attempt)),
+        (neighbor.job, None),
+    ] {
+        let filtered: Vec<(Vec<u8>, u64, String, String, u64)> = conn
+            .prepare(
+                "SELECT v.evidence_id, v.seq, v.kind, v.ref, e.at_ms
+                 FROM evidence v JOIN events e ON e.seq = v.seq
+                 WHERE v.job_id = ?1 AND (?2 IS NULL OR v.attempt_id = ?2) ORDER BY v.seq",
+            )
+            .unwrap()
+            .query_map(
+                rusqlite::params![job.to_bytes(), attempt.map(AttemptId::to_bytes)],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, i64>(1)?.unsigned_abs(),
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, i64>(4)?.unsigned_abs(),
+                    ))
+                },
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for limit in 0..=7u32 {
+            let (rows, total) = f.journal.evidence_rows(job, attempt, limit).unwrap();
+            assert_eq!(total, filtered.len() as u64, "{attempt:?}, limit {limit}");
+            let rows: Vec<_> = rows
+                .into_iter()
+                .map(|r| (r.evidence.to_vec(), r.seq, r.kind, r.reference, r.at_ms))
+                .collect();
+            let cut = filtered.len().saturating_sub(limit as usize);
+            assert_eq!(rows, filtered[cut..], "{attempt:?}, limit {limit}");
+        }
+    }
+}
+
+/// Neither statement of `evidence_rows` scans a table, with no statistics
+/// in the file or with those taken when one job had one evidence row.
+#[test]
+fn the_evidence_reads_search_one_jobs_events() {
+    let mut f = Fixture::new();
+    let [first, ..] = two_jobs_with_evidence(&mut f);
+    for analyzed in [false, true] {
+        if analyzed {
+            f.journal
+                .conn
+                .execute_batch(
+                    "ANALYZE;
+                     UPDATE sqlite_stat1 SET stat = '9 9 1' WHERE idx = 'events_by_job';
+                     UPDATE sqlite_stat1 SET stat = '1 1' WHERE tbl = 'evidence';",
+                )
+                .unwrap();
+            f.reopen();
+        }
+        for sql in [
+            format!("SELECT v.seq, e.at_ms {EVIDENCE_OF_JOB} ORDER BY e.seq DESC LIMIT 9"),
+            format!("SELECT COUNT(*) {EVIDENCE_OF_JOB}"),
+        ] {
+            let plan: Vec<String> = f
+                .journal
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(
+                    rusqlite::params![first.job.to_bytes(), None::<[u8; 16]>],
+                    |r| r.get(3),
+                )
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert!(
+                !plan.is_empty() && !plan.iter().any(|step| step.starts_with("SCAN")),
+                "analyzed {analyzed}: {plan:?}"
+            );
+        }
+    }
 }
 
 pub(crate) fn second_capacity_job(

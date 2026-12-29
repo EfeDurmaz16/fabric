@@ -409,7 +409,7 @@ As built, version 1 differs from the DDL above in these columns, and `crates/fab
 - `tasks.kind` is `primary` or `child`, and `tasks.kind_body` holds the framed `TaskKind` with its label; an index on `(job_id, created_rev)`.
 - `attempts.resource` is the framed `ResourceRef` (a BLOB), `attempts.granted_by` references the granting operation, and `attempts.status_body` holds the framed `AttemptStatus`; `last_checkpoint` checks `length = 32`.
 - `events.revision` checks `>= 1`.
-- `evidence_id` is the first 16 bytes of the event's digest; an evidence row is written for a checkpoint (`ref` is the snapshot id) and for an attempt that exits (`ref` is the status).
+- `evidence_id` is the first 16 bytes of the event's digest, and `inspect` finds a job's evidence by it; an evidence row is written for a checkpoint (`ref` is the snapshot id) and for an attempt that exits (`ref` is the status).
 
 Rules the adapter keeps:
 

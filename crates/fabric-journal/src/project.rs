@@ -764,7 +764,8 @@ pub(crate) fn write_transition(
 }
 
 /// Records evidence for an attempt's checkpoint, acknowledgement or end:
-/// a reference, never a claim.
+/// a reference, never a claim. `Journal::evidence_rows` finds a row only
+/// by an id made from its event's digest, as here.
 #[allow(
     clippy::too_many_arguments,
     reason = "one row's columns, written from one place"
