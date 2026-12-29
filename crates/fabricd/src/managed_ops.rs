@@ -121,7 +121,7 @@ impl Node {
                 let source = match &source {
                     ManagedSource::Repository { path } => repository(path)?,
                     ManagedSource::Directory { path } => {
-                        let snapshot = self.import_directory(path, &[], None).await?;
+                        let snapshot = self.import_directory(path, &[]).await?;
                         SourceBinding::Snapshot { snapshot }
                     }
                     remote => {
@@ -441,9 +441,7 @@ impl Node {
                 export_allowlist,
                 known,
             } => {
-                let snapshot = self
-                    .import_directory(&path, &export_allowlist, known)
-                    .await?;
+                let snapshot = self.import_over(&path, &export_allowlist, known).await?;
                 Ok(Reply::ManagedImport(fabric_client::api::Imported {
                     snapshot,
                 }))
@@ -650,6 +648,15 @@ impl Node {
         &self,
         path: &SystemPath,
         export_allowlist: &[String],
+    ) -> Result<fabric_core::id::SnapshotId, NodeError> {
+        self.import_over(path, export_allowlist, None).await
+    }
+
+    /// As `import_directory`. With `known`, `path` lacks files that snapshot holds.
+    async fn import_over(
+        &self,
+        path: &SystemPath,
+        export_allowlist: &[String],
         known: Option<fabric_core::id::SnapshotId>,
     ) -> Result<fabric_core::id::SnapshotId, NodeError> {
         let directory = path
@@ -776,7 +783,7 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("file"), "bytes").unwrap();
         let source = SystemPath::parse(source.to_str().unwrap()).unwrap();
-        node.import_directory(&source, &[], None).await.unwrap()
+        node.import_directory(&source, &[]).await.unwrap()
     }
 
     /// The CLI may name a snapshot it remembers. A job that was admitted with
