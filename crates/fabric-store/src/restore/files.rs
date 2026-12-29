@@ -26,6 +26,7 @@ use fabric_core::snapshot::{Entry, EntryKind};
 
 use super::{Durability, RestoreError, Written, io_err};
 use crate::checkpoint;
+use crate::durable;
 use crate::objects::ObjectStore;
 use crate::writer::{FileMaker, TreeWriter};
 
@@ -339,7 +340,7 @@ impl Tree<'_> {
         if self.flush {
             // Plain fsync(2); the parent directory's F_FULLFSYNC after the
             // rename flushes the device cache once for all of them.
-            rustix::fs::fsync(&file).map_err(|e| io(e.into()))?;
+            durable::flush_file(&file).map_err(io)?;
         }
         worker.spend(FILE_COST + written);
         block.bytes += written;
@@ -354,11 +355,16 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
+    use fabric_core::id::{JobId, NodeId};
     use fabric_core::path::RelPath;
     use fabric_core::snapshot::Mode;
 
     use super::*;
+    use crate::capture::{CaptureRequest, UnmeasuredKeys, capture};
     use crate::objects::ChunkParams;
+    use crate::policy::IgnorePolicy;
+    use crate::restore::{RestoreRequest, Verify, restore};
+    use crate::store::Store;
     use crate::writer::WriteError;
 
     type Fallible = Result<(), Box<dyn std::error::Error>>;
@@ -510,6 +516,141 @@ mod tests {
         fs::write(path, "not from this restore")?;
         fixture.tree().write(&files).unwrap_err();
         assert_eq!(fixture.read(there)?, b"not from this restore");
+        Ok(())
+    }
+
+    /// What was flushed on this thread since the last call: inodes and lengths, and mtimes.
+    fn flushes() -> (Vec<(u64, u64)>, Vec<i64>) {
+        (durable::flushed::take(), durable::MTIMES.take())
+    }
+
+    /// What `flushes` says after each of `entries` was flushed once, as it is now.
+    fn all_flushed(tree: &Path, entries: &[Entry]) -> (Vec<(u64, u64)>, Vec<i64>) {
+        let id = |entry: &Entry| {
+            let file = fs::File::open(tree.join(entry.rel_path.as_str())).unwrap();
+            durable::flushed::id(&file).unwrap()
+        };
+        let mtime = |entry: &Entry| i64::try_from(entry.mtime_ns).unwrap();
+        (
+            entries.iter().map(id).collect(),
+            entries.iter().map(mtime).collect(),
+        )
+    }
+
+    /// Before the next file is made, and so before any folder is flushed or
+    /// renamed, each file is flushed with all its bytes and its mtime. A
+    /// thread that helps does the same.
+    #[test]
+    fn each_file_is_flushed_complete_and_only_under_power_loss() {
+        for helper in [false, true] {
+            for flush in [true, false] {
+                let fixture = Fixture::new();
+                let entries = fixture.files(BLOCK);
+                let tree = Tree {
+                    flush,
+                    ..fixture.tree()
+                };
+                let mut maker = fixture.writer.maker();
+                let mut worker = if helper {
+                    fixture.line.helper().unwrap()
+                } else {
+                    fixture.line.caller()
+                };
+                let root = fixture.dir.path().join("tree");
+                flushes();
+                for entry in &entries {
+                    let mut block = Block::default();
+                    tree.write_block(&[entry], &mut maker, &mut worker, &mut block, false);
+                    assert!(block.error.is_none());
+                    let one = all_flushed(&root, std::slice::from_ref(entry));
+                    let expected = if flush { one } else { Default::default() };
+                    assert_eq!(flushes(), expected, "helper {helper}, flush {flush}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_flush_fails_the_restore() {
+        let fixture = Fixture::new();
+        let mut entry = fixture.file("lost", b"text");
+        entry.mtime_ns = u64::try_from(durable::FAILS).unwrap();
+        for flush in [true, false] {
+            let tree = Tree {
+                flush,
+                ..fixture.tree()
+            };
+            assert_eq!(tree.write(&[&entry]).is_err(), flush);
+            fixture.writer.remove_file(&entry.rel_path).unwrap();
+        }
+    }
+
+    /// A whole restore: the promise it was asked for reaches the files, of
+    /// the workspace and of the harness state, and the folder that holds the
+    /// restored tree is flushed after all of them.
+    #[test]
+    fn a_restore_flushes_its_files_before_the_rename_is_made_durable() -> Fallible {
+        let fixture = Fixture::new();
+        let root = fixture.dir.path();
+        let (work, state) = (root.join("work"), root.join("hstate"));
+        for (dir, names) in [(&work, ["a", "b", "c"]), (&state, ["x", "y", "z"])] {
+            fs::create_dir(dir)?;
+            for name in names {
+                fs::write(dir.join(name), name.repeat(usize::from(name.as_bytes()[0])))?;
+            }
+        }
+        let mut store = Store::create(&root.join("full"), ChunkParams::DEFAULT)?;
+        let captured = capture(
+            &store,
+            &CaptureRequest {
+                root: &work,
+                job_id: JobId::from_bytes([7; 16]),
+                created_by: NodeId::from_bytes([1; 32]),
+                created_at: 1_760_000_000_000,
+                parent: None,
+                policy: &IgnorePolicy::default(),
+                carry_keys: &UnmeasuredKeys,
+                harness_state: Some(&state),
+                env_spec: None,
+                allow_large_untracked: false,
+            },
+        )?;
+        let snapshot = store.publish(&captured.manifest)?;
+        for durability in [Durability::PowerLoss, Durability::ProcessCrash] {
+            let out = root.join(format!("{durability:?}"));
+            fs::create_dir(&out)?;
+            let (target, harness) = (out.join("work"), out.join("hstate"));
+            flushes();
+            restore(
+                &store,
+                &RestoreRequest {
+                    snapshot,
+                    target: &target,
+                    harness_state: Some(&harness),
+                    verify: Verify::None,
+                    durability,
+                    carry: &|_| true,
+                    label: None,
+                },
+            )?;
+            let (seen, _) = flushes();
+            let parent = durable::flushed::id(&fs::File::open(&out)?)?;
+            let last_rename = seen.iter().rposition(|id| *id == parent).unwrap();
+            for path in ["a", "b", "c"]
+                .map(|name| target.join(name))
+                .into_iter()
+                .chain(["x", "y", "z"].map(|name| harness.join(name)))
+            {
+                let id = durable::flushed::id(&fs::File::open(&path)?)?;
+                let at: Vec<usize> = (0..seen.len()).filter(|i| seen[*i] == id).collect();
+                if durability == Durability::PowerLoss {
+                    assert_eq!(at.len(), 1, "{path:?} in {seen:?}");
+                    assert!(at[0] < last_rename, "{path:?} in {seen:?}");
+                } else {
+                    assert!(at.is_empty(), "{path:?} in {seen:?}");
+                }
+            }
+        }
         Ok(())
     }
 
