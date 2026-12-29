@@ -96,6 +96,19 @@ selections. Deleting `sources/` costs one ordinary run for each. With
 `--include` and with replaced Git objects nothing is remembered. Under a scope
 policy every file is copied on each run.
 
+### A commit that changed some files
+
+`sources/seen/` holds, for the last 16 repositories, the snapshot of the last
+import and a digest of the Git blob ID and of the content of each file up to
+1 MiB. The next commit copies only the other files, writes the path,
+executable bit and content digest of every file to `.fabric/list` in the copy,
+and names that snapshot in `known`. The node applies its exclusions and secret
+patterns to every listed path. It hashes the copied files and takes the others
+from the snapshot by their digest. Anything that does not match, a lost
+object, an older daemon or a damaged memory leads to an ordinary import of
+every file, and `FABRIC_LOG=debug` shows the reason. Every file is also copied
+for names outside ASCII or two names that differ only by case.
+
 ## Local authority standby
 
 Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:
@@ -1948,7 +1961,7 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `managed_continue` | `operation_key`, `job`, optional `expected_revision`, optional `fidelity`, optional `pin` | `ManagedOperation` |
 | `managed_continue_with_harness` | The same fields as `managed_continue` and required `target_harness` (`{"kind":"claude_code"}` or `{"kind":"codex"}`) | `ManagedOperation` |
 | `managed_inspect` | `job` | `Inspection`: the `ManagedJob` of M2 with each task's `class` and last receipt, `placements`, `continuations`, `provider_operations`, `blockers`, `residuals`, `notes`, `parked: bool`; the read writes nothing and sends nothing to a worker (ADR 0022, selection 6) |
-| `managed_import` | `path`, optional `export_allowlist` | `{ snapshot }` |
+| `managed_import` | `path`, optional `export_allowlist`, optional `known` (a snapshot; the directory then holds `.fabric/list` and only the files that snapshot may lack, "A commit that changed some files") | `{ snapshot }` |
 | `facade_mint` | `actor`, `jobs`, `resources`, `expires_ms` | `{ token_id, bearer }`; the bearer is shown once and never stored |
 | `facade_revoke` | `token_id` | `{ revoked }` |
 | `facade_call` | `authority` (a node id; this node's own is allowed), `message` (one facade request as docs/facade-protocol.md defines it) | `{ message }`: the authority's answer, unchanged |

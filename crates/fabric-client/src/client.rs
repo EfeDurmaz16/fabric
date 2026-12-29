@@ -843,6 +843,7 @@ impl Client {
         let request = Request::ManagedImport {
             path,
             export_allowlist,
+            known: None,
         };
         match self.call(&request, on_event).await? {
             Reply::ManagedImport(reply) => Ok(reply),

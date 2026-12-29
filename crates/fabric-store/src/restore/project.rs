@@ -130,10 +130,13 @@ impl Head {
         list_head(root, &mut checkout_policy(&input)?)
     }
 
-    /// Each file's path and whether it is executable.
-    pub fn files(&self) -> impl Iterator<Item = (&str, bool)> {
+    /// Each file's path, whether it is executable, and its blob ID.
+    pub fn files(&self) -> impl Iterator<Item = (&str, bool, &str)> {
         let entries = self.entries.iter();
-        entries.map(|item| (item.rel.as_str(), item.mode == TreeMode::Exec))
+        entries.map(|item| {
+            let executable = item.mode == TreeMode::Exec;
+            (item.rel.as_str(), executable, item.oid.as_str())
+        })
     }
 
     /// The mode, blob ID and path of each file, which decide every byte of a
@@ -153,12 +156,15 @@ impl Head {
         (!self.replaced).then_some(list)
     }
 
-    /// Copies every file to `target`.
-    pub fn copy(&self, target: &Path) -> io::Result<()> {
+    /// Copies each file whose path and blob ID are `wanted` to `target`.
+    pub fn copy(&self, target: &Path, wanted: impl Fn(&str, &str) -> bool) -> io::Result<()> {
         let output = TreeWriter::open(target).map_err(io::Error::other)?;
-        let objects: Vec<_> = self.entries.iter().map(|entry| entry.oid.clone()).collect();
+        let entries: Vec<_> = (self.entries.iter())
+            .filter(|item| wanted(item.rel.as_str(), item.oid.as_str()))
+            .collect();
+        let objects: Vec<_> = entries.iter().map(|entry| entry.oid.clone()).collect();
         cat_file_batch(&self.git, &objects, |index, size, body| {
-            let item = &self.entries[index];
+            let item = entries[index];
             copy_file(&output, &item.rel, item.mode == TreeMode::Exec, size, body)
                 .map_err(|e| io_err(Path::new(item.rel.as_str()), e))
         })
@@ -186,8 +192,8 @@ pub fn stage_project(root: &Path, target: &Path, include: &[RelPath]) -> io::Res
     let mut policy = checkout_policy(&input)?;
     if include.is_empty() {
         let head = list_head(root, &mut policy)?;
-        head.copy(target)?;
-        return Ok(head.files().map(|(path, _)| path.to_owned()).collect());
+        head.copy(target, |_, _| true)?;
+        return Ok(head.files().map(|(path, ..)| path.to_owned()).collect());
     }
     let mut files = Vec::with_capacity(include.len());
     for path in include {

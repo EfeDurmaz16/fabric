@@ -421,6 +421,11 @@ hello_answer/welcome_with_inspect_audit_and_loss_recovery.json /capabilities
 hello_answer/welcome_with_inspect_audit_and_loss_recovery.json /node
 hello_answer/welcome_with_inspect_audit_and_loss_recovery.json /node_version
 hello_answer/welcome_with_inspect_audit_and_loss_recovery.json /type
+hello_answer/welcome_with_known_import.json /api
+hello_answer/welcome_with_known_import.json /capabilities
+hello_answer/welcome_with_known_import.json /node
+hello_answer/welcome_with_known_import.json /node_version
+hello_answer/welcome_with_known_import.json /type
 hello_answer/welcome_with_launch_check.json /api
 hello_answer/welcome_with_launch_check.json /capabilities
 hello_answer/welcome_with_launch_check.json /node
@@ -2656,6 +2661,8 @@ request/managed_drain.json /node
 request/managed_drain.json /op
 request/managed_import.json /op
 request/managed_import.json /path
+request/managed_import_known.json /op
+request/managed_import_known.json /path
 request/managed_import_minimal.json /op
 request/managed_import_minimal.json /path
 request/managed_inspect.json /job

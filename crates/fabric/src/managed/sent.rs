@@ -3,19 +3,26 @@
 //!
 //! What is remembered is found by a digest of every path, mode and blob ID
 //! Fabric may send from `HEAD`, so another file, mode, name or exclusion is
-//! another digest. The node says whether it still holds the snapshot. Whatever
-//! is uncertain copies `HEAD` as before.
+//! another digest. The node says whether it still holds the snapshot. Another
+//! commit of a repository copies only the files not [`Seen`] in the last one.
+//! Whatever is uncertain copies `HEAD` as before.
 
 use std::fs::{self, DirBuilder, File};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use fabric_client::Client;
+use fabric_client::api::{Reply, Request};
 use fabric_core::id::{ChunkId, SnapshotId};
+use fabric_store::capture::listed::write_list;
+use fabric_store::policy::FABRICIGNORE;
 use fabric_store::restore::Head;
 
+use super::batch;
 use super::scope::Scope;
+use super::seen::{self, Seen};
 use super::source::{self, Staged};
 use crate::Refused;
 
@@ -31,6 +38,11 @@ pub(super) struct Sent {
     pub(super) entries: Vec<(String, bool, String)>,
     /// The snapshot an earlier run made. Then no file was copied.
     pub(super) snapshot: Option<SnapshotId>,
+    /// Where the files of this repository are remembered, and those of `head`.
+    repository: PathBuf,
+    seen: Seen,
+    /// The snapshot that holds the files that were not copied, if any was not.
+    pub(super) base: Option<SnapshotId>,
 }
 
 /// As [`source::stage`]. With `known`, a `HEAD` that was sent before is not copied.
@@ -39,10 +51,11 @@ pub(super) fn stage(root: &Path, include: &[PathBuf], known: bool) -> Result<Sta
         return source::stage(root, include);
     }
     let state = crate::state_dir(&crate::home()?)?;
-    stage_head(Head::read(root)?, &state.root().join("sources"), known)
+    stage_head(root, &state.root().join("sources"), known)
 }
 
-fn stage_head(head: Head, memories: &Path, known: bool) -> Result<Staged> {
+fn stage_head(root: &Path, memories: &Path, known: bool) -> Result<Staged> {
+    let head = Head::read(root)?;
     let Some(files) = head.list() else {
         return copy(&head, None);
     };
@@ -52,14 +65,21 @@ fn stage_head(head: Head, memories: &Path, known: bool) -> Result<Staged> {
         memory: memories.join((selection.to_bytes()[0] % SLOTS).to_string()),
         selection,
         entries: (head.files())
-            .map(|(path, executable)| (path.to_owned(), executable, String::new()))
+            .map(|(path, executable, _)| (path.to_owned(), executable, String::new()))
             .collect(),
         snapshot: None,
+        repository: seen::memory(memories, root),
+        seen: Seen::default(),
+        base: None,
         head,
     };
     sent.entries.sort_unstable();
-    if !known || sent.load().is_none() {
+    if !known {
         return sent.copy();
+    }
+    if sent.load().is_none() {
+        let last = Seen::load(&sent.repository).unwrap_or_default();
+        return sent.copy_unseen(&last);
     }
     let files = sent.entries.iter().map(|(path, ..)| path.clone()).collect();
     Staged::new(source::scratch()?, files, Some(sent))
@@ -69,28 +89,82 @@ fn stage_head(head: Head, memories: &Path, known: bool) -> Result<Staged> {
 /// Nothing is remembered then: no goal may get the snapshot of all files.
 pub(super) fn for_scope(mut staged: Staged, scope: Option<&Scope>) -> Result<Staged> {
     match staged.sent.take_if(|_| scope.is_some()) {
-        Some(sent) if sent.snapshot.is_some() => copy(&sent.head, None),
+        Some(sent) if sent.snapshot.is_some() || sent.base.is_some() => copy(&sent.head, None),
         _ => Ok(staged),
     }
 }
 
 fn copy(head: &Head, sent: Option<Sent>) -> Result<Staged> {
     let scratch = source::scratch()?;
-    head.copy(scratch.path())?;
-    let files = head.files().map(|(path, _)| path.to_owned()).collect();
+    head.copy(scratch.path(), |_, _| true)?;
+    let files = head.files().map(|(path, ..)| path.to_owned()).collect();
     Staged::new(scratch, files, sent)
 }
 
 impl Sent {
     /// Copies every file, as if nothing were remembered.
-    pub(super) fn copy(mut self) -> Result<Staged> {
-        self.snapshot = None;
-        let mut staged = copy(&self.head, None)?;
-        for (path, _, digest) in &mut self.entries {
-            *digest = ChunkId::of(&fs::read(staged.path().join(path))?).to_string();
+    pub(super) fn copy(self) -> Result<Staged> {
+        self.copy_unseen(&Seen::default())
+    }
+
+    /// Copies the files whose bytes `last` does not know.
+    fn copy_unseen(mut self, last: &Seen) -> Result<Staged> {
+        let distinct = seen::distinct(self.head.files().map(|(path, ..)| path));
+        // The node judges the files by this copy of the exclusions.
+        let known = |path: &str, blob: &str| {
+            let known = last.digest(blob).filter(|_| distinct);
+            known.filter(|_| path != FABRICIGNORE)
+        };
+        let scratch = source::scratch()?;
+        (self.head).copy(scratch.path(), |path, blob| known(path, blob).is_none())?;
+        (self.snapshot, self.base, self.seen) = (None, None, Seen::default());
+        self.entries.clear();
+        for (path, executable, blob) in self.head.files() {
+            let digest = if let Some(digest) = known(path, blob) {
+                self.base = last.snapshot;
+                self.seen.insert(blob, digest, 0);
+                digest
+            } else {
+                let bytes = fs::read(scratch.path().join(path))?;
+                let digest = ChunkId::of(&bytes);
+                self.seen.insert(blob, digest, bytes.len());
+                digest
+            };
+            (self.entries).push((path.to_owned(), executable, digest.to_string()));
         }
-        staged.sent = Some(self);
-        Ok(staged)
+        self.entries.sort_unstable();
+        let files = self.entries.iter().map(|(path, ..)| path.clone()).collect();
+        Staged::new(scratch, files, Some(self))
+    }
+
+    /// Imports the copied files on top of [`Sent::base`], or a copy of every
+    /// file when the node cannot.
+    pub(super) async fn import(&self, client: &Client, staged: &Staged) -> Result<SnapshotId> {
+        match self.import_listed(client, staged).await {
+            Ok(snapshot) => {
+                tracing::debug!(%snapshot, "imported what changed");
+                Ok(snapshot)
+            }
+            Err(reason) => {
+                tracing::debug!(%reason, "every file of HEAD is copied");
+                batch::import_copied(client, &copy(&self.head, None)?).await
+            }
+        }
+    }
+
+    async fn import_listed(&self, client: &Client, staged: &Staged) -> Result<SnapshotId> {
+        let files = self.entries.iter();
+        let files = files.map(|(path, executable, digest)| (&**path, *executable, &**digest));
+        write_list(staged.path(), files)?;
+        let request = Request::ManagedImport {
+            path: crate::system_path(&staged.path().canonicalize()?)?,
+            export_allowlist: Vec::new(),
+            known: self.base,
+        };
+        match client.call(&request, |_| {}).await? {
+            Reply::ManagedImport(imported) => Ok(imported.snapshot),
+            _ => bail!("the node answered another request"),
+        }
     }
 
     /// Fills in what an earlier run learned of the same selection.
@@ -122,21 +196,27 @@ impl Sent {
         for (.., digest) in &self.entries {
             body.extend_from_slice(&digest.parse::<ChunkId>()?.to_bytes());
         }
-        let directory = self.memory.parent().context("no directory")?;
-        DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(directory)?;
-        let mut file = File::options()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&self.memory)?;
-        file.write_all(&ChunkId::of(&body).to_bytes())?;
-        file.write_all(&body)?;
-        Ok(())
+        write(&self.memory, &body)?;
+        self.seen.save(&self.repository, snapshot)
     }
+}
+
+/// Writes a memory: a checksum, then `body`.
+pub(super) fn write(memory: &Path, body: &[u8]) -> Result<()> {
+    let directory = memory.parent().context("no directory")?;
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(directory)?;
+    let mut file = File::options()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(memory)?;
+    file.write_all(&ChunkId::of(body).to_bytes())?;
+    file.write_all(body)?;
+    Ok(())
 }
 
 /// Whether the node refused a job because its store lost the snapshot.
@@ -155,7 +235,6 @@ mod tests {
     use anyhow::ensure;
 
     use super::*;
-    use crate::managed::batch;
 
     const SNAPSHOT: SnapshotId = SnapshotId::from_bytes([7; 32]);
 
@@ -204,7 +283,7 @@ mod tests {
 
         fn stage(&self, known: bool) -> Result<Staged> {
             let memories = self.dir.path().join("sources");
-            stage_head(Head::read(&self.root())?, &memories, known)
+            stage_head(&self.root(), &memories, known)
         }
 
         /// Stages `HEAD`, remembers it, and says whether it was known. The
@@ -216,8 +295,12 @@ mod tests {
             assert_eq!(batch::entries(&staged)?, batch::entries(&whole)?);
             let sent = staged.sent.as_ref().context("git replaces nothing here")?;
             let copied = |name: &&String| staged.path().join(name).exists();
-            let expected = sent.snapshot.map_or(whole.files.len(), |_| 0);
-            assert_eq!(staged.files.iter().filter(copied).count(), expected);
+            let count = staged.files.iter().filter(copied).count();
+            match (sent.snapshot, sent.base) {
+                (Some(_), _) => assert_eq!(count, 0),
+                (None, Some(_)) => assert!(count < whole.files.len()),
+                (None, None) => assert_eq!(count, whole.files.len()),
+            }
             assert!(sent.snapshot.is_none_or(|snapshot| snapshot == SNAPSHOT));
             sent.save(SNAPSHOT)?;
             Ok(sent.snapshot.is_some())
@@ -265,6 +348,40 @@ mod tests {
         Ok(())
     }
 
+    /// The files that are copied, for a run after each change. `known` checks
+    /// that the entries are the ones a copy of every file gives.
+    #[test]
+    fn another_commit_copies_only_bytes_not_seen_before() -> Result<()> {
+        let repository = Repository::new("sha1")?;
+        let copied = || -> Result<Vec<String>> {
+            let staged = repository.stage(true)?;
+            let there = |name: &&String| staged.path().join(name).exists();
+            let copied = staged.files.iter().filter(there).cloned().collect();
+            assert!(!repository.known()?);
+            Ok(copied)
+        };
+        for name in ["a", "b", "c"] {
+            repository.commit(name, Some(name))?;
+        }
+        assert_eq!(copied()?, ["a", "b", "c"]);
+        repository.commit("b", Some("edited"))?;
+        repository.git(&["mv", "a", "moved"])?;
+        repository.git(&["commit", "-qm", "test"])?;
+        assert_eq!(copied()?, ["b"]);
+        // Names are judged again although their bytes are known. The node
+        // needs the exclusions each time.
+        repository.commit(".fabricignore", Some("c\n"))?;
+        assert_eq!(copied()?, [".fabricignore"]);
+        repository.git(&["mv", "moved", ".env"])?;
+        repository.git(&["commit", "-qm", "test"])?;
+        assert_eq!(copied()?, [".fabricignore"]);
+        assert_eq!(repository.stage(true)?.files, [".fabricignore", "b"]);
+        // File systems do not agree on which of these names are the same.
+        repository.commit("caf\u{e9}", Some("other"))?;
+        assert_eq!(copied()?, [".fabricignore", "b", "caf\u{e9}"]);
+        Ok(())
+    }
+
     /// One that is there may give other bytes for a blob ID. One made after the
     /// list was read does not change the bytes that are copied.
     #[test]
@@ -287,9 +404,10 @@ mod tests {
         let repository = Repository::new("sha1")?;
         repository.commit("a", Some("a"))?;
         assert!(!repository.known()?);
-        let mut memories = fs::read_dir(repository.dir.path().join("sources"))?;
-        let memory = memories.next().context("no memory")??.path();
-        assert!(memories.next().is_none());
+        let memories = fs::read_dir(repository.dir.path().join("sources"))?;
+        let mut memories = memories.flatten().map(|entry| entry.path());
+        let memory = memories.find(|path| path.is_file()).context("no memory")?;
+        assert!(!memories.any(|path| path.is_file()));
         assert_eq!(memory.metadata()?.permissions().mode() & 0o777, 0o600);
         let good = fs::read(&memory)?;
         let mut sent = repository.stage(true)?.sent.context("no HEAD")?;

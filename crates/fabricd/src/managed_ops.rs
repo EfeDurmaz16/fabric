@@ -448,8 +448,9 @@ impl Node {
             Request::ManagedImport {
                 path,
                 export_allowlist,
+                known,
             } => {
-                let snapshot = self.import_directory(&path, &export_allowlist).await?;
+                let snapshot = self.import_over(&path, &export_allowlist, known).await?;
                 Ok(Reply::ManagedImport(fabric_client::api::Imported {
                     snapshot,
                 }))
@@ -657,6 +658,16 @@ impl Node {
         path: &SystemPath,
         export_allowlist: &[String],
     ) -> Result<fabric_core::id::SnapshotId, NodeError> {
+        self.import_over(path, export_allowlist, None).await
+    }
+
+    /// As `import_directory`. With `known`, `path` lacks files that snapshot holds.
+    async fn import_over(
+        &self,
+        path: &SystemPath,
+        export_allowlist: &[String],
+        known: Option<fabric_core::id::SnapshotId>,
+    ) -> Result<fabric_core::id::SnapshotId, NodeError> {
         let directory = path
             .as_path()
             .to_str()
@@ -678,7 +689,7 @@ impl Node {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        crate::sources::import(self, &directory, &allowlist)
+        crate::sources::import(self, &directory, &allowlist, known)
             .await
             .map_err(|e| {
                 refused(

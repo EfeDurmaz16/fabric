@@ -1457,6 +1457,7 @@ export const Request = z.discriminatedUnion("op", [
     op: z.literal("managed_import"),
     path: SystemPath,
     export_allowlist: optional(z.array(UnicodeText)),
+    known: optional(SnapshotId),
   }),
   z.object({
     op: z.literal("facade_mint"),
@@ -1892,6 +1893,7 @@ export const REQUEST_FIELDS = [
   "harness_started.planned", "harness_started.version",
   "managed_submit.policy.platform", "managed_create.policy.platform",
   "managed_consumer_plan.plan.policy.platform", "managed_consumer_admit.plan.policy.platform",
+  "managed_import.known",
 ] as const;
 
 /**
@@ -1925,6 +1927,9 @@ export function capabilitiesNeeded(request: Request): readonly string[] {
   }
   if ((request.op === "managed_consumer_plan" || request.op === "managed_consumer_admit") && request.plan.policy?.platform !== undefined) {
     needs.push(request.op === "managed_consumer_plan" ? REQUEST_FIELDS[4] : REQUEST_FIELDS[5]);
+  }
+  if (request.op === "managed_import" && request.known !== undefined) {
+    needs.push("managed_import.known");
   }
   return needs;
 }
