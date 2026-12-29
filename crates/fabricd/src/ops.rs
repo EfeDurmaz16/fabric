@@ -3614,7 +3614,7 @@ fn refused_paths(decisions: &[PathDecision]) -> (Vec<String>, u64) {
 /// What a call that reached `peer` and failed means: a peer that gave no
 /// answer in time was not reached, as far as the user can tell, and
 /// anything else is the peer's answer.
-fn answer_error(peer: NodeId, err: &fabric_net::rpc::RpcError) -> NodeError {
+pub(crate) fn answer_error(peer: NodeId, err: &fabric_net::rpc::RpcError) -> NodeError {
     match err {
         fabric_net::rpc::RpcError::Deadline(_) => NodeError::Unreachable {
             peer,
@@ -4429,6 +4429,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::node::NodeConfig;
     use crate::paths::StateDir;
+
+    mod catch_up;
 
     /// A node in a fresh directory under `/tmp`, which keeps the socket path short.
     pub(crate) fn node() -> (tempfile::TempDir, Arc<Node>) {

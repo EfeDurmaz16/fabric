@@ -13,8 +13,16 @@
 //! while a catch-up of its peer runs makes that catch-up run once more. A
 //! peer that does not answer is skipped for the rest of a pass rather than
 //! dialled again for every job.
+//!
+//! A pass takes the jobs one after another, and asks the peer for its head
+//! of the next few jobs beside each turn. A job whose head this node holds
+//! already has nothing to pull. Everything else (the pull, records
+//! appended, a fork frozen, a snapshot fetched, a harness stopped, a copy
+//! moved aside) and every dial stay in one loop, one job at a time.
 
-use std::collections::BTreeSet;
+mod heads;
+
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +38,8 @@ use crate::job::Job;
 use crate::local::ForkRecord;
 use crate::node::{Node, Out, lock};
 use crate::ops::SHORT_DEADLINE;
+
+pub(crate) use heads::{ASKED_AT_ONCE, Asked};
 
 /// How long a run waits for each peer to say whether the job changed hands.
 pub const CHECK_DEADLINE: Duration = Duration::from_secs(3);
@@ -132,39 +142,91 @@ impl Node {
     /// snapshot when the store lacks it, and settles each one.
     ///
     /// It stops at the first failure to reach the peer, so an unreachable
-    /// peer costs one dial per pass and not one per job. Any other failure
-    /// is logged for that job and the next job is tried.
-    async fn catch_up_peer(self: &Arc<Self>, peer: NodeId) -> Result<(), NodeError> {
+    /// peer costs one dial per pass and not one per job. The questions
+    /// still out then are given up. Any other failure is logged for that
+    /// job and the next job is tried.
+    pub(crate) async fn catch_up_peer(self: &Arc<Self>, peer: NodeId) -> Result<(), NodeError> {
         let ids: Vec<JobId> = self.jobs.lock().await.keys().copied().collect();
-        for id in ids {
-            let mut out = Out::default();
-            // A pull, unlike a push, fetches no snapshot, and the next
-            // pull finds the ledger up to date; the latest snapshot is
-            // fetched here so the replica can restore or steal the job.
-            let caught_up = match self.pull_records(id, peer).await {
-                Ok(()) => self.ensure_latest(id, peer).await,
-                Err(e) => Err(e),
-            };
-            match caught_up {
-                Ok(()) => {}
-                Err(e @ (NodeError::Unreachable { .. } | NodeError::UnknownPeer(_))) => {
-                    return Err(e);
-                }
-                Err(e) => out.emit(Event::NotCaughtUp {
-                    peer,
-                    error: e.to_refusal(),
-                }),
-            }
-            if let Err(e) = self.settle_job(id, &mut out).await {
-                out.emit(Event::LeftAsItWas {
-                    error: e.to_refusal(),
-                });
-            }
-            for line in out.lines() {
-                tracing::info!(job = %id, "{line}");
-            }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Opened here so that the first questions go out beside the first
+        // job's pull, which itself needs none: it would only wait for it.
+        self.session(peer).await?;
+        let mut asked = VecDeque::from([None]);
+        let mut later = ids.iter().skip(1);
+        for &id in &ids {
+            let room = ASKED_AT_ONCE - asked.len();
+            asked.extend(
+                later
+                    .by_ref()
+                    .take(room)
+                    .map(|&id| self.ask_ahead(id, peer)),
+            );
+            let question = asked.pop_front().flatten();
+            self.catch_up_job(id, peer, question).await?;
         }
         Ok(())
+    }
+
+    /// One job's turn in a catch-up: learns what `peer` has of it, settles
+    /// it and logs its lines together. Fails only when `peer` cannot be
+    /// reached.
+    async fn catch_up_job(
+        self: &Arc<Self>,
+        id: JobId,
+        peer: NodeId,
+        asked: Option<Asked>,
+    ) -> Result<(), NodeError> {
+        let mut out = Out::default();
+        match self.learn(id, peer, asked).await {
+            Ok(()) => {}
+            Err(e @ (NodeError::Unreachable { .. } | NodeError::UnknownPeer(_))) => {
+                return Err(e);
+            }
+            Err(e) => out.emit(Event::NotCaughtUp {
+                peer,
+                error: e.to_refusal(),
+            }),
+        }
+        if let Err(e) = self.settle_job(id, &mut out).await {
+            out.emit(Event::LeftAsItWas {
+                error: e.to_refusal(),
+            });
+        }
+        for line in out.lines() {
+            tracing::info!(job = %id, "{line}");
+        }
+        Ok(())
+    }
+
+    /// Pulls the job's records from `peer`, unless this node holds the head
+    /// the peer named already, and fetches the latest snapshot.
+    pub(crate) async fn learn(
+        self: &Arc<Self>,
+        id: JobId,
+        peer: NodeId,
+        asked: Option<Asked>,
+    ) -> Result<(), NodeError> {
+        let theirs = match asked {
+            Some(asked) => self.head_at(id, peer, asked, SHORT_DEADLINE).await?,
+            None => None,
+        };
+        let held = match theirs {
+            Some(head) => {
+                let job = self.job(id).await?;
+                let job = job.lock().await;
+                job.ledger().suffix_after(head).is_some()
+            }
+            None => false,
+        };
+        if !held {
+            self.pull_records(id, peer).await?;
+        }
+        // A pull, unlike a push, fetches no snapshot, and the next pull
+        // finds the ledger up to date; the latest snapshot is fetched here
+        // so the replica can restore or steal the job.
+        self.ensure_latest(id, peer).await
     }
 
     /// Catches up with `peer` in the background once a session with it
