@@ -22,6 +22,7 @@
 mod bundle_cache;
 pub mod capture;
 pub mod catalog;
+pub mod changed_files;
 mod checkpoint;
 pub mod diff;
 mod durable;
