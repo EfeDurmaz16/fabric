@@ -886,18 +886,8 @@ fn cat_file_batch(
     oids: &[GitOid],
     on_blob: impl FnMut(usize, u64, &mut dyn Read) -> Result<(), RestoreError>,
 ) -> Result<(), RestoreError> {
-    cat_file(git, &["cat-file", "--batch"], oids, on_blob)
-}
-
-/// As [`cat_file_batch`], with the arguments that start git's batch mode.
-fn cat_file(
-    git: &Git,
-    args: &[&str],
-    oids: &[GitOid],
-    on_blob: impl FnMut(usize, u64, &mut dyn Read) -> Result<(), RestoreError>,
-) -> Result<(), RestoreError> {
     let pipe = Path::new("cat-file");
-    let mut child = git.spawn_piped(args)?;
+    let mut child = git.spawn_piped(&["cat-file", "--batch"])?;
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         let _ = child.wait();

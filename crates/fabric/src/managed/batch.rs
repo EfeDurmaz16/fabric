@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
-    AdmissionFailure, PolicyArgs, Submitted, known,
+    AdmissionFailure, PolicyArgs, Submitted,
     scope::{self, Scope},
-    source, submit_ready,
+    sent, source, submit_ready,
 };
 use crate::{Notes, contract, harness_arg};
 
@@ -402,8 +402,8 @@ fn persist(path: &Path, index: &Index) -> Result<()> {
 }
 
 pub(super) fn entries(staged: &source::Staged) -> Result<Vec<(&String, bool, String)>> {
-    if let Some(known) = &staged.known {
-        let entries = known.entries.iter();
+    if let Some(sent) = &staged.sent {
+        let entries = sent.entries.iter();
         return Ok(entries.map(|(n, x, d)| (n, *x, d.clone())).collect());
     }
     let mut entries = Vec::new();
@@ -583,20 +583,20 @@ pub(crate) async fn direct(
         .as_deref()
         .map(OperationKey::parse)
         .transpose()?;
+    let mut known = true;
     if !plan {
-        client
-            .node_id(|_| {})
-            .await
-            .map_err(crate::Refused::from_client)?;
+        let node = client.hello().await.map_err(crate::Refused::from_client)?;
+        // Another version may not check that it still has the snapshot.
+        known = node.node_version == env!("CARGO_PKG_VERSION");
     }
     let root = args
         .repo
         .as_deref()
         .unwrap_or(Path::new("."))
         .canonicalize()?;
-    let staged = known::stage(&root, &args.include)?;
+    let staged = sent::stage(&root, &args.include, known)?;
     let scope = scope::policy(&root, args.goals.len(), false, &staged)?;
-    let staged = known::for_scope(staged, scope.as_ref())?;
+    let staged = sent::for_scope(staged, scope.as_ref())?;
     ensure!(
         scope.is_none() || args.include.is_empty(),
         "use Git HEAD with a scope policy"
@@ -742,14 +742,11 @@ fn capsule_policy(pin: Option<NodeId>) -> Option<ManagedPolicy> {
 }
 
 async fn import(client: &Client, staged: &source::Staged) -> Result<SnapshotId> {
-    match &staged.known {
-        Some(known) => known.import(client, staged).await,
-        None => import_copied(client, staged).await,
+    let sent = staged.sent.as_ref();
+    if let Some(snapshot) = sent.and_then(|sent| sent.snapshot) {
+        return Ok(snapshot);
     }
-}
-
-pub(super) async fn import_copied(client: &Client, staged: &source::Staged) -> Result<SnapshotId> {
-    Ok(client
+    let snapshot = client
         .managed_import(
             crate::system_path(&staged.path().canonicalize()?)?,
             Vec::new(),
@@ -757,7 +754,29 @@ pub(super) async fn import_copied(client: &Client, staged: &source::Staged) -> R
         )
         .await
         .map_err(crate::Refused::from_client)?
-        .snapshot)
+        .snapshot;
+    if let Some(Err(reason)) = sent.map(|sent| sent.save(snapshot)) {
+        tracing::debug!(%reason, "this commit is not remembered");
+    }
+    Ok(snapshot)
+}
+
+/// Goes on as if nothing were remembered. No job was admitted yet.
+async fn import_again(
+    client: &Client,
+    staged: &source::Staged,
+    requests: &mut [Request],
+    index: &mut Index,
+    path: &Path,
+) -> Result<()> {
+    let snapshot = import(client, staged).await?;
+    for request in requests {
+        if let Request::ManagedSubmit { source, .. } = request {
+            *source = ManagedSource::Snapshot { snapshot };
+        }
+    }
+    index.base = snapshot.to_string();
+    persist(path, index)
 }
 
 async fn new_index(
@@ -839,6 +858,7 @@ async fn submit_staged(
         persist(&path, &index)?;
         index
     };
+    let (mut sent, staged) = staged.split();
     drop(staged);
     let snapshot = index.base.parse::<SnapshotId>()?;
     let label = display_id(&dir, batch, run.modes);
@@ -867,6 +887,10 @@ async fn submit_staged(
         let accepted = match submit_ready(client, &requests[offset..], run, &mut grouped).await {
             Ok(ids) => ids,
             Err(error) => {
+                if let Some(sent) = sent.take_if(|_| offset == 0 && sent::lost(&error)) {
+                    import_again(client, &sent.copy()?, &mut requests, &mut index, &path).await?;
+                    continue;
+                }
                 return Err(AdmissionFailure {
                     key: identity.batch,
                     submitted: Submitted::Direct(index.acknowledged()),
