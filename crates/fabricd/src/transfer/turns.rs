@@ -203,7 +203,7 @@ mod tests {
                 async move { fetch_snapshot(&turns, &here.store, &session, snapshot).await },
             );
         }
-        while let Some(fetched) = tasks.join_next().await {
+        while let Some(fetched) = timeout(HANG, tasks.join_next()).await.unwrap() {
             fetched.unwrap().unwrap();
         }
         for &snapshot in snapshots {
@@ -242,9 +242,12 @@ mod tests {
             let gates = lock(&turns.gates);
             gates.get(&(peer, snapshot)).map_or(0, Arc::strong_count) > tasks
         };
-        while !there() {
-            sleep(Duration::from_millis(1)).await;
-        }
+        let all_there = async {
+            while !there() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, all_there).await.unwrap();
     }
 
     /// Twenty jobs on one snapshot cost the peer what one costs.
@@ -281,7 +284,7 @@ mod tests {
         let session = both.session(source.id()).await.unwrap();
         let snapshots = [left, right, base, right, left];
         let fetched = fetch_all(&source, &both, &session, &snapshots);
-        let shared = timeout(HANG, fetched).await.unwrap();
+        let shared = fetched.await;
         assert_eq!(shared, once);
     }
 
