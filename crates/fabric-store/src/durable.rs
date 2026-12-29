@@ -5,14 +5,13 @@
 //! and the bytes survive a power loss. The cost is split the way git's
 //! `core.fsyncMethod=batch` splits it: each file gets a plain `fsync`, which
 //! on macOS pushes its pages to the drive without flushing the drive's write
-//! cache, and the directory flush at the commit point issues `F_FULLFSYNC`,
-//! which flushes the whole device cache once for every file written before
-//! it (ADR 0014, Publish). A full flush per object measured 4 ms per file on
-//! APFS, which is minutes for a `node_modules`; one per shard directory is
-//! at most 256 per publish. A shard is flushed when an object was linked
-//! into it in this process, and also when publish names an object that has
+//! cache, and one `F_FULLFSYNC` at the commit point flushes the whole device
+//! cache once for every file and directory written before it (ADR 0014,
+//! Publish). A full flush per object measured 4 ms per file on APFS, which is
+//! minutes for a `node_modules`. A shard is flushed when an object was named
+//! in it in this process, and also when publish names an object that has
 //! no catalog row yet, because only a committed row proves that an earlier
-//! process flushed the shard after linking the file. Publish re-reads such
+//! process flushed the shard after naming the file. Publish re-reads such
 //! an object first, since a power loss can keep its name and lose its bytes.
 
 use std::fs::{self, File};
@@ -20,6 +19,15 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
+
+/// Flushes a directory's names as far as a plain `fsync` does. On macOS that is
+/// not to the disk: they are durable after the next `fsync_dir` on the volume.
+pub(crate) fn fsync_dir_plain(path: &Path) -> io::Result<()> {
+    rustix::fs::fsync(File::open(path)?).map_err(io::Error::from)
+}
 
 /// Flushes a directory so that renames and links inside it are durable.
 pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
@@ -168,12 +176,12 @@ pub(crate) enum Published {
     Existed,
 }
 
-/// Writes `bytes` to a temp file in `tmp_dir`, flushes it, and links it to
-/// `final_path` without replacing an existing file.
+/// Writes `bytes` to a temp file in `tmp_dir`, flushes it, and gives it the
+/// name `final_path` without replacing an existing file.
 ///
-/// `hard_link` fails with `AlreadyExists` when the name is taken, so two
-/// writers of the same object cannot replace each other's bytes, and the
-/// temp file is removed either way.
+/// The kernel refuses a taken name in the step that gives it, so two writers
+/// of the same object cannot replace each other's bytes, and no temp file
+/// stays either way.
 pub(crate) fn publish_noclobber(
     tmp_dir: &Path,
     final_path: &Path,
@@ -187,15 +195,40 @@ pub(crate) fn publish_noclobber(
         // per-file drive flush the module doc rules out.
         rustix::fs::fsync(&file)?;
         drop(file);
-        match fs::hard_link(&tmp, final_path) {
-            Ok(()) => Ok(Published::New),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Published::Existed),
-            Err(e) => Err(e),
-        }
+        // On APFS a link and an unlink cost more than the write and its flush.
+        let renamed = if cfg!(target_vendor = "apple") {
+            renameat_with(CWD, &tmp, CWD, final_path, RenameFlags::NOREPLACE)
+        } else {
+            Err(Errno::NOTSUP)
+        };
+        named(renamed, &tmp, final_path)
     })();
-    // The temp name is ours whatever happened; a leftover only wastes space.
-    let _ = fs::remove_file(&tmp);
+    if !matches!(outcome, Ok(Published::New)) {
+        // The temp name is ours whatever happened; a leftover only wastes space.
+        let _ = fs::remove_file(&tmp);
+    }
     outcome
+}
+
+/// What the exclusive rename of `tmp` to `final_path` came to.
+///
+/// File systems without such a rename say so in more than one way. A hard
+/// link refuses a taken name too, so it has the last word after any other
+/// error, and its error is the one a caller sees.
+fn named(renamed: rustix::io::Result<()>, tmp: &Path, final_path: &Path) -> io::Result<Published> {
+    match renamed {
+        Ok(()) => return Ok(Published::New),
+        Err(Errno::EXIST) => return Ok(Published::Existed),
+        Err(_) => {}
+    }
+    match fs::hard_link(tmp, final_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp);
+            Ok(Published::New)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Published::Existed),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +260,26 @@ mod tests {
         );
         assert_eq!(fs::read(&final_path).unwrap(), b"first");
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_system_without_an_exclusive_rename_links_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, name) = (dir.path().join("tmp"), dir.path().join("obj"));
+        for (bytes, published) in [("first", Published::New), ("second", Published::Existed)] {
+            fs::write(&tmp, bytes).unwrap();
+            assert_eq!(named(Err(Errno::INVAL), &tmp, &name).unwrap(), published);
+            assert_eq!(fs::read(&name).unwrap(), b"first");
+            // `publish_noclobber` removes the temp file of a name that was taken.
+            assert_eq!(tmp.exists(), published == Published::Existed);
+        }
+    }
+
+    #[test]
+    fn bytes_that_get_no_name_leave_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = publish_noclobber(dir.path(), &dir.path().join("gone/obj"), b"bytes");
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

@@ -503,8 +503,8 @@ impl Store {
 
     /// Makes an object on disk safe for a catalog row to name.
     ///
-    /// An object with a row, or one this process linked since the last
-    /// flush, needs nothing. Any other was linked by a process that may
+    /// An object with a row, or one this process named since the last
+    /// flush, needs nothing. Any other was named by a process that may
     /// have died before its flush, and after a power loss its name can be
     /// durable while its bytes are not: its bytes are verified, a corrupt
     /// file is removed so the next capture writes it again, and its shard is
