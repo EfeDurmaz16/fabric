@@ -201,6 +201,9 @@ enum Call {
     Acknowledge(JobId, CheckpointAck, Reply<Transition>),
     PlanLaunch(JobId, AttemptId, Reply<crate::dispatch::CurrentLaunch>),
     RefusedCapacity(NodeId, GrantToken, Reply<()>),
+    /// A runner answered, or failed to answer, a launch sent again to an
+    /// `unknown` attempt; `true` when it took the attempt just now.
+    Asked(AttemptId, bool, Reply<()>),
     /// A heartbeat from an executor node: never a journal write by itself.
     Heartbeat(NodeId, Heartbeat, Reply<HeartbeatAnswer>),
     /// One tick of the authority's clock: overdue attempts become
@@ -876,6 +879,17 @@ impl Authority {
             .await
     }
 
+    /// Ends the wait that `plan_launch` began for an `unknown` attempt.
+    /// Never presence: only the runner's own heartbeat or report is.
+    pub(crate) async fn asked(
+        &self,
+        attempt: AttemptId,
+        accepted: bool,
+    ) -> Result<(), AuthorityError> {
+        self.call(|reply| Call::Asked(attempt, accepted, reply))
+            .await
+    }
+
     /// Answers a heartbeat from `from` with the verdict of each grant it
     /// names (ADR 0028). A heartbeat is never a journal write; an attempt
     /// it brings back from `unknown` is one observation.
@@ -1350,10 +1364,18 @@ fn serve(
             Call::PlanLaunch(job, attempt, reply) => {
                 let answer = open(&mut holder, job)
                     .and_then(|journal| crate::dispatch::current_launch(journal, job, attempt));
-                if matches!(&answer, Ok(crate::dispatch::CurrentLaunch::Send(_))) {
-                    presence.sending(attempt, mono_ms());
+                match &answer {
+                    Ok(crate::dispatch::CurrentLaunch::Send(_)) => {
+                        presence.sending(attempt, mono_ms());
+                    }
+                    Ok(crate::dispatch::CurrentLaunch::Ask(_)) => presence.asking(attempt),
+                    _ => {}
                 }
                 let _ = reply.send(answer);
+            }
+            Call::Asked(attempt, accepted, reply) => {
+                presence.asked(attempt, accepted, mono_ms());
+                let _ = reply.send(Ok(()));
             }
             Call::RefusedCapacity(from, token, reply) => {
                 let answer = open(&mut holder, token.job).and_then(|journal| {
