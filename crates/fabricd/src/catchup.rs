@@ -14,13 +14,15 @@
 //! peer that does not answer is skipped for the rest of a pass rather than
 //! dialled again for every job.
 //!
-//! A pass first asks the peer for its head of several jobs at once, and
-//! then takes the jobs one after another. A job whose head this node holds
+//! A pass takes the jobs one after another, and asks the peer for its head
+//! of the next few jobs beside each turn. A job whose head this node holds
 //! already has nothing to pull. Everything else (the pull, records
 //! appended, a fork frozen, a snapshot fetched, a harness stopped, a copy
 //! moved aside) and every dial stay in one loop, one job at a time.
 
-use std::collections::BTreeSet;
+mod heads;
+
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,67 +31,18 @@ use fabric_core::id::{Epoch, JobId, NodeId, RecordHash};
 use fabric_core::lease::FencingToken;
 use fabric_core::ledger::{Ledger, LedgerError, Record};
 use fabric_core::moves::LeaseView;
-use fabric_net::rpc::{RpcError, Session};
 use fabric_net::wire::{Fenced, Pulled};
-use tokio::task::JoinHandle;
 
 use crate::error::NodeError;
 use crate::job::Job;
 use crate::local::ForkRecord;
-use crate::node::{Node, Out, is_transport, lock};
-use crate::ops::{SHORT_DEADLINE, answer_error};
+use crate::node::{Node, Out, lock};
+use crate::ops::SHORT_DEADLINE;
+
+pub(crate) use heads::{ASKED_AT_ONCE, Asked};
 
 /// How long a run waits for each peer to say whether the job changed hands.
 pub const CHECK_DEADLINE: Duration = Duration::from_secs(3);
-
-/// How many jobs a catch-up asks its peer about at once.
-///
-/// A peer runs at most `MAX_JOB_WORK` (16) requests at once for this node,
-/// its heartbeats and launches among them, and a question about a job the
-/// peer keeps locked holds its place until the lock is free. Half of the
-/// places stay free for the others.
-pub(crate) const ASKED_AT_ONCE: usize = 8;
-
-/// A question for the peer's head of a job, asked before the job's turn. It
-/// is given up when dropped, and nothing on this node changes by it.
-pub(crate) struct Asked(JoinHandle<Result<Option<RecordHash>, RpcError>>);
-
-impl Asked {
-    pub(crate) fn new(
-        question: impl Future<Output = Result<Option<RecordHash>, RpcError>> + Send + 'static,
-    ) -> Self {
-        Self(tokio::spawn(question))
-    }
-
-    /// The answer, or `None` when the question ended without one.
-    async fn answer(mut self) -> Option<Result<Option<RecordHash>, RpcError>> {
-        (&mut self.0).await.ok()
-    }
-}
-
-impl Drop for Asked {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Asks the peer for its head of a job.
-///
-/// It is a pull of the records after one that no chain holds, which a peer
-/// answers with its head alone. So the answer is as small for a job with
-/// thousands of new records as for one with none, and answers side by side
-/// do not hold each other up on a slow link. `None` is any other answer.
-async fn ask_head(
-    session: Arc<Session>,
-    token: FencingToken,
-) -> Result<Option<RecordHash>, RpcError> {
-    let nowhere = RecordHash::of(b"a record no chain holds");
-    let answer = session.pull(token, Some(nowhere), SHORT_DEADLINE).await?;
-    Ok(match answer {
-        Fenced::Answer(Pulled::NotInChain { head }) => Some(head),
-        _ => None,
-    })
-}
 
 impl Node {
     /// The peers this node can call now: those with an address it can
@@ -194,32 +147,21 @@ impl Node {
     /// job and the next job is tried.
     pub(crate) async fn catch_up_peer(self: &Arc<Self>, peer: NodeId) -> Result<(), NodeError> {
         let ids: Vec<JobId> = self.jobs.lock().await.keys().copied().collect();
-        for batch in ids.chunks(ASKED_AT_ONCE) {
-            let mut asked = self.ask_about(batch, peer).await?.into_iter();
-            for &id in batch {
-                self.catch_up_job(id, peer, asked.next()).await?;
-            }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Opened here so that the first questions go out beside the first
+        // job's pull, which itself needs none: it would only wait for it.
+        self.session(peer).await?;
+        let mut asked = VecDeque::from([None]);
+        let mut later = ids.iter().skip(1);
+        for &id in &ids {
+            let room = ASKED_AT_ONCE - asked.len();
+            asked.extend(later.by_ref().take(room).map(|&id| self.ask(id, peer)));
+            let question = asked.pop_front().flatten();
+            self.catch_up_job(id, peer, question).await?;
         }
         Ok(())
-    }
-
-    /// Asks `peer` for its head of each job in `batch`, all at once, on the
-    /// session kept with it or a new one. A lone job is left to its pull,
-    /// which would only wait for the question.
-    async fn ask_about(
-        self: &Arc<Self>,
-        batch: &[JobId],
-        peer: NodeId,
-    ) -> Result<Vec<Asked>, NodeError> {
-        if batch.len() < 2 {
-            return Ok(Vec::new());
-        }
-        let session = self.session(peer).await?;
-        let ask = |&id: &JobId| {
-            let (node, session) = (Arc::clone(self), Arc::clone(&session));
-            Asked::new(async move { ask_head(session, node.token(id).await).await })
-        };
-        Ok(batch.iter().map(ask).collect())
     }
 
     /// One job's turn in a catch-up: learns what `peer` has of it, settles
@@ -280,45 +222,6 @@ impl Node {
         // finds the ledger up to date; the latest snapshot is fetched here
         // so the replica can restore or steal the job.
         self.ensure_latest(id, peer).await
-    }
-
-    /// The peer's head of the job by the question asked before this turn,
-    /// or `None` when only a pull can tell.
-    ///
-    /// A question that ran out of time is asked again for what is left of
-    /// `patience`, counted from the start of the turn. So a job the peer
-    /// had locked during the turns before this one gets the whole of it,
-    /// and a peer that went silent costs it once and ends the pass. A
-    /// question whose session broke says nothing: the pull dials again.
-    pub(crate) async fn head_at(
-        self: &Arc<Self>,
-        id: JobId,
-        peer: NodeId,
-        asked: Asked,
-        patience: Duration,
-    ) -> Result<Option<RecordHash>, NodeError> {
-        let turn = tokio::time::Instant::now();
-        match asked.answer().await {
-            Some(Ok(head)) => Ok(head),
-            Some(Err(late @ RpcError::Deadline(_))) => {
-                let token = self.token(id).await;
-                let again = self.call(peer, |session| ask_head(session, token));
-                tokio::time::timeout_at(turn + patience, again)
-                    .await
-                    .unwrap_or_else(|_| Err(answer_error(peer, &late)))
-            }
-            Some(Err(e)) if !is_transport(&e) => Err(answer_error(peer, &e)),
-            Some(Err(_)) | None => Ok(None),
-        }
-    }
-
-    /// The job at the epoch this node knows, for a question about it.
-    async fn token(&self, id: JobId) -> FencingToken {
-        let epoch = match self.job(id).await {
-            Ok(job) => job.lock().await.ledger().lease().epoch(),
-            Err(_) => Epoch::FIRST,
-        };
-        FencingToken { job_id: id, epoch }
     }
 
     /// Catches up with `peer` in the background once a session with it

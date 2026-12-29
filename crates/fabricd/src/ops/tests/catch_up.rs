@@ -57,8 +57,11 @@ async fn head(node: &Arc<Node>, id: JobId) -> RecordHash {
 
 /// The peer is asked about `ASKED_AT_ONCE` jobs side by side, so a
 /// start with many jobs does not cost a round trip each, and never
-/// about more, so its other requests keep room at the peer. A pull the
-/// peer cannot answer yet holds its job there, which counts it.
+/// about more, so its other requests keep room at the peer. The next
+/// question goes out when a turn ends and not when all of them have, or
+/// jobs with new records would each wait for a question as well as for
+/// their pull. A request the peer cannot answer yet holds its job there,
+/// which counts it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_catch_up_asks_about_as_many_jobs_at_once_as_the_limit() {
     let (_dir_a, a) = node();
@@ -86,6 +89,13 @@ async fn a_catch_up_asks_about_as_many_jobs_at_once_as_the_limit() {
     });
     until("too few jobs were asked about at once", || {
         asked() >= ASKED_AT_ONCE
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(asked(), ASKED_AT_ONCE);
+    drop(locked.remove(0));
+    until("the first turn's end brought no question", || {
+        Arc::strong_count(&jobs[ASKED_AT_ONCE]) > idle
     })
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -131,10 +141,19 @@ async fn a_peer_lost_in_the_middle_ends_the_pass_with_one_failed_dial() {
         let (a, peer) = (Arc::clone(&a), b.id);
         async move { a.catch_up_peer(peer).await }
     });
-    until("the second batch was not asked about", || {
+    until("the stuck job was not asked about", || {
         Arc::strong_count(&stuck) > idle
     })
     .await;
+    let before = ids[ASKED_AT_ONCE - 1];
+    let learned = async {
+        while head(&a, before).await != head(&b, before).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), learned)
+        .await
+        .expect("the job before the stuck one was not caught up");
     b.open_session(a.id).unwrap().close();
     let ended = pass.await.unwrap();
     assert!(
@@ -244,7 +263,7 @@ async fn a_connection_that_drops_in_the_middle_loses_no_job() {
     paired(&a, &b).await;
     met(&a, &b).await;
     let ids = behind(&b, &a, ASKED_AT_ONCE + 1).await;
-    let stuck = b.job(ids[0]).await.unwrap();
+    let stuck = b.job(ids[1]).await.unwrap();
     let idle = Arc::strong_count(&stuck);
     let locked = stuck.lock().await;
     // The new session must begin no pass of its own, which would hide a
@@ -254,7 +273,7 @@ async fn a_connection_that_drops_in_the_middle_loses_no_job() {
         let (a, peer) = (Arc::clone(&a), b.id);
         async move { a.catch_up_peer(peer).await }
     });
-    until("the first job was not asked about", || {
+    until("the second job was not asked about", || {
         Arc::strong_count(&stuck) > idle
     })
     .await;
