@@ -72,6 +72,7 @@ pub use resources::{ResourceLimits, Usage as ResourceCharge, Workload};
 pub use review_approval::{CheckpointReviewApproval, ReviewApprovalRequest};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
+pub use project::JobRows;
 use project::{NewOperation, get_u64, load_state, sql_u64, write_transition};
 
 /// Durable queue positions for one accepted create, in authority event order.
@@ -1735,6 +1736,24 @@ impl Journal {
         Ok(rows
             .map(|r| r.map(JobId::from_bytes))
             .collect::<Result<_, _>>()?)
+    }
+
+    /// Hands `each` every job, one at a time, the highest id first, all of
+    /// one state of the journal. An id starts with the time it was made, so
+    /// this is newest first unless a clock moved.
+    ///
+    /// It fails when [`Journal::job`] fails on any job, with the error of
+    /// the first such job in the order of [`Journal::jobs`]. The operations
+    /// and events that `job` reads are checked for that and not kept.
+    pub fn each_job(&self, each: impl FnMut(JobRows)) -> Result<(), CommitError> {
+        let state = self.conn.unchecked_transaction()?;
+        let read = project::each_job(&state, each);
+        if read.is_err() || !project::rest_reads(&state).unwrap_or(false) {
+            for job in self.jobs()? {
+                self.job(job)?;
+            }
+        }
+        read
     }
 
     /// Acceptance and optional successful initial placement sequence for each create.

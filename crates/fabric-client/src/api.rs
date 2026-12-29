@@ -3615,21 +3615,33 @@ pub struct Imported {
 
 impl From<&ManagedState> for ManagedJob {
     fn from(state: &ManagedState) -> Self {
+        ManagedJob::new(&state.job, &state.tasks, &state.attempts)
+    }
+}
+
+impl ManagedJob {
+    /// The job as the client API shows it, from the job, its tasks and its
+    /// attempts alone.
+    #[must_use]
+    pub fn new(
+        job: &fabric_core::managed::ManagedJob,
+        tasks: &[fabric_core::managed::Task],
+        attempts: &[fabric_core::managed::Attempt],
+    ) -> Self {
         ManagedJob {
-            job: state.job.id,
-            revision: state.job.revision,
-            generation: state.job.generation,
-            state: match state.job.state {
+            job: job.id,
+            revision: job.revision,
+            generation: job.generation,
+            state: match job.state {
                 JobState::Active => "active",
                 JobState::Finished => "finished",
                 JobState::Cancelled => "cancelled",
             }
             .to_owned(),
-            goal: state.job.intent.goal.clone(),
-            harness: state.job.intent.harness.clone(),
-            primary_task: state.job.primary,
-            tasks: state
-                .tasks
+            goal: job.intent.goal.clone(),
+            harness: job.intent.harness.clone(),
+            primary_task: job.primary,
+            tasks: tasks
                 .iter()
                 .map(|task| ManagedTask {
                     task: task.id,
@@ -3650,8 +3662,7 @@ impl From<&ManagedState> for ManagedJob {
                     program: task.program.as_ref().map(ProgramWire::from),
                 })
                 .collect(),
-            attempts: state
-                .attempts
+            attempts: attempts
                 .iter()
                 .map(|attempt| ManagedAttempt {
                     attempt: attempt.id,

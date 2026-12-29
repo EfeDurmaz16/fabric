@@ -17,6 +17,8 @@ use rusqlite::Connection;
 use super::*;
 use crate::audit::EVIDENCE_OF_JOB;
 
+mod list;
+
 pub(crate) const NODE: NodeId = NodeId::from_bytes([4; 32]);
 
 /// A fresh journal in a temp directory.
