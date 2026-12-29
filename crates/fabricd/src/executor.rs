@@ -237,6 +237,12 @@ pub trait Capturer: Send + Sync {
 
     /// Captures the attempt's workspace into a snapshot.
     fn capture(&self, attempt: AttemptId) -> BoxFuture<'_, Result<SnapshotId, String>>;
+    /// Captures the workspace of an attempt whose job is finished. The
+    /// node's leaves out the folders that can be made again (ADR 0004); a
+    /// capturer with one kind of capture takes that.
+    fn capture_finished(&self, attempt: AttemptId) -> BoxFuture<'_, Result<SnapshotId, String>> {
+        self.capture(attempt)
+    }
     /// Tells the harness's adapter that the cut holding its state is
     /// recorded, so its departure record counts at the next restore on
     /// this node (ADR 0015). Nothing to confirm is not an error.
@@ -1086,13 +1092,36 @@ impl Executor {
         attempt: AttemptId,
         quiescence: &Quiescence,
     ) -> Result<CheckpointCut, ExecutorError> {
+        self.cut_as(attempt, quiescence, false).await
+    }
+
+    /// The cut of an attempt whose job is finished: its snapshot is the
+    /// result, which nothing goes on from unless the user asks
+    /// (`Capturer::capture_finished`).
+    pub async fn final_cut(
+        &self,
+        attempt: AttemptId,
+        quiescence: &Quiescence,
+    ) -> Result<CheckpointCut, ExecutorError> {
+        self.cut_as(attempt, quiescence, true).await
+    }
+
+    async fn cut_as(
+        &self,
+        attempt: AttemptId,
+        quiescence: &Quiescence,
+        finished: bool,
+    ) -> Result<CheckpointCut, ExecutorError> {
         if !self.attempts.lock().await.contains_key(&attempt) {
             return Err(ExecutorError::NotRunning { attempt });
         }
         self.captures.fetch_add(1, Ordering::Relaxed);
-        let snapshot = self
-            .capturer
-            .capture(attempt)
+        let captured = if finished {
+            self.capturer.capture_finished(attempt)
+        } else {
+            self.capturer.capture(attempt)
+        };
+        let snapshot = captured
             .await
             .map_err(|reason| ExecutorError::Source(SourceError::Unavailable { reason }))?;
         let evidence = quiescence
