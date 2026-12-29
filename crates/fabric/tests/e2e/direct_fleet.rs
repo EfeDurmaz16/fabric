@@ -1,6 +1,7 @@
 //! Direct submissions survive CLI exit and keep conflicting edits independent.
 use std::fs;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -127,6 +128,8 @@ impl Sender {
             "codex",
             "#!/bin/sh\nif [ \"$1\" = exec ]; then for arg do last=$arg; done; echo \"$last\" > made; fi\nexec fixture-codex \"$@\"\n",
         )?;
+        // Without it the agent waits 5 s for a session file no fleet job has.
+        node.daemon_env("FAKE_CODEX_BURST_DELAY", "0".into());
         node.start(None)?;
         let project = env.root.join("source");
         fs::create_dir(&project)?;
@@ -317,7 +320,11 @@ fn a_snapshot_that_cannot_be_used_is_imported_again() -> Fallible {
 fn relay(mut client: UnixStream, node: &Path) -> std::io::Result<()> {
     let mut node = UnixStream::connect(node)?;
     let (mut asks, mut node_in) = (client.try_clone()?, node.try_clone()?);
-    std::thread::spawn(move || std::io::copy(&mut asks, &mut node_in));
+    // The node must see that the client left, or it waits 30 s for a request.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut asks, &mut node_in);
+        node_in.shutdown(Shutdown::Write)
+    });
     let mut len = [0; 4];
     node.read_exact(&mut len)?;
     let mut hello = vec![0; u32::from_le_bytes(len) as usize];
