@@ -301,7 +301,8 @@ fn a_snapshot_that_cannot_be_used_is_imported_again() -> Fallible {
 
     // The snapshot cannot be remembered, as on a full disk.
     let sources = sender.node.state().join("sources");
-    let slots = fs::read_dir(&sources)?.collect::<Result<Vec<_>, _>>()?;
+    let mut slots = fs::read_dir(&sources)?.collect::<Result<Vec<_>, _>>()?;
+    slots.retain(|slot| slot.path().is_file());
     let mode = |mode| fs::Permissions::from_mode(mode);
     for slot in &slots {
         fs::set_permissions(slot.path(), mode(0o400))?;
@@ -310,6 +311,59 @@ fn a_snapshot_that_cannot_be_used_is_imported_again() -> Fallible {
     sender.commit("after\n")?;
     sender.run(&project, &["seventh"])?;
     fs::set_permissions(&sources, mode(0o700))?;
+    Ok(())
+}
+
+/// Git no longer has a file that did not change, so a run that copied it would fail.
+#[test]
+fn another_commit_sends_only_the_files_that_changed() -> Fallible {
+    let sender = Sender::new()?;
+    let project = sender.project.as_path();
+    sender.run(project, &["first"])?;
+    let blob = |name: &str| -> Fallible<PathBuf> {
+        let output = std::process::Command::new("git")
+            .current_dir(project)
+            .args(["rev-parse", &format!("HEAD:{name}")])
+            .output()?;
+        let id = String::from_utf8(output.stdout)?;
+        let (shard, rest) = id.trim().split_at(2);
+        Ok(project.join(".git/objects").join(shard).join(rest))
+    };
+    let (kept, aside) = (blob("kept")?, project.join(".git/aside"));
+    let run_without_kept = |goal| -> Fallible<[String; 3]> {
+        fs::rename(&kept, &aside)?;
+        let ran = sender.run(project, &[goal]);
+        fs::rename(&aside, &kept)?;
+        ran
+    };
+    sender.commit("after\n")?;
+    let [base, _, job] = run_without_kept("second")?;
+    let edited = |job: &str| fs::read_to_string(sender.env.work(job).join("edited"));
+    assert_eq!(edited(&job)?, "after\n");
+    // The next one builds on it, and it is remembered as any other.
+    sender.commit("again\n")?;
+    let [next, _, job] = run_without_kept("third")?;
+    assert_ne!(next, base);
+    assert_eq!(edited(&job)?, "again\n");
+    assert_eq!(sender.run(project, &["fourth"])?[0], next);
+
+    // The node lost a file that is not copied, and then takes every file.
+    let id = ChunkId::of(b"kept\n").to_string();
+    let objects = sender.node.state().join("store/objects");
+    let object = objects.join(&id[..2]).join(&id);
+    fs::remove_file(&object)?;
+    sender.commit("healed\n")?;
+    let [.., job] = sender.run(project, &["fifth"])?;
+    assert_eq!(edited(&job)?, "healed\n");
+    assert!(object.is_file());
+
+    // A scope takes each goal's files out of the whole copy.
+    sender.commit("scoped\n")?;
+    let scope = project.join(".git/fabric-scope.json");
+    fs::write(&scope, r#"{"goals":[["kept"]]}"#)?;
+    fs::set_permissions(&scope, fs::Permissions::from_mode(0o600))?;
+    let [.., job] = sender.run(project, &["sixth"])?;
+    assert!(!sender.env.work(&job).join("edited").exists());
     Ok(())
 }
 

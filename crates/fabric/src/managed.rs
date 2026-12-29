@@ -24,6 +24,7 @@ pub(crate) mod permission;
 pub(crate) mod planner;
 pub(crate) mod ps;
 mod scope;
+mod seen;
 mod sent;
 pub(crate) mod source;
 

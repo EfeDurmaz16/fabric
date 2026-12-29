@@ -746,7 +746,18 @@ async fn import(client: &Client, staged: &source::Staged) -> Result<SnapshotId> 
     if let Some(snapshot) = sent.and_then(|sent| sent.snapshot) {
         return Ok(snapshot);
     }
-    let snapshot = client
+    let snapshot = match sent {
+        Some(sent) if sent.base.is_some() => sent.import(client, staged).await?,
+        _ => import_copied(client, staged).await?,
+    };
+    if let Some(Err(reason)) = sent.map(|sent| sent.save(snapshot)) {
+        tracing::debug!(%reason, "this commit is not remembered");
+    }
+    Ok(snapshot)
+}
+
+pub(super) async fn import_copied(client: &Client, staged: &source::Staged) -> Result<SnapshotId> {
+    Ok(client
         .managed_import(
             crate::system_path(&staged.path().canonicalize()?)?,
             Vec::new(),
@@ -754,11 +765,7 @@ async fn import(client: &Client, staged: &source::Staged) -> Result<SnapshotId> 
         )
         .await
         .map_err(crate::Refused::from_client)?
-        .snapshot;
-    if let Some(Err(reason)) = sent.map(|sent| sent.save(snapshot)) {
-        tracing::debug!(%reason, "this commit is not remembered");
-    }
-    Ok(snapshot)
+        .snapshot)
 }
 
 /// Goes on as if nothing were remembered. No job was admitted yet.
