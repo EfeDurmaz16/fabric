@@ -2198,7 +2198,7 @@ impl crate::capturer::Facts for NodeFactsNow {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::num::NonZeroU32;
     use std::os::unix::process::CommandExt;
     use std::sync::Mutex as StdMutex;
@@ -2459,7 +2459,7 @@ mod tests {
         }
     }
 
-    fn request(n: u8) -> LaunchRequest {
+    pub(crate) fn request(n: u8) -> LaunchRequest {
         let mut policy = JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly);
         policy.drain_budget_ms = DrainBudget::MIN_MS;
         LaunchRequest {
