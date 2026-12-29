@@ -26,6 +26,8 @@ x86_64-unknown-linux-gnu = ["fabric"]
 [features]
 # Named fault points in the node, for the end-to-end test only.
 faults = ["fabricd/faults"]
+# TRIAL: iroh as one more way to reach a peer behind a NAT.
+iroh = ["fabricd/iroh"]
 # The harness's kill, lsof, pgrep and ps from FABRIC_SYSTEM_TOOLS, so the
 # end-to-end time budget can count them.
 counted-tools = ["fabric-harness/counted-tools"]

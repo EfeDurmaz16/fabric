@@ -99,6 +99,8 @@ pub struct Endpoint {
     tcp: TcpTlsTransport,
     quic_timeout: Duration,
     order: DialOrder,
+    #[cfg(feature = "iroh")]
+    iroh: Option<crate::iroh::IrohTransport>,
 }
 
 impl Endpoint {
@@ -123,6 +125,8 @@ impl Endpoint {
                         tcp,
                         quic_timeout: QUIC_TIMEOUT,
                         order: DialOrder::default(),
+                        #[cfg(feature = "iroh")]
+                        iroh: None,
                     });
                 }
                 Err(TransportError::Io(err))
@@ -147,6 +151,23 @@ impl Endpoint {
     pub fn with_dial_order(mut self, order: DialOrder) -> Self {
         self.order = order;
         self
+    }
+
+    /// TRIAL: adds iroh as the last way to reach a peer, and one more way to be reached.
+    #[cfg(feature = "iroh")]
+    #[must_use]
+    pub fn with_iroh(mut self, iroh: Option<crate::iroh::IrohTransport>) -> Self {
+        self.iroh = iroh;
+        self
+    }
+
+    /// Whether a peer with no known address can be dialed, which only a relay allows.
+    #[must_use]
+    pub fn dials_by_id(&self) -> bool {
+        #[cfg(feature = "iroh")]
+        return self.iroh.is_some();
+        #[cfg(not(feature = "iroh"))]
+        false
     }
 
     /// This node's id.
@@ -214,11 +235,62 @@ impl Endpoint {
     /// do after DHCP gave it away, is skipped like one that does not
     /// answer. A handshake signed with a key the certificate does not name
     /// is a forgery, and ends the dial.
+    #[cfg(not(feature = "iroh"))]
     pub async fn dial_any(
         &self,
         peer: NodeId,
         addrs: &[HostPort],
     ) -> Result<Dialed, TransportError> {
+        self.dial_known(peer, addrs).await
+    }
+
+    /// Dials `peer` as `dial_known` does, and through iroh once that failed
+    /// or ran for `quic_timeout` with no answer. The first to connect wins,
+    /// so a peer that answers at a known address never touches the relay.
+    #[cfg(feature = "iroh")]
+    pub async fn dial_any(
+        &self,
+        peer: NodeId,
+        addrs: &[HostPort],
+    ) -> Result<Dialed, TransportError> {
+        let Some(iroh) = &self.iroh else {
+            return self.dial_known(peer, addrs).await;
+        };
+        let mut known = std::pin::pin!(self.dial_known(peer, addrs));
+        let mut failed = None;
+        tokio::select! {
+            dialed = &mut known => match dialed {
+                Err(TransportError::Tls(TlsError::BadSignature)) | Ok(_) => return dialed,
+                Err(err) => failed = Some(err),
+            },
+            () = tokio::time::sleep(self.quic_timeout) => {}
+        }
+        // The relay finds the peer by id; its known addresses did not answer.
+        let by_id = iroh.dial(peer, &[]);
+        let connection = if let Some(err) = failed {
+            tracing::info!(%peer, direct = %err, "no known address answered; dialing by id");
+            by_id.await?
+        } else {
+            let mut by_id = std::pin::pin!(by_id);
+            tokio::select! {
+                connection = &mut by_id => match connection {
+                    Ok(connection) => connection,
+                    Err(_) => return known.await,
+                },
+                dialed = &mut known => match dialed {
+                    Err(TransportError::Tls(TlsError::BadSignature)) | Ok(_) => return dialed,
+                    Err(_) => by_id.await?,
+                },
+            }
+        };
+        Ok(Dialed {
+            connection,
+            quic_failure: None,
+        })
+    }
+
+    /// `dial_any` over QUIC and TCP alone.
+    async fn dial_known(&self, peer: NodeId, addrs: &[HostPort]) -> Result<Dialed, TransportError> {
         let mut last = TransportError::NoAddress(peer);
         for host in addrs {
             let resolved: Vec<SocketAddr> = match host {
@@ -262,6 +334,14 @@ impl Endpoint {
     /// finished connections, so the transport that loses the race keeps
     /// its connection for the next call.
     pub async fn accept(&self) -> Result<Box<dyn Connection>, TransportError> {
+        #[cfg(feature = "iroh")]
+        if let Some(iroh) = &self.iroh {
+            return tokio::select! {
+                quic = self.quic.accept() => quic,
+                tcp = self.tcp.accept() => tcp,
+                by_id = iroh.accept() => by_id,
+            };
+        }
         tokio::select! {
             quic = self.quic.accept() => quic,
             tcp = self.tcp.accept() => tcp,

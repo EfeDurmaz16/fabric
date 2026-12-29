@@ -12,6 +12,8 @@ publish.workspace = true
 # the link capture it reads through FABRIC_NET_TAP; off
 # in every build that is not a test.
 faults = ["fabric-net/tap", "fabric-store/faults"]
+# TRIAL: iroh as one more way to reach a peer behind a NAT.
+iroh = ["fabric-net/iroh"]
 
 [dependencies]
 blake3 = "1.8"

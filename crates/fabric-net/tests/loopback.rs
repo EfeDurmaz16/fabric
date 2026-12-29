@@ -57,6 +57,14 @@ fn kinds() -> Vec<TransportKind> {
     }
 }
 
+/// `kind`, or iroh in a trial run, for a session test written for one wire.
+fn or_trial(kind: TransportKind) -> TransportKind {
+    match kinds().first() {
+        Some(TransportKind::Iroh) => TransportKind::Iroh,
+        _ => kind,
+    }
+}
+
 #[cfg(feature = "iroh")]
 fn bind_iroh(
     identity: &NodeIdentity,
@@ -563,8 +571,8 @@ async fn a_slow_peer_trips_the_call_deadline() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_request_past_its_budget_still_runs_to_its_end() -> TestResult {
     let (a, b) = (Node::new()?, Node::new()?);
-    let server = b.bind(TransportKind::Quic, &[a.id()])?;
-    let client = a.bind(TransportKind::Quic, &[b.id()])?;
+    let server = b.bind(or_trial(TransportKind::Quic), &[a.id()])?;
+    let client = a.bind(or_trial(TransportKind::Quic), &[b.id()])?;
     let mut service = FakeService::new();
     service.job_delay = Duration::from_millis(400);
     let service = Arc::new(service);
@@ -1051,8 +1059,8 @@ async fn check_agent_heartbeat(session: &Session, token: GrantToken) -> TestResu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_launch_path_messages_reach_the_service_and_are_answered() -> TestResult {
     let (a, b) = (Node::new()?, Node::new()?);
-    let server = b.bind(TransportKind::TcpTls, &[a.id()])?;
-    let client = a.bind(TransportKind::TcpTls, &[b.id()])?;
+    let server = b.bind(or_trial(TransportKind::TcpTls), &[a.id()])?;
+    let client = a.bind(or_trial(TransportKind::TcpTls), &[b.id()])?;
     let serving = serve_one(
         server.clone(),
         b.id(),

@@ -151,6 +151,28 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// TRIAL: iroh through the relay `FABRIC_TRIAL_RELAY` (`ip:port`) names,
+/// whose root certificate is the DER file `FABRIC_TRIAL_ROOT`; unset means no iroh.
+#[cfg(feature = "iroh")]
+fn trial_iroh(
+    identity: &NodeIdentity,
+    trust: &Arc<dyn Trust>,
+) -> Result<Option<fabric_net::iroh::IrohTransport>, NodeError> {
+    use fabric_net::iroh::{IrohTransport, Paths, Relay};
+    let Ok(at) = std::env::var("FABRIC_TRIAL_RELAY") else {
+        return Ok(None);
+    };
+    let relay = Relay {
+        quic_port: at.rsplit(':').next().and_then(|port| port.parse().ok()),
+        url: format!("https://{at}"),
+        root: std::env::var_os("FABRIC_TRIAL_ROOT").and_then(|path| std::fs::read(path).ok()),
+    };
+    let any = SocketAddr::from(([0, 0, 0, 0], 0));
+    let bind = IrohTransport::bind(identity, Arc::clone(trust), any, Some(&relay), Paths::All);
+    let bound = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(bind))?;
+    Ok(Some(bound))
+}
+
 impl Node {
     /// Takes the state directory, opens everything in it, binds the network and the control socket.
     ///
@@ -189,6 +211,8 @@ impl Node {
         let (jobs, broken) = load_jobs(&cfg.state)?;
         let trust: Arc<dyn Trust> = peers.clone();
         let endpoint = Endpoint::bind(&identity, &trust, cfg.listen)?.with_dial_order(cfg.dial);
+        #[cfg(feature = "iroh")]
+        let endpoint = endpoint.with_iroh(trial_iroh(&identity, &trust)?);
 
         let control = bind_control(&cfg.state)?;
         let model_gate = capsule_pool
@@ -520,7 +544,7 @@ impl Node {
         let addrs = book
             .get(peer)
             .map(|entry| entry.addrs().to_vec())
-            .filter(|addrs| !addrs.is_empty())
+            .filter(|addrs| !addrs.is_empty() || self.endpoint.dials_by_id())
             .ok_or(NodeError::UnknownPeer(peer))?;
         let unreachable = |reason: String| NodeError::Unreachable { peer, reason };
         let dialed = self
