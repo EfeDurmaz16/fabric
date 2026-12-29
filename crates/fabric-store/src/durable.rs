@@ -202,6 +202,15 @@ pub(crate) fn publish_noclobber(
 mod tests {
     use super::*;
 
+    /// A socket cannot be flushed, so an answer without an error means the
+    /// kernel was not asked.
+    #[test]
+    fn a_file_flush_asks_the_kernel_and_reports_its_error() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let file = File::from(std::os::fd::OwnedFd::from(socket));
+        assert!(flush_file(&file).is_err());
+    }
+
     #[test]
     fn second_publish_of_a_name_keeps_the_first_bytes() {
         let dir = tempfile::tempdir().unwrap();
@@ -218,14 +227,5 @@ mod tests {
         );
         assert_eq!(fs::read(&final_path).unwrap(), b"first");
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
-    }
-
-    /// A socket cannot be flushed, so an answer without an error means the
-    /// kernel was not asked.
-    #[test]
-    fn a_file_flush_asks_the_kernel_and_reports_its_error() {
-        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let file = File::from(std::os::fd::OwnedFd::from(socket));
-        assert!(flush_file(&file).is_err());
     }
 }
