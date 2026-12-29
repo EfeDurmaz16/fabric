@@ -446,6 +446,11 @@ hello_answer/welcome_with_managed_wait.json /capabilities
 hello_answer/welcome_with_managed_wait.json /node
 hello_answer/welcome_with_managed_wait.json /node_version
 hello_answer/welcome_with_managed_wait.json /type
+hello_answer/welcome_with_managed_wait_and_known_import.json /api
+hello_answer/welcome_with_managed_wait_and_known_import.json /capabilities
+hello_answer/welcome_with_managed_wait_and_known_import.json /node
+hello_answer/welcome_with_managed_wait_and_known_import.json /node_version
+hello_answer/welcome_with_managed_wait_and_known_import.json /type
 hello_answer/welcome_with_placement_and_facade.json /api
 hello_answer/welcome_with_placement_and_facade.json /capabilities
 hello_answer/welcome_with_placement_and_facade.json /node
