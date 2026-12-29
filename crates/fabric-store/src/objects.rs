@@ -2,9 +2,9 @@
 //!
 //! Invariant: a file under `objects/<xx>/<hash>` holds one zstd frame whose
 //! decompressed bytes hash to `<hash>`, it reached that name by a flushed
-//! temp file and a link, and nothing rewrites it in place. A reader verifies
-//! the hash before it hands bytes out, so a corrupt object is an error and
-//! never content.
+//! temp file that never replaces a file, and nothing rewrites it in place. A
+//! reader verifies the hash before it hands bytes out, so a corrupt object is
+//! an error and never content.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -251,7 +251,7 @@ pub struct ObjectStore {
 struct Pending {
     /// Shards with an entry not yet flushed.
     dirty: HashSet<u8>,
-    /// Objects this process linked whose shard is in `dirty`; their bytes are the ones it hashed.
+    /// Objects this process named whose shard is in `dirty`; their bytes are the ones it hashed.
     fresh: HashSet<ChunkId>,
 }
 
@@ -539,11 +539,11 @@ impl ObjectStore {
         Ok(compressed)
     }
 
-    /// True when this process linked the object and its shard is still owed a flush.
+    /// True when this process named the object and its shard is still owed a flush.
     ///
     /// Such an object holds the bytes `put` hashed, and the next flush
     /// covers its shard. Any other object without a catalog row may have
-    /// been linked by a process that died before its flush.
+    /// been named by a process that died before its flush.
     pub(crate) fn is_fresh(&self, id: ChunkId) -> bool {
         self.pending().fresh.contains(&id)
     }
@@ -552,7 +552,7 @@ impl ObjectStore {
     ///
     /// `put` calls it for an object it wrote. Publish also calls it for an
     /// object that was already on disk but has no catalog row yet: that
-    /// file may have been linked by a process that was killed before its
+    /// file may have been named by a process that was killed before its
     /// flush, and only a catalog row proves a shard was flushed after it.
     pub(crate) fn mark_dirty(&self, id: ChunkId) {
         self.pending().dirty.insert(shard_of(id));
@@ -564,19 +564,35 @@ impl ObjectStore {
     /// object `put` on another thread meanwhile stays fresh and owed to
     /// the next flush. The store runs one flush at a time.
     pub(crate) fn flush_shards(&self) -> Result<(), ObjectError> {
+        self.flush_shards_with(durable::fsync_dir_plain, durable::fsync_dir)
+    }
+
+    /// `plain` runs for every owed shard. On macOS that does not make the names
+    /// durable, so one `full` flush after the last shard does it for all of
+    /// them. Until then none is, so a failure leaves all of them owed.
+    fn flush_shards_with(
+        &self,
+        plain: impl Fn(&Path) -> io::Result<()>,
+        full: impl Fn(&Path) -> io::Result<()>,
+    ) -> Result<(), ObjectError> {
         let taken = std::mem::take(&mut *self.pending());
-        let shards: Vec<u8> = taken.dirty.iter().copied().collect();
-        for (index, shard) in shards.iter().enumerate() {
-            let dir = self.objects_dir.join(format!("{shard:02x}"));
-            if let Err(e) = durable::fsync_dir(&dir) {
-                // These shards stay owed a flush, and the objects taken stay fresh.
-                let mut pending = self.pending();
-                pending.dirty.extend(&shards[index..]);
-                pending.fresh.extend(taken.fresh);
-                return Err(io_err(&dir, e));
+        let flushed = (|| {
+            for shard in &taken.dirty {
+                let dir = self.objects_dir.join(format!("{shard:02x}"));
+                plain(&dir).map_err(|e| io_err(&dir, e))?;
             }
+            if cfg!(target_vendor = "apple") && !taken.dirty.is_empty() {
+                full(&self.objects_dir).map_err(|e| io_err(&self.objects_dir, e))?;
+            }
+            Ok(())
+        })();
+        if flushed.is_err() {
+            // The shards stay owed a flush, and the objects taken stay fresh.
+            let mut pending = self.pending();
+            pending.dirty.extend(taken.dirty);
+            pending.fresh.extend(taken.fresh);
         }
-        Ok(())
+        flushed
     }
 
     /// Removes an object file; a missing file is not an error.
@@ -636,5 +652,59 @@ impl StoredFile {
             self.new_objects += 1;
             self.new_bytes += chunk.stored_len;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[test]
+    fn a_failed_flush_leaves_every_shard_owed() {
+        let store = ObjectStore::new(Path::new("store"), ChunkParams::DEFAULT);
+        let ids = [b"a", b"b", b"c"].map(|bytes| ChunkId::of(bytes));
+        for id in ids {
+            store.mark_dirty(id);
+        }
+        store.pending().fresh.extend(ids);
+        let calls = Mutex::new(0);
+        let last_fails = |_: &Path| {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 3 {
+                return Err(io::Error::other("lost"));
+            }
+            Ok(())
+        };
+        assert!(store.flush_shards_with(last_fails, |_| Ok(())).is_err());
+        assert_eq!(store.pending().dirty, ids.map(shard_of).into());
+        assert_eq!(store.pending().fresh, ids.into());
+    }
+
+    /// The shards' names are not durable until the full flush.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn one_full_flush_follows_the_last_shard_and_its_failure_counts() {
+        let store = ObjectStore::new(Path::new("store"), ChunkParams::DEFAULT);
+        let ids = [b"a", b"b", b"c"].map(|bytes| ChunkId::of(bytes));
+        for id in ids {
+            store.mark_dirty(id);
+        }
+        let log = Mutex::new(Vec::new());
+        let shard = |_: &Path| {
+            log.lock().unwrap().push("shard");
+            Ok(())
+        };
+        let full = |_: &Path| {
+            log.lock().unwrap().push("full");
+            Err(io::Error::other("lost"))
+        };
+        assert!(store.flush_shards_with(shard, full).is_err());
+        assert_eq!(*log.lock().unwrap(), ["shard", "shard", "shard", "full"]);
+        assert_eq!(store.pending().dirty, ids.map(shard_of).into());
+        store.flush_shards_with(|_| Ok(()), |_| Ok(())).unwrap();
+        assert!(store.pending().dirty.is_empty());
     }
 }

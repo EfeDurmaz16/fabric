@@ -5,14 +5,13 @@
 //! and the bytes survive a power loss. The cost is split the way git's
 //! `core.fsyncMethod=batch` splits it: each file gets a plain `fsync`, which
 //! on macOS pushes its pages to the drive without flushing the drive's write
-//! cache, and the directory flush at the commit point issues `F_FULLFSYNC`,
-//! which flushes the whole device cache once for every file written before
-//! it (ADR 0014, Publish). A full flush per object measured 4 ms per file on
-//! APFS, which is minutes for a `node_modules`; one per shard directory is
-//! at most 256 per publish. A shard is flushed when an object was linked
-//! into it in this process, and also when publish names an object that has
+//! cache, and one `F_FULLFSYNC` at the commit point flushes the whole device
+//! cache once for every file and directory written before it (ADR 0014,
+//! Publish). A full flush per object measured 4 ms per file on APFS, which is
+//! minutes for a `node_modules`. A shard is flushed when an object was named
+//! in it in this process, and also when publish names an object that has
 //! no catalog row yet, because only a committed row proves that an earlier
-//! process flushed the shard after linking the file. Publish re-reads such
+//! process flushed the shard after naming the file. Publish re-reads such
 //! an object first, since a power loss can keep its name and lose its bytes.
 
 use std::fs::{self, File};
@@ -20,6 +19,12 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Flushes a directory's names as far as a plain `fsync` does. On macOS that is
+/// not to the disk: they are durable after the next `fsync_dir` on the volume.
+pub(crate) fn fsync_dir_plain(path: &Path) -> io::Result<()> {
+    rustix::fs::fsync(File::open(path)?).map_err(io::Error::from)
+}
 
 /// Flushes a directory so that renames and links inside it are durable.
 pub(crate) fn fsync_dir(path: &Path) -> io::Result<()> {
