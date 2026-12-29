@@ -32,9 +32,9 @@ stateDiagram-v2
 
 **The likely way to pay it is not a broken network.** It is you, taking the laptop to another place. Fabric has no relay and does not cross NAT ([ADR 0005](0005-transport-and-node-identity.md), [ADR 0010](0010-name-and-scope-boundaries.md)). So a laptop in a cafe and desk at home are both online and cannot reach each other, unless they share a private network such as Tailscale. With `--auto`, desk would take over 5 minutes after you left, while you work.
 
-**What helps there is a referee both can reach.** A ref in a git repository of yours can be one, with no server (section 7). While the laptop renews it, desk knows that it is alive and does not take over.
+**The better answer to that case is that the two reach each other.** Efe wants to build that, or to use a part of something that exists. It is separate work and is not designed here. Section 8 says what this design still needs once it is there. Until then, or beside it, a ref in a git repository of yours can tell desk that the laptop is alive (section 7).
 
-**What it does not fix.** After a takeover you give jobs on desk, because the laptop refuses them. If desk is always on, it can manage from the first day, and then a closed lid stops nothing and no job runs twice. What is missing for that is giving a job on the laptop to desk.
+**What it does not fix.** After a takeover you give jobs on desk, because the laptop refuses them. If desk is always on, it can manage from the first day, and then a closed lid stops nothing and no job runs twice. What is missing for that is giving a job on the laptop to desk. The laptop has to reach desk for it.
 
 ## Decided by Efe, 2026-12-29
 
@@ -48,8 +48,8 @@ stateDiagram-v2
 
 | # | Question | Choices | Proposed |
 |---|---|---|---|
-| 1 | What is built first? | (a) this, (b) `fabric run` on the laptop gives the job to a desk that manages | (b). It covers the closed lid with no double run, and it takes the sting out of "desk stays the manager" |
-| 2 | When does the git referee come? | with the first version; second; never | Second. Until then `--auto` says that it is for machines that reach each other from everywhere |
+| 1 | What is built first? | (a) this, (b) `fabric run` on the laptop gives the job to a desk that manages | (b). It covers the closed lid with no double run, and it takes the sting out of "desk stays the manager". Its price: a laptop that does not reach desk cannot give any job, so away from home it needs section 8 or a private network |
+| 2 | Is the git referee built? | never; as a bridge until the machines reach each other; for good, beside it | Wait. If reachability comes soon, the referee has little left to do (section 8). Until one of the two is there, `--auto` says that it is for machines that reach each other from everywhere |
 | 3 | Do agents that still run go on after a takeover? | go on; start again as today | Go on. Without it each takeover throws away work on healthy machines |
 | 4 | The laptop does not know if it was replaced, and you run `accept --pr` | ask; refuse; go on | Ask. With `--yes`, refuse unless a second flag says to go on |
 | 5 | Does the laptop become the backup when it returns? | by itself; only when told | By itself, as a copy only |
@@ -192,6 +192,7 @@ sequenceDiagram
 | **Lid closed under 5 minutes** | Laptop answers again | Nothing | Counts from zero | Nothing |
 | **Lid closed longer** | 5 minutes of silence | Work of the jobs on the laptop | Desk takes over and starts them again | `fabric ps` on both: when, why, which jobs |
 | **Cut, or laptop in another place** | By desk: not at all. By the laptop: when it meets a machine that heard | Usage twice. Outside effects can happen twice | Stops the laptop's runs, refuses its results | The same, and on the laptop which runs were dropped |
+| **Relay down, once there is one** | Desk has no connection to its relay | Nothing, if desk notices. Else as for a cut | Desk does not take over while it has no connection to its relay, even if the laptop is really gone | "Not taking over: desk reaches no relay" |
 | **Desk is the one cut off** | It reaches none of the other machines | Nothing. With two machines only: the laptop's runs | Desk waits. With two machines it cannot know, and takes over for nothing | "Not taking over: desk reaches no machine" |
 | **The copy is old** | The laptop's list has jobs that desk does not know | Up to about 3 seconds of jobs, up to a minute for a large list. A result that came after the copy is made again | Desk goes on with what it has | Age of the copy. Later the missed jobs |
 | **The copy is broken** | Its digest, then a check of the journal (`takeover.rs:462-478`, `crates/fabric-journal/src/management.rs:318-322`) | Time, until the laptop is back | Desk changes nothing and takes a new copy when it can | "Not taking over: the copy is damaged" |
@@ -360,13 +361,44 @@ sequenceDiagram
 
 **Tried:** with two local clones and a bare repository, 30 races to create a ref and 30 races to swap one each had exactly one winner, and a late swap was refused. **Not tried:** GitHub itself, and whether it takes a ref outside `refs/heads`. A branch would start workflows that run on each push.
 
-**Is it worth it in the first version?** It is worth building, as the second step. It is what makes `--auto` right for a laptop that leaves the house. But it brings background logins and a new way to stop, and all of the first version is needed with or without it. If you carry the laptop out most days and use no private network, build it together with the first version, or leave `--auto` off until it is there.
+**Is it worth it in the first version?** No. It brings background logins and a new way to stop, and all of the first version is needed with or without it. Whether it is worth building at all depends on section 8, because most of what it gives comes from the cafe case.
 
 A hosted referee or a third machine of yours can take the same place later: the same question, the same limits, another address. Each machine already keeps the highest term it heard on disk (`crates/fabricd/src/managers.rs:121-141`).
 
+### 8. When the machines can reach each other from everywhere
+
+This is separate work. [ADR 0005](0005-transport-and-node-identity.md) names iroh as the first thing to try: it finds a direct way through NAT, or passes the traffic over a relay. [ADR 0013](0013-network-protocol-as-built.md) names `Endpoint` as the place to swap, with no change to the core. The takeover sees only whether a machine answers, so nothing in this ADR depends on how it is reached.
+
+**What it changes.** In the cafe case the laptop answers. Desk does not take over, commands and copies go on, and nothing runs twice.
+
+**What the takeover still needs,** relay or not:
+
+| Part | Why |
+|---|---|
+| The 5 minutes, the checks and the takeover | A closed lid and a broken laptop stay silent over a relay too |
+| Agents that still run go on | They are on machines desk reaches, now more of them |
+| Laptop asks desk before it starts queued jobs after a sleep | It was replaced while it slept |
+| Desk stays the manager, laptop as a copy | The same |
+| `accept --pr` asks when unsure | Rarely used, but needed for the cases below |
+| **One new check:** desk is connected to its relay. To reach a machine on its own network is not enough | Else a relay that is down looks like a laptop that is gone |
+
+**What is left when they still cannot reach each other:**
+
+| Case | Double run? | Does the git ref help? |
+|---|---|---|
+| Laptop has no internet | Hardly. Its agents do not reach their model, unless the model runs on the laptop | No. It cannot renew either |
+| Desk has no internet | Hardly, for the same reason. The new check stops the takeover | No. Desk cannot swap |
+| Relay down, both online, no direct way | No. The new check stops the takeover | It would allow one when the laptop is really gone |
+| Relay reached by desk, blocked for the laptop only | **Yes** | Yes, if the laptop reaches the remote |
+| Laptop online, but Fabric on it hangs or was stopped | Its agents may go on for a while | No. It does not renew |
+
+So the referee is left with one rare case of a double run. That speaks against building it, if reachability comes. What speaks for it: it is small, needs no relay, and can be there sooner. A relay could also say whether the laptop is connected to it. That is a hint and not a lock, and belongs to the other work.
+
+One thing for that work to weigh: ADR 0005 rejected a hub that has to stay awake. A relay is needed only when there is no direct way, but then it is one.
+
 ## The smallest version worth building
 
-1. `fabric backup NODE --auto`, off by default, with the 5 minutes sent to desk and kept by both. It says that the two must reach each other from everywhere you take the laptop.
+1. `fabric backup NODE --auto`, off by default, with the 5 minutes sent to desk and kept by both. Until section 8 is there it says that the two must reach each other from everywhere you take the laptop.
 2. Desk's checks from section 1, and the takeover that exists.
 3. Agents that still run go on (section 2).
 4. The laptop asks desk before it starts queued jobs after a sleep. `accept --pr` asks when unsure.
@@ -375,13 +407,13 @@ A hosted referee or a third machine of yours can take the same place later: the 
 
 Without 3 it does harm: a sleep of 6 minutes would stop healthy agents on servers. Without 4 and 6 the price is hidden from the person who pays it.
 
-Second step: the git referee, and missed jobs with one command. Until then the laptop still shows them. Later: the sleep notice, and asking other machines whether they hear the laptop.
+Second step: missed jobs with one command. Until then the laptop still shows them. Later: the sleep notice, asking other machines whether they hear the laptop, and the git referee if it is chosen. Reachability is work of its own, and `--auto` should not be recommended for a laptop that leaves the house before it or the referee is there.
 
 It needs a trial on two physical machines before release: a closed lid overnight, a pulled cable, and the laptop on a phone network. A Mac may wake for moments with its lid closed and answer. How that affects the count is not known.
 
 ## Alternatives considered
 
-1. **The always-on machine manages from the start.** No double runs and nothing new to decide during a failure. `fabric run` cannot give a job to another manager yet, though the job facade already carries one there ([ADR 0027](0027-job-facade-protocol.md)). It does not help when desk is lost. Question 1.
+1. **The always-on machine manages from the start.** No double runs and nothing new to decide during a failure. `fabric run` cannot give a job to another manager yet, though the job facade already carries one there ([ADR 0027](0027-job-facade-protocol.md)). It does not help when desk is lost. It also needs the laptop to reach desk each time a job is given. Question 1.
 2. **A notice instead of a takeover.** Desk tells you, and you type the command. No double run without your word, but nothing happens at night, which is when it matters.
 3. **The laptop stops its agents while it is unsure.** This removes most double runs. It also stops all work on the laptop whenever desk is off for 5 minutes. ADR 0037 rejected it for commands for the same reason. With a referee it costs less, because a desk that is off no longer matters.
 4. **Start only queued jobs, and leave the interrupted ones to a person.** Fewer double runs. But the interrupted jobs are the ones you wait for. It fits those who fear outside effects, and the recovery policy `block` gives it per job today.
@@ -397,5 +429,6 @@ It needs a trial on two physical machines before release: a closed lid overnight
 ## Open questions
 
 - How often is the laptop out of reach of desk while it has internet? A count of silences on two machines for a week would tell, without any takeover. It would also show whether 5 minutes fits.
-- Does GitHub take a ref outside `refs/heads` that is pushed each minute?
+- If the git referee is chosen: does GitHub take a ref outside `refs/heads` that is pushed each minute?
+- How long does a connection take to come back after the laptop changes networks, once there is a relay? It has to be well below 5 minutes.
 - What was read and not run: that `accept --apply` works on a replaced machine, and that a running agent can change its manager with no new message.
