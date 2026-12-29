@@ -312,6 +312,9 @@ struct Ctl {
     busy: AtomicBool,
     /// The root, once prepared.
     root: OnceLock<AbsPath>,
+    /// Its process groups are gone and its exit is about to be reported:
+    /// only its records are left to close, so it takes no place (`admit`).
+    over: AtomicBool,
 }
 
 /// The attempts this node runs for authorities.
@@ -402,8 +405,11 @@ impl Runner {
         self
     }
 
-    // The caller holds the attempts lock through insertion. Charges live exactly
-    // as long as the corresponding attempt, including preparation and shutdown.
+    // The caller holds the attempts lock through insertion. A charge lives from
+    // preparation until the attempt's processes are gone. The authority grants
+    // the next job as soon as it hears the exit, while the attempt that ended
+    // still closes its records, so such an attempt no longer counts. At most
+    // one per slot is left out: a dead link must not pile them up.
     fn admit(
         self: &Arc<Self>,
         attempts: &BTreeMap<AttemptId, Arc<Ctl>>,
@@ -412,6 +418,18 @@ impl Runner {
         let Some((node, limits)) = &self.limits else {
             return Ok(fabric_journal::ResourceCharge::default());
         };
+        let slots = limits
+            .slots_for(*node)
+            .map(|slots| usize::from(slots.get()));
+        let mut spare = slots.unwrap_or(1);
+        let counted: Vec<&Arc<Ctl>> = attempts
+            .values()
+            .filter(|ctl| {
+                let skip = spare > 0 && ctl.over.load(Ordering::Acquire);
+                spare -= usize::from(skip);
+                !skip
+            })
+            .collect();
         let resources = limits
             .resources
             .as_ref()
@@ -423,16 +441,15 @@ impl Runner {
                     reason: "job exceeds the local runner budget".into(),
                 });
             }
-            if !pool.admits(*node, attempts.values().map(|ctl| ctl.charge), charge) {
+            if !pool.admits(*node, counted.iter().map(|ctl| ctl.charge), charge) {
                 return Err(LaunchRefusal::AtCapacity);
             }
             charge
         } else {
             fabric_journal::ResourceCharge::default()
         };
-        if let Some(slots) = limits.slots_for(*node) {
-            let cap = usize::from(slots.get());
-            if attempts.len() >= cap {
+        if let Some(cap) = slots {
+            if counted.len() >= cap {
                 return Err(LaunchRefusal::AtCapacity);
             }
             // Only lower a configured local limit. A remote authority cannot
@@ -440,12 +457,21 @@ impl Runner {
             if cap > 1
                 && resources.is_some()
                 && let Some(monitor) = &self.adaptive
-                && !monitor.permits(self, attempts, cap, request.policy.placement.disk_bytes)
+                && !monitor.permits(self, &counted, cap, request.policy.placement.disk_bytes)
             {
                 return Err(LaunchRefusal::AtCapacity);
             }
         }
         Ok(charge)
+    }
+
+    /// Gives back the place of an attempt that is about to report its exit,
+    /// when its processes are proven gone. One that is not keeps its place
+    /// until it is forgotten.
+    async fn leave_place(&self, ctl: &Ctl) {
+        if self.limits.is_some() && self.executor.stopped(ctl.token.attempt).await {
+            ctl.over.store(true, Ordering::Release);
+        }
     }
 
     /// Binds the host; a second bind changes nothing.
@@ -602,6 +628,7 @@ impl Runner {
             work,
             busy: AtomicBool::new(false),
             root: OnceLock::new(),
+            over: AtomicBool::new(false),
         });
         attempts.insert(token.attempt, Arc::clone(&ctl));
         drop(attempts);
@@ -964,6 +991,7 @@ impl Runner {
                         } else {
                             ExitOutcome::Failed { code }
                         };
+                        self.leave_place(&ctl).await;
                         reporter.send(Observation::Exited { attempt, generation: token.generation, outcome }).await?;
                         return Ok(());
                     }
@@ -981,6 +1009,7 @@ impl Runner {
                                 // Step 10.
                                 let receipts = self.executor.stop(attempt, budget).await.unwrap_or_default();
                                 reporter.send(Observation::Receipts { attempt, generation: token.generation, receipts }).await?;
+                                self.leave_place(&ctl).await;
                                 reporter.send(Observation::Exited { attempt, generation: token.generation, outcome: ExitOutcome::Cancelled }).await?;
                                 true
                             }
@@ -2243,6 +2272,8 @@ mod tests {
         refuse: Option<ReportRefusal>,
         /// How many reports fail on the link before one goes through.
         link_failures: u32,
+        /// Every report of an exit fails on the link.
+        no_exits: bool,
         /// The preparation fails with this.
         prepare_fails: Option<String>,
         /// What the node offers a continuation.
@@ -2329,6 +2360,9 @@ mod tests {
                 if script.link_failures > 0 {
                     script.link_failures -= 1;
                     self.log.lock().unwrap().push("link-fail");
+                    return Err("the link is down".into());
+                }
+                if script.no_exits && matches!(report.observation, Observation::Exited { .. }) {
                     return Err("the link is down".into());
                 }
                 self.log.lock().unwrap().push("report");
@@ -2712,6 +2746,114 @@ mod tests {
                 .await;
             ended(&b, n).await;
         }
+    }
+
+    fn grant(n: u8) -> LaunchRequest {
+        let mut request = request(n);
+        request.token.job = JobId::from_bytes([n; 16]);
+        request
+    }
+
+    fn stop() -> Instruction {
+        Instruction::Stop {
+            reason: "done".into(),
+        }
+    }
+
+    async fn ctl(b: &Bench, n: u8) -> Arc<Ctl> {
+        Arc::clone(&b.runner.attempts.lock().await[&token(n).attempt])
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_is_over_takes_no_place_but_a_dead_link_does_not_pile_them_up() {
+        let b = limited_bench(1000, 1024, 1);
+        b.host.script.lock().unwrap().no_exits = true;
+        let at_capacity = refused(LaunchRefusal::AtCapacity);
+        for n in [1, 2] {
+            assert_eq!(
+                b.runner.launch(None, grant(n)).await,
+                LaunchAnswer::Accepted
+            );
+            until("started", || {
+                names(&b.host).iter().filter(|r| **r == "started").count() == usize::from(n)
+            })
+            .await;
+            assert_eq!(
+                b.runner.launch(None, grant(9)).await,
+                at_capacity,
+                "attempt {n} still runs"
+            );
+            b.runner.instruct(None, grant(n).token, stop()).await;
+            let ctl = ctl(&b, n).await;
+            until("over", || ctl.over.load(Ordering::Acquire)).await;
+            let harness = *b.host.harness_pids.lock().unwrap().last().unwrap();
+            assert!(!alive(harness));
+        }
+        // Two exits wait for the link: one is left out, one still counts.
+        assert_eq!(b.runner.launch(None, grant(3)).await, at_capacity);
+        assert!(!b.runner.taken_path(token(3).attempt).exists());
+        b.host.script.lock().unwrap().no_exits = false;
+        for n in [1, 2] {
+            ended(&b, n).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attempt_whose_group_is_not_proven_gone_keeps_its_place() {
+        let b = limited_bench(1000, 1024, 1);
+        assert_eq!(
+            b.runner.launch(None, grant(1)).await,
+            LaunchAnswer::Accepted
+        );
+        until("started", || names(&b.host).contains(&"started")).await;
+        let ctl = ctl(&b, 1).await;
+        b.runner.leave_place(&ctl).await;
+        assert!(!ctl.over.load(Ordering::Acquire));
+        b.runner.instruct(None, grant(1).token, stop()).await;
+        ended(&b, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exits_and_launches_in_a_tight_loop_never_run_more_than_the_slots() {
+        const SLOTS: usize = 2;
+        let b = limited_bench(2000, 1024, 2);
+        let (host, done) = (Arc::clone(&b.host), Arc::new(AtomicBool::new(false)));
+        let watching = Arc::clone(&done);
+        let most = std::thread::spawn(move || {
+            let mut most = 0;
+            while !watching.load(Ordering::Acquire) {
+                let pids = host.harness_pids.lock().unwrap().clone();
+                most = most.max(pids.into_iter().filter(|pid| alive(*pid)).count());
+            }
+            most
+        });
+        for n in 1..=24 {
+            // As the dispatcher does, but without its pause.
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while b.runner.launch(None, grant(n)).await != LaunchAnswer::Accepted {
+                assert!(Instant::now() < deadline, "no place for {n}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if usize::from(n) >= SLOTS {
+                let old = n + 1 - u8::try_from(SLOTS).unwrap();
+                until("it started", || {
+                    names(&b.host).iter().filter(|r| **r == "started").count() >= usize::from(n)
+                })
+                .await;
+                assert_eq!(
+                    b.runner.launch(None, grant(n + 1)).await,
+                    refused(LaunchRefusal::AtCapacity),
+                    "every slot runs an agent"
+                );
+                b.runner.instruct(None, grant(old).token, stop()).await;
+            }
+        }
+        b.runner.instruct(None, grant(24).token, stop()).await;
+        for n in 1..=24 {
+            ended(&b, n).await;
+        }
+        done.store(true, Ordering::Release);
+        assert_eq!(most.join().unwrap(), SLOTS);
     }
 
     #[tokio::test]

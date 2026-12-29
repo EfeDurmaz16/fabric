@@ -1063,6 +1063,27 @@ impl Executor {
         Ok(receipts)
     }
 
+    /// Whether every group of the attempt is proven gone. A group that
+    /// outlived `SIGKILL` is not, nor one that could not be listed; a zombie
+    /// its parent has not reaped yet does not run. A process that moved to
+    /// a group of its own is not seen here.
+    pub(crate) async fn stopped(&self, attempt: AttemptId) -> bool {
+        let Ok(run) = self.run(attempt).await else {
+            return false;
+        };
+        let groups: Vec<NonZeroU32> = run.lock().await.tasks.iter().map(|t| t.pid).collect();
+        for pid in groups {
+            let absent = pid_of(pid).is_some_and(|group| {
+                rustix::process::test_kill_process_group(group) == Err(rustix::io::Errno::SRCH)
+            });
+            if !absent && !matches!(group_states(pid.get(), PS).await, Ok(left) if left.is_empty())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Processes in the attempt's groups that no registered task owns,
     /// and writers under `root` outside every group (`lsof`, where the
     /// facts found it). Empty for an attempt this node does not run.
