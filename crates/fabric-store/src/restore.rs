@@ -13,6 +13,7 @@
 //! directory a crash leaves says whose it is without any journal
 //! (docs/concepts/residuals.md).
 
+mod files;
 mod project;
 pub use project::stage_project;
 
@@ -618,38 +619,13 @@ fn write_entries(
             writer.mkdir(&entry.rel_path, Mode::from_masked(0o700))?;
         }
     }
-    for entry in &kept {
-        if let EntryKind::File { size, chunks } = &entry.kind {
-            let mut file = writer.create_file(&entry.rel_path, entry.mode)?;
-            let mut written = 0u64;
-            for chunk in chunks {
-                let bytes = store.objects().read(*chunk)?;
-                file.write_all(&bytes)
-                    .map_err(|e| io_err(Path::new(entry.rel_path.as_str()), e))?;
-                written += bytes.len() as u64;
-            }
-            if written != *size {
-                return Err(RestoreError::SizeMismatch {
-                    path: entry.rel_path.clone(),
-                    written,
-                    size: *size,
-                });
-            }
-            // The mtime goes on before the flush, so the flush carries it too.
-            writer.set_mtime(&entry.rel_path, entry.mtime_ns)?;
-            if durability == Durability::PowerLoss {
-                // Plain fsync(2); the parent directory's F_FULLFSYNC after the
-                // rename flushes the device cache once for all of them.
-                rustix::fs::fsync(&file)
-                    .map_err(|e| io_err(Path::new(entry.rel_path.as_str()), e.into()))?;
-            }
-            drop(file);
-            written_here.add(written);
-            if written_here.files == 1 {
-                checkpoint::reached("restore.after_first_file");
-            }
-        }
-    }
+    let files: Vec<&Entry> = kept
+        .iter()
+        .copied()
+        .filter(|e| matches!(e.kind, EntryKind::File { .. }))
+        .collect();
+    let written = files::write_files(store.objects(), writer, &files, durability)?;
+    *written_here = *written_here + written;
     for entry in &kept {
         if let EntryKind::Symlink { target } = &entry.kind {
             writer.symlink(&entry.rel_path, target)?;
