@@ -31,6 +31,10 @@ net() { # net <kind of natA> <kind of natB>; kind is easy or hard
     in_ nat$x iptables -t nat -A POSTROUTING -o w$x -j MASQUERADE $how
     in_ nat$x iptables -A FORWARD -i w$x -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
     in_ nat$x iptables -A FORWARD -i w$x -j DROP
+    # As a home router does. Without it the box itself answers a peer's early
+    # probe, and conntrack then gives the node's own flow another port.
+    in_ nat$x iptables -A INPUT -i w$x -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    in_ nat$x iptables -A INPUT -i w$x -j DROP
     in_ nat$x tc qdisc add dev w$x root netem delay 10ms limit 20000 || echo "no netem"
     in_ pub tc qdisc add dev p$x root netem delay 10ms limit 20000
     i=$((i+1))
@@ -58,7 +62,8 @@ hard)       net hard hard; ids; relay_up; listen --wire iroh $R; dial --wire iro
 no-udp)     net easy easy; block_udp; ids; relay_up; listen --wire iroh $R; dial --wire iroh $R --watch 10 --mib 32;;
 rounds)     net easy easy; ids; relay_up; listen --wire iroh $R; dial --wire iroh $R --rounds 20 --watch 1;;
 to-direct)  net easy easy; block_udp; ids; relay_up; listen --wire iroh $R
-            at 8 unblock_udp; dial --wire iroh $R --watch 160;;
+            at 8 unblock_udp; dial --wire iroh $R --watch ${2:-160}
+            echo "control, the same node started again on the open network:"; dial --wire iroh $R --watch 3;;
 to-relay)   net easy easy; ids; relay_up; listen --wire iroh $R
             at 8 block_udp; dial --wire iroh $R --watch 60;;
 relay-dies-direct) net easy easy; ids; relay_up; listen --wire iroh $R; at 8 relay_down
