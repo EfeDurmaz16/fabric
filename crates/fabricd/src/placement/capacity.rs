@@ -423,4 +423,75 @@ mod running_tests {
         assert!(index.defer(peer, &endpoint(), &job, newer));
         assert!(!index.possibly_full(peer, &endpoint(), one, newer));
     }
+
+    #[tokio::test]
+    async fn the_beats_of_an_open_question_count_as_one() {
+        use fabric_core::managed::launch::{AgentActivity, AgentPermission, AgentState, Heartbeat};
+        use fabric_core::managed::{Command, Envelope, GrantToken, OperationKey, ResourceRef};
+
+        let (_dir, node) = crate::ops::tests::node();
+        let submit = |key: &str, job, body| {
+            node.authority.submit(Envelope {
+                key: OperationKey::parse(key).unwrap(),
+                job,
+                expected: None,
+                body,
+            })
+        };
+        let create = Command::CreateJob {
+            intent: Intent {
+                goal: "test".into(),
+                harness: HarnessKind::Codex,
+                acceptance: vec![],
+            },
+            source: SourceBinding::Empty,
+            policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
+        };
+        submit("create", None, create).await.unwrap();
+        let state = node.authority.list().await.unwrap().remove(0);
+        let start = Command::StartAttempt {
+            task: state.job.primary,
+            resource: ResourceRef::Node { node: node.id },
+            initial_checkpoint: None,
+        };
+        submit("start", Some(state.job.id), start).await.unwrap();
+        let state = node.authority.job(state.job.id).await.unwrap().unwrap();
+        let silent = Probe {
+            node: node.id,
+            advert: None,
+            secrets_unresolved: vec![],
+            probe_ms: 10,
+        };
+        let index = &node.capacity_index;
+        let endpoint = Endpoint::new(&[], None);
+        index.record(&silent, &HarnessKind::Codex, endpoint, Instant::now());
+        let mut beat = Heartbeat {
+            attempts: vec![GrantToken {
+                job: state.job.id,
+                attempt: state.attempts[0].id,
+                generation: state.attempts[0].generation,
+            }],
+            running: true,
+            activity: Some(AgentActivity {
+                seq: 1,
+                state: AgentState::WaitingForPermission,
+                permission: Some(AgentPermission {
+                    request: "00".repeat(16),
+                    kind: "read".into(),
+                }),
+                ..AgentActivity::default()
+            }),
+        };
+        let mut counted = Vec::new();
+        for question in [true, true, false] {
+            if !question {
+                beat.activity = None;
+            }
+            let answer = node.accept_heartbeat(Some(node.id), &beat).await;
+            assert_eq!(answer.verdicts[0].1, FenceVerdict::Live);
+            counted.push(lock(&index.0)[&node.id].running.unwrap());
+        }
+        assert_eq!(counted[0], counted[1], "it only asked again");
+        assert_ne!(counted[1], counted[2]);
+    }
 }
