@@ -13,7 +13,7 @@ const MAX_READERS: usize = 4;
 const WINDOW: usize = 4096;
 const BLOCK: usize = 32;
 
-// Only review verification takes this gate. Limit the number of concurrent
+// Only reviews and `Store::holds` take this gate. Limit the number of concurrent
 // readers across all callers and stores, including separate daemon handles.
 // Release between windows so a large diff need not monopolize the gate.
 static READ_GROUP: Mutex<()> = Mutex::new(());

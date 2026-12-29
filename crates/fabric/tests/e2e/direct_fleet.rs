@@ -1,8 +1,18 @@
 //! Direct submissions survive CLI exit and keep conflicting edits independent.
 use std::fs;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fabric_core::id::ChunkId;
 
 use crate::placement::answer;
-use crate::world::{Env, Fallible, Node, Wire};
+use crate::world::{Env, Fallible, Node, Wire, finish, git};
 
 #[test]
 fn direct_batch_reconnects_and_compares_without_publishing() -> Fallible {
@@ -97,6 +107,239 @@ exec fixture-codex "$@"
             .len(),
         2
     );
+    Ok(())
+}
+
+/// A repository whose files a fleet edits, and its node.
+struct Sender {
+    env: Arc<Env>,
+    node: Node,
+    project: PathBuf,
+}
+
+impl Sender {
+    /// The agent writes its goal to `made`.
+    fn new() -> Fallible<Self> {
+        let env = Env::new()?;
+        let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+        env.install_fake_codex()?;
+        fs::rename(env.bin().join("codex"), env.bin().join("fixture-codex"))?;
+        env.install(
+            "codex",
+            "#!/bin/sh\nif [ \"$1\" = exec ]; then for arg do last=$arg; done; echo \"$last\" > made; fi\nexec fixture-codex \"$@\"\n",
+        )?;
+        // Without it the agent waits 5 s for a session file no fleet job has.
+        node.daemon_env("FAKE_CODEX_BURST_DELAY", "0".into());
+        node.start(None)?;
+        let project = env.root.join("source");
+        fs::create_dir(&project)?;
+        git(&project, &["init", "-q", "-b", "main"])?;
+        fs::write(project.join("kept"), "kept\n")?;
+        let new = Self { env, node, project };
+        new.commit("before\n")?;
+        Ok(new)
+    }
+
+    fn commit(&self, edited: &str) -> Fallible {
+        fs::write(self.project.join("edited"), edited)?;
+        git(&self.project, &["add", "-A", "."])?;
+        git(&self.project, &["commit", "-q", "-m", "next"])
+    }
+
+    fn send(&self, project: &Path, goals: &[&str]) -> Fallible<Child> {
+        let mut args = vec!["run", "--repo", project.to_str().ok_or("path")?, "--json"];
+        args.extend(goals.iter().flat_map(|goal| ["--goal", goal]));
+        self.node.spawn(&args)
+    }
+
+    /// Runs the goals to their end and returns the base of the batch, its ID
+    /// and its first job. The run must not say anything beside its answer.
+    fn run(&self, project: &Path, goals: &[&str]) -> Fallible<[String; 3]> {
+        let output = finish(self.send(project, goals)?, Duration::from_mins(1))?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let run = answer(&String::from_utf8(output.stdout)?)?;
+        let text = |value: &serde_json::Value| value.as_str().map(str::to_owned).ok_or("text");
+        let [base, batch, job] = [
+            text(&run["base"])?,
+            text(&run["batch"])?,
+            text(&run["jobs"][0])?,
+        ];
+        let ended = answer(&self.node.ok(&["ps", &batch, "--watch", "--json"])?)?;
+        assert_eq!(ended["succeeded"], goals.len(), "{ended}");
+        let work = self.env.work(&job);
+        assert_eq!(fs::read_to_string(work.join("kept"))?, "kept\n");
+        Ok([base, batch, job])
+    }
+
+    fn accept(&self, args: &[&str]) -> Fallible<serde_json::Value> {
+        let output = self
+            .env
+            .command(self.env.fabric(), self.node.state())
+            .current_dir(&self.project)
+            .args([&["accept", "--json"], args].concat())
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        answer(&String::from_utf8(output.stdout)?)
+    }
+}
+
+/// Every import makes another snapshot, so an equal base shows that nothing
+/// was imported.
+#[test]
+fn a_commit_that_was_sent_is_not_imported_again() -> Fallible {
+    let sender = Sender::new()?;
+    let project = sender.project.as_path();
+    let [first, ..] = sender.run(project, &["first"])?;
+    let [base, batch, job] = sender.run(project, &["second"])?;
+    assert_eq!(base, first);
+
+    // Its result can be compared and accepted as any other.
+    let diff = sender.node.ok(&["diff", &batch, "--json"])?;
+    assert!(diff.contains("second") && diff.contains("made"), "{diff}");
+    let accept = [batch.as_str(), "--job", &job];
+    let preview = sender.accept(&accept)?;
+    let digest = preview["digest"].as_str().ok_or("digest")?;
+    sender.accept(&[&accept[..], &["--apply", digest]].concat())?;
+    assert_eq!(fs::read_to_string(project.join("made"))?, "second\n");
+    assert_eq!(fs::read_to_string(project.join("edited"))?, "before\n");
+    fs::remove_file(project.join("made"))?;
+
+    // Clean up what ended work left, and send the same files from another repository.
+    sender.node.ok(&["gc", "--yes"])?;
+    let clone = sender.env.root.join("clone");
+    git(
+        project,
+        &["clone", "-q", ".", clone.to_str().ok_or("path")?],
+    )?;
+    assert_eq!(sender.run(&clone, &["third"])?[0], first);
+
+    sender.commit("after\n")?;
+    let [changed, _, job] = sender.run(project, &["fourth"])?;
+    assert_ne!(changed, first);
+    assert_eq!(
+        fs::read_to_string(sender.env.work(&job).join("edited"))?,
+        "after\n"
+    );
+    assert_eq!(sender.run(&clone, &["fifth"])?[0], first);
+
+    // Two runs at once, of a commit that neither has seen.
+    sender.commit("again\n")?;
+    let both = [
+        sender.send(project, &["sixth"])?,
+        sender.send(project, &["seventh"])?,
+    ];
+    for child in both {
+        let output = finish(child, Duration::from_mins(1))?;
+        assert!(output.status.success(), "{output:?}");
+    }
+    let [last, ..] = sender.run(project, &["eighth"])?;
+    assert_eq!(sender.run(project, &["ninth"])?[0], last);
+
+    // A scope takes each goal's files out of the copy.
+    let scope = project.join(".git/fabric-scope.json");
+    fs::write(&scope, r#"{"goals":[["kept"]]}"#)?;
+    fs::set_permissions(&scope, fs::Permissions::from_mode(0o600))?;
+    let [.., job] = sender.run(project, &["tenth"])?;
+    assert!(!sender.env.work(&job).join("edited").exists());
+    Ok(())
+}
+
+/// Whatever is wrong with the remembered snapshot ends in an ordinary import,
+/// and the run says nothing about it.
+#[test]
+fn a_snapshot_that_cannot_be_used_is_imported_again() -> Fallible {
+    let mut sender = Sender::new()?;
+    let project = sender.project.clone();
+    let [first, ..] = sender.run(&project, &["first"])?;
+
+    // An object is gone.
+    let id = ChunkId::of(b"kept\n").to_string();
+    let store = sender.node.state().join("store");
+    let object = store.join("objects").join(&id[..2]).join(&id);
+    fs::remove_file(&object)?;
+    let [healed, ..] = sender.run(&project, &["second", "third"])?;
+    assert_ne!(healed, first);
+    assert!(object.is_file());
+    assert_eq!(sender.run(&project, &["fourth"])?[0], healed);
+
+    // The store is gone, and a run ended before its first job was admitted.
+    // The same command finds its batch, which names a snapshot that is no more.
+    let scope = project.join(".git/fabric-scope.json");
+    fs::write(&scope, r#"{"goals":[["kept"]]}"#)?;
+    fs::set_permissions(&scope, fs::Permissions::from_mode(0o600))?;
+    sender.run(&project, &["scoped"])?;
+    sender.node.kill()?;
+    fs::remove_dir_all(&store)?;
+    fs::remove_dir_all(sender.node.state().join("managed"))?;
+    for file in fs::read_dir(sender.node.state().join("batches"))? {
+        let file = file?.path();
+        if let Ok(mut index) = serde_json::from_slice::<serde_json::Value>(&fs::read(&file)?) {
+            index["jobs"] = serde_json::json!([]);
+            fs::write(&file, index.to_string())?;
+        }
+    }
+    sender.node.start(None)?;
+    let refused = finish(sender.send(&project, &["scoped"])?, Duration::from_mins(1))?;
+    assert!(!refused.status.success(), "{refused:?}");
+    let reason = String::from_utf8(refused.stderr)?;
+    assert!(reason.contains("does not hold snapshot"), "{reason}");
+    fs::remove_file(&scope)?;
+    let [refilled, ..] = sender.run(&project, &["fourth"])?;
+    assert_ne!(refilled, healed);
+    assert_eq!(sender.run(&project, &["fifth"])?[0], refilled);
+
+    // The node is of another version, which may not look for the snapshot.
+    let socket = sender.node.state().join("fabric.sock");
+    let real = sender.node.state().join("real.sock");
+    fs::rename(&socket, &real)?;
+    let listener = UnixListener::bind(&socket)?;
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let _ = relay(client, &real);
+        }
+    });
+    let [older, ..] = sender.run(&project, &["sixth"])?;
+    assert_ne!(older, refilled);
+
+    // The snapshot cannot be remembered, as on a full disk.
+    let sources = sender.node.state().join("sources");
+    let slots = fs::read_dir(&sources)?.collect::<Result<Vec<_>, _>>()?;
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    for slot in &slots {
+        fs::set_permissions(slot.path(), mode(0o400))?;
+    }
+    fs::set_permissions(&sources, mode(0o500))?;
+    sender.commit("after\n")?;
+    sender.run(&project, &["seventh"])?;
+    fs::set_permissions(&sources, mode(0o700))?;
+    Ok(())
+}
+
+/// Passes one connection on, with the node's version changed.
+fn relay(mut client: UnixStream, node: &Path) -> std::io::Result<()> {
+    let mut node = UnixStream::connect(node)?;
+    let (mut asks, mut node_in) = (client.try_clone()?, node.try_clone()?);
+    // The node must see that the client left, or it waits 30 s for a request.
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut asks, &mut node_in);
+        node_in.shutdown(Shutdown::Write)
+    });
+    let mut len = [0; 4];
+    node.read_exact(&mut len)?;
+    let mut hello = vec![0; u32::from_le_bytes(len) as usize];
+    node.read_exact(&mut hello)?;
+    let version = format!("\"node_version\":\"{}\"", env!("CARGO_PKG_VERSION"));
+    let hello = String::from_utf8(hello).map_err(std::io::Error::other)?;
+    let digits = env!("CARGO_PKG_VERSION").replace(|c: char| c.is_ascii_digit(), "9");
+    assert!(hello.contains(&version), "{hello}");
+    client.write_all(&len)?;
+    client.write_all(
+        hello
+            .replace(&version, &format!("\"node_version\":\"{digits}\""))
+            .as_bytes(),
+    )?;
+    std::io::copy(&mut node, &mut client)?;
     Ok(())
 }
 

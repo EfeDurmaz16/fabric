@@ -32,7 +32,7 @@ use fabric_core::snapshot::{EntryKind, MAX_MANIFEST_LEN, ManifestError, Snapshot
 
 use crate::catalog::{Catalog, CatalogError, ChunkRef, Role, SnapshotRow};
 use crate::checkpoint;
-use crate::objects::{ChunkParams, ObjectError, ObjectStore};
+use crate::objects::{ChunkParams, ObjectError, ObjectStore, read_siblings};
 
 /// Why the store refused.
 #[derive(Debug, thiserror::Error)]
@@ -536,6 +536,24 @@ impl Store {
         self.catalog()
             .snapshot(id)?
             .ok_or(StoreError::UnknownSnapshot(id))
+    }
+
+    /// Says whether the store has the snapshot and, for each object it names,
+    /// a file that a publish of the same files would take. No body is read.
+    pub fn holds(&self, id: SnapshotId) -> Result<bool, StoreError> {
+        if self.catalog().snapshot(id)?.is_none() {
+            return Ok(false);
+        }
+        let mut chunks = self.catalog().snapshot_chunks(id, Role::Manifest)?;
+        chunks.extend(self.catalog().snapshot_chunks(id, Role::Data)?);
+        for len in read_siblings(&chunks, |chunk| self.objects().content_len(chunk.id)) {
+            match len {
+                Ok(_) => {}
+                Err(ObjectError::Missing { .. } | ObjectError::Corrupt { .. }) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(true)
     }
 
     /// Compressed payload bytes for a peer with no objects. Count shared

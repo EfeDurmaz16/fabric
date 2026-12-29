@@ -7,15 +7,45 @@ use anyhow::{Context, Result, ensure};
 use fabric_core::path::RelPath;
 use tempfile::TempDir;
 
+use super::sent::Sent;
+
 pub(crate) struct Staged {
     scratch: TempDir,
     pub(crate) files: Vec<String>,
+    /// Set for a `HEAD` whose snapshot can be remembered. With a snapshot in
+    /// it, no file was copied to `path`.
+    pub(super) sent: Option<Sent>,
 }
 
 impl Staged {
+    pub(super) fn new(
+        scratch: TempDir,
+        mut files: Vec<String>,
+        sent: Option<Sent>,
+    ) -> Result<Self> {
+        ensure!(!files.is_empty(), "no files selected for this fleet");
+        files.sort_unstable();
+        Ok(Self {
+            scratch,
+            files,
+            sent,
+        })
+    }
+
+    pub(super) fn split(mut self) -> (Option<Sent>, Self) {
+        (self.sent.take(), self)
+    }
+
     pub(crate) fn path(&self) -> &Path {
         self.scratch.path()
     }
+}
+
+pub(super) fn scratch() -> Result<TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("fabric-source-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?)
 }
 
 pub(crate) fn stage(repo: &Path, include: &[PathBuf]) -> Result<Staged> {
@@ -27,14 +57,9 @@ pub(crate) fn stage(repo: &Path, include: &[PathBuf]) -> Result<Staged> {
             )?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let scratch = tempfile::Builder::new()
-        .prefix("fabric-source-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    let mut files = fabric_store::restore::stage_project(repo, scratch.path(), &selected)?;
-    ensure!(!files.is_empty(), "no files selected for this fleet");
-    files.sort_unstable();
-    Ok(Staged { scratch, files })
+    let scratch = scratch()?;
+    let files = fabric_store::restore::stage_project(repo, scratch.path(), &selected)?;
+    Staged::new(scratch, files, None)
 }
 
 #[cfg(test)]

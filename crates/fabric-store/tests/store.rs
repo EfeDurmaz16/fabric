@@ -473,6 +473,33 @@ fn check_sees_a_missing_object_and_a_corrupt_one() {
 }
 
 #[test]
+fn a_snapshot_is_held_only_while_a_publish_would_find_every_object() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::create(dir.path(), params()?)?;
+    let files = vec![
+        file_entry(&store, "f", b"f")?,
+        file_entry(&store, "g", b"g")?,
+    ];
+    let mut objects = [chunks_of(&files[0])?, chunks_of(&files[1])?].concat();
+    let manifest = manifest(files, 1)?;
+    objects.push(ChunkId::of(&manifest.encode()?));
+    let id = store.publish(&manifest)?;
+    assert!(store.holds(id)?);
+    assert!(!store.holds(SnapshotId::of(b"another"))?);
+    for object in objects {
+        let path = common::object_path(dir.path(), object);
+        let good = fs::read(&path)?;
+        fs::write(&path, b"")?;
+        assert!(!store.holds(id)?, "{object} is empty");
+        fs::remove_file(&path)?;
+        assert!(!store.holds(id)?, "{object} is missing");
+        fs::write(&path, good)?;
+        assert!(store.holds(id)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn check_sees_a_wrong_refcount_and_a_broken_chain() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::create(dir.path(), params().unwrap()).unwrap();
