@@ -295,6 +295,11 @@ impl Node {
     /// Reads answer from local state at once, saying so while start-up
     /// recovery runs; a command that changes a job waits until recovery has
     /// learned what the peers wrote.
+    ///
+    /// A read of managed jobs answers at once and says nothing of the
+    /// peers: their journal is this node's own, and recovery writes nothing
+    /// to it. A managed command that changes or starts work waits like any
+    /// other, and so does a request no list here names.
     async fn wait_for_recovery(&self, request: &Request, out: &mut Out) {
         let reads = matches!(
             request,
@@ -308,9 +313,21 @@ impl Node {
                 | Request::NodePing { .. }
                 | Request::Doctor { .. }
         );
+        // Three that look like reads are not here. `ManagedInspect` is what
+        // `managed permission` asks before it records the answer itself.
+        // `ManagedPlacementPlan` asks only the peers with an open session,
+        // which recovery opens. `ManagedReviewPreview` writes a directory.
+        let managed_reads = matches!(
+            request,
+            Request::ManagedList
+                | Request::ManagedStatus { .. }
+                | Request::Inspect { .. }
+                | Request::ManagedReviewDiff { .. }
+                | Request::ManagedReviewBatchDiff { .. }
+        );
         if reads && !self.is_recovered() {
             out.emit(Event::CatchingUp);
-        } else if !reads && !node_only {
+        } else if !reads && !node_only && !managed_reads {
             self.recovered().await;
         }
     }
@@ -4424,6 +4441,8 @@ pub(crate) mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
+    use fabric_client::api::{ManagedConsumerSelection, ManagedReviewPreviewRequest, SystemPath};
+    use fabric_core::managed::{AttemptId, Generation, OperationKey};
     use fabric_net::endpoint::DialOrder;
 
     use super::*;
@@ -5594,6 +5613,132 @@ pub(crate) mod tests {
             "a never caught up with the session b began after its catch-up",
         )
         .await;
+    }
+
+    /// A managed create from a repository under `dir`.
+    fn managed_create(dir: &Path) -> Request {
+        Request::ManagedCreate {
+            operation_key: OperationKey::parse("create").unwrap(),
+            repo: SystemPath::parse(repo(dir).to_str().unwrap()).unwrap(),
+            goal: "goal".to_owned(),
+            harness: HarnessKind::Codex,
+            acceptance: Vec::new(),
+            policy: None,
+        }
+    }
+
+    /// Asks `node` for `request` while recovery runs, and gives the answer
+    /// once the request has begun to wait for it to end. Fails when the
+    /// request answers without a wait.
+    async fn asked_and_waiting(
+        node: &Arc<Node>,
+        request: Request,
+    ) -> tokio::task::JoinHandle<Result<Reply, NodeError>> {
+        assert_eq!(node.recovered.receiver_count(), 0);
+        let asked = Arc::clone(node);
+        let answer =
+            tokio::spawn(async move { asked.dispatch(request, &mut Out::default()).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while node.recovered.receiver_count() == 0 {
+                assert!(!answer.is_finished(), "it did not wait for recovery");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        answer
+    }
+
+    /// Start-up recovery takes 13 s and more when a paired machine is off.
+    /// These reads of managed jobs do not depend on that machine, so each
+    /// answers meanwhile, and says nothing of peers that may have written
+    /// more.
+    #[tokio::test]
+    async fn a_managed_read_answers_while_recovery_runs() {
+        let (dir_a, a) = node();
+        let made = a.managed_m5(managed_create(dir_a.path())).await.unwrap();
+        let Reply::ManagedCreate(made) = made else {
+            panic!("not a managed create: {made:?}");
+        };
+        let job = made.job.job;
+        let snapshot = SnapshotId::of(b"no such snapshot");
+        let selection = ManagedReviewPreviewRequest {
+            base: snapshot,
+            target: snapshot,
+            input: ManagedConsumerSelection {
+                job,
+                attempt: AttemptId::from_bytes([1; 16]),
+                generation: Generation::new(1).unwrap(),
+                result: snapshot,
+            },
+        };
+        assert!(!a.is_recovered());
+        // The job has no result, so both diffs are refused: an answer too.
+        for (read, found) in [
+            (Request::ManagedList, true),
+            (Request::ManagedStatus { job }, true),
+            (Request::Inspect { job, attempt: None }, true),
+            (
+                Request::ManagedReviewDiff {
+                    request: Box::new(selection),
+                    edit_budget: 0,
+                },
+                false,
+            ),
+            (
+                Request::ManagedReviewBatchDiff {
+                    requests: vec![selection],
+                    edit_budget: 0,
+                },
+                false,
+            ),
+        ] {
+            let op = read.op();
+            let out = &mut Out::default();
+            let answer = tokio::time::timeout(Duration::from_secs(10), a.dispatch(read, out))
+                .await
+                .unwrap_or_else(|_| panic!("{op} waited for the peers"));
+            assert_eq!(answer.is_ok(), found, "{op}: {answer:?}");
+            assert_eq!(out.said(), Vec::<String>::new(), "{op}");
+        }
+    }
+
+    /// A managed command that changes or starts work waits for the peers,
+    /// as a standalone one does.
+    #[tokio::test]
+    async fn a_managed_create_waits_for_recovery() {
+        let (dir_a, a) = node();
+        let create = asked_and_waiting(&a, managed_create(dir_a.path())).await;
+        assert_eq!(a.authority.list().await.unwrap().len(), 0);
+        a.recovered.send_replace(true);
+        create.await.unwrap().unwrap();
+        assert_eq!(a.authority.list().await.unwrap().len(), 1);
+    }
+
+    /// `managed permission` records the owner's answer itself, right after
+    /// this read, so the read is where that command waits.
+    #[tokio::test]
+    async fn the_read_before_a_permission_answer_waits_for_recovery() {
+        let (_dir, a) = node();
+        let job = JobId::from_bytes([1; 16]);
+        let inspect = asked_and_waiting(&a, Request::ManagedInspect { job }).await;
+        a.recovered.send_replace(true);
+        inspect.await.unwrap().unwrap_err();
+    }
+
+    /// A peer may have stolen a standalone job while this node was away, so
+    /// a command that writes to its ledger waits until recovery has asked.
+    #[tokio::test]
+    async fn a_command_on_a_standalone_job_waits_for_recovery() {
+        let (dir_a, a) = node();
+        let decide = Request::JobDecide {
+            job: job(dir_a.path(), &a).await,
+            decision: Decision::Approve,
+            note: String::new(),
+        };
+        let decide = asked_and_waiting(&a, decide).await;
+        a.recovered.send_replace(true);
+        decide.await.unwrap().unwrap();
     }
 
     /// A session can begin while a catch-up of the same peer still runs and
