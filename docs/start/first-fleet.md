@@ -85,8 +85,9 @@ and the [ten task example](https://github.com/EfeDurmaz16/fabric/tree/main/examp
 [Compare edits](../fleet-diff.md) before accepting anything. Conflicts stop the preview. A successful exit alone cannot supply a diff.
 
 A result does not hold a `node_modules`, `.venv` or root `target` that git
-ignores and that a lockfile or the next build makes again. A job continued
-from the result installs and builds again. Other ignored files are kept, except
+ignores and that a lockfile or the next build makes again. `fabric diff` names
+each folder it left out. A job continued from the result installs and builds
+again: a Rust job builds from cold. Other ignored files are kept, except
 secrets and what `.fabricignore` names.
 
 Repeating the same command with identical selected files, harness, model selection
