@@ -211,13 +211,22 @@ impl Node {
         });
     }
 
-    /// Before a launch: asks each reachable peer, within `CHECK_DEADLINE`,
-    /// for the records it holds after this node's head, so a node that
-    /// stayed up through a steal or a move learns it before it runs the job.
-    /// A peer that does not answer in time is named and skipped, and so is
-    /// one this node cannot ask at all: paired with no address and with no
-    /// session open, it may have stolen the job while this node was away.
-    pub(crate) async fn check_peers(self: &Arc<Self>, id: JobId, out: &mut Out) {
+    /// Before a launch: asks each reachable peer for the records it holds
+    /// after this node's head, so a node that stayed up through a steal or a
+    /// move learns it before it runs the job.
+    ///
+    /// A peer gets `CHECK_DEADLINE` to be reached, and the same again to
+    /// answer. One that is connected and still does not answer may hold the
+    /// job, so the launch is refused, unless `ignore_silent` waives it. One
+    /// that cannot be reached is named and skipped, and so is one this node
+    /// cannot ask at all: paired with no address and with no session open,
+    /// it may have stolen the job while this node was away.
+    pub(crate) async fn check_peers(
+        self: &Arc<Self>,
+        id: JobId,
+        ignore_silent: bool,
+        out: &mut Out,
+    ) -> Result<(), NodeError> {
         let reachable = self.reachable_peers();
         for entry in self.peers.snapshot().iter() {
             if !reachable.contains(&entry.node()) {
@@ -227,23 +236,31 @@ impl Node {
         let mut tasks = tokio::task::JoinSet::new();
         for peer in reachable {
             let node = Arc::clone(self);
-            tasks.spawn(async move {
-                let pulled =
-                    tokio::time::timeout(CHECK_DEADLINE, node.pull_records(id, peer)).await;
-                (peer, pulled)
-            });
+            tasks.spawn(async move { (peer, node.ask_before_launch(id, peer).await) });
         }
+        let mut silent = None;
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok((_, Ok(Ok(())))) => {}
-                Ok((peer, Ok(Err(e)))) => out.emit(Event::NotCaughtUp {
+                Ok((_, LaunchCheck::Answered(Ok(())))) => {}
+                Ok((peer, LaunchCheck::Answered(Err(e)))) => out.emit(Event::NotCaughtUp {
                     peer,
                     error: e.to_refusal(),
                 }),
-                Ok((peer, Err(_))) => out.emit(Event::PeerSilent {
+                Ok((peer, LaunchCheck::Silent { waited_s }))
+                    if !ignore_silent && silent.is_none() =>
+                {
+                    silent = Some(NodeError::PeerSilent {
+                        job: id,
+                        peer,
+                        waited_s,
+                    });
+                }
+                Ok((
                     peer,
-                    waited_s: CHECK_DEADLINE.as_secs(),
-                }),
+                    LaunchCheck::Silent { waited_s } | LaunchCheck::NotReached { waited_s },
+                )) => {
+                    out.emit(Event::PeerSilent { peer, waited_s });
+                }
                 Err(e) => tracing::warn!(error = %e, "a catch-up task ended early"),
             }
         }
@@ -251,6 +268,37 @@ impl Node {
             out.emit(Event::LeftAsItWas {
                 error: e.to_refusal(),
             });
+        }
+        silent.map_or(Ok(()), Err)
+    }
+
+    /// Pulls the job's records from `peer` within the limits of a launch:
+    /// one `CHECK_DEADLINE` to reach it, and one more to hear its answer.
+    ///
+    /// The peer gets the second `CHECK_DEADLINE` only when it was reached
+    /// during the first: a slow link can use up the first on the dial alone,
+    /// while a session that was open all along has had its time to answer.
+    async fn ask_before_launch(self: &Arc<Self>, id: JobId, peer: NodeId) -> LaunchCheck {
+        let before = self.open_session(peer);
+        let mut pull = std::pin::pin!(self.pull_records(id, peer));
+        if let Ok(answer) = tokio::time::timeout(CHECK_DEADLINE, &mut pull).await {
+            return LaunchCheck::Answered(answer);
+        }
+        let mut waited_s = CHECK_DEADLINE.as_secs();
+        let open = self.open_session(peer);
+        let kept = before
+            .zip(open.as_ref())
+            .is_some_and(|(before, open)| Arc::ptr_eq(&before, open));
+        if !kept && (open.is_some() || self.is_greeting(peer)) {
+            if let Ok(answer) = tokio::time::timeout(CHECK_DEADLINE, &mut pull).await {
+                return LaunchCheck::Answered(answer);
+            }
+            waited_s += CHECK_DEADLINE.as_secs();
+        }
+        if self.open_session(peer).is_some() || self.is_greeting(peer) {
+            LaunchCheck::Silent { waited_s }
+        } else {
+            LaunchCheck::NotReached { waited_s }
         }
     }
 
@@ -670,6 +718,16 @@ pub(crate) fn fork_rule(ours: &[Record], theirs: &[Record]) -> Result<Fork, Unde
     Ok(Fork::After { at, ours })
 }
 
+/// What a peer said before a launch.
+enum LaunchCheck {
+    /// The pull ended in time, well or not.
+    Answered(Result<(), NodeError>),
+    /// The peer is connected and did not answer.
+    Silent { waited_s: u64 },
+    /// No connection with the peer came about.
+    NotReached { waited_s: u64 },
+}
+
 #[cfg(test)]
 mod fork_tests {
     use fabric_core::harness::HarnessKind;
@@ -845,7 +903,16 @@ mod fork_tests {
 
 #[cfg(test)]
 mod tests {
-    use crate::node::Out;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fabric_client::api::Request;
+    use fabric_core::id::JobId;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::CHECK_DEADLINE;
+    use crate::error::NodeError;
+    use crate::node::{Node, Out};
     use crate::ops::tests::{job, node, paired};
     use crate::transfer::is_complete;
 
@@ -888,7 +955,7 @@ mod tests {
         a.peers.update(|book| book.pair(b.id, None)).unwrap();
         let id = job(dir_a.path(), &a).await;
         let mut out = Out::default();
-        a.check_peers(id, &mut out).await;
+        a.check_peers(id, false, &mut out).await.unwrap();
         let peer = b.id.to_string();
         assert!(
             out.said()
@@ -918,5 +985,210 @@ mod tests {
             is_complete(&b.store, snapshot).await.unwrap(),
             "the catch-up left the replica without the latest snapshot"
         );
+    }
+
+    /// A link to `to` that delivers every byte `delay` late, and nothing
+    /// while the switch is off. It returns the address to dial.
+    async fn link(
+        to: std::net::SocketAddr,
+        delay: Duration,
+    ) -> (std::net::SocketAddr, tokio::sync::watch::Sender<bool>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (switch, on) = tokio::sync::watch::channel(true);
+        tokio::spawn(async move {
+            while let Ok((near, _)) = listener.accept().await {
+                let far = tokio::net::TcpStream::connect(to).await.unwrap();
+                let (near_read, near_write) = near.into_split();
+                let (far_read, far_write) = far.into_split();
+                tokio::spawn(carry(near_read, far_write, delay, on.clone()));
+                tokio::spawn(carry(far_read, near_write, delay, on.clone()));
+            }
+        });
+        (addr, switch)
+    }
+
+    async fn carry(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        delay: Duration,
+        mut on: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let (sender, mut late) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = from.read(&mut buf).await {
+                let due = tokio::time::Instant::now() + delay;
+                if sender.send((due, buf[..n].to_vec())).is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some((due, bytes)) = late.recv().await {
+            tokio::time::sleep_until(due).await;
+            if on.wait_for(|on| *on).await.is_err() || to.write_all(&bytes).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Ends every session between the two nodes and leaves neither an
+    /// address of the other, as when they are on different networks.
+    async fn part(a: &Arc<Node>, b: &Arc<Node>) {
+        for (node, peer) in [(a, b.id), (b, a.id)] {
+            node.peers
+                .update(|book| {
+                    book.unpair(peer);
+                    book.pair(peer, None);
+                })
+                .unwrap();
+        }
+        while a.open_session(b.id).is_some() || b.open_session(a.id).is_some() {
+            for (node, peer) in [(a, b.id), (b, a.id)] {
+                if let Some(session) = node.open_session(peer) {
+                    node.forget(peer, &session);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn run(job: JobId, ignore_silent_peer: bool) -> Request {
+        Request::JobRun {
+            job,
+            env: None,
+            ignore_silent_peer,
+        }
+    }
+
+    fn resume(job: JobId, ignore_silent_peer: bool) -> Request {
+        Request::JobResume {
+            job,
+            on: None,
+            harness: None,
+            force: true,
+            env: None,
+            ignore_silent_peer,
+        }
+    }
+
+    /// A job that was stolen while the nodes were apart must not start here
+    /// too because the link to the thief is slow. At this delay the hello
+    /// and the answer cannot both fit in one `CHECK_DEADLINE`, which the
+    /// check once gave them together before it launched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_peer_that_has_the_job_stops_the_second_start() {
+        let (dir_a, a) = node();
+        let (_dir_b, b) = node();
+        paired(&a, &b).await;
+        let id = job(dir_a.path(), &a).await;
+        let env = crate::tool_env::ToolEnv::current();
+        a.suspend(id, &env, &mut Out::default()).await.unwrap();
+        b.pull_records(id, a.id).await.unwrap();
+        b.ensure_latest(id, a.id).await.unwrap();
+        part(&a, &b).await;
+        let steal = Request::JobSteal {
+            job: id,
+            reason: "the owner is away".to_owned(),
+            force: true,
+        };
+        b.dispatch(steal, &mut Out::default()).await.unwrap();
+
+        let (addr, _on) = link(b.local_addr().unwrap(), Duration::from_millis(550)).await;
+        a.peers
+            .update(|book| book.pair(b.id, Some(addr.into())))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let ran = a.dispatch(run(id, false), &mut Out::default()).await;
+        assert!(
+            matches!(ran, Err(NodeError::NotOwner { owner, .. }) if owner == b.id),
+            "{ran:?}"
+        );
+        assert!(
+            started.elapsed() > CHECK_DEADLINE,
+            "the link was too fast for this test to show anything"
+        );
+    }
+
+    /// A peer that is connected and does not answer may hold the job, so
+    /// neither a run nor a resume starts, `--force` or not, until the user
+    /// waives this one check. The peer goes silent on an open session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connected_peer_that_goes_silent_stops_the_launch_until_waived() {
+        let (dir_a, a) = node();
+        let (_dir_b, b) = node();
+        paired(&a, &b).await;
+        let id = job(dir_a.path(), &a).await;
+        part(&a, &b).await;
+        let (addr, on) = link(b.local_addr().unwrap(), Duration::ZERO).await;
+        a.peers
+            .update(|book| book.pair(b.id, Some(addr.into())))
+            .unwrap();
+        a.session(b.id).await.unwrap();
+        on.send_replace(false);
+        for request in [run(id, false), resume(id, false)] {
+            let refused = a.dispatch(request, &mut Out::default()).await;
+            assert!(
+                matches!(refused, Err(NodeError::PeerSilent { peer, waited_s: 3, .. }) if peer == b.id),
+                "{refused:?}"
+            );
+        }
+        let mut out = Out::default();
+        a.dispatch(run(id, true), &mut out).await.unwrap();
+        assert!(
+            out.said()
+                .iter()
+                .any(|line| line.contains("did not answer")),
+            "{:?}",
+            out.said()
+        );
+    }
+
+    /// A peer that is reached and goes silent before its hello counts as
+    /// connected, and one that never completes a connection does not: the
+    /// launch goes on without it after one `CHECK_DEADLINE` (ADR 0016).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_silent_at_the_hello_stops_the_launch_and_one_not_reached_does_not() {
+        let (dir_a, a) = node();
+        let (_dir_b, b) = node();
+        paired(&a, &b).await;
+        let id = job(dir_a.path(), &a).await;
+        part(&a, &b).await;
+        // The system accepts the connection and nobody reads from it.
+        let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mute.local_addr().unwrap();
+        a.peers
+            .update(|book| book.pair(b.id, Some(addr.into())))
+            .unwrap();
+
+        let mut out = Out::default();
+        let started = std::time::Instant::now();
+        a.dispatch(run(id, false), &mut out).await.unwrap();
+        let waited = started.elapsed();
+        assert!(waited < CHECK_DEADLINE * 2, "{waited:?}");
+        assert!(
+            out.said().iter().any(|line| line.contains("within 3 s")),
+            "{:?}",
+            out.said()
+        );
+
+        let (addr, on) = link(b.local_addr().unwrap(), Duration::from_millis(200)).await;
+        part(&a, &b).await;
+        a.peers
+            .update(|book| book.pair(b.id, Some(addr.into())))
+            .unwrap();
+        let node = Arc::clone(&a);
+        let launch =
+            tokio::spawn(async move { node.dispatch(run(id, false), &mut Out::default()).await });
+        while !a.is_greeting(b.id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        on.send_replace(false);
+        let refused = launch.await.unwrap();
+        assert!(
+            matches!(refused, Err(NodeError::PeerSilent { waited_s: 6, .. })),
+            "{refused:?}"
+        );
+        assert!(!a.is_greeting(b.id));
     }
 }

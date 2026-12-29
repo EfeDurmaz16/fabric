@@ -1,0 +1,10 @@
+{
+  "kind": "unreachable",
+  "reason": {
+    "code": "peer_silent",
+    "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+    "peer": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba",
+    "waited_s": 6
+  },
+  "message": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba is connected but did not answer within 6 s, so job 01JABCDEFGHJKMNPQRSTVWXYZ0 may have moved there; it was not started here"
+}
