@@ -3925,6 +3925,15 @@ pub struct JobStatus {
     pub process: Process,
     /// How many records the ledger holds.
     pub records: u64,
+    /// The paired peers that have not acknowledged a copy of the owner's
+    /// last suspend, as far as the node knows; absent when there is none.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "text::list::serialize",
+        deserialize_with = "text::list::null_as_empty"
+    )]
+    pub no_copy_on: Vec<NodeId>,
 }
 
 /// What a node is for a job, with what it knows about the others.
@@ -4283,11 +4292,20 @@ pub struct AcpSettings {
 }
 
 /// A suspend's result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suspended {
     /// The snapshot the job is suspended in.
     #[serde(with = "text")]
     pub snapshot: SnapshotId,
+    /// The paired peers without a copy of it yet; absent when each has one.
+    /// The node goes on copying after this answer.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "text::list::serialize",
+        deserialize_with = "text::list::null_as_empty"
+    )]
+    pub no_copy_on: Vec<NodeId>,
 }
 
 /// Who owns a job, at which epoch.

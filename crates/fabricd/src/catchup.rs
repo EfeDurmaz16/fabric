@@ -112,6 +112,7 @@ impl Node {
                 tracing::info!(job = %id, "{line}");
             }
         }
+        self.copy_owed();
         self.end_recovery();
     }
 

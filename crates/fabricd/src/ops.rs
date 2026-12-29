@@ -238,8 +238,11 @@ impl Node {
                 let env = self.client_env(env.as_ref());
                 self.resolve_departing(job, out).await?;
                 let snapshot = self.suspend(job, &env, out).await?;
-                self.replicate(job, out).await;
-                Reply::JobSuspend(Suspended { snapshot })
+                let no_copy_on = self.replicate(job, snapshot, out).await;
+                Reply::JobSuspend(Suspended {
+                    snapshot,
+                    no_copy_on,
+                })
             }
             Request::JobMove {
                 job,
@@ -544,7 +547,7 @@ impl Node {
             .collect()
     }
 
-    async fn job_status(self: &Arc<Self>, id: JobId) -> Result<JobStatus, NodeError> {
+    pub(crate) async fn job_status(self: &Arc<Self>, id: JobId) -> Result<JobStatus, NodeError> {
         let job = self.job(id).await?;
         let job = job.lock().await;
         let manifest = job.ledger().manifest();
@@ -628,6 +631,10 @@ impl Node {
             workspace_unreadable,
             process,
             records: manifest.event_count,
+            no_copy_on: match job.view(self.id) {
+                LeaseView::Owner(_) => self.without_copy(id),
+                _ => Vec::new(),
+            },
         })
     }
 
@@ -1445,21 +1452,6 @@ impl Node {
         let probes = MeasuredKeys::probes(&detection);
         let facts = NodeFacts::measure(&self.cfg.home, env, probes).await;
         Ok((detection, facts))
-    }
-
-    /// Pushes the ledger, and through it the latest snapshot, to every paired peer it can reach.
-    pub(crate) async fn replicate(self: &Arc<Self>, id: JobId, out: &mut Out) {
-        // A peer behind a NAT has no address here and is reached over the
-        // session it opened, as every other request reaches it.
-        for peer in self.reachable_peers() {
-            match self.push_records(id, peer).await {
-                Ok(()) => out.emit(Event::Replicated { peer }),
-                Err(e) => out.emit(Event::NotReplicated {
-                    peer,
-                    error: e.to_refusal(),
-                }),
-            }
-        }
     }
 
     /// Sends the ledger to `peer` page by page; the peer keeps what it lacks
@@ -2482,7 +2474,13 @@ impl Node {
                 })
                 .await?;
             let (page, more) = match answer {
-                Fenced::Answer(Pulled::UpToDate) => return Ok(()),
+                Fenced::Answer(Pulled::UpToDate) => {
+                    // It holds what a push would send, up to this head.
+                    if let (Some(head), Ok(job)) = (after, self.job(id).await) {
+                        job.lock().await.acked_by(holder, head);
+                    }
+                    return Ok(());
+                }
                 Fenced::Answer(Pulled::Last(page)) => (page, false),
                 Fenced::Answer(Pulled::More(page)) => (page, true),
                 Fenced::Answer(Pulled::NotInChain { head }) => {
@@ -3001,7 +2999,7 @@ impl Node {
     /// could otherwise freeze the job, or move it to another owner, after
     /// the check and before the steal. The push to the old owner waits
     /// without it, and another steal or a move may change the lease then.
-    async fn job_steal(
+    pub(crate) async fn job_steal(
         self: &Arc<Self>,
         id: JobId,
         reason: String,
@@ -6664,8 +6662,8 @@ pub(crate) mod tests {
         let id = job(dir_b.path(), &b).await;
         let path = ToolEnv::current();
         let mut out = Out::default();
-        b.suspend(id, &path, &mut out).await.unwrap();
-        b.replicate(id, &mut out).await;
+        let snapshot = b.suspend(id, &path, &mut out).await.unwrap();
+        b.replicate(id, snapshot, &mut out).await;
         assert!(a.job(id).await.is_ok(), "{:?}", out.events);
     }
 
