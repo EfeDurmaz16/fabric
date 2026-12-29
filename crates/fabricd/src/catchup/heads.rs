@@ -66,7 +66,7 @@ async fn ask_head(
 impl Node {
     /// Asks `peer` for its head of the job on the session open with it. With
     /// none open it asks nothing: only a job's own turn dials.
-    pub(super) fn ask(self: &Arc<Self>, id: JobId, peer: NodeId) -> Option<Asked> {
+    pub(super) fn ask_ahead(self: &Arc<Self>, id: JobId, peer: NodeId) -> Option<Asked> {
         let session = self.open_session(peer)?;
         let node = Arc::clone(self);
         Some(Asked::new(async move {

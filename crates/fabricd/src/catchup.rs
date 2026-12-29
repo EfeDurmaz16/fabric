@@ -157,7 +157,12 @@ impl Node {
         let mut later = ids.iter().skip(1);
         for &id in &ids {
             let room = ASKED_AT_ONCE - asked.len();
-            asked.extend(later.by_ref().take(room).map(|&id| self.ask(id, peer)));
+            asked.extend(
+                later
+                    .by_ref()
+                    .take(room)
+                    .map(|&id| self.ask_ahead(id, peer)),
+            );
             let question = asked.pop_front().flatten();
             self.catch_up_job(id, peer, question).await?;
         }
