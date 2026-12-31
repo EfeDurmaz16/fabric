@@ -261,6 +261,7 @@ fn reason_variant(reason: &Reason) -> (Option<usize>, usize) {
             Reason::Forked { .. },
             Reason::ForkBehind { .. },
             Reason::Unreachable { .. },
+            Reason::PeerSilent { .. },
             Reason::UnknownPeer { .. },
             Reason::Preflight { .. },
             Reason::StealNeedsForce { .. },

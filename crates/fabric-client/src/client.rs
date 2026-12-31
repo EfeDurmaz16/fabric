@@ -407,14 +407,21 @@ impl Client {
 
     /// Checks the job may run on the node and returns what to launch;
     /// `env` is the environment the caller launches the harness in, which
-    /// the node keeps for work no client asks for.
+    /// the node keeps for work no client asks for. `ignore_silent_peer`
+    /// launches although a connected peer did not say whether it has the job.
     pub async fn job_run(
         &self,
         job: JobId,
         env: Option<ClientEnv>,
+        ignore_silent_peer: bool,
         on_event: impl FnMut(Event),
     ) -> Result<RunPlan, ClientError> {
-        match self.call(&Request::JobRun { job, env }, on_event).await? {
+        let request = Request::JobRun {
+            job,
+            env,
+            ignore_silent_peer,
+        };
+        match self.call(&request, on_event).await? {
             Reply::JobRun(plan) => Ok(plan),
             other => Err(unexpected(Op::JobRun, &other)),
         }
@@ -432,6 +439,7 @@ impl Client {
             harness,
             force,
             env,
+            ignore_silent_peer,
         } = resume;
         let request = Request::JobResume {
             job,
@@ -439,6 +447,7 @@ impl Client {
             harness,
             force,
             env,
+            ignore_silent_peer,
         };
         match self.call(&request, on_event).await? {
             Reply::JobResume(plan) => Ok(plan),
@@ -1099,6 +1108,8 @@ pub struct Resume {
     pub force: bool,
     /// The caller's environment; the node's own when `None`.
     pub env: Option<ClientEnv>,
+    /// Launch although a connected peer did not say whether it has the job.
+    pub ignore_silent_peer: bool,
 }
 
 /// A harness the caller launched from a plan, for [`Client::harness_started`]

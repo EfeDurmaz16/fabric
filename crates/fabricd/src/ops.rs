@@ -183,9 +183,13 @@ impl Node {
                 Reply::JobStatus(Box::new(on_heap(|| self.job_status(job)).await?))
             }
             Request::JobLog { job } => Reply::JobLog(on_heap(|| self.job_log(job)).await?),
-            Request::JobRun { job, env: _ } => {
+            Request::JobRun {
+                job,
+                env: _,
+                ignore_silent_peer,
+            } => {
                 on_heap(|| self.resolve_departing(job, out)).await?;
-                on_heap(|| self.check_peers(job, out)).await;
+                on_heap(|| self.check_peers(job, ignore_silent_peer, out)).await?;
                 Reply::JobRun(on_heap(|| self.job_run(job, out)).await?)
             }
             Request::JobResume {
@@ -194,8 +198,13 @@ impl Node {
                 harness,
                 force,
                 env,
+                ignore_silent_peer,
             } => {
                 let env = self.client_env(env.as_ref());
+                on_heap(|| self.resolve_departing(job, out)).await?;
+                if on_heap(|| self.job(job)).await.is_ok() {
+                    on_heap(|| self.check_peers(job, ignore_silent_peer, out)).await?;
+                }
                 Reply::JobResume(
                     on_heap(|| self.job_resume(job, on, harness, force, &env, out)).await?,
                 )
@@ -2254,6 +2263,9 @@ impl Node {
     }
 
     /// Pulls the job from `holder` if needed, restores it, and returns what to launch.
+    ///
+    /// The caller has settled an open move and asked the peers
+    /// (`check_peers`).
     async fn job_resume(
         self: &Arc<Self>,
         id: JobId,
@@ -2265,10 +2277,6 @@ impl Node {
     ) -> Result<RunPlan, NodeError> {
         if let Some(harness) = &harness {
             refuse_secret_kind(harness)?;
-        }
-        self.resolve_departing(id, out).await?;
-        if self.job(id).await.is_ok() {
-            self.check_peers(id, out).await;
         }
         let holder = match self.job(id).await {
             Err(_) => Some(on.ok_or(NodeError::UnknownJob(id))?),

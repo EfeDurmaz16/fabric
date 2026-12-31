@@ -1349,6 +1349,7 @@ fn simple_job(words: &[OsString]) -> Option<crate::JobCommand> {
                     prompt,
                     headless,
                     yes: false,
+                    ignore_silent_peer: false,
                 }
             } else {
                 Job::Resume {
@@ -1359,6 +1360,7 @@ fn simple_job(words: &[OsString]) -> Option<crate::JobCommand> {
                     harness: None,
                     force: false,
                     yes: false,
+                    ignore_silent_peer: false,
                 }
             }
         }
@@ -2155,6 +2157,14 @@ impl Run {
                     .to_owned(),
                 ),
             })
+        } else if refused.code == "peer_silent" {
+            Some(Next {
+                label: "Run it here all the same".to_owned(),
+                argv: self.again_with("--ignore-silent-peer"),
+                when: Some(
+                    "Only when you know the job does not run on that node: two copies would run until the nodes meet".to_owned(),
+                ),
+            })
         } else if let Some(command) = named.first() {
             Some(Next::text("To continue, run", command, None))
         } else if needs && self.force {
@@ -2628,6 +2638,34 @@ mod tests {
         assert_eq!(doc["reason"], "invalid_arguments");
         assert_eq!(doc["data"]["operation_key"], "k1");
         assert_eq!(doc["next"][0]["command"], "fabric managed create --help");
+    }
+
+    /// A launch a silent peer stopped exits 83 and offers the same command
+    /// with its own waiver, never `--force`, and says when that is safe.
+    #[test]
+    fn a_silent_peer_offers_its_own_waiver() {
+        use fabric_client::api::Reason;
+        let run = Run {
+            modes: Modes::resolve(Globals::default(), &env_of(&[])),
+            argv: ["fabric", "job", "resume", "j1", "--force"]
+                .map(OsString::from)
+                .to_vec(),
+            force: true,
+        };
+        let reason = Reason::PeerSilent {
+            job: fabric_core::id::JobId::from_bytes([1; 16]),
+            peer: fabric_core::id::NodeId::from_bytes([2; 32]),
+            waited_s: 6,
+        };
+        let refusal = fabric_client::api::Refusal::new(reason, "silent");
+        let failure = run.failure(&Refused::from_refusal(&refusal).into());
+        assert_eq!(failure.exit, 83);
+        let doc = failure.document();
+        assert_eq!(doc["reason"], "peer_silent");
+        assert_eq!(
+            doc["next"][0]["command"],
+            "fabric job resume j1 --force --ignore-silent-peer"
+        );
     }
 
     #[test]
