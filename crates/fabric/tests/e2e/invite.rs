@@ -114,9 +114,11 @@ fn a_second_machine_joins_with_one_command_and_stays_paired() -> Fallible {
     // host, which has no address for the guest, can use it again.
     host.reboot()?;
     host.ok(&["init", "--json"])?;
+    // A killed host says nothing: a quiet connection sends its keep-alive
+    // after up to 10 s, ends 30 s later, and the guest looks every 2 s.
     let began = Instant::now();
     while let Err(e) = said(&host, &["node", "ping", &guest_id]) {
-        assert!(began.elapsed() < Duration::from_secs(40), "{e}");
+        assert!(began.elapsed() < Duration::from_mins(1), "{e}");
         std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
