@@ -77,6 +77,7 @@ mod demo;
 mod doctor;
 mod gateway;
 mod gc;
+mod github;
 mod guard;
 mod init;
 mod install;
@@ -145,7 +146,7 @@ enum Command {
         ])]
         herdr: Option<PathBuf>,
         /// Version 1 TOML manifest, or an objective with --agents.
-        #[arg(required_unless_present_any = ["goals", "approve", "from_plan"])]
+        #[arg(required_unless_present_any = ["goals", "issues", "approve", "from_plan"])]
         manifest: Option<PathBuf>,
         /// Preview N goals for Git HEAD using local Codex (may incur model costs).
         #[arg(long, groups = ["goal_source", "plan_source"], requires = "manifest", conflicts_with_all = ["plan", "follow", "approve"], value_parser = clap::value_parser!(u8).range(1..=10), value_name = "N")]

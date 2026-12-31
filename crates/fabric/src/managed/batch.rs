@@ -22,36 +22,52 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
-    AdmissionFailure, PolicyArgs, Submitted,
+    AdmissionFailure, PolicyArgs, Submitted, issues,
     scope::{self, Scope},
     sent, source, submit_ready,
 };
 use crate::{Notes, contract, harness_arg, next};
 
 #[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one flag of the command line"
+)]
 pub(crate) struct Direct {
     /// Submit an unchanged preview from this project without replanning.
-    #[arg(long, conflicts_with_all = ["manifest", "goals", "model", "plan"], value_name = "DIGEST")]
+    #[arg(long, conflicts_with_all = ["manifest", "work", "model", "plan"], value_name = "DIGEST")]
     approve: Option<String>,
     /// An independent task. Repeat for parallel jobs on the same snapshot.
     #[arg(
         long = "goal",
-        group = "goal_source",
+        groups = ["goal_source", "work"],
         value_name = "TEXT",
         conflicts_with = "manifest"
     )]
     pub(crate) goals: Vec<String>,
+    /// Take the open GitHub issues with this label as the goals, one job each. Asks before it starts them.
+    #[arg(long, groups = ["goal_source", "work"], value_name = "LABEL", conflicts_with = "manifest")]
+    issues: Option<String>,
+    /// Also take issues whose author has no role in the repository. Their text becomes an agent's prompt.
+    #[arg(long, requires = "issues")]
+    any_author: bool,
+    /// Also take issues that an earlier batch already has a job for.
+    #[arg(long, requires = "issues")]
+    again: bool,
+    /// Start the jobs for the issues without asking.
+    #[arg(long, requires = "issues", conflicts_with = "plan")]
+    yes: bool,
     /// Project root. Defaults to the current directory.
-    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
+    #[arg(long, requires = "work", conflicts_with_all = ["approve", "agents"])]
     repo: Option<PathBuf>,
     /// Select only these regular files from disk instead of Git HEAD.
-    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"], value_name = "FILE")]
+    #[arg(long, requires = "work", conflicts_with_all = ["approve", "agents"], value_name = "FILE")]
     include: Vec<PathBuf>,
     /// Agent for the goals. Name two, as in claude,codex, to give them the goals in turn. Defaults to the agent fabric init chose, or codex.
-    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"], value_delimiter = ',')]
+    #[arg(long, requires = "work", conflicts_with_all = ["approve", "agents"], value_delimiter = ',')]
     harness: Vec<String>,
     /// Leave a job alone when its machine is lost or out of quota. By default it starts again on another one.
-    #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
+    #[arg(long, requires = "work", conflicts_with_all = ["approve", "agents"])]
     no_restart: bool,
     /// Codex model for planning and all jobs except a fixed --capsule-last goal.
     #[arg(long, requires = "goal_source", value_name = "NAME", value_parser = ModelName::parse)]
@@ -63,7 +79,7 @@ pub(crate) struct Direct {
     #[arg(long, requires = "capsule_last", value_name = "NAME", value_parser = ModelName::parse)]
     capsule_model: Option<ModelName>,
     /// Select goals in a saved preview without calling the planner again.
-    #[arg(long, group = "plan_source", requires = "capsule_auto", conflicts_with_all = ["manifest", "goals", "approve", "plan", "follow"], value_name = "DIGEST")]
+    #[arg(long, group = "plan_source", requires = "capsule_auto", conflicts_with_all = ["manifest", "work", "approve", "plan", "follow"], value_name = "DIGEST")]
     from_plan: Option<String>,
     /// Allow one paid start. Omit NODE to use the sole configured overflow primary.
     #[arg(long, group = "capacity", requires_all = ["plan_source", "eligible_goal", "replay_safe"], num_args = 0..=1, default_missing_value = "pool", value_name = "NODE")]
@@ -249,6 +265,59 @@ struct Index {
     model: Option<String>,
     // An earlier goal can still be pending while a later, restricted goal runs.
     jobs: Vec<Option<String>>,
+    // The GitHub issue each goal came from, in the order of the jobs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    issues: Vec<IssueRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct IssueRef {
+    pub(super) number: u64,
+    pub(super) url: String,
+}
+
+/// A batch that took issues, for the run after it.
+pub(super) struct Started {
+    pub(super) id: String,
+    issues: Vec<IssueRef>,
+    /// Whether every one of its jobs was admitted.
+    pub(super) complete: bool,
+}
+
+impl Started {
+    pub(super) fn has(&self, url: &str) -> bool {
+        self.issues.iter().any(|issue| issue.url == url)
+    }
+}
+
+/// Every batch on this machine that took issues.
+pub(super) fn started_issues() -> Result<Vec<Started>> {
+    let entries = match fs::read_dir(directory()?) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut started = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some(id) = name.to_str().filter(|name| name.parse::<ChunkId>().is_ok()) else {
+            continue;
+        };
+        let index = read(id).with_context(|| format!("read batch {id}"))?;
+        if !index.issues.is_empty() {
+            started.push(Started {
+                id: id.to_owned(),
+                complete: index.complete(),
+                issues: index.issues,
+            });
+        }
+    }
+    started.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(started)
+}
+
+/// The issues the goals of a batch came from, in the order of its jobs.
+pub(super) fn batch_issues(batch: &str) -> Result<Vec<IssueRef>> {
+    Ok(read(batch)?.issues)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -299,13 +368,30 @@ impl Index {
         Ok(true)
     }
 
+    // The index is written before the first submission, with no job in it.
+    fn complete(&self) -> bool {
+        !self.jobs.is_empty()
+            && self.jobs.len() >= self.issues.len()
+            && self.jobs.iter().all(Option::is_some)
+    }
+
     fn acknowledged(self) -> Vec<String> {
         self.jobs.into_iter().flatten().collect()
     }
 }
 
-fn directory() -> Result<PathBuf> {
+pub(super) fn directory() -> Result<PathBuf> {
     Ok(crate::state_dir(&crate::home()?)?.root().join("batches"))
+}
+
+pub(super) fn make_directory(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(dir)?;
+    }
+    Ok(())
 }
 
 const SHORT_ID: usize = 12;
@@ -396,9 +482,7 @@ pub(super) fn complete(batch: &str) -> Result<bool> {
     if !exists(batch)? {
         return Ok(false);
     }
-    // The index is written before the first submission, with no job in it.
-    let jobs = read(batch)?.jobs;
-    Ok(!jobs.is_empty() && jobs.iter().all(Option::is_some))
+    Ok(read(batch)?.complete())
 }
 
 /// The model the batch was run with, when one was named.
@@ -542,6 +626,7 @@ async fn manual_plan(
     staged: &source::Staged,
     batch: &str,
     scope: Option<&Scope>,
+    picked: Option<&issues::Pick>,
 ) -> Result<ExitCode> {
     // Only read the local control socket. A missing or unresponsive daemon
     // must not prevent file preview or trigger any harness or login probes.
@@ -568,8 +653,14 @@ async fn manual_plan(
         doc["model"] = json!(model.as_str());
     }
     if run.modes.json {
+        if let Some(picked) = picked {
+            doc["github"] = picked.document();
+        }
         next::print_document(run, doc, Some(&next::submit(run)))?;
     } else {
+        if let Some(picked) = picked {
+            Notes::Stdout.print(&picked.lines(|batch| shown(batch, run.modes)))?;
+        }
         Notes::Stdout.print(&[
             format!(
                 "Plan for {} jobs, {} files. Nothing submitted.",
@@ -595,9 +686,57 @@ async fn manual_plan(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Shows the issues and asks. False when the user says no.
+fn agreed(picked: &issues::Pick, yes: bool, run: &contract::Run) -> Result<bool> {
+    run.notes()
+        .print(&picked.lines(|batch| shown(batch, run.modes)))?;
+    if yes {
+        return Ok(true);
+    }
+    contract::consent(
+        run,
+        "Start one agent run for each of these issues? [y/N]",
+        "Nothing was started. fabric run --issues needs a yes to these issues.",
+        || picked.document(),
+    )
+}
+
+fn nothing_to_start(picked: &issues::Pick, run: &contract::Run) -> Result<ExitCode> {
+    if run.modes.json {
+        let doc = json!({"batch":null, "jobs":[], "submitted":false, "github":picked.document()});
+        contract::print_document(run.modes, &doc)?;
+    } else {
+        run.notes()
+            .print(&picked.lines(|batch| shown(batch, run.modes)))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The agents for the goals, by the names given and by kind.
+fn agents(args: &Direct) -> Result<(String, Vec<fabric_core::harness::HarnessKind>)> {
+    let chosen = match (args.harness.as_slice(), &args.model) {
+        // Only Codex takes a model here.
+        ([], Some(_)) => "codex".to_owned(),
+        ([], None) => crate::setup::agent(crate::state_dir(&crate::home()?)?.root()),
+        (named, _) => named.join(","),
+    };
+    let kinds = chosen
+        .split(',')
+        .map(|name| harness_arg(name).map_err(anyhow::Error::msg))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        args.model.is_none()
+            || kinds
+                .iter()
+                .all(|kind| *kind == fabric_core::harness::HarnessKind::Codex),
+        "--model requires the codex harness"
+    );
+    Ok((chosen, kinds))
+}
+
 pub(crate) async fn direct(
     client: &Client,
-    args: Direct,
+    mut args: Direct,
     plan: bool,
     follow: bool,
     run: &contract::Run,
@@ -609,27 +748,12 @@ pub(crate) async fn direct(
         return super::planner::approve(client, &digest, follow, run).await;
     }
     ensure!(
-        (1..=1000).contains(&args.goals.len()) && args.goals.iter().all(|g| !g.trim().is_empty()),
+        args.issues.is_some()
+            || (1..=1000).contains(&args.goals.len())
+                && args.goals.iter().all(|g| !g.trim().is_empty()),
         "expected 1 to 1000 nonempty goals"
     );
-    let chosen = match (args.harness.as_slice(), &args.model) {
-        // Only Codex takes a model here.
-        ([], Some(_)) => "codex".to_owned(),
-        ([], None) => crate::setup::agent(crate::state_dir(&crate::home()?)?.root()),
-        (named, _) => named.join(","),
-    };
-    let harness = chosen.as_str();
-    let kinds = harness
-        .split(',')
-        .map(|name| harness_arg(name).map_err(anyhow::Error::msg))
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(
-        args.model.is_none()
-            || kinds
-                .iter()
-                .all(|kind| *kind == fabric_core::harness::HarnessKind::Codex),
-        "--model requires the codex harness"
-    );
+    let (harness, kinds) = agents(&args)?;
     let key = args
         .operation_key
         .as_deref()
@@ -646,6 +770,17 @@ pub(crate) async fn direct(
         .as_deref()
         .unwrap_or(Path::new("."))
         .canonicalize()?;
+    let picked = args
+        .issues
+        .as_deref()
+        .map(|label| issues::Pick::new(&root, label, args.any_author, args.again, plan))
+        .transpose()?;
+    if let Some(picked) = &picked {
+        if picked.is_empty() {
+            return nothing_to_start(picked, run);
+        }
+        args.goals = picked.goals();
+    }
     let staged = sent::stage(&root, &args.include, known)?;
     let scope = scope::policy(&root, args.goals.len(), false, &staged)?;
     let staged = sent::for_scope(staged, scope.as_ref())?;
@@ -655,7 +790,7 @@ pub(crate) async fn direct(
     );
     let fingerprint = fingerprint(
         &staged,
-        harness,
+        &harness,
         &args.goals,
         args.model.as_ref(),
         None,
@@ -667,12 +802,23 @@ pub(crate) async fn direct(
     } else {
         fingerprint
     };
+    let fingerprint = match &picked {
+        Some(picked) => picked.batch(&fingerprint)?,
+        None => fingerprint,
+    };
     let batch = key.map_or_else(
         || fingerprint.clone(),
         |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
     );
     if plan {
-        return manual_plan(client, run, &args, &staged, &batch, scope.as_ref()).await;
+        let scope = scope.as_ref();
+        return manual_plan(client, run, &args, &staged, &batch, scope, picked.as_ref()).await;
+    }
+    if let Some(picked) = &picked
+        && !agreed(picked, args.yes, run)?
+    {
+        Notes::Stderr.print(&["Nothing was started."])?;
+        return Ok(ExitCode::from(1));
     }
     submit_staged(
         client,
@@ -687,6 +833,7 @@ pub(crate) async fn direct(
             automatic: None,
             scope,
             restart: !args.no_restart,
+            picked,
         },
         run,
         follow,
@@ -738,6 +885,7 @@ pub(super) async fn approved(
             capsule,
             automatic,
             scope,
+            picked: None,
         },
         run,
         follow,
@@ -754,6 +902,8 @@ struct BatchIdentity {
     scope: Option<Scope>,
     /// Whether a job starts again elsewhere when its machine is lost.
     restart: bool,
+    /// The issues the goals came from. Held until the index names them.
+    picked: Option<issues::Pick>,
 }
 
 impl BatchIdentity {
@@ -865,7 +1015,7 @@ async fn new_index(
     staged: &source::Staged,
     fingerprint: &str,
     scope: Option<Scope>,
-    (restart, model): (bool, Option<String>),
+    (restart, model, issues): (bool, Option<String>, Vec<IssueRef>),
 ) -> Result<Index> {
     // Keep the common base on the authority. Import all projections before
     // admitting the first job so a failed copy cannot start a partial batch.
@@ -891,6 +1041,7 @@ async fn new_index(
         restart,
         model,
         jobs: Vec::new(),
+        issues,
     })
 }
 
@@ -912,6 +1063,7 @@ pub(super) async fn submit_merge(
         automatic: None,
         scope: None,
         restart: true,
+        picked: None,
     };
     admit(client, staged, vec![goal], &[kind], identity, run).await?;
     Ok(())
@@ -927,6 +1079,7 @@ async fn submit_staged(
     follow: bool,
 ) -> Result<ExitCode> {
     let batch = &identity.batch.clone();
+    let github = identity.picked.as_ref().map(issues::Pick::document);
     let index = admit(client, staged, goals, kinds, identity, run).await?;
     let base = index.base.clone();
     let jobs = index.acknowledged();
@@ -934,7 +1087,10 @@ async fn submit_staged(
         return super::follow::follow_batch(client, &jobs, run, batch).await;
     }
     if run.modes.json {
-        let doc = json!({"batch":batch,"base":base,"jobs":jobs});
+        let mut doc = json!({"batch":batch,"base":base,"jobs":jobs});
+        if let Some(github) = github {
+            doc["github"] = github;
+        }
         next::print_document(run, doc, Some(&next::watch(batch)))?;
     } else {
         Notes::Stdout.print(&jobs)?;
@@ -954,12 +1110,7 @@ async fn admit(
 ) -> Result<Index> {
     let batch = &identity.batch;
     let dir = directory()?;
-    if !dir.is_dir() {
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&dir)?;
-    }
+    make_directory(&dir)?;
     let path = dir.join(batch);
     let lock = File::options()
         .create(true)
@@ -989,6 +1140,11 @@ async fn admit(
             (
                 identity.restart,
                 identity.model.as_ref().map(|name| name.as_str().to_owned()),
+                identity
+                    .picked
+                    .as_ref()
+                    .map(issues::Pick::records)
+                    .unwrap_or_default(),
             ),
         )
         .await?;

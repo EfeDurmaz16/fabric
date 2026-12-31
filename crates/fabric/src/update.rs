@@ -122,7 +122,7 @@ fn curl<S: AsRef<OsStr>>(url: &str, more: &[S]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn last_line(output: &[u8]) -> String {
+pub(crate) fn last_line(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
     let line = text.lines().rfind(|line| !line.trim().is_empty());
     line.map(|line| format!("{}.", line.trim().trim_end_matches('.')))

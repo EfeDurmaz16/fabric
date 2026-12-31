@@ -4,7 +4,7 @@
 
 Every architecture decision record on `main`, with the status line the ADR itself carries. An ADR that says `proposed` and `as built on main` records code that is on `main` while the decision is still open for amendment; the status line says which parts.
 
-No ADR on `main` has the number 0017.
+No ADR on `main` has the number 0017, 0035.
 
 How to write one is in [CONTRIBUTING, Decisions](../../CONTRIBUTING.md#decisions).
 
@@ -43,3 +43,4 @@ How to write one is in [CONTRIBUTING, Decisions](../../CONTRIBUTING.md#decisions
 | [0032](0032-incremental-ssh-metadata.md) | Compress SSH push metadata against the shared head | proposed, 2026-12-16 |
 | [0033](0033-pair-with-a-one-time-invite.md) | Pair two nodes with a one-time invite | proposed, 2026-12-27 |
 | [0034](0034-what-an-agent-may-do-with-fabric.md) | What an agent may do with the fabric command | proposed, 2026-12-27 |
+| [0036](0036-github-issues-to-one-draft-pull-request.md) | GitHub issues to one draft pull request | proposed, 2026-12-27 |
