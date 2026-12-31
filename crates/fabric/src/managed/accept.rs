@@ -546,7 +546,10 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         let request = diff::selection(client, job.parse()?, base, &args.batch, index)
             .await?
             .with_context(|| format!("job {job} has no verified output"))?;
-        let (local, edited) = diff::with_preview(client, request, |root| {
+        // A scope is compared with the whole source, and the owner's script
+        // runs on a copy of it.
+        let whole = scope.is_some() || args.verify.is_some() && checkout.is_none();
+        let (local, edited) = super::changes::review(client, &project, request, whole, |root| {
             collect(root, &project, stage.path(), &mut files, scope)
         })
         .await?;

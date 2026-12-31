@@ -13,7 +13,7 @@ const MAX_READERS: usize = 4;
 const WINDOW: usize = 4096;
 const BLOCK: usize = 32;
 
-// Only review verification takes this gate. Limit the number of concurrent
+// Only reviews and `Store::holds` take this gate. Limit the number of concurrent
 // readers across all callers and stores, including separate daemon handles.
 // Release between windows so a large diff need not monopolize the gate.
 static READ_GROUP: Mutex<()> = Mutex::new(());
@@ -57,6 +57,16 @@ impl ObjectStore {
             }
         }
         Ok(lengths)
+    }
+
+    /// The length each object's frame header records, in request order. A
+    /// publish asks for them one at a time per store, so it takes no gate.
+    pub(crate) fn content_lens(&self, ids: &[ChunkId]) -> Result<Vec<u64>, ObjectError> {
+        let read = |part: &[ChunkId]| -> Result<Vec<u64>, ObjectError> {
+            part.iter().map(|&id| self.content_len(id)).collect()
+        };
+        let lens: Result<Vec<_>, _> = map_blocks(ids, BLOCK, read).into_iter().collect();
+        Ok(lens?.concat())
     }
 
     fn verify_window(&self, ids: &[ChunkId], cache: &Lengths) -> Result<Vec<Proof>, ObjectError> {

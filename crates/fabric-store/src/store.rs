@@ -32,7 +32,7 @@ use fabric_core::snapshot::{EntryKind, MAX_MANIFEST_LEN, ManifestError, Snapshot
 
 use crate::catalog::{Catalog, CatalogError, ChunkRef, Role, SnapshotRow};
 use crate::checkpoint;
-use crate::objects::{ChunkParams, ObjectError, ObjectStore};
+use crate::objects::{ChunkParams, ObjectError, ObjectStore, read_siblings};
 
 /// Why the store refused.
 #[derive(Debug, thiserror::Error)]
@@ -470,7 +470,19 @@ impl Store {
     /// Restore checks the same sum after it writes the file; a snapshot that
     /// fails it would publish and never restore.
     fn check_sizes(&self, manifest: &SnapshotManifest) -> Result<(), StoreError> {
-        let mut lens: HashMap<ChunkId, u64> = HashMap::new();
+        let kinds = manifest.files.iter().chain(&manifest.harness_state.entries);
+        let mut ids: Vec<ChunkId> = (kinds.map(|entry| &entry.kind))
+            .filter_map(|kind| match kind {
+                EntryKind::File { chunks, .. } => Some(chunks),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let lens = self.objects().content_lens(&ids)?;
+        let lens: HashMap<ChunkId, u64> = ids.into_iter().zip(lens).collect();
         for entry in manifest
             .files
             .iter()
@@ -481,14 +493,7 @@ impl Store {
             };
             let mut held = 0u64;
             for chunk in chunks {
-                let len = if let Some(len) = lens.get(chunk) {
-                    *len
-                } else {
-                    let len = self.objects().content_len(*chunk)?;
-                    lens.insert(*chunk, len);
-                    len
-                };
-                held = held.saturating_add(len);
+                held = held.saturating_add(lens[chunk]);
             }
             if held != *size {
                 return Err(StoreError::SizeMismatch {
@@ -503,8 +508,8 @@ impl Store {
 
     /// Makes an object on disk safe for a catalog row to name.
     ///
-    /// An object with a row, or one this process linked since the last
-    /// flush, needs nothing. Any other was linked by a process that may
+    /// An object with a row, or one this process named since the last
+    /// flush, needs nothing. Any other was named by a process that may
     /// have died before its flush, and after a power loss its name can be
     /// durable while its bytes are not: its bytes are verified, a corrupt
     /// file is removed so the next capture writes it again, and its shard is
@@ -536,6 +541,24 @@ impl Store {
         self.catalog()
             .snapshot(id)?
             .ok_or(StoreError::UnknownSnapshot(id))
+    }
+
+    /// Says whether the store has the snapshot and, for each object it names,
+    /// a file that a publish of the same files would take. No body is read.
+    pub fn holds(&self, id: SnapshotId) -> Result<bool, StoreError> {
+        if self.catalog().snapshot(id)?.is_none() {
+            return Ok(false);
+        }
+        let mut chunks = self.catalog().snapshot_chunks(id, Role::Manifest)?;
+        chunks.extend(self.catalog().snapshot_chunks(id, Role::Data)?);
+        for len in read_siblings(&chunks, |chunk| self.objects().content_len(chunk.id)) {
+            match len {
+                Ok(_) => {}
+                Err(ObjectError::Missing { .. } | ObjectError::Corrupt { .. }) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(true)
     }
 
     /// Compressed payload bytes for a peer with no objects. Count shared

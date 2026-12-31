@@ -115,7 +115,7 @@ fn lines(event: &Event) -> Vec<String> {
             "suspended in snapshot {snapshot}; this node keeps the lease at epoch {epoch}"
         ),
         Event::Replicated { peer } => format!("copied the ledger and the snapshot to {peer}"),
-        Event::NotReplicated { peer, error } => format!("not copied to {peer}: {error}"),
+        Event::NotReplicated { peer, error } => format!("no copy on {peer} yet: {error}"),
         Event::MoveReoffered { move_id, target } => {
             format!("move {move_id} toward {target} is open; offering it again")
         }

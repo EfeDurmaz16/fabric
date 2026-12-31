@@ -32,11 +32,14 @@ use fabric_core::snapshot::{
     SnapshotManifest,
 };
 
+use crate::ahead::{self, ahead};
 use crate::durable::TempFile;
 use crate::git::{Git, GitError};
 use crate::objects::{ObjectError, StoredFile};
 use crate::policy::{Class, IgnorePolicy, Markers};
 use crate::store::{Store, StoreError};
+
+pub mod listed;
 
 /// An untracked, not ignored file above this many bytes stops capture unless the caller allows it.
 pub const LARGE_UNTRACKED_LIMIT: u64 = 64 << 20;
@@ -52,6 +55,13 @@ pub trait CarryKeys {
 
     /// Returns what makes the cache at `path` again on a node that does not write its bytes.
     fn remake(&self, class: CacheClass, path: &RelPath) -> Remake;
+
+    /// Returns the cache paths whose bytes this capture leaves on this
+    /// node: each keeps its row, `NotCarried`, whose `remake` says what
+    /// makes it again. None by default: a capture carries every cache.
+    fn left_out(&self) -> &[RelPath] {
+        &[]
+    }
 }
 
 /// Carry keys for a node that measured nothing: every key is
@@ -820,13 +830,24 @@ struct Census(BTreeMap<RelPath, Option<Stamp>>);
 type Carried<'a> = dyn FnMut(&RelPath) -> bool + 'a;
 
 /// Answers whether the snapshot carries a workspace path under `policy`:
-/// one a secret pattern denies or `.fabricignore` excludes never travels.
-fn carried_by<'a>(policy: &'a IgnorePolicy, root: &'a Path) -> impl FnMut(&RelPath) -> bool + 'a {
+/// one a secret pattern denies, `.fabricignore` excludes or a cache in
+/// `left_out` holds never travels.
+fn carried_by<'a>(
+    policy: &'a IgnorePolicy,
+    root: &'a Path,
+    left_out: Vec<&'a RelPath>,
+) -> impl FnMut(&RelPath) -> bool + 'a {
     let mut markers = DirMarkers {
         root,
         seen: HashMap::new(),
     };
-    move |rel| policy.classify(rel, &mut markers).carried()
+    move |rel| {
+        let class = policy.classify(rel, &mut markers);
+        class.carried()
+            && !class
+                .cache_root()
+                .is_some_and(|c| left_out.contains(&&c.path))
+    }
 }
 
 /// Every directory that holds a tracked path, ASCII case folded, as the
@@ -952,13 +973,62 @@ struct CacheSeen {
     native: u64,
 }
 
+impl CacheSeen {
+    const fn new(class: CacheClass) -> Self {
+        CacheSeen {
+            class,
+            carried: 0,
+            denied: 0,
+            excluded: 0,
+            native: 0,
+        }
+    }
+}
+
 struct Capturer<'a> {
     store: &'a Store,
     req: &'a CaptureRequest<'a>,
     report: CaptureReport,
+    /// Files `store_ahead` has stored and `entry_for` has not taken yet.
+    ahead: HashMap<RelPath, StoredFile>,
 }
 
-impl Capturer<'_> {
+impl<'a> Capturer<'a> {
+    fn new(store: &'a Store, req: &'a CaptureRequest<'a>) -> Capturer<'a> {
+        Capturer {
+            store,
+            req,
+            report: CaptureReport::default(),
+            ahead: HashMap::new(),
+        }
+    }
+
+    /// Stores the small files of `found` that `carried` keeps, on a few
+    /// threads where each one waits for the device. `entry_for` stores any
+    /// file this leaves out, one that failed among them.
+    fn store_ahead(
+        &mut self,
+        base: &Path,
+        found: &[Found],
+        mut carried: impl FnMut(&RelPath) -> bool,
+    ) {
+        if ahead::WRITERS < 2 {
+            return;
+        }
+        let small: Vec<&Found> = found
+            .iter()
+            .filter(|item| item.kind == FoundKind::File && item.meta.len() <= ahead::SMALL)
+            .filter(|item| carried(&item.rel))
+            .collect();
+        let store = self.store;
+        let stored = ahead(&store.objects().file_helpers, &small, |item| {
+            store_listed(store, base, item).ok()
+        });
+        self.ahead = (small.iter().zip(stored))
+            .filter_map(|(item, stored)| Some((item.rel.clone(), stored?)))
+            .collect();
+    }
+
     /// Turns a found path into an entry, writing its bytes into the store.
     fn entry_for(&mut self, base: &Path, found: &Found) -> Result<Entry, CaptureError> {
         let meta = &found.meta;
@@ -973,7 +1043,10 @@ impl Capturer<'_> {
             }
             FoundKind::Dir => EntryKind::Dir,
             FoundKind::File => {
-                let stored = store_listed(self.store, base, found)?;
+                let stored = match self.ahead.remove(&found.rel) {
+                    Some(stored) => stored,
+                    None => store_listed(self.store, base, found)?,
+                };
                 self.report.files += 1;
                 self.report.bytes += stored.size;
                 self.report.new_objects += stored.new_objects;
@@ -993,10 +1066,13 @@ impl Capturer<'_> {
     }
 
     /// Classifies `found` paths, stores the carried ones and returns the entries and cache rows.
+    ///
+    /// Of a cache in `left_out` nothing is stored; its row says so.
     fn classify_and_store(
         &mut self,
         base: &Path,
         found: Vec<Found>,
+        left_out: &[&RelPath],
     ) -> Result<(Vec<Entry>, Vec<CacheEntry>), CaptureError> {
         let policy = self.req.policy;
         let mut caches: BTreeMap<RelPath, CacheSeen> = BTreeMap::new();
@@ -1007,18 +1083,20 @@ impl Capturer<'_> {
             root: base,
             seen: HashMap::new(),
         };
+        self.store_ahead(base, &found, |rel| {
+            policy.classify(rel, &mut markers).carried()
+        });
         for item in found {
             let class = policy.classify(&item.rel, &mut markers);
             if let Some(root) = class.cache_root() {
                 // A cache that holds only directories still gets its row, so
                 // restore can ask the target about it like any other.
-                caches.entry(root.path.clone()).or_insert(CacheSeen {
-                    class: root.class,
-                    carried: 0,
-                    denied: 0,
-                    excluded: 0,
-                    native: 0,
-                });
+                caches
+                    .entry(root.path.clone())
+                    .or_insert(CacheSeen::new(root.class));
+            }
+            if matches!(&class, Class::Cache(root) if left_out.contains(&&root.path)) {
+                continue;
             }
             if item.kind == FoundKind::Dir {
                 // A directory travels on its own when the walker listed it
@@ -1031,13 +1109,9 @@ impl Capturer<'_> {
                 continue;
             }
             let seen = class.cache_root().map(|root| {
-                caches.entry(root.path.clone()).or_insert(CacheSeen {
-                    class: root.class,
-                    carried: 0,
-                    denied: 0,
-                    excluded: 0,
-                    native: 0,
-                })
+                caches
+                    .entry(root.path.clone())
+                    .or_insert(CacheSeen::new(root.class))
             });
             match class {
                 Class::Secret { .. } => {
@@ -1083,7 +1157,9 @@ impl Capturer<'_> {
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let mut cache_entries = Vec::new();
         for (path, seen) in caches {
-            let carry = if seen.denied == 0 && seen.excluded == 0 {
+            let carry = if left_out.contains(&&path) {
+                CarryState::NotCarried
+            } else if seen.denied == 0 && seen.excluded == 0 {
                 CarryState::Carried
             } else if seen.carried == 0 {
                 CarryState::NotCarried
@@ -1151,6 +1227,8 @@ impl Capturer<'_> {
         let census = Census::of(&listing.found, listing.special.iter(), &mut |_| true);
         self.report.nested_harness.extend(listing.nested);
         self.report.special_harness.extend(listing.special);
+        let policy = self.req.policy;
+        self.store_ahead(base, &listing.found, |rel| !policy.is_secret(rel));
         let mut entries = Vec::with_capacity(listing.found.len());
         for item in &listing.found {
             if self.req.policy.is_secret(&item.rel) {
@@ -3045,6 +3123,16 @@ fn parent_manifest(
     Ok(Some((parent, manifest)))
 }
 
+/// The root as a manifest names it: an absolute path of UTF-8 text to a directory.
+fn workspace_root(req: &CaptureRequest<'_>) -> Result<AbsPath, CaptureError> {
+    (req.root.to_str())
+        .and_then(|text| AbsPath::parse(text).ok())
+        .filter(|_| req.root.is_dir())
+        .ok_or_else(|| CaptureError::BadRoot {
+            path: req.root.to_owned(),
+        })
+}
+
 /// Captures the workspace described by `req` into `store` and returns the manifest.
 ///
 /// The manifest is not yet published; the caller does that with
@@ -3052,23 +3140,12 @@ fn parent_manifest(
 /// runs no `Store::gc` in between, since gc may remove an object the
 /// manifest reuses.
 pub fn capture(store: &Store, req: &CaptureRequest<'_>) -> Result<Captured, CaptureError> {
-    let bad_root = || CaptureError::BadRoot {
-        path: req.root.to_owned(),
-    };
-    let root = (req.root.to_str())
-        .and_then(|text| AbsPath::parse(text).ok())
-        .ok_or_else(bad_root)?;
-    if !req.root.is_dir() {
-        return Err(bad_root());
-    }
+    let root = workspace_root(req)?;
     let parent_manifest = parent_manifest(store, req)?;
-    let mut capturer = Capturer {
-        store,
-        req,
-        report: CaptureReport::default(),
-    };
+    let mut capturer = Capturer::new(store, req);
     let mut worktree_dirs = Vec::new();
-    let mut carried = carried_by(req.policy, req.root);
+    let mut left_out: Vec<&RelPath> = req.carry_keys.left_out().iter().collect();
+    let mut carried;
     let (git_state, found, settle) = if let Some(repo) = detect_git(req, store.objects().tmp_dir())?
     {
         let listing = repo.refuse_bad_states()?;
@@ -3085,6 +3162,14 @@ pub fn capture(store: &Store, req: &CaptureRequest<'_>) -> Result<Captured, Capt
         let (state, mut seen) = git_half?;
         let (mut found, listed) = ignored_listing?;
         worktree_dirs = std::mem::take(&mut seen.dirs);
+        // One that holds a tracked path is the project's own, not a cache
+        // (`untracked_carried_by`), so all of it is stored.
+        left_out.retain(|path| {
+            !seen
+                .tracked_dirs
+                .contains(&path.as_str().to_ascii_lowercase())
+        });
+        carried = carried_by(req.policy, req.root, left_out.clone());
         let names = listed
             .special_files
             .iter()
@@ -3108,12 +3193,13 @@ pub fn capture(store: &Store, req: &CaptureRequest<'_>) -> Result<Captured, Capt
         )
     } else {
         let listing = list_tree(req.root)?;
+        carried = carried_by(req.policy, req.root, left_out.clone());
         let census = Census::of(&listing.found, listing.special.iter(), &mut carried);
         capturer.report.nested_repositories.extend(listing.nested);
         capturer.report.special_files.extend(listing.special);
         (None, listing.found, Settle::Plain(census))
     };
-    let (mut files, caches) = capturer.classify_and_store(req.root, found)?;
+    let (mut files, caches) = capturer.classify_and_store(req.root, found, &left_out)?;
     // A directory of `W` that also holds a carried ignored file has its entry already.
     for dir in worktree_dirs {
         if let Err(at) = files.binary_search_by(|e| e.rel_path.cmp(&dir.rel_path)) {
@@ -3662,6 +3748,67 @@ mod tests {
             store_listed(&store, dir.path(), &found),
             Err(CaptureError::WorkspaceChanged { .. })
         ));
+    }
+
+    fn plain_request<'a>(root: &'a Path, policy: &'a IgnorePolicy) -> CaptureRequest<'a> {
+        CaptureRequest {
+            root,
+            job_id: JobId::from_bytes([1; 16]),
+            created_by: NodeId::from_bytes([2; 32]),
+            created_at: 0,
+            parent: None,
+            policy,
+            carry_keys: &UnmeasuredKeys,
+            harness_state: None,
+            env_spec: None,
+            allow_large_untracked: false,
+        }
+    }
+
+    /// Files stored at once fail as files stored one after another do.
+    #[test]
+    fn of_several_changed_files_the_first_one_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(&dir.path().join("store"), ChunkParams::DEFAULT).unwrap();
+        let base = dir.path().join("work");
+        fs::create_dir(&base).unwrap();
+        for i in 0..40 {
+            fs::write(base.join(format!("f{i:02}")), format!("file {i}")).unwrap();
+        }
+        let found = list_tree(&base).unwrap().found;
+        for changed in ["f35", "f07", "f21"] {
+            fs::write(base.join(changed), "written after the listing").unwrap();
+        }
+        let policy = IgnorePolicy::default();
+        let req = plain_request(&base, &policy);
+        assert!(matches!(
+            Capturer::new(&store, &req).classify_and_store(&base, found, &[]),
+            Err(CaptureError::WorkspaceChanged { path }) if path.as_str() == "f07"
+        ));
+    }
+
+    /// A thread holds its file whole, so a large file waits for the loop.
+    #[test]
+    fn the_threads_take_small_files_and_only_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create(&dir.path().join("store"), ChunkParams::DEFAULT).unwrap();
+        let base = dir.path().join("work");
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("a"), "small").unwrap();
+        fs::write(base.join("b"), vec![1; 256 << 10]).unwrap();
+        fs::write(base.join("c"), vec![1; (256 << 10) + 1]).unwrap();
+        let policy = IgnorePolicy::default();
+        let req = plain_request(&base, &policy);
+        let mut capturer = Capturer::new(&store, &req);
+        capturer.store_ahead(&base, &list_tree(&base).unwrap().found, |_| true);
+        let mut taken: Vec<_> = capturer.ahead.keys().map(RelPath::as_str).collect();
+        taken.sort_unstable();
+        let expected: &[&str] = if cfg!(target_os = "linux") {
+            &["a", "b"]
+        } else {
+            &[]
+        };
+        assert_eq!(taken, expected);
     }
 
     /// A file written after `W` was built fails capture instead of travelling with its old bytes.

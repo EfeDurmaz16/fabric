@@ -17,6 +17,7 @@
 
 pub(crate) mod accept;
 pub(crate) mod batch;
+mod changes;
 pub(crate) mod diff;
 pub(crate) mod fleet;
 pub(crate) mod follow;
@@ -24,6 +25,8 @@ pub(crate) mod permission;
 pub(crate) mod planner;
 pub(crate) mod ps;
 mod scope;
+mod seen;
+mod sent;
 pub(crate) mod source;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -1227,6 +1230,7 @@ fn request(command: ManagedCommand, notes: Notes) -> Result<(Request, Option<Ope
         ManagedCommand::Import { dir, export } => Request::ManagedImport {
             path: system_path(&dir)?,
             export_allowlist: export,
+            known: None,
         },
         ManagedCommand::Status { job } => Request::ManagedStatus { job },
         ManagedCommand::Ls => Request::ManagedList,
