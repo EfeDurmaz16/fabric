@@ -925,6 +925,11 @@ pub enum Request {
         /// for, such as a peer's pull of the job.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env: Option<ClientEnv>,
+        /// Launch although a connected peer did not say whether it has the
+        /// job (added 2026-12-29). Sent only to a node that lists
+        /// `job_run.ignore_silent_peer`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_silent_peer: bool,
     },
     /// Pulls the job if another node owns it, restores it if needed, and answers what to launch.
     JobResume {
@@ -950,6 +955,10 @@ pub enum Request {
         /// The caller's environment; the node's own when absent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env: Option<ClientEnv>,
+        /// As for [`Request::JobRun`]; `force` does not imply it. Sent only
+        /// to a node that lists `job_resume.ignore_silent_peer`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ignore_silent_peer: bool,
     },
     /// Stops the harness, snapshots the workspace and records the suspend.
     JobSuspend {
@@ -1618,7 +1627,7 @@ pub fn capabilities() -> Vec<&'static str> {
 impl Request {
     /// The optional fields of requests a node lists as `<op>.<field>` once
     /// it applies them; a node that does not know one ignores it.
-    pub const FIELDS: [&'static str; 8] = [
+    pub const FIELDS: [&'static str; 10] = [
         "harness_started.planned",
         "harness_started.version",
         "managed_submit.policy.platform",
@@ -1626,6 +1635,8 @@ impl Request {
         "managed_consumer_plan.plan.policy.platform",
         "managed_consumer_admit.plan.policy.platform",
         "managed_import.known",
+        "job_run.ignore_silent_peer",
+        "job_resume.ignore_silent_peer",
         "node_invite.tunnel",
     ];
 
@@ -1676,6 +1687,17 @@ impl Request {
         // Named, not numbered: a wrong number would let it.
         if let Request::ManagedImport { known: Some(_), .. } = self {
             needs.push("managed_import.known");
+        }
+        match self {
+            Request::JobRun {
+                ignore_silent_peer: true,
+                ..
+            } => needs.push("job_run.ignore_silent_peer"),
+            Request::JobResume {
+                ignore_silent_peer: true,
+                ..
+            } => needs.push("job_resume.ignore_silent_peer"),
+            _ => {}
         }
         needs
     }
@@ -5723,6 +5745,18 @@ pub enum Reason {
         #[serde(with = "text")]
         peer: NodeId,
     },
+    /// A connected peer did not say in time whether it has the job, so the
+    /// launch stopped (added 2026-12-29).
+    PeerSilent {
+        /// The job.
+        #[serde(with = "text")]
+        job: JobId,
+        /// The peer.
+        #[serde(with = "text")]
+        peer: NodeId,
+        /// How long the node waited, in seconds.
+        waited_s: u64,
+    },
     /// A peer is not paired with an address.
     UnknownPeer {
         /// The peer.
@@ -6115,9 +6149,10 @@ impl Reason {
             | Reason::WrongJob { .. }
             | Reason::ManagedElsewhere { .. } => RefusalKind::NotOwner,
             Reason::Departing { .. } | Reason::Forked { .. } => RefusalKind::Frozen,
-            Reason::Unreachable { .. } | Reason::UnknownPeer { .. } | Reason::SshFailed { .. } => {
-                RefusalKind::Unreachable
-            }
+            Reason::Unreachable { .. }
+            | Reason::PeerSilent { .. }
+            | Reason::UnknownPeer { .. }
+            | Reason::SshFailed { .. } => RefusalKind::Unreachable,
             Reason::Preflight { .. }
             | Reason::CarryRefused { .. }
             | Reason::JobsRunning { .. }
