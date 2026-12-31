@@ -120,6 +120,7 @@
   - [ADR 0035: Add a machine over SSH](adr/0035-add-a-machine-over-ssh.md)
   - [ADR 0036: GitHub issues to one draft pull request](adr/0036-github-issues-to-one-draft-pull-request.md)
   - [ADR 0037: Hand over the machine that manages the jobs](adr/0037-hand-over-the-managing-machine.md)
+  - [ADR 0038: Take over without a person](adr/0038-take-over-without-a-person.md)
 <!-- adr:end -->
 
 # Project
