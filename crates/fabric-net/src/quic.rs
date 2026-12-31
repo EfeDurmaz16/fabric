@@ -224,12 +224,24 @@ const STREAM_WINDOW: u32 = 1_250_000;
 const CONNECTION_WINDOW: u64 =
     MAX_CHUNK_RUNS as u64 * STREAM_WINDOW as u64 + MAX_CONTROL_FRAME as u64;
 
+/// The round trip a connection assumes until it measured one, on the dialing
+/// and on the accepting side.
+///
+/// quinn's default is 333 ms, as RFC 9002 recommends, and a lost first
+/// packet then goes out again after three of them, 1 s. A dial starts TCP
+/// `QUIC_HEAD_START` after QUIC, so with the default one lost packet would
+/// hand the session to TCP. With 100 ms it goes out again after 300 ms, and
+/// QUIC still ends first. Where the round trip is longer than that, each
+/// handshake repeats a few packets that were not lost.
+const INITIAL_RTT: Duration = Duration::from_millis(100);
+
 fn transport_config() -> Result<quinn::TransportConfig, TransportError> {
     let mut config = quinn::TransportConfig::default();
     let idle =
         IdleTimeout::try_from(IDLE_TIMEOUT).map_err(|err| TransportError::Config(Box::new(err)))?;
     config.max_idle_timeout(Some(idle));
     config.keep_alive_interval(Some(KEEP_ALIVE));
+    config.initial_rtt(INITIAL_RTT);
     config.stream_receive_window(VarInt::from_u32(STREAM_WINDOW));
     config.receive_window(
         VarInt::from_u64(CONNECTION_WINDOW).map_err(|err| TransportError::Config(Box::new(err)))?,

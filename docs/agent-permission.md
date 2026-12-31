@@ -42,8 +42,11 @@ in `permission.decision` and sets `outcome` to `recorded`. This confirms
 only that the owner recorded a choice. Check the next inspection for
 progress.
 
-The authority can return the decision on a live grant heartbeat for up
-to 60 seconds after recording it. A retry can deliver the same answer
+The runner sends a heartbeat when the request opens, and one every
+200 ms until it is answered. When the authority gives no live verdict,
+the runner waits for its next regular heartbeat. The authority can
+return the decision on a live grant heartbeat for up to 60 seconds
+after recording it. A retry can deliver the same answer
 to the same pending request. The runner consumes one answer and stops
 waiting after 115 seconds from the request. A cancelled, timed-out or
 replaced request cannot transfer its approval to another request.

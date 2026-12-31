@@ -6,7 +6,7 @@
 //! restore writes lands outside the directory it was asked to create, but
 //! the store's own bundle cache, which holds only what the store's bundles
 //! can make again and is checked before each use. Every
-//! object is written to a temp file, flushed and linked into place under its
+//! object is written to a temp file, flushed and moved into place under its
 //! blake3 name, never rewritten; the catalog gets its rows only after the
 //! shard directories are flushed; gc deletes a row before its file. Capture
 //! turns a workspace into a `SnapshotManifest` from `fabric-core` whose
@@ -19,9 +19,11 @@
 //! capture and records the snapshot in the ledger afterwards, so the ledger
 //! stays the commit point (ADR 0002).
 
+mod ahead;
 mod bundle_cache;
 pub mod capture;
 pub mod catalog;
+pub mod changed_files;
 mod checkpoint;
 pub mod diff;
 mod durable;

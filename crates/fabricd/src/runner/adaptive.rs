@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
-use super::{AttemptId, BTreeMap, Ctl, Runner};
+use super::{Ctl, Runner};
 
 #[cfg(any(target_os = "linux", test))]
 mod linux;
@@ -134,7 +134,7 @@ impl Monitor {
     pub(super) fn permits(
         &self,
         runner: &Arc<Runner>,
-        attempts: &BTreeMap<AttemptId, Arc<Ctl>>,
+        attempts: &[&Arc<Ctl>],
         cap: usize,
         disk: u64,
     ) -> bool {
@@ -165,7 +165,7 @@ impl Monitor {
         let effective = self.activity_limit(
             host_limit,
             attempts
-                .values()
+                .iter()
                 .map(|ctl| runner.first_activity.current(&ctl.token)),
         );
         let reason = if effective < host_limit {
