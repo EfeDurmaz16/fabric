@@ -350,10 +350,11 @@ async fn no_stop_outlives_the_loop() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_loop_takes_the_answer_of_a_peer() {
     let ((_here, node), (_there, peer)) = (crate::ops::tests::node(), crate::ops::tests::node());
-    crate::ops::tests::paired(&node, &peer).await;
     let mut world = World::new();
     world.authority = node.authority.clone();
+    // Before the loops run, or this one places the create itself.
     let (job, _) = running(&world, "lost", peer.id).await;
+    crate::ops::tests::paired(&node, &peer).await;
     cancel(&world, job).await;
     let ended = async {
         while world.state(job).await.job.state != JobState::Cancelled {

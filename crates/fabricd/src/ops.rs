@@ -23,6 +23,7 @@ use fabric_client::api::{
     SnapshotSession, SnapshotState, Standing, StealWarning, Step, Suspended, Unpaired, Verdict,
     VerdictCount, View, Wire, Workspace, WorkspaceState,
 };
+use fabric_core::BoxFuture;
 use fabric_core::env::{EnvSpec, OVERRIDE_FILE};
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{Epoch, JobId, MoveId, NodeId, RecordHash, SnapshotId};
@@ -115,6 +116,18 @@ pub(crate) fn host_port(text: &str) -> Result<HostPort, NodeError> {
         })
 }
 
+/// The future `make` returns, on the heap and behind a pointer.
+///
+/// A function that awaits it has no room for it in its own stack frame:
+/// `Box::pin(call())` would still build it there first, and a future of a
+/// known type is polled inline, its frame part of the caller's. A thread's
+/// stack never shrinks, so a daemon keeps the largest frame it ever ran on
+/// each thread, and a function with a call per arm has room for all of them.
+#[inline(never)]
+fn on_heap<'a, F: Future + Send + 'a>(make: impl FnOnce() -> F) -> BoxFuture<'a, F::Output> {
+    Box::pin(make())
+}
+
 impl Node {
     #[expect(
         clippy::too_many_lines,
@@ -125,7 +138,7 @@ impl Node {
         request: Request,
         out: &mut Out,
     ) -> Result<Reply, NodeError> {
-        self.wait_for_recovery(&request, out).await;
+        on_heap(|| self.wait_for_recovery(&request, out)).await;
         if let Some(env) = request.env() {
             self.remember_env(env);
         }
@@ -136,38 +149,44 @@ impl Node {
                 name: self.name_of(self.id),
             }),
             Request::NodeAdd { node, addr } => {
-                Reply::NodeAdd(self.node_add(node, addr.as_deref()).await?)
+                Reply::NodeAdd(on_heap(|| self.node_add(node, addr.as_deref())).await?)
             }
             Request::NodeList => Reply::NodeList(self.node_list()),
             Request::NodePing { node } => {
-                self.await_tunnel(node).await;
-                Reply::NodePing(self.node_ping(node).await?)
+                on_heap(|| self.await_tunnel(node)).await;
+                Reply::NodePing(on_heap(|| self.node_ping(node)).await?)
             }
             Request::NodeInvite {
                 addr,
                 ttl_ms,
                 tunnel,
             } => Reply::NodeInvite(self.node_invite(addr.as_deref(), ttl_ms, tunnel)?),
-            Request::NodeJoin { code } => Reply::NodeJoin(self.node_join(&code).await?),
-            Request::NodeRemove { node } => Reply::NodeRemove(self.node_remove(node).await?),
+            Request::NodeJoin { code } => Reply::NodeJoin(on_heap(|| self.node_join(&code)).await?),
+            Request::NodeRemove { node } => {
+                Reply::NodeRemove(on_heap(|| self.node_remove(node)).await?)
+            }
             Request::NodeClose => Reply::NodeClose(self.node_close()?),
             Request::NodeTunnel {
                 destination,
                 remote_port,
-            } => Reply::NodeTunnel(self.node_tunnel(&destination, remote_port).await?),
-            Request::NodeStop { force } => Reply::NodeStop(self.node_stop(force).await?),
+            } => Reply::NodeTunnel(on_heap(|| self.node_tunnel(&destination, remote_port)).await?),
+            Request::NodeStop { force } => {
+                Reply::NodeStop(on_heap(|| self.node_stop(force)).await?)
+            }
             Request::JobNew {
                 repo,
                 goal,
                 harness,
-            } => Reply::JobNew(self.job_new(repo.as_path(), goal, harness).await?),
-            Request::JobList => Reply::JobList(self.job_list().await),
-            Request::JobStatus { job } => Reply::JobStatus(Box::new(self.job_status(job).await?)),
-            Request::JobLog { job } => Reply::JobLog(self.job_log(job).await?),
+            } => Reply::JobNew(on_heap(|| self.job_new(repo.as_path(), goal, harness)).await?),
+            Request::JobList => Reply::JobList(on_heap(|| self.job_list()).await),
+            Request::JobStatus { job } => {
+                Reply::JobStatus(Box::new(on_heap(|| self.job_status(job)).await?))
+            }
+            Request::JobLog { job } => Reply::JobLog(on_heap(|| self.job_log(job)).await?),
             Request::JobRun { job, env: _ } => {
-                self.resolve_departing(job, out).await?;
-                self.check_peers(job, out).await;
-                Reply::JobRun(self.job_run(job, out).await?)
+                on_heap(|| self.resolve_departing(job, out)).await?;
+                on_heap(|| self.check_peers(job, out)).await;
+                Reply::JobRun(on_heap(|| self.job_run(job, out)).await?)
             }
             Request::JobResume {
                 job,
@@ -178,7 +197,7 @@ impl Node {
             } => {
                 let env = self.client_env(env.as_ref());
                 Reply::JobResume(
-                    Box::pin(self.job_resume(job, on, harness, force, &env, out)).await?,
+                    on_heap(|| self.job_resume(job, on, harness, force, &env, out)).await?,
                 )
             }
             Request::HarnessStarted {
@@ -217,13 +236,13 @@ impl Node {
                 })
             }
             Request::ManagedDrain { node, action } => {
-                Reply::ManagedDrain(self.managed_drain(node, action).await?)
+                Reply::ManagedDrain(on_heap(|| self.managed_drain(node, action)).await?)
             }
             Request::ManagedPlacementPlan { job } => {
-                Reply::ManagedPlacementPlan(Box::new(self.placement_plan(job).await?))
+                Reply::ManagedPlacementPlan(Box::new(on_heap(|| self.placement_plan(job)).await?))
             }
             request @ (Request::ManagedStatus { .. } | Request::ManagedList) => {
-                self.managed(request).await?
+                on_heap(|| self.managed(request)).await?
             }
             request @ (Request::ManagedCreate { .. }
             | Request::ManagedCancel { .. }
@@ -247,7 +266,7 @@ impl Node {
             | Request::ManagedImport { .. }
             | Request::FacadeMint { .. }
             | Request::FacadeRevoke { .. }
-            | Request::FacadeCall { .. }) => self.managed_m5(request).await?,
+            | Request::FacadeCall { .. }) => on_heap(|| self.managed_m5(request)).await?,
             Request::LaunchCheck {
                 job,
                 epoch,
@@ -260,7 +279,7 @@ impl Node {
                 Reply::LaunchCheck
             }
             Request::HarnessExited { job, pid } => {
-                self.harness_exited(job, pid).await?;
+                on_heap(|| self.harness_exited(job, pid)).await?;
                 Reply::HarnessExited
             }
             Request::HarnessSession {
@@ -275,9 +294,9 @@ impl Node {
             ),
             Request::JobSuspend { job, env } => {
                 let env = self.client_env(env.as_ref());
-                self.resolve_departing(job, out).await?;
-                let snapshot = self.suspend(job, &env, out).await?;
-                let no_copy_on = self.replicate(job, snapshot, out).await;
+                on_heap(|| self.resolve_departing(job, out)).await?;
+                let snapshot = on_heap(|| self.suspend(job, &env, out)).await?;
+                let no_copy_on = on_heap(|| self.replicate(job, snapshot, out)).await;
                 Reply::JobSuspend(Suspended {
                     snapshot,
                     no_copy_on,
@@ -290,47 +309,50 @@ impl Node {
                 env,
             } => {
                 let env = self.client_env(env.as_ref());
-                Reply::JobMove(self.job_move(job, to, force, &env, out).await?)
+                Reply::JobMove(on_heap(|| self.job_move(job, to, force, &env, out)).await?)
             }
             Request::JobSteal { job, reason, force } => {
-                Reply::JobSteal(self.job_steal(job, reason, force, out).await?)
+                Reply::JobSteal(on_heap(|| self.job_steal(job, reason, force, out)).await?)
             }
             Request::JobDecide {
                 job,
                 decision,
                 note,
             } => Reply::JobDecide(fabric_client::api::Decided {
-                text: self.job_decide(job, decision, &note).await?,
+                text: on_heap(|| self.job_decide(job, decision, &note)).await?,
             }),
             Request::Doctor { peer, job, env } => {
                 let env = self.client_env(env.as_ref());
                 Reply::Doctor {
-                    report: self.doctor(peer, job, &env, out).await?,
+                    report: on_heap(|| self.doctor(peer, job, &env, out)).await?,
                 }
             }
-            Request::JobRepair { job } => Reply::JobRepair(self.job_repair(job, out).await?),
+            Request::JobRepair { job } => {
+                Reply::JobRepair(on_heap(|| self.job_repair(job, out)).await?)
+            }
             Request::JobExport { job, path, env } => {
                 let env = self.client_env(env.as_ref());
                 let path = path.map(|path| PathBuf::from(path.as_str()));
-                Reply::JobExport(self.job_export(job, path, &env, out).await?)
+                Reply::JobExport(on_heap(|| self.job_export(job, path, &env, out)).await?)
             }
-            Request::Inspect { job, attempt } => {
-                Reply::Inspect(Box::new(self.inspect_report(job, attempt).await?))
-            }
+            Request::Inspect { job, attempt } => Reply::Inspect(Box::new(
+                on_heap(|| self.inspect_report(job, attempt)).await?,
+            )),
             Request::AuditExport {
                 since_ms,
                 until_ms,
                 after,
-            } => Reply::AuditExport(self.audit_export(since_ms, until_ms, after).await?),
+            } => {
+                Reply::AuditExport(on_heap(|| self.audit_export(since_ms, until_ms, after)).await?)
+            }
             Request::JobExportPsf { job, dir } => Reply::JobExportPsf(
-                self.job_export_psf(job, PathBuf::from(dir.as_str()))
-                    .await?,
+                on_heap(|| self.job_export_psf(job, PathBuf::from(dir.as_str()))).await?,
             ),
             Request::Gc {
                 remove,
                 approvals,
                 worker,
-            } => Reply::Gc(Box::pin(self.gc(remove, approvals, worker)).await?),
+            } => Reply::Gc(on_heap(|| self.gc(remove, approvals, worker)).await?),
         })
     }
 
