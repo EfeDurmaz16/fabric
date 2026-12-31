@@ -307,6 +307,9 @@ enum JobCommand {
         /// Run setup steps this node has not approved for the job, as the workspace now is, without asking.
         #[arg(long)]
         yes: bool,
+        /// Run although a connected node did not say whether it has the job; it may then run on both.
+        #[arg(long)]
+        ignore_silent_peer: bool,
     },
     /// Stop the harness, snapshot the workspace and record the suspend.
     Suspend {
@@ -335,6 +338,9 @@ enum JobCommand {
         /// Run setup steps this node has not approved for the job, as the workspace now is, without asking.
         #[arg(long)]
         yes: bool,
+        /// Run although a connected node did not say whether it has the job; it may then run on both.
+        #[arg(long)]
+        ignore_silent_peer: bool,
     },
     /// Move the job to a paired node by the cooperative move protocol.
     Move {
@@ -1186,8 +1192,13 @@ fn job_request(command: JobCommand) -> Result<(Request, Mode, bool)> {
             prompt,
             headless,
             yes,
+            ignore_silent_peer,
         } => (
-            Request::JobRun { job, env: env()? },
+            Request::JobRun {
+                job,
+                env: env()?,
+                ignore_silent_peer,
+            },
             Mode::new(prompt, headless)?,
             yes,
         ),
@@ -1204,6 +1215,7 @@ fn job_request(command: JobCommand) -> Result<(Request, Mode, bool)> {
             headless,
             force,
             yes,
+            ignore_silent_peer,
         } => (
             Request::JobResume {
                 job,
@@ -1211,6 +1223,7 @@ fn job_request(command: JobCommand) -> Result<(Request, Mode, bool)> {
                 harness,
                 force,
                 env: env()?,
+                ignore_silent_peer,
             },
             Mode::new(prompt, headless)?,
             yes,
