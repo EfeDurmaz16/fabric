@@ -216,7 +216,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 56] = [
+    pub const ALL: [Op; 57] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
