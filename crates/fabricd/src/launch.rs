@@ -267,6 +267,8 @@ pub(crate) trait Link: Send + Sync {
     fn is_local(&self, _target: NodeId) -> bool {
         false
     }
+    /// Whether `target` answers at all now.
+    fn answers(&self, target: NodeId) -> BoxFuture<'_, bool>;
     /// Sends `request` to `target`.
     fn launch(
         &self,
@@ -313,6 +315,17 @@ fn local_fault(node: NodeId, fault: &fabric_net::wire::Fault) -> NodeError {
 impl Link for NodeLink {
     fn is_local(&self, target: NodeId) -> bool {
         target == self.0.id
+    }
+
+    fn answers(&self, target: NodeId) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            self.0
+                .call(target, |session| async move {
+                    session.ping(LAUNCH_DEADLINE).await
+                })
+                .await
+                .is_ok()
+        })
     }
 
     fn launch(
@@ -407,7 +420,7 @@ mod tests {
 /// where a test needs it, and a link that records what it was asked.
 #[cfg(test)]
 pub(crate) mod fixture {
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
     use std::sync::Mutex;
 
     use fabric_core::harness::{HarnessKind, ProgramName};
@@ -713,11 +726,27 @@ pub(crate) mod fixture {
         Place(PlacementKind),
     }
 
+    /// What a silent link loses of a launch.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Lost {
+        /// The request: the node never hears of it.
+        Request,
+        /// The answer: the node took the launch.
+        Answer,
+    }
+
     /// A link that records what it is asked and answers as a runner
     /// would: a second launch of an attempt is `AlreadyLaunched`.
     pub(crate) struct FakeLink {
         pub(crate) asked: Mutex<Vec<Asked>>,
         launched: Mutex<HashSet<AttemptId>>,
+        /// What happens to each next launch on the link, before the rest
+        /// are answered.
+        pub(crate) lost: Mutex<VecDeque<Lost>>,
+        /// How many pings go unanswered before one is answered.
+        pub(crate) silent_pings: Mutex<u32>,
+        /// Every peer pinged, in order.
+        pub(crate) pings: Mutex<Vec<NodeId>>,
         /// The answer to a first launch.
         pub(crate) launch_answer: Mutex<LaunchAnswer>,
         /// The answer to an instruction.
@@ -730,11 +759,21 @@ pub(crate) mod fixture {
         pub(crate) placed_pins: Mutex<Vec<Option<NodeId>>>,
     }
 
+    fn silent(peer: NodeId) -> NodeError {
+        NodeError::Unreachable {
+            peer,
+            reason: "no answer".into(),
+        }
+    }
+
     impl FakeLink {
         pub(crate) fn new() -> FakeLink {
             FakeLink {
                 asked: Mutex::new(Vec::new()),
                 launched: Mutex::new(HashSet::new()),
+                lost: Mutex::default(),
+                silent_pings: Mutex::default(),
+                pings: Mutex::default(),
                 launch_answer: Mutex::new(LaunchAnswer::Accepted),
                 instruct_answer: Mutex::new(InstructAnswer::Accepted),
                 instruct_failures: Mutex::new(0),
@@ -774,6 +813,14 @@ pub(crate) mod fixture {
     }
 
     impl Link for FakeLink {
+        fn answers(&self, target: NodeId) -> BoxFuture<'_, bool> {
+            self.pings.lock().unwrap().push(target);
+            let mut silent = self.silent_pings.lock().unwrap();
+            let answers = *silent == 0;
+            *silent = silent.saturating_sub(1);
+            Box::pin(async move { answers })
+        }
+
         fn launch(
             &self,
             target: NodeId,
@@ -784,6 +831,10 @@ pub(crate) mod fixture {
                 .lock()
                 .unwrap()
                 .push(Asked::Launch(target, Box::new(request)));
+            let lost = self.lost.lock().unwrap().pop_front();
+            if lost == Some(Lost::Request) {
+                return Box::pin(async move { Err(silent(target)) });
+            }
             let answer = if self.launched.lock().unwrap().contains(&attempt) {
                 LaunchAnswer::Refused {
                     reason: LaunchRefusal::AlreadyLaunched,
@@ -795,6 +846,9 @@ pub(crate) mod fixture {
                 }
                 answer
             };
+            if lost == Some(Lost::Answer) {
+                return Box::pin(async move { Err(silent(target)) });
+            }
             Box::pin(async move { Ok(answer) })
         }
 
