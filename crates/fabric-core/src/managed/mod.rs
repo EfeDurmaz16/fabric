@@ -84,6 +84,7 @@
 //! ```
 
 mod activity;
+pub mod backup;
 mod canon;
 mod checkpoint_pair;
 pub mod facade;
@@ -101,6 +102,7 @@ mod review_candidate;
 pub mod review_diff;
 pub mod secret_ref;
 pub mod source;
+pub mod succession;
 mod transition;
 
 pub use checkpoint_pair::{
@@ -112,7 +114,7 @@ pub use frame::{
 };
 pub use ids::{
     AttemptId, EventDigest, EventSeq, Generation, MAX_OPERATION_KEY, OperationId, OperationKey,
-    OperationKeyError, ParseCounterError, RequestDigest, TaskId, WorkRevision,
+    OperationKeyError, ParseCounterError, RequestDigest, TaskId, Term, WorkRevision,
 };
 pub use launch::{GrantToken, Program, ProgramError};
 pub use lifecycle::{
@@ -136,6 +138,7 @@ pub use place::place;
 pub use placement::{NodeAdvert, PlacementDecision, PlacementKind};
 pub use secret_ref::{SECRET_ENV_PREFIX, SecretName, SecretRef, SecretScope, SecretValue};
 pub use source::{CommitId, GitUri, SourceError};
+pub use succession::{Appointment, Lineage, Succession, SuccessionError};
 pub use transition::{
     ContinueStart, MAX_SOURCE_RESTARTS, accept_command, acknowledge, admit_recovery, apply_batch,
     apply_observation, continue_start, dedupe, mark_operation, record_recovery_block,

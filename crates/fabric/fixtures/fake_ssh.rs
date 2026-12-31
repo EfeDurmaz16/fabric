@@ -9,6 +9,7 @@
 //! - `refuse`: if it exists, every run ends as a refused login does, with
 //!   its text.
 //! - `refuse-tunnel`: the same, for a run with `-L`.
+//! - `slow-tunnel`: if it exists, a run with `-L` forwards after a second.
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -50,6 +51,9 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         let [host, port, to, to_port] = ports[..] else {
             return Err("a forward has four parts".into());
         };
+        if root.join("slow-tunnel").exists() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
         let listener = TcpListener::bind((host, port.parse()?))?;
         let to = (to.to_owned(), to_port.parse::<u16>()?);
         for client in listener.incoming() {

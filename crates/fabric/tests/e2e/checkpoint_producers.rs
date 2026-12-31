@@ -70,7 +70,9 @@ pub(super) fn install_checkpoint_harness(env: &Env) -> Fallible {
     env.install_fake_codex()?;
     let script = fs::read_to_string(env.bin().join("codex"))?;
     let anchor = r#"[ -z "$FAKE_CODEX_HOLD" ]"#;
-    let gated = r#"case "$prompt" in
+    let gated = r#"# A job that started before is told so after its goal.
+prompt=$(printf '%s\n' "$prompt" | head -n 1)
+case "$prompt" in
     produce-a|produce-b)
         printf 'answer-%s\n' "${prompt#produce-}" > answer.tmp || exit 1
         mv answer.tmp answer.bin || exit 1

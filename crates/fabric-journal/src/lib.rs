@@ -23,6 +23,7 @@ mod checkpoint_consumer;
 mod crashpoint;
 mod facade;
 mod history;
+mod management;
 mod model_gate;
 mod project;
 mod provider;
@@ -63,6 +64,7 @@ pub use checkpoint_consumer::{
     CheckpointSelection,
 };
 pub use facade::KeyedRequest;
+pub use management::JobFiles;
 pub use provider::{
     AbandonApproval, AbandonRefusal, Acknowledged, Blocker, CleanupRefusal, EffectClass,
     LocatorRecord, MAX_ABANDON_REASON, ProviderAnswer, ProviderDispatch, ProviderError,
@@ -178,6 +180,9 @@ pub enum CommitError {
         /// What is wrong.
         reason: String,
     },
+    /// A hand-over of the jobs does not fit this journal.
+    #[error("the hand-over was not recorded: {0}")]
+    Succession(&'static str),
     /// A checkpoint consumer was submitted without a prior reservation.
     #[error("no checkpoint consumer plan was reserved under {key}")]
     ConsumerUnreserved {
@@ -660,6 +665,43 @@ fn foreign_keys_hold(conn: &Connection) -> Result<(), rusqlite::Error> {
     Ok(())
 }
 
+/// Copies the journal to `<name>.v<version>` before a migration changes it.
+/// An earlier release does not open what a later one migrated, so without
+/// this copy nothing could go back. It takes the place of one from an update
+/// before: who went back and updates again has newer jobs in this one.
+fn keep_as_it_was(conn: &Connection, path: &Path, version: u32) -> Result<(), OpenError> {
+    let copy = beside(path, &format!(".v{version}"));
+    let tmp = beside(path, &format!(".v{version}.tmp"));
+    remove_if_present(&tmp)?;
+    let Some(text) = tmp.to_str() else {
+        return Err(io_error(&tmp)(io::Error::other("the path is not UTF-8")));
+    };
+    conn.execute("VACUUM INTO ?1", [text])?;
+    fs::File::open(&tmp)
+        .and_then(|file| file.sync_all())
+        .map_err(io_error(&tmp))?;
+    fs::rename(&tmp, &copy).map_err(io_error(&copy))?;
+    if let Some(parent) = path.parent() {
+        fsync_dir(parent).map_err(io_error(parent))?;
+    }
+    Ok(())
+}
+
+/// `path` with `suffix` after its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Removes a database and what `SQLite` keeps next to it.
+fn clear(path: &Path) -> Result<(), OpenError> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        remove_if_present(&beside(path, suffix))?;
+    }
+    Ok(())
+}
+
 fn remove_if_present(path: &Path) -> Result<(), OpenError> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -678,14 +720,8 @@ impl Journal {
         if path.exists() {
             return Err(OpenError::Exists(path.to_owned()));
         }
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let mut name = tmp.clone().into_os_string();
-            name.push(suffix);
-            remove_if_present(Path::new(&name))?;
-        }
+        let tmp = beside(path, ".tmp");
+        clear(&tmp)?;
         {
             let mut conn = connect(&tmp)?;
             // A migration rebuilds tables with foreign keys off; see `open`.
@@ -780,6 +816,9 @@ impl Journal {
                 return Err(OpenError::DraftSchema { version: 3 });
             }
         }
+        if version < SCHEMA_VERSION {
+            keep_as_it_was(&conn, path, version)?;
+        }
         for from in version..SCHEMA_VERSION {
             let Some(step) = usize::try_from(from)
                 .ok()
@@ -870,7 +909,29 @@ impl Journal {
     /// changes no job. It takes the normal connection: after a crash the
     /// close can checkpoint the WAL, which must be as durable as ever.
     pub fn count_unfinished(path: &Path) -> Result<u64, CommitError> {
-        let conn = connect(path)?;
+        Self::unfinished_in(&connect(path)?)
+    }
+
+    /// `count_unfinished` of this open journal: none once another machine
+    /// manages its jobs.
+    pub fn unfinished(&self) -> Result<u64, CommitError> {
+        Self::unfinished_in(&self.conn)
+    }
+
+    fn unfinished_in(conn: &Connection) -> Result<u64, CommitError> {
+        if management::handed_over(conn)? {
+            return Ok(0);
+        }
+        Self::unfinished_of(conn)
+    }
+
+    /// How many jobs of this list did not finish, whichever machine manages
+    /// them.
+    pub fn unfinished_in_list(&self) -> Result<u64, CommitError> {
+        Self::unfinished_of(&self.conn)
+    }
+
+    fn unfinished_of(conn: &Connection) -> Result<u64, CommitError> {
         // Any job, attempt or command this query does not know as ended counts.
         let count: i64 = conn.query_row(
             "SELECT count(*) FROM jobs j WHERE j.state = 'active' AND (

@@ -122,6 +122,8 @@ impl Node {
                     ManagedSource::Repository { path } => repository(path)?,
                     ManagedSource::Directory { path } => {
                         let snapshot = self.import_directory(path, &[]).await?;
+                        // That can take long enough for a sleep.
+                        self.hear_backup_first().await;
                         SourceBinding::Snapshot { snapshot }
                     }
                     remote => {

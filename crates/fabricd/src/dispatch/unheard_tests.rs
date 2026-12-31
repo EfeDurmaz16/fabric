@@ -5,7 +5,7 @@ use fabric_core::managed::launch::Heartbeat;
 use fabric_core::managed::{Command, JobPolicy, RestartPolicy, UNAVAILABLE_AFTER_MS};
 
 use super::*;
-use crate::launch::fixture::{FakeLink, Lost, REMOTE, World};
+use crate::launch::fixture::{FakeLink, Lost, OTHER, REMOTE, World};
 
 /// A pass in which `REMOTE` answered a ping before it.
 async fn pass_answered(world: &World, link: &FakeLink, seen: &mut Seen) {
@@ -259,4 +259,41 @@ async fn the_recovery_policy_waits_while_the_node_is_asked() {
     // The policy has nothing to restart from and records that.
     silence(&world, 9).await;
     assert_ne!(world.state(job).await.job.revision, before);
+}
+
+/// A machine that took the jobs over replaces what the last manager had it
+/// run, so it does not ask itself for that. Another machine is asked.
+#[tokio::test]
+async fn a_new_manager_never_asks_itself_for_what_it_replaces() {
+    let world = World::new();
+    let (link, mut seen) = (FakeLink::new(), Seen::default());
+    let job = unknown(&world, &link, &mut seen, Lost::Request).await;
+    let attempt = world.state(job).await.attempts[0].id;
+    let copy = world
+        .authority
+        .with_journal(false, |journal| Ok(journal.copy(u64::MAX)?.unwrap()))
+        .await
+        .unwrap();
+    for (manager, asks) in [(REMOTE, false), (OTHER, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.sqlite");
+        std::fs::write(&path, &copy).unwrap();
+        let mut journal = fabric_journal::Journal::open(&path).unwrap();
+        let next = journal
+            .appoint(manager, |_| {
+                Ok::<_, fabric_journal::CommitError>(
+                    fabric_core::managed::succession::Signature::from_bytes([0; 64]),
+                )
+            })
+            .unwrap();
+        journal.take_over(manager, &next).unwrap();
+        assert!(journal.handed_over(attempt).unwrap());
+        let launch = current_launch(&journal, job, attempt, manager).unwrap();
+        assert_eq!(matches!(launch, CurrentLaunch::Ask(_)), asks, "{manager}");
+        assert_eq!(
+            matches!(launch, CurrentLaunch::Obsolete),
+            !asks,
+            "{manager}"
+        );
+    }
 }

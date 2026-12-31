@@ -32,6 +32,8 @@ use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{ChunkId, Epoch, JobId, MoveId, NodeId, RecordHash, SnapshotId};
 use fabric_core::lease::FencingToken;
+use fabric_core::managed::Succession;
+use fabric_core::managed::backup::{BackupAnswer, BackupAsk};
 use fabric_core::managed::launch::{
     GrantToken, Heartbeat, HeartbeatAnswer, InstructAnswer, Instruction, LaunchAnswer,
     LaunchRequest, Report, ReportAnswer,
@@ -405,6 +407,20 @@ pub trait Service: Send + Sync {
         })
     }
 
+    /// Takes in who `peer` says manages the lists of jobs that changed
+    /// hands (ADR 0037). The default keeps none of it.
+    fn managers(&self, peer: NodeId, known: Vec<Succession>) -> BoxFuture<'_, Result<(), Fault>> {
+        let _ = (peer, known);
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Answers `Backup` from `peer` (ADR 0037). The default is the backup
+    /// of nobody and has none.
+    fn backup(&self, peer: NodeId, ask: BackupAsk) -> BoxFuture<'_, Result<BackupAnswer, Fault>> {
+        let _ = (peer, ask);
+        Box::pin(async { Ok(BackupAnswer::NotTheBackup) })
+    }
+
     /// Answers `Heartbeat` from `peer`: the fence's verdict on each grant
     /// it names (ADR 0028). The default refuses.
     fn heartbeat(
@@ -541,6 +557,8 @@ fn kind_of(body: &ResponseBody) -> &'static str {
         ResponseBody::Report(_) => "report",
         ResponseBody::CheckpointWarm => "checkpoint warm",
         ResponseBody::Heartbeat(_) | ResponseBody::AgentHeartbeat(_) => "heartbeat",
+        ResponseBody::Managers => "managers",
+        ResponseBody::Backup(_) => "backup",
     }
 }
 
@@ -913,6 +931,36 @@ impl Session {
         {
             ResponseBody::CheckpointWarm => Ok(()),
             other => Err(unexpected("checkpoint warm", &other)),
+        }
+    }
+
+    /// Tells the peer who manages the lists of jobs that changed hands,
+    /// waiting at most `deadline` for it to have kept that (ADR 0037).
+    pub async fn managers(
+        &self,
+        known: Vec<Succession>,
+        deadline: Duration,
+    ) -> Result<(), RpcError> {
+        let body = RequestBody::Managers(BoundedList::new(known)?);
+        match self.call(body, deadline).await? {
+            ResponseBody::Managers => Ok(()),
+            other => Err(unexpected("managers", &other)),
+        }
+    }
+
+    /// Asks the peer as its backup, or as the machine it is the backup of
+    /// (ADR 0037), waiting at most `deadline`.
+    pub async fn backup(
+        &self,
+        ask: BackupAsk,
+        deadline: Duration,
+    ) -> Result<BackupAnswer, RpcError> {
+        match self
+            .call(RequestBody::Backup(Box::new(ask)), deadline)
+            .await?
+        {
+            ResponseBody::Backup(answer) => Ok(*answer),
+            other => Err(unexpected("backup", &other)),
         }
     }
 
@@ -1397,6 +1445,16 @@ impl Limits {
     }
 }
 
+/// What `answer` gives within `budget`.
+async fn within<T>(
+    budget: Duration,
+    answer: impl Future<Output = Result<T, Fault>>,
+) -> Result<T, Fault> {
+    timeout(budget, answer)
+        .await
+        .unwrap_or(Err(Fault::Deadline))
+}
+
 async fn handle(
     peer: NodeId,
     stream: Stream,
@@ -1433,18 +1491,15 @@ async fn handle(
             })
             .await
         }
-        RequestBody::WantSnapshot { snapshot } => timeout(budget, service.manifest(peer, snapshot))
+        RequestBody::WantSnapshot { snapshot } => within(budget, service.manifest(peer, snapshot))
             .await
-            .unwrap_or(Err(Fault::Deadline))
             .map_or_else(ResponseBody::Fault, ResponseBody::ManifestChunks),
-        RequestBody::Facts => timeout(budget, service.facts(peer))
+        RequestBody::Facts => within(budget, service.facts(peer))
             .await
-            .unwrap_or(Err(Fault::Deadline))
             .map_or_else(ResponseBody::Fault, ResponseBody::Facts),
         RequestBody::FactsFor { harness, tools } => {
-            timeout(budget, service.facts_for(peer, harness, tools))
+            within(budget, service.facts_for(peer, harness, tools))
                 .await
-                .unwrap_or(Err(Fault::Deadline))
                 .map_or_else(ResponseBody::Fault, ResponseBody::Facts)
         }
         RequestBody::Advertise {
@@ -1461,9 +1516,8 @@ async fn handle(
                 snapshot,
                 secrets: secrets.into_inner(),
             };
-            timeout(budget, service.advertise(peer, ask))
+            within(budget, service.advertise(peer, ask))
                 .await
-                .unwrap_or(Err(Fault::Deadline))
                 .map_or_else(ResponseBody::Fault, |a| ResponseBody::Advert(Box::new(a)))
         }
         body @ (RequestBody::Launch(_)
@@ -1480,10 +1534,12 @@ async fn handle(
             return Ok(());
         }
         RequestBody::WarmCheckpoint(snapshot) => {
-            timeout(budget, service.warm_checkpoint(peer, snapshot))
+            within(budget, service.warm_checkpoint(peer, snapshot))
                 .await
-                .unwrap_or(Err(Fault::Deadline))
                 .map_or_else(ResponseBody::Fault, |()| ResponseBody::CheckpointWarm)
+        }
+        body @ (RequestBody::Managers(_) | RequestBody::Backup(_)) => {
+            answer_management(peer, body, service.as_ref(), budget).await
         }
         RequestBody::WantChunks(batch) => {
             let Ok(Ok(_run)) = timeout(budget, limits.chunk_runs.acquire()).await else {
@@ -1500,6 +1556,33 @@ async fn handle(
     reply(&mut send, id, body, MAX_CONTROL_FRAME).await?;
     send.shutdown().await.map_err(FrameError::Io)?;
     Ok(())
+}
+
+/// Answers what machines say about who manages the jobs (ADR 0037).
+async fn answer_management(
+    peer: NodeId,
+    body: RequestBody,
+    service: &dyn Service,
+    budget: Duration,
+) -> ResponseBody {
+    let answer = async {
+        match body {
+            RequestBody::Managers(known) => service
+                .managers(peer, known.into_inner())
+                .await
+                .map(|()| ResponseBody::Managers),
+            RequestBody::Backup(ask) => service
+                .backup(peer, *ask)
+                .await
+                .map(|answer| ResponseBody::Backup(Box::new(answer))),
+            _ => Err(Fault::BadRequest(FaultText::truncated(
+                "not about who manages the jobs",
+            ))),
+        }
+    };
+    within(budget, answer)
+        .await
+        .unwrap_or_else(ResponseBody::Fault)
 }
 
 /// Runs one per-job message's work under the peer's job-work permit. Only

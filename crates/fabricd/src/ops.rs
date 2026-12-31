@@ -107,6 +107,41 @@ enum Asked {
     Status(Fenced<MoveState>),
 }
 
+/// Whether `request` changes the list of managed jobs, a token for it, or
+/// who goes on with it.
+fn changes_the_list(request: &Request) -> bool {
+    match request {
+        Request::ManagedCreate { .. }
+        | Request::ManagedCancel { .. }
+        | Request::ManagedSubmit { .. }
+        | Request::ManagedSubmitGroup { .. }
+        | Request::ManagedConsumerPlan(_)
+        | Request::ManagedConsumerAdmit(_)
+        | Request::ManagedReviewApprove(_)
+        | Request::ManagedNote { .. }
+        | Request::ManagedRegister { .. }
+        | Request::ManagedCheckpoint { .. }
+        | Request::ManagedContinue { .. }
+        | Request::ManagedPreempt { .. }
+        | Request::ManagedContinueWithHarness { .. }
+        | Request::ManagedSupersede { .. }
+        | Request::ManagedRecover { .. }
+        | Request::FacadeMint { .. }
+        | Request::FacadeRevoke { .. } => true,
+        Request::ManagedDrain { action, .. } => {
+            !matches!(action, fabric_client::api::DrainAction::Status)
+        }
+        // Choosing or ending a backup takes the jobs back from one that took
+        // over.
+        Request::Backup { to, off } => to.is_some() || *off,
+        // It ends the backup of the list that this machine has itself.
+        Request::Takeover { go } => go.is_some(),
+        // Each approval removes something a provider runs for a job.
+        Request::Gc { approvals, .. } => !approvals.is_empty(),
+        _ => false,
+    }
+}
+
 /// Reads an address the user typed.
 pub(crate) fn host_port(text: &str) -> Result<HostPort, NodeError> {
     text.parse()
@@ -139,6 +174,9 @@ impl Node {
         out: &mut Out,
     ) -> Result<Reply, NodeError> {
         on_heap(|| self.wait_for_recovery(&request, out)).await;
+        if changes_the_list(&request) {
+            on_heap(|| self.hear_backup_first()).await;
+        }
         if let Some(env) = request.env() {
             self.remember_env(env);
         }
@@ -173,6 +211,10 @@ impl Node {
             Request::NodeStop { force } => {
                 Reply::NodeStop(on_heap(|| self.node_stop(force)).await?)
             }
+            Request::Backup { to, off } => {
+                Reply::Backup(on_heap(|| self.backup_request(to, off)).await?)
+            }
+            Request::Takeover { go } => Reply::Takeover(on_heap(|| self.takeover(go)).await?),
             Request::JobNew {
                 repo,
                 goal,
@@ -388,6 +430,7 @@ impl Node {
                 | Request::NodeJoin { .. }
                 | Request::NodeRemove { .. }
                 | Request::NodeStop { .. }
+                | Request::Backup { .. }
                 | Request::NodeClose
                 | Request::NodeTunnel { .. }
                 | Request::Doctor { .. }

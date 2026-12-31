@@ -208,6 +208,10 @@ pub enum Op {
     NodeRemove,
     /// [`Request::NodeStop`].
     NodeStop,
+    /// [`Request::Backup`].
+    Backup,
+    /// [`Request::Takeover`].
+    Takeover,
     /// [`Request::NodeClose`].
     NodeClose,
     /// [`Request::NodeTunnel`].
@@ -216,7 +220,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 57] = [
+    pub const ALL: [Op; 59] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -274,6 +278,8 @@ impl Op {
         Op::NodeStop,
         Op::NodeClose,
         Op::NodeTunnel,
+        Op::Backup,
+        Op::Takeover,
     ];
 
     /// The op's name on the wire: the request's `op` and the reply's `kind`.
@@ -335,6 +341,8 @@ impl Op {
             Op::NodeJoin => "node_join",
             Op::NodeRemove => "node_remove",
             Op::NodeStop => "node_stop",
+            Op::Backup => "backup",
+            Op::Takeover => "takeover",
             Op::NodeClose => "node_close",
             Op::NodeTunnel => "node_tunnel",
         }
@@ -854,6 +862,29 @@ pub enum Request {
         /// [`Reason::JobsRunning`].
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         force: bool,
+    },
+    /// Chooses the machine that keeps a copy of this node's list of managed
+    /// jobs, ends that choice, or only says how it stands (ADR 0037).
+    Backup {
+        /// The paired node to choose.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        to: Option<NodeId>,
+        /// End the choice; not together with `to`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        off: bool,
+    },
+    /// Makes this node the manager of the jobs it keeps a copy of. Without
+    /// `go` it changes nothing and says what a takeover would do.
+    Takeover {
+        /// The kind of takeover the user agreed to. One agreed to as
+        /// planned is refused when the last manager does not answer any
+        /// more.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        go: Option<TakeoverKind>,
     },
     /// Makes a job from a repository, rooted at `~/fabric/jobs/<id>/work`.
     JobNew {
@@ -1689,6 +1720,8 @@ impl Request {
             | Request::NodeJoin { .. }
             | Request::NodeRemove { .. }
             | Request::NodeStop { .. }
+            | Request::Backup { .. }
+            | Request::Takeover { .. }
             | Request::NodeClose
             | Request::NodeTunnel { .. }
             | Request::JobNew { .. }
@@ -1749,6 +1782,8 @@ impl Request {
             Request::NodeJoin { .. } => Op::NodeJoin,
             Request::NodeRemove { .. } => Op::NodeRemove,
             Request::NodeStop { .. } => Op::NodeStop,
+            Request::Backup { .. } => Op::Backup,
+            Request::Takeover { .. } => Op::Takeover,
             Request::NodeClose => Op::NodeClose,
             Request::NodeTunnel { .. } => Op::NodeTunnel,
             Request::JobNew { .. } => Op::JobNew,
@@ -2132,6 +2167,10 @@ pub enum Reply {
     NodeRemove(Unpaired),
     /// For [`Request::NodeStop`].
     NodeStop(Stopping),
+    /// For [`Request::Backup`].
+    Backup(BackupState),
+    /// For [`Request::Takeover`].
+    Takeover(Takeover),
     /// For [`Request::NodeClose`].
     NodeClose(Closed),
     /// For [`Request::NodeTunnel`].
@@ -2278,6 +2317,8 @@ impl Reply {
             Reply::NodeJoin(_) => Op::NodeJoin,
             Reply::NodeRemove(_) => Op::NodeRemove,
             Reply::NodeStop(_) => Op::NodeStop,
+            Reply::Backup(_) => Op::Backup,
+            Reply::Takeover(_) => Op::Takeover,
             Reply::NodeClose(_) => Op::NodeClose,
             Reply::NodeTunnel(_) => Op::NodeTunnel,
             Reply::JobNew(_) => Op::JobNew,
@@ -3994,6 +4035,131 @@ pub struct Stopping {
     pub node: NodeId,
     /// How many jobs ran here when it was told to stop.
     pub jobs: u64,
+}
+
+/// Who keeps a copy of whose list of managed jobs (ADR 0037).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupState {
+    /// The backup of this node, when one is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<ChosenBackup>,
+    /// What this node keeps, when it is the backup of another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<KeptCopy>,
+    /// The node that took over the jobs of this one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "text::option"
+    )]
+    pub managed_by: Option<NodeId>,
+}
+
+/// The backup of a node, as that node knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChosenBackup {
+    /// The backup.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// Its name here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When it asked for a copy last; absent when it did not since this
+    /// node started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_at_ms: Option<u64>,
+    /// The list as it was at this time is there; absent before that is
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_at_ms: Option<u64>,
+    /// How many saved results and starting points are not there yet.
+    #[serde(default)]
+    pub files_missing: u32,
+    /// How many unfinished jobs of its own it has. It cannot take over
+    /// until they end.
+    #[serde(default)]
+    pub own_unfinished: u64,
+    /// The machines paired with this node that the backup does not reach;
+    /// only answered when it is chosen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "text::list")]
+    pub cannot_reach: Vec<NodeId>,
+}
+
+/// What a backup keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptCopy {
+    /// The node whose list it is.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// Its name here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The copy is the list as it was at this time; absent before the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_at_ms: Option<u64>,
+    /// How many saved results and starting points are not here yet.
+    #[serde(default)]
+    pub files_missing: u32,
+    /// How many unfinished jobs of its own this node has. It cannot take
+    /// over until they end.
+    #[serde(default)]
+    pub own_unfinished: u64,
+}
+
+/// How the jobs change hands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TakeoverKind {
+    /// The last manager answers: it stops first and gives its last copy.
+    Planned,
+    /// It does not answer: what came after the copy is lost.
+    Lost,
+}
+
+/// What a takeover does, or did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Takeover {
+    /// The node that managed the jobs until now.
+    #[serde(with = "text")]
+    pub from: NodeId,
+    /// Its name here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How the jobs change hands.
+    pub how: TakeoverKind,
+    /// Whether this node manages them now; false for a preview.
+    pub done: bool,
+    /// The list is taken over as it was at this time.
+    pub copied_at_ms: u64,
+    /// How many jobs are not finished.
+    pub unfinished: u64,
+    /// How many of them run now and start again.
+    pub restarting_count: u64,
+    /// The first of those.
+    pub restarting: Vec<Restarting>,
+    /// The machines some of them run on that do not answer this node. What
+    /// runs there can go on until they do; its result is not taken.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "text::list")]
+    pub unreachable: Vec<NodeId>,
+    /// How many saved results and starting points are not on this node.
+    #[serde(default)]
+    pub files_missing: u32,
+    /// Where the list this node had before is kept, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<String>,
+}
+
+/// A job that ran when the jobs changed hands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restarting {
+    /// The job.
+    #[serde(with = "text")]
+    pub job: JobId,
+    /// Where it ran.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// How its goal begins.
+    pub goal: String,
 }
 
 /// A node that other machines cannot dial any more.
@@ -5946,6 +6112,13 @@ pub enum Reason {
     /// The managed authority stopped on a journal it could not trust;
     /// standalone jobs are not affected.
     ManagedUnavailable,
+    /// Another machine took over managing these jobs; this one only reads
+    /// them (ADR 0037).
+    ManagedElsewhere {
+        /// The machine that manages them now.
+        #[serde(with = "text")]
+        node: NodeId,
+    },
     /// The job is a standalone job, which a managed command does not act on.
     StandaloneJob {
         /// The job.
@@ -5973,7 +6146,8 @@ impl Reason {
             | Reason::Departed { .. }
             | Reason::StaleEpoch { .. }
             | Reason::EpochAhead { .. }
-            | Reason::WrongJob { .. } => RefusalKind::NotOwner,
+            | Reason::WrongJob { .. }
+            | Reason::ManagedElsewhere { .. } => RefusalKind::NotOwner,
             Reason::Departing { .. } | Reason::Forked { .. } => RefusalKind::Frozen,
             Reason::Unreachable { .. }
             | Reason::PeerSilent { .. }

@@ -20,7 +20,7 @@ use fabric_core::managed::launch::{
 };
 use fabric_core::managed::{
     AttemptId, FenceVerdict, Generation, GrantToken, Intent, JobPolicy, RestartPolicy,
-    SourceBinding, TaskId,
+    SourceBinding, Succession, TaskId,
 };
 use fabric_core::moves::MoveOffer;
 use fabric_net::endpoint::{DialOrder, Endpoint};
@@ -902,6 +902,39 @@ async fn another_node_at_a_stale_address_does_not_end_the_dial() -> TestResult {
     Ok(())
 }
 
+/// The first address is the one B has at home. Here nothing answers there,
+/// on either wire, and the dial does not wait until it gave up on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_that_does_not_answer_does_not_hold_up_the_next_one() -> TestResult {
+    let (a, b) = (Node::new()?, Node::new()?);
+    let trust_a: Arc<dyn Trust> = Arc::new(Paired(vec![b.id()]));
+    let trust_b: Arc<dyn Trust> = Arc::new(Paired(vec![a.id()]));
+    let any: SocketAddr = ([127, 0, 0, 1], 0).into();
+    // Connections to it wait in the backlog, and nobody takes them.
+    let (dead, _udp_sink) = loop {
+        let dead = std::net::TcpListener::bind(any)?;
+        match std::net::UdpSocket::bind(dead.local_addr()?) {
+            Ok(sink) => break (dead, sink),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let server = Arc::new(Endpoint::bind(&b.identity, &trust_b, any)?);
+    let client = Endpoint::bind(&a.identity, &trust_a, any)?;
+    let accepting = {
+        let server = server.clone();
+        tokio::spawn(async move { server.accept().await })
+    };
+    let started = std::time::Instant::now();
+    let addrs = [dead.local_addr()?.into(), server.local_addr()?.into()];
+    let dialed = client.dial_any(b.id(), &addrs).await?;
+    let took = started.elapsed();
+    assert_eq!(dialed.connection().peer(), b.id());
+    assert!(took < fabric_net::endpoint::QUIC_TIMEOUT, "{took:?}");
+    assert_eq!(accepting.await??.peer(), a.id());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quic_is_dialed_first_and_tcp_is_the_fallback() -> TestResult {
     let (a, b) = (Node::new()?, Node::new()?);
@@ -1040,6 +1073,8 @@ async fn the_launch_path_messages_reach_the_service_and_are_answered() -> TestRe
         tasks: Vec::new(),
         continuation: None,
         package: None,
+        managed_by: Succession::founded(a.id(), [0; 16]),
+        ran_before: false,
     };
     assert_eq!(
         session.launch(request, DEADLINE).await?,

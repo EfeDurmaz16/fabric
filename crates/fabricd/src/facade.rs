@@ -389,6 +389,12 @@ impl Node {
                     .saying("Capsule pool runners require owner-local admission"),
             );
         }
+        if !matches!(
+            message,
+            ClientMessage::Inspect { .. } | ClientMessage::Watch { .. }
+        ) {
+            self.hear_backup_first().await;
+        }
         match self.facade_message(&record, message, now_ms).await {
             Ok(answer) => answer,
             Err(refusal) => FacadeAnswer::Refused(refusal),

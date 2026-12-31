@@ -128,6 +128,21 @@ and run under the per-peer job work cap. The shapes are
 `fabric_core::managed::launch`; the receiving side checks every bound
 again after it decodes.
 
+## Version 6: who manages the jobs
+
+Version 6 carries what [ADR 0037](adr/0037-hand-over-the-managing-machine.md)
+needs. `Launch` names who manages the list its job is on (`managed_by`) and
+says whether the task ran before (`ran_before`). A node that knows of a later
+manager refuses the launch. `Managers` tells a peer, at the start of every
+session, about each list that changed hands. `Backup` carries the requests
+between a manager and its backup: `Keep`, `Newest`, `Blocks`, `HandOver`,
+`Manager` and `Reach`, defined in `fabric_core::managed::backup`. A copy
+moves in blocks of 64 KiB, at most 12 in one answer, and only the blocks
+that changed.
+
+A node of version 5 knows none of this and would go on taking launches from a
+manager that was replaced, so the two versions do not work together.
+
 ## Launch path fixtures
 
 [`protocol/net/v4`](../protocol/net/v4) holds one case per message form
@@ -180,7 +195,8 @@ A fallback says how QUIC failed, and the connection says which wire served
 it, so a slow path is never silent. A forged handshake on either wire fails
 the dial at once. Another
 node answering at one of the peer's addresses, which a stale address can do,
-only moves the dial on to the next address.
+only moves the dial on to the next address. When one has not answered after
+a second, the next one saved for that peer is tried beside it.
 
 A host that opens sockets and stays silent, or a spoofed source, cannot
 hold up a paired peer: handshakes run in the background with a time limit,

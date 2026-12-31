@@ -11,4 +11,4 @@ On `main`:
 - Every command carries an operation key. The authority stores the answer each key got, so the same key and command sent again get the same answer and no second effect, and a changed body under the same key is refused.
 - A command names the work revision it expects, and is refused when the job has moved on.
 
-What it does not claim on `main`: survival of the host it runs on. The journal lives on the same host as the executor, so losing the host loses both. Placing work on other nodes is M5 (PR #38, a draft branch), and running it across a partition is M6, on a branch, not on `main`.
+Losing the host the authority runs on loses its journal, unless another machine keeps a copy. With `fabric backup` one does, and `fabric takeover` there makes it the authority ([ADR 0037](../adr/0037-hand-over-the-managing-machine.md)). A person starts that. What was accepted in the few seconds after the last copy is lost. Placing work on other nodes is M5 (PR #38, a draft branch), and running it across a partition is M6, on a branch, not on `main`.

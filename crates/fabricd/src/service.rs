@@ -21,11 +21,12 @@ use fabric_core::harness::HarnessKind;
 use fabric_core::id::{ChunkId, Epoch, JobId, MoveId, NodeId, RecordHash, SnapshotId};
 use fabric_core::lease::FencingToken;
 use fabric_core::ledger::{Author, LedgerError};
+use fabric_core::managed::backup::{BackupAnswer, BackupAsk};
 use fabric_core::managed::launch::{
     Heartbeat, HeartbeatAnswer, InstructAnswer, Instruction, LaunchAnswer, LaunchRequest, Report,
     ReportAnswer,
 };
-use fabric_core::managed::{CoveredPath, GrantToken};
+use fabric_core::managed::{CoveredPath, GrantToken, Succession};
 use fabric_core::moves::{AbortAnswer, CompleteSnapshot, LeaseView, MoveOffer, OfferAnswer};
 use fabric_net::rpc::{Advertise, JobFuture, Service};
 use fabric_net::wire::{
@@ -215,6 +216,17 @@ impl Service for Node {
         snapshot: SnapshotId,
     ) -> BoxFuture<'_, Result<(), Fault>> {
         Box::pin(async move { self.prefetch.fetch(self, peer, snapshot).await })
+    }
+
+    fn managers(&self, peer: NodeId, known: Vec<Succession>) -> BoxFuture<'_, Result<(), Fault>> {
+        Box::pin(async move {
+            self.hear_managers(peer, known).await;
+            Ok(())
+        })
+    }
+
+    fn backup(&self, peer: NodeId, ask: BackupAsk) -> BoxFuture<'_, Result<BackupAnswer, Fault>> {
+        Box::pin(self.answer_backup(peer, ask))
     }
 
     fn advertise(&self, _peer: NodeId, ask: Advertise) -> BoxFuture<'_, Result<AdvertWire, Fault>> {

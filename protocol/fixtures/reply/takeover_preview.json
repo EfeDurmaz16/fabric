@@ -1,0 +1,21 @@
+{
+  "kind": "takeover",
+  "from": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba",
+  "name": "laptop",
+  "how": "lost",
+  "done": false,
+  "copied_at_ms": 1798373329538,
+  "unfinished": 3,
+  "restarting_count": 1,
+  "restarting": [
+    {
+      "job": "01JABCDEFGHJKMNPQRSTVWXYZ0",
+      "node": "fab1ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambq",
+      "goal": "Add a health check"
+    }
+  ],
+  "unreachable": [
+    "fab1ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambq"
+  ],
+  "files_missing": 1
+}

@@ -135,6 +135,26 @@ fn a_new_journal_has_its_version_its_authority_and_nothing_else() {
     assert!(!Path::new(&tmp).exists());
 }
 
+/// `.cargo/config.toml` sees to this. A node keeps what is set aside for
+/// each open database, whether it needs it or not.
+#[test]
+fn an_open_database_sets_no_pages_aside() {
+    let fixture = Fixture::new();
+    let options: Vec<String> = fixture
+        .journal
+        .conn
+        .prepare("PRAGMA compile_options")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        options.iter().any(|o| o == "DEFAULT_PCACHE_INITSZ=0"),
+        "{options:?}"
+    );
+}
+
 #[test]
 fn a_duplicate_command_gets_the_same_identity_and_bytes_before_and_after_a_restart() {
     let mut f = Fixture::new();

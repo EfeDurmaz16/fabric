@@ -72,6 +72,7 @@ mod secrets;
 mod stop;
 mod streams;
 mod sync_bench;
+mod takeover;
 mod terminal;
 mod uninstall;
 mod update;

@@ -86,6 +86,8 @@ const GROUPS: &[(&str, &[&str])] = &[
         &[
             "init",
             "stop",
+            "backup",
+            "takeover",
             "invite",
             "join",
             "add",
@@ -348,6 +350,23 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     ("stop", &[("Stop this machine's node", "fabric stop")]),
+    (
+        "backup",
+        &[
+            (
+                "Keep a copy of the jobs on another machine",
+                "fabric backup <NODE>",
+            ),
+            ("See how old the copy is", "fabric backup"),
+        ],
+    ),
+    (
+        "takeover",
+        &[(
+            "Go on here with the jobs of a machine that is gone",
+            "fabric takeover",
+        )],
+    ),
     (
         "node rm",
         &[("Stop trusting a machine", "fabric node rm <NODE>")],
@@ -2152,6 +2171,7 @@ impl Run {
                         "fabric add" => "Only after a human approves: makes the changes in data.plan on that machine and pairs it",
                         "fabric run" => "Only after a human approves: starts one agent run for each issue listed",
                         "fabric accept" => "Only after a human approves: pushes a branch and opens a draft pull request on GitHub",
+                        "fabric takeover" => "Only after a human approves: this machine manages the jobs from then on, and the ones in data.plan start again",
                         _ => "Only after a human approves: runs the setup steps this node has not run for the job",
                     }
                     .to_owned(),

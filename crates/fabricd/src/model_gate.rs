@@ -180,7 +180,7 @@ async fn register(
     // The journal rechecks the exact grant on the writer after the lookup.
     // Model request bookkeeping does not need a scheduler wake.
     node.authority
-        .with_journal(false, move |journal| {
+        .write_quietly(move |journal| {
             Ok(journal.register_model_gate(job, attempt, operation, worker, digest)?)
         })
         .await
@@ -253,7 +253,7 @@ async fn apply(node: &Node, request: Request) -> Result<bool, AuthorityError> {
                 return Ok(false);
             };
             node.authority
-                .with_journal(false, move |journal| {
+                .write_quietly(move |journal| {
                     if admit {
                         Ok(journal.admit_model_request(digest, request_id)?)
                     } else {

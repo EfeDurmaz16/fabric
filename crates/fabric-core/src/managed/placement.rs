@@ -92,6 +92,11 @@ pub enum PlacementKind {
     PlannedHandoff,
     /// A recovery after an unexpected loss (M6).
     Failover,
+    /// A restart of what ran when another machine took over managing the
+    /// job (ADR 0037). The machine that ran it is not at fault, so it may
+    /// run it again: it ends the old attempt before it takes a launch from
+    /// the new manager.
+    TakenOver,
 }
 
 impl PlacementKind {
@@ -102,6 +107,7 @@ impl PlacementKind {
             PlacementKind::Initial => "initial",
             PlacementKind::PlannedHandoff => "planned_handoff",
             PlacementKind::Failover => "failover",
+            PlacementKind::TakenOver => "taken_over",
         }
     }
 }

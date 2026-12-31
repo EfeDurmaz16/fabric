@@ -365,6 +365,7 @@ fn lossy(reason: Reason) -> Reason {
         | Reason::ManagedRefused { .. }
         | Reason::OperationConflict { .. }
         | Reason::ManagedUnavailable
+        | Reason::ManagedElsewhere { .. }
         | Reason::StandaloneJob { .. }
         | Reason::ManagedJob { .. }
         | Reason::Unrecognized => reason,

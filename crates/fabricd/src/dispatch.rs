@@ -139,6 +139,7 @@ pub(crate) async fn run(node: Arc<Node>) {
     let mut probes = unheard::Probes::new(Arc::clone(&link));
     let mut seen = Seen::default();
     let pool = node.capsule_pool.as_ref();
+    node.before_dispatch().await;
     loop {
         commits.borrow_and_update();
         // Sessions registered before this point are visible in the regular
@@ -1017,7 +1018,14 @@ async fn place_failover(
         return Ok(PlacementProgress::Settled);
     };
     let tried = limited_nodes(authority, effect.job, task).await?;
-    let mut ask = failover_ask(task, lost, from, tried);
+    let replaced = state
+        .attempts
+        .iter()
+        .filter(|a| a.task == task)
+        .max_by_key(|a| a.generation)
+        .map(|a| a.id);
+    let kind = replacement_kind(authority, replaced).await?;
+    let mut ask = failover_ask(kind, task, lost, from, tried);
     // The original approval includes the steady pool. After a burst wait for
     // durable release before probing it. With no Capsule lease or spare in
     // this ask, placement excludes every pool identity, including warm ones.
@@ -1101,14 +1109,42 @@ async fn place_failover(
     Ok(PlacementProgress::Settled)
 }
 
-fn failover_ask(task: TaskId, lost: NodeId, from: SnapshotId, tried: Vec<NodeId>) -> PlacementAsk {
+/// Why `attempt` is replaced: its machine was lost, or the machine that
+/// managed it was, and then its own may take it again (ADR 0037).
+async fn replacement_kind(
+    authority: &Authority,
+    attempt: Option<AttemptId>,
+) -> Result<PlacementKind, AuthorityError> {
+    let Some(attempt) = attempt else {
+        return Ok(PlacementKind::Failover);
+    };
+    let handed_over = authority
+        .read_journal(move |journal| match journal {
+            Some(journal) => Ok(journal.handed_over(attempt)?),
+            None => Ok(false),
+        })
+        .await?;
+    Ok(if handed_over {
+        PlacementKind::TakenOver
+    } else {
+        PlacementKind::Failover
+    })
+}
+
+fn failover_ask(
+    kind: PlacementKind,
+    task: TaskId,
+    lost: NodeId,
+    from: SnapshotId,
+    tried: Vec<NodeId>,
+) -> PlacementAsk {
     PlacementAsk {
         task,
-        kind: PlacementKind::Failover,
+        kind,
         required_layout: None,
         current: Some(CurrentPlacement {
             node: lost,
-            healthy: false,
+            healthy: kind == PlacementKind::TakenOver,
         }),
         snapshot: Some(from),
         capsule_lease: None,
@@ -1163,7 +1199,8 @@ async fn takeable(
     let tried = limited_nodes(authority, lost.job, lost.task).await?;
     let mut job = state.job.clone();
     job.intent.harness = state.task_harness(lost.task).clone();
-    let ask = failover_ask(lost.task, lost.lost, lost.from, tried);
+    let kind = replacement_kind(authority, Some(lost.attempt)).await?;
+    let ask = failover_ask(kind, lost.task, lost.lost, lost.from, tried);
     Ok(link.place(&job, &ask).await.chosen.is_some())
 }
 
@@ -2143,6 +2180,7 @@ pub(crate) fn current_launch(
     journal: &fabric_journal::Journal,
     job: JobId,
     attempt: AttemptId,
+    own: NodeId,
 ) -> Result<CurrentLaunch, AuthorityError> {
     let Some(state) = journal.job(job)? else {
         return Ok(CurrentLaunch::Blocked(
@@ -2151,12 +2189,20 @@ pub(crate) fn current_launch(
     };
     // Cancellation or a newer generation may have committed while
     // this grant was queued behind another send to its peer.
-    if launchable(&state).map(|a| a.id) != Some(attempt) {
+    let Some(grant) = launchable(&state)
+        .or_else(|| unheard(&state))
+        .filter(|grant| grant.id == attempt)
+    else {
+        return Ok(CurrentLaunch::Obsolete);
+    };
+    // What the last manager had this machine run counts as silent here and
+    // is replaced (`track_live`), so it is neither started nor asked for.
+    if grant.resource == (ResourceRef::Node { node: own }) && journal.handed_over(attempt)? {
+        return Ok(CurrentLaunch::Obsolete);
+    }
+    if grant.status == AttemptStatus::Unknown {
         // A stopped or fenced VM never comes back, whatever its node says.
-        if unheard(&state).map(|a| a.id) != Some(attempt)
-            || journal.runner_stop_confirmed(attempt)?
-            || journal.runner_model_fenced(attempt)?
-        {
+        if journal.runner_stop_confirmed(attempt)? || journal.runner_model_fenced(attempt)? {
             return Ok(CurrentLaunch::Obsolete);
         }
         return match plan(journal, &state, attempt) {
@@ -2215,6 +2261,11 @@ async fn launch_one(
             authority.refused_capacity(target, token).await?;
             Ok(LaunchProgress::Deferred)
         }
+        // This machine was replaced while it was away. The jobs are not its
+        // to fail; it stopped managing them when it took this in.
+        Ok(LaunchAnswer::Refused {
+            reason: LaunchRefusal::Retired { by },
+        }) if link.managed_by(&by).await => Ok(LaunchProgress::Skipped),
         Ok(LaunchAnswer::Refused { reason }) => {
             tracing::info!(%job, %attempt, node = %target, %reason, "the node refused the launch");
             Ok(LaunchProgress::Refused(reason.to_string()))

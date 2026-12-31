@@ -23,7 +23,7 @@ use fabric_core::managed::launch::{
 use fabric_core::managed::placement::PlacementDecision;
 use fabric_core::managed::{
     AllowedFidelity, AttemptId, CommandKind, EffectRequest, ManagedJob, ManagedState,
-    OperationStatus, RecoveryPolicy, ResourceRef, TaskClass, TaskId, TaskState,
+    OperationStatus, RecoveryPolicy, ResourceRef, Succession, TaskClass, TaskId, TaskState,
 };
 use fabric_journal::Journal;
 use fabric_net::rpc::Service;
@@ -110,6 +110,12 @@ fn spawn_in_flight(state: &ManagedState, task: TaskId) -> bool {
                 )
             })
     })
+}
+
+/// Whether an earlier attempt of the same task was granted.
+fn ran_before(state: &ManagedState, found: &fabric_core::managed::Attempt) -> bool {
+    let mut earlier = state.attempts.iter();
+    earlier.any(|a| a.task == found.task && a.generation < found.generation)
 }
 
 /// The open build and test tasks under `root` that have a program, as
@@ -252,6 +258,8 @@ pub(crate) fn plan(
         tasks: task_launches(state, found.task),
         continuation,
         package,
+        managed_by: journal.succession()?,
+        ran_before: ran_before(state, found),
     };
     request
         .check()
@@ -275,6 +283,11 @@ pub(crate) trait Link: Send + Sync {
         target: NodeId,
         request: LaunchRequest,
     ) -> BoxFuture<'_, Result<LaunchAnswer, NodeError>>;
+    /// A node refused a launch because of `now`: another machine manages
+    /// the jobs. Returns whether this node believes it.
+    fn managed_by<'a>(&'a self, _now: &'a Succession) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
     /// Sends `instruction` for `token` to `target`.
     fn instruct(
         &self,
@@ -345,6 +358,18 @@ impl Link for NodeLink {
                 async move { session.launch(request, LAUNCH_DEADLINE).await }
             })
             .await
+        })
+    }
+
+    fn managed_by<'a>(&'a self, now: &'a Succession) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            match self.0.runner.hear(now).await {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(list = %now.lineage(), %error, "a hand-over was not taken in");
+                    false
+                }
+            }
         })
     }
 

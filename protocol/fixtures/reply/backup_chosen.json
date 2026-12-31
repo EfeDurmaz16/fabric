@@ -1,0 +1,14 @@
+{
+  "kind": "backup",
+  "backup": {
+    "node": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba",
+    "name": "desk",
+    "heard_at_ms": 1798373329538,
+    "copied_at_ms": 1798373325538,
+    "files_missing": 2,
+    "own_unfinished": 1,
+    "cannot_reach": [
+      "fab1ambqgaydambqgaydambqgaydambqgaydambqgaydambqgaydambq"
+    ]
+  }
+}

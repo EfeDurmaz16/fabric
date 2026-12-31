@@ -91,6 +91,7 @@ fn grant_reason(report: &InspectReport, attempt: &AttemptRecord) -> Option<&'sta
     }
     Some(match decision.kind.as_str() {
         "failover" => "Replacement after runner loss",
+        "taken_over" => "Started again by the machine that took over",
         "planned_handoff" => "Planned handoff",
         "initial" if eligible.next().is_none() => "Only eligible runner",
         "initial" => "Highest ranked eligible runner",
@@ -277,6 +278,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
     let mut rows = Vec::new();
     let mut left_out = 0;
     let mut usage = usage::Batch::new();
+    let mut backup = None;
     if let Some(batch) = &args.batch {
         let jobs = super::fleet::batch_jobs(batch)?;
         if args.watch {
@@ -335,6 +337,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         for job in &listing.jobs {
             rows.push(Row::new(job, Observation::from_job(job, None)?));
         }
+        backup = crate::backup::line(client, run).await?;
     }
 
     let state = crate::state_dir(&crate::home()?)?;
@@ -365,6 +368,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
                 run.notes().print(&[hint])?;
             }
         }
+        run.notes().print(backup.as_slice())?;
     }
     Ok(ExitCode::SUCCESS)
 }

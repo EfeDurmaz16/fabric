@@ -18,6 +18,7 @@ use super::model::{
     TaskState, Transition,
 };
 use super::package::{Fidelity, TEXT_MAX_BYTES};
+use super::placement::PlacementKind;
 use crate::credential::looks_like_credential;
 use crate::id::{JobId, NodeId, SnapshotId};
 
@@ -1406,6 +1407,7 @@ fn place(
         .or(resumed.and_then(|r| r.lost));
     if let (Some(lost), Some(chosen)) = (lost, decision.chosen)
         && chosen == lost
+        && decision.kind != PlacementKind::TakenOver
     {
         // A failover never goes back to the node whose attempt it
         // replaces: that attempt may still run there (ADR 0028).

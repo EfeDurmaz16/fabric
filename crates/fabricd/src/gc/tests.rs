@@ -370,6 +370,7 @@ async fn the_launch_path_leaves_residuals_only_for_ended_attempts() {
                 generation: g.generation,
             },
             from: None,
+            list: None,
             ended: None,
         },
     )

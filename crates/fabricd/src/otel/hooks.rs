@@ -364,6 +364,8 @@ pub(crate) fn request_begin(request: &Request) -> Option<OpSpan> {
         Request::NodeClose => (SpanOp::NODE_CLOSE, None),
         Request::NodeTunnel { .. } => (SpanOp::NODE_TUNNEL, None),
         Request::NodeStop { .. } => (SpanOp::NODE_STOP, None),
+        Request::Backup { to, off } if to.is_some() || *off => (SpanOp::BACKUP, None),
+        Request::Takeover { go: Some(_) } => (SpanOp::TAKEOVER, None),
         Request::JobNew { .. } => (SpanOp::JOB_NEW, None),
         Request::JobRun { job, .. } => (SpanOp::JOB_RUN, Some(*job)),
         Request::JobResume { job, .. } => (SpanOp::JOB_RESUME, Some(*job)),

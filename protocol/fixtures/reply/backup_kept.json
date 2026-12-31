@@ -1,0 +1,10 @@
+{
+  "kind": "backup",
+  "keeps": {
+    "node": "fab1aibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaibaeaqcaiba",
+    "name": "laptop",
+    "copied_at_ms": 1798373329538,
+    "files_missing": 0,
+    "own_unfinished": 0
+  }
+}
