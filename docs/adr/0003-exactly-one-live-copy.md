@@ -24,6 +24,8 @@ Amended 2026-10-19 after the second adversarial review of PR `feat/core`. Three 
 2. The steal warning carries `owner_stopped_at_snapshot`, true when the chain's last `Suspended` names the latest snapshot and no `Resumed` follows, which is the case this ADR says cannot lose pushed work; and `last_record_at` is the time of the owner's last record, not a target's `MoveAborted`.
 3. `CompleteSnapshot` names the snapshot the caller checked in the store and is not a proof the store makes (amendment 2 above, corrected in place).
 
+Amended 2026-12-28 (Efe's decision): a suspend no longer waits for a peer that does not answer. It used to push to every peer it could reach before it printed success, so each machine that was off added about 13 s. Now a peer that gives no answer within 1 s is named as having no copy yet, and the node copies the job to it in the background. A peer that answers still has its copy before the command ends, however long the copy takes. Replication below is corrected in place; there, `fabric status`, which was never built, is replaced by `fabric job status`.
+
 ## Context
 
 This is the decision that protects the user's work. Everything else can be slow or ugly; this cannot be wrong.
@@ -98,8 +100,10 @@ A steal of a job whose replica head is `Suspended` and whose snapshot is complet
 
 A move needs the target to hold the source's head and the latest snapshot, and a steal needs the same on the thief. Neither can be fetched from a node that is asleep, so both are pushed while the owner is awake:
 
-- The node that appends a record pushes it to every paired peer as `Append { record }` (ADR 0005), best effort, right after the `fsync`. A peer applies the acceptance rule of ADR 0002. A peer that was unreachable fetches the missing suffix on its next connection.
-- `fabric suspend` pushes the new snapshot (manifest chunks, then file chunks) to every paired peer it can reach, and does so before it prints success. A peer that cannot be reached is a warning in the output, by name, not a failure. `fabric status` shows, per paired peer, the last record the peer acknowledged and whether the latest snapshot is complete there.
+- The node that appends a record pushes it to every paired peer as `Append { record }` (ADR 0005), best effort, right after the `fsync`. A peer applies the acceptance rule of ADR 0002. A peer that was unreachable fetches the missing suffix of a job it knows on its next connection; a job it does not know reaches it by the push below.
+- `fabric job suspend` asks every paired peer at once and waits 1 s for an answer. Every peer that answers gets the new snapshot (manifest chunks, then file chunks) before the command prints success, however long that takes. A peer that does not answer, or that this node has no address for and no session with, is a warning in the output, by name, not a failure; `no_copy_on` in the JSON answer names the same peers. Nothing is reported as copied that the peer did not acknowledge.
+- The node goes on copying to the peers it named, with one task and one job at a time for each peer, however many suspends there were. It tries every 10 s at first and every 65 s at the most, and sooner when a peer connects. It sends the job as it is at that moment. A peer that knows the job fetches it by itself when a connection begins, so the first attempt over a new connection sends it nothing. It stops when the peer acknowledged the copy, when this node no longer owns the job, or when the peer is unpaired. `fabric job status` on the owner names each paired peer that has not acknowledged the job's last suspend there.
+- A stop or a crash of the node ends these tasks, and the next start takes them up again without a file of its own. The peer book's last-seen time of a peer moves forward only while the peer lacks nothing, so each job suspended since then is owed again; the node asks the peer what it holds before it sends anything. The time comes from the wall clock: one that was set back or forward can make a copy be asked for twice or be missed, and never changes who owns a job. A peer that was paired and never reached before the stop has no such time and is not owed anything. It gets the job at the next suspend.
 
 Replication never changes who may append. A replica is a copy; the acceptance rule keeps it one.
 

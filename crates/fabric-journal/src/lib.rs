@@ -72,6 +72,7 @@ pub use resources::{ResourceLimits, Usage as ResourceCharge, Workload};
 pub use review_approval::{CheckpointReviewApproval, ReviewApprovalRequest};
 pub use schema::{APPLICATION_ID, SCHEMA_VERSION};
 
+pub use project::JobRows;
 use project::{NewOperation, get_u64, load_state, sql_u64, write_transition};
 
 /// Durable queue positions for one accepted create, in authority event order.
@@ -613,6 +614,13 @@ fn choose_placement(
 fn connect(path: &Path) -> Result<Connection, rusqlite::Error> {
     let conn = Connection::open(path)?;
     conn.execute_batch(schema::CONNECTION_PRAGMAS)?;
+    // Without this, SQLite may plan a query by its bound values, and then
+    // compiles the cached statement again on each reuse. The price: a query
+    // that needs an index made `WHERE settled = 0` writes the 0, not binds it.
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )?;
     Ok(conn)
 }
 
@@ -1687,6 +1695,24 @@ impl Journal {
             .query_row([], |row| row.get(0))?)
     }
 
+    /// The jobs with a command that is not settled, in the order of `jobs`:
+    /// only these can change what dispatch takes next. The query names the
+    /// settled states, so a state added later counts as open until it is
+    /// named here too.
+    #[doc(hidden)]
+    pub fn jobs_to_dispatch(&self) -> Result<Vec<JobId>, CommitError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT job_id FROM jobs WHERE job_id IN (
+                 SELECT job_id FROM operations WHERE status NOT IN
+                 ('succeeded', 'failed', 'cancelled', 'rejected', 'unknown'))
+             ORDER BY created_ms, job_id",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+        Ok(rows
+            .map(|r| r.map(JobId::from_bytes))
+            .collect::<Result<_, _>>()?)
+    }
+
     /// A continue with a grant has already passed handoff placement.
     #[doc(hidden)]
     pub fn has_unplaced_continues(&self) -> Result<bool, CommitError> {
@@ -1710,6 +1736,24 @@ impl Journal {
         Ok(rows
             .map(|r| r.map(JobId::from_bytes))
             .collect::<Result<_, _>>()?)
+    }
+
+    /// Hands `each` every job, one at a time, the highest id first, all of
+    /// one state of the journal. An id starts with the time it was made, so
+    /// this is newest first unless a clock moved.
+    ///
+    /// It fails when [`Journal::job`] fails on any job, with the error of
+    /// the first such job in the order of [`Journal::jobs`]. The operations
+    /// and events that `job` reads are checked for that and not kept.
+    pub fn each_job(&self, each: impl FnMut(JobRows)) -> Result<(), CommitError> {
+        let state = self.conn.unchecked_transaction()?;
+        let read = project::each_job(&state, each);
+        if read.is_err() || !project::rest_reads(&state).unwrap_or(false) {
+            for job in self.jobs()? {
+                self.job(job)?;
+            }
+        }
+        read
     }
 
     /// Acceptance and optional successful initial placement sequence for each create.

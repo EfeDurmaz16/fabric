@@ -449,7 +449,7 @@ fn find(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn git(dir: &Path, args: &[&str]) -> Fallible {
+pub fn git(dir: &Path, args: &[&str]) -> Fallible {
     let status = Command::new("git")
         .current_dir(dir)
         .args([

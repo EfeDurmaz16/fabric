@@ -50,7 +50,9 @@ also ends a connection that is already open, within 5 s. A book that does
 not parse pairs no one until it is fixed, and the error names the line. A
 line holds at most 8 distinct addresses, and a node appears on one line.
 The addresses are the ones pasted at pairing; a connection updates only the
-last-seen time, never the list. Every save writes the book with mode 0600,
+last-seen time, never the list. The time stands still while the peer lacks a
+copy of a suspended job, so a restarted node knows which jobs to copy
+(ADR 0003, Replication). Every save writes the book with mode 0600,
 and a book that a group or other users can write pairs no one until it is
 `chmod 600` again.
 
@@ -147,9 +149,14 @@ shasum -a 256 manifest.sha256
 ## Wires
 
 Both transports listen on one port, and the node holds them as one
-`Endpoint`. A dial tries QUIC for 3 s, then TCP with TLS. A fallback says
-how QUIC failed, and the connection says which wire served it, so a slow
-path is never silent. A forged handshake fails the dial at once. Another
+`Endpoint`. A dial tries QUIC, and starts TCP with TLS beside it after
+500 ms, or at once when QUIC fails. The first wire to finish serves and the
+other is closed. That is QUIC wherever UDP gets through as fast as TCP, also
+when the first packet was lost; a session that TCP serves stays on TCP until
+it ends, and the next dial tries QUIC again.
+A fallback says how QUIC failed, and the connection says which wire served
+it, so a slow path is never silent. A forged handshake on either wire fails
+the dial at once. Another
 node answering at one of the peer's addresses, which a stale address can do,
 only moves the dial on to the next address.
 

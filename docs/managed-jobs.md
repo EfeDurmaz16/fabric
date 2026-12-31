@@ -76,6 +76,39 @@ the authority checks capacity on each write even when consecutive placements
 share a recent slot count. Runner heartbeats share a timer and travel in
 groups of up to 64 attempts per authority.
 
+### A commit that was sent before
+
+`fabric run --goal` copies the files of Git HEAD and imports the copy. In
+`sources/` of the state directory it remembers which snapshot that made. A
+later run that would send exactly the same files names this snapshot and
+copies nothing. The same files means the same paths, executable bits and Git
+blob IDs after all exclusions, and the same Fabric version. Batches of one
+commit then share a base, whose file times are those of its first import.
+
+The node refuses a new job of `fabric run` whose snapshot is not in the store
+with every object, before it admits anything. The CLI then copies and imports
+as if nothing were remembered, so a deleted store or a lost object costs one
+ordinary run. A node of another version may not check this, so for it every
+file is copied.
+
+The memory holds digests and no file names or contents, for up to 16
+selections. Deleting `sources/` costs one ordinary run for each. With
+`--include` and with replaced Git objects nothing is remembered. Under a scope
+policy every file is copied on each run.
+
+### A commit that changed some files
+
+`sources/seen/` holds, for the last 16 repositories, the snapshot of the last
+import and a digest of the Git blob ID and of the content of each file up to
+1 MiB. The next commit copies only the other files, writes the path,
+executable bit and content digest of every file to `.fabric/list` in the copy,
+and names that snapshot in `known`. The node applies its exclusions and secret
+patterns to every listed path. It hashes the copied files and takes the others
+from the snapshot by their digest. Anything that does not match, a lost
+object, an older daemon or a damaged memory leads to an ordinary import of
+every file, and `FABRIC_LOG=debug` shows the reason. Every file is also copied
+for names outside ASCII or two names that differ only by case.
+
 ## Local authority standby
 
 Start the usual daemon and create a managed job. From a second shell on the same host, with the same user, `HOME`, `FABRIC_HOME`, executable, environment and listener settings, run:
@@ -409,7 +442,7 @@ As built, version 1 differs from the DDL above in these columns, and `crates/fab
 - `tasks.kind` is `primary` or `child`, and `tasks.kind_body` holds the framed `TaskKind` with its label; an index on `(job_id, created_rev)`.
 - `attempts.resource` is the framed `ResourceRef` (a BLOB), `attempts.granted_by` references the granting operation, and `attempts.status_body` holds the framed `AttemptStatus`; `last_checkpoint` checks `length = 32`.
 - `events.revision` checks `>= 1`.
-- `evidence_id` is the first 16 bytes of the event's digest; an evidence row is written for a checkpoint (`ref` is the snapshot id) and for an attempt that exits (`ref` is the status).
+- `evidence_id` is the first 16 bytes of the event's digest, and `inspect` finds a job's evidence by it; an evidence row is written for a checkpoint (`ref` is the snapshot id) and for an attempt that exits (`ref` is the status).
 
 Rules the adapter keeps:
 
@@ -1026,6 +1059,28 @@ The owner socket advertises `managed_drain`. Rust exposes
 `Client::managed_drain` and TypeScript exposes `client.managedDrain`.
 The remote job facade cannot change maintenance state.
 
+### Wait for a job to change
+
+`fabric run --follow` and `fabric ps BATCH --watch` ask the node to tell them
+when one of their jobs changed, and then read the job. Without that they
+would see an end only at their next look, up to 5 seconds later.
+
+The request is `managed_wait` on the owner socket: `jobs`, an optional mark
+`seen`, and `wait_ms`. The answer is a new mark `changes`, and `changed`.
+Ask once without `seen`, read the jobs, then wait with the mark. A change
+between the read and the wait is then not missed. After a restart of the
+node every older mark counts as changed.
+
+A wait never lasts longer than 10 seconds and ends when its client leaves.
+At most 64 clients wait at once. One more gets its answer at once, with
+`changed` false, and looks at the old intervals. The same happens with a
+node that does not list `managed_wait`. The answer says only that a job may
+have changed. An agent's activity is not part of the journal and does not
+end a wait, so followers also keep their regular looks.
+
+Rust exposes `Client::managed_wait` and TypeScript exposes
+`client.managedWait`. The remote job facade has its own `watch`.
+
 ### Preview runner placement
 
 Run this on the managed job's authority to see which registered runners could start its primary task under the current initial-placement policy.
@@ -1050,6 +1105,17 @@ deferred peers. Otherwise it starts the second batch by the midpoint,
 even if the first is still running. Only this round's probes enter the
 decision. A skipped peer has no candidate entry. The journal still checks
 capacity when granting the attempt.
+
+A peer that let an ask run out for five seconds is silent for this harness
+until it answers, opens a new session or changes its address. A placement
+asks it beside the others, at most once in five seconds, and gives it 100 ms
+to answer or to open a session. After that the placement goes on without it
+if another eligible peer answered. That peer can be full: the create then
+waits for a slot, as it does with every peer awake. The ask goes on in the
+background, and an answer offers the peer to a waiting create. While a create
+waits, the authority repeats the ask. If no other eligible peer answers, the
+placement waits for the silent one until the deadline. A create that may
+start a paid overflow worker always waits for it.
 
 Use `managed_placement_plan` on the local client socket, `Client::managed_placement_plan` in Rust or `client.managedPlacementPlan(job)` in TypeScript. The CLI wraps the data under `placement_plan`. The command reads the job, probes the authority and uses already-open sessions for paired peers. It opens no peer connection, writes no journal event, acquires no grant and makes no provider calls. Recommendations reflect the probes from that request and reserve no capacity. A preview of a closed job is hypothetical and does not determine whether the authority would accept a launch. Jobs bound to a local repository bypass initial placement, and the preview rejects them. Use `managed inspect` to read the actual decisions and attempts recorded in the journal.
 
@@ -1360,8 +1426,12 @@ A worker checks all active attempts in this daemon together before accepting
 a launch. A busy worker leaves no launch record. The dispatcher retries the
 same grant on the same worker on a later pass, subject to the existing grant
 lifetime. A duplicate that already has a record still gets `AlreadyLaunched`.
-A request larger than the whole budget fails immediately. These reservations
-last until the local attempt loop exits. They do not account for other
+A request larger than the whole budget fails immediately. A reservation
+ends once the attempt's process groups are gone and its exit is about to be
+reported, so the next job does not wait while the worker closes its records.
+At most one such attempt per slot is left out, and one whose groups are not
+proven gone counts until its local loop exits. A process that moved to a
+group of its own is not seen. Reservations do not account for other
 processes or survive a daemon restart. Workers without a local entry keep
 their existing behavior.
 
@@ -1913,7 +1983,8 @@ A facade request runs under the per-peer caps of ADR 0013 like a per-job request
 | `managed_continue` | `operation_key`, `job`, optional `expected_revision`, optional `fidelity`, optional `pin` | `ManagedOperation` |
 | `managed_continue_with_harness` | The same fields as `managed_continue` and required `target_harness` (`{"kind":"claude_code"}` or `{"kind":"codex"}`) | `ManagedOperation` |
 | `managed_inspect` | `job` | `Inspection`: the `ManagedJob` of M2 with each task's `class` and last receipt, `placements`, `continuations`, `provider_operations`, `blockers`, `residuals`, `notes`, `parked: bool`; the read writes nothing and sends nothing to a worker (ADR 0022, selection 6) |
-| `managed_import` | `path`, optional `export_allowlist` | `{ snapshot }` |
+| `managed_wait` | `jobs` (empty is every job), optional `seen`, `wait_ms` | `{ changes, changed }`: answers when one of the jobs changed after the mark `seen`; reads and writes nothing |
+| `managed_import` | `path`, optional `export_allowlist`, optional `known` (a snapshot; the directory then holds `.fabric/list` and only the files that snapshot may lack, "A commit that changed some files") | `{ snapshot }` |
 | `facade_mint` | `actor`, `jobs`, `resources`, `expires_ms` | `{ token_id, bearer }`; the bearer is shown once and never stored |
 | `facade_revoke` | `token_id` | `{ revoked }` |
 | `facade_call` | `authority` (a node id; this node's own is allowed), `message` (one facade request as docs/facade-protocol.md defines it) | `{ message }`: the authority's answer, unchanged |
@@ -2172,6 +2243,7 @@ pub(crate) async fn run(node: Arc<Node>);
 //                                    Refused Busy or Frozen: sent again on a later pass, any other refusal: Failed
 //   a cancel's Stop that did not reach its node or was answered Busy is sent again until its node takes it (a restart
 //     sends each unsettled one once more); NotRunning ends the attempt Exited { Cancelled } here, which settles the cancel
+//   a Stop is sent beside the loop, so only the next instruction of its own job waits for the answer
 //   a grant with a cancel pending is not launched; its Stop ends it unlaunched
 //   every attempt `granted` on a remote node -> launch::plan then launch::send; Accepted and AlreadyLaunched record nothing
 //     (Started comes by report). Superseded records nothing. AtCapacity defers until another dispatch pass.
@@ -2654,6 +2726,9 @@ needs a materialized preview, for example for native Git checkpoints or an
 oversized reply. Clients can also use the preview when the capability is
 absent. A refusal is an error and must not trigger a retry via preview.
 See [Compare two agent outputs](fleet-diff.md) for the change fields.
+An optional `left_out` names cache folders the result does not hold, also
+when `changes` is null. A batch reply has one entry per selection. It is
+absent when nothing was left out.
 
 #### Compare a group of plain snapshots
 

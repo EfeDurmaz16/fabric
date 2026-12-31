@@ -128,7 +128,11 @@ pub(crate) fn get(store: &Store, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, SyncEr
 /// Decompresses each object under the largest object's bound and stores it;
 /// bytes that do not hash to the id they came under are refused.
 pub(crate) fn put(store: &Store, chunks: &[(ChunkId, Vec<u8>)]) -> Result<(), SyncError> {
-    for (id, stored) in chunks {
+    let ahead = store.objects().put_stored_ahead(chunks);
+    for ((id, stored), done) in chunks.iter().zip(ahead) {
+        if done.is_some() {
+            continue;
+        }
         match store.objects().put_stored(*id, stored) {
             Ok(_) => {}
             Err(ObjectError::Corrupt { .. }) => {
@@ -238,6 +242,37 @@ mod tests {
             ));
             std::fs::write(path, original).unwrap();
         }
+    }
+
+    #[test]
+    fn a_batch_is_stored_whole_and_the_first_bad_object_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = Store::create(&tmp.path().join("from"), ChunkParams::DEFAULT).unwrap();
+        // Small ones, and one that no thread of the head start takes.
+        let mut ids: Vec<_> = (0u32..200)
+            .map(|i| from.objects().put(&i.to_le_bytes()).unwrap().id)
+            .collect();
+        ids.push(from.objects().put(&vec![7; 1 << 20]).unwrap().id);
+        let mut batch: Vec<_> = (ids.iter().copied())
+            .zip(
+                ids.iter()
+                    .map(|id| from.objects().read_stored(*id).unwrap()),
+            )
+            .collect();
+        let to = Store::create(&tmp.path().join("to"), ChunkParams::DEFAULT).unwrap();
+        let ahead = to.objects().put_stored_ahead(&batch);
+        assert_eq!(ahead[0].is_some(), cfg!(target_os = "linux"));
+        assert!(ahead[200].is_none());
+        put(&to, &batch).unwrap();
+        assert_eq!(missing(&to, &ids).unwrap(), []);
+
+        let other = Store::create(&tmp.path().join("other"), ChunkParams::DEFAULT).unwrap();
+        for bad in [150, 40, 90] {
+            batch[bad].1 = batch[0].1.clone();
+        }
+        let refused = put(&other, &batch).unwrap_err().to_string();
+        assert!(refused.contains(&ids[40].to_string()), "{refused}");
+        assert_eq!(missing(&other, &ids[..40]).unwrap(), []);
     }
 
     #[test]

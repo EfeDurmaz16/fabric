@@ -165,6 +165,7 @@ async fn e2e_batch_review_keeps_order_budget_and_refuses_one_invalid_result() ->
     let Reply::ManagedReviewBatchDiff {
         selections,
         changes: Some(groups),
+        ..
     } = client.call(&batch(vec![first, second]), |_| {}).await?
     else {
         return Err("expected batch diff".into());
@@ -191,6 +192,7 @@ async fn e2e_batch_review_keeps_order_budget_and_refuses_one_invalid_result() ->
     let Reply::ManagedReviewBatchDiff {
         selections,
         changes: Some(many),
+        ..
     } = client.call(&batch(inputs.to_vec()), |_| {}).await?
     else {
         return Err("expected multi-window batch diff".into());
@@ -232,6 +234,7 @@ async fn check_manifest_diff(
         let Reply::ManagedReviewDiff {
             selection: echoed,
             changes: Some(rows),
+            ..
         } = client.call(&compare(selection, budget), |_| {}).await?
         else {
             return Err("expected a manifest diff".into());
