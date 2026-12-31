@@ -303,7 +303,9 @@ async fn accept_loop(listener: TcpListener, acceptor: Acceptor, handshakes: Hand
                 Ok(Err(err)) => return Err(err.into()),
                 Err(_) => return Err(TransportError::Timeout(FIRST_BYTE_TIMEOUT)),
             }
-            acceptor.accept(tcp, remote).await
+            // On the heap: the accept loop keeps room on its stack for every
+            // copy of a handshake it hands over.
+            Box::pin(acceptor.accept(tcp, remote)).await
         };
         if !handshakes.run(remote, handshake).await {
             return;
