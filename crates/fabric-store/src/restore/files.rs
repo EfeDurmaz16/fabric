@@ -159,6 +159,24 @@ impl Worker<'_> {
         }
     }
 
+    /// Whether a helper takes another block. It leaves when somebody waits
+    /// for a turn, and never waits in line itself: the one who waited may
+    /// have taken the turn of this helper, and then nobody waits any more.
+    fn goes_on(&mut self) -> bool {
+        let mut state = self.line.state();
+        if !state.waiting.is_empty() {
+            return false;
+        }
+        if self.left == 0 {
+            if state.taken >= self.line.turns {
+                return false;
+            }
+            state.taken += 1;
+            self.left = TURN;
+        }
+        true
+    }
+
     fn end_turn(&mut self) {
         if self.left > 0 {
             self.left = 0;
@@ -263,7 +281,7 @@ impl Tree<'_> {
         };
         let help = |mut helper: Worker<'_>| {
             let mut maker = self.writer.maker();
-            while write_next(&mut maker, &mut helper) && self.line.state().waiting.is_empty() {}
+            while write_next(&mut maker, &mut helper) && helper.goes_on() {}
         };
         let helped = thread::scope(|scope| {
             let mut helped = false;
@@ -739,6 +757,25 @@ mod tests {
         // more helpers start.
         callers.clear();
         assert_eq!(helpers().len(), HELPERS);
+    }
+
+    #[test]
+    fn a_helper_whose_turn_went_to_the_only_one_waiting_leaves() {
+        let fixture = Fixture::new();
+        let mut callers: Vec<Worker<'_>> = (0..3).map(|_| fixture.line.caller()).collect();
+        callers.iter_mut().for_each(Worker::take_turn);
+        let mut helper = fixture.line.helper().unwrap();
+        assert!(helper.goes_on(), "nobody waits");
+        let (pass, passed) = mpsc::channel();
+        fixture.line.state().waiting.push_back(pass);
+        assert!(!helper.goes_on(), "somebody waits");
+        helper.spend(TURN);
+        passed.try_recv().unwrap();
+        // The line is empty, but only since it took this helper's turn.
+        assert!(!helper.goes_on(), "it would wait in line for a turn");
+        drop(callers);
+        assert!(helper.goes_on(), "a turn is free");
+        assert_eq!(fixture.counts(), (2, 1, 0));
     }
 
     #[test]
