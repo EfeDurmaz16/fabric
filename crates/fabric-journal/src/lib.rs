@@ -1671,13 +1671,18 @@ impl Journal {
     }
 
     /// Only jobs that could have a launchable grant, in the same order as
-    /// `jobs`. A grant can still be cancelled or superseded. The authority
+    /// `jobs`: a `granted` attempt, or one made `unknown` by silence before
+    /// it was ever seen started, whose runner may never have had the launch.
+    /// A grant can still be cancelled or superseded. The authority
     /// validates the operation and generation immediately before sending.
     #[doc(hidden)]
     pub fn jobs_with_grants(&self) -> Result<Vec<JobId>, CommitError> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT j.job_id FROM attempts a JOIN jobs j ON j.job_id = a.job_id
-             WHERE a.status = 'granted' AND a.generation = j.generation
+             WHERE a.generation = j.generation AND (a.status = 'granted'
+                 OR (a.status = 'unknown' AND a.unavailable_since_ms IS NOT NULL
+                     AND EXISTS (SELECT 1 FROM operations o
+                         WHERE o.operation_id = a.granted_by AND o.status != 'succeeded')))
              ORDER BY j.created_ms, j.job_id",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
