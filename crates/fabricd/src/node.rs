@@ -290,17 +290,21 @@ impl Node {
             stop: crate::stop::Stop::default(),
             _lock: lock_file,
         });
-        node.verifier.bind(Arc::downgrade(&node));
-        capturer.bind(
-            Arc::new(crate::runner::AdapterSuspend::new(Arc::downgrade(&node))),
-            Arc::new(crate::runner::NodeFactsNow::new(Arc::downgrade(&node))),
-        );
-        node.runner.bind(Arc::new(crate::runner::NodeHost::new(
-            Arc::downgrade(&node),
-            capturer,
-        )));
+        node.bind_parts(capturer);
         tracing::info!(node = %node.id, addr = ?node.local_addr().ok(), "node started");
         Ok(node)
+    }
+
+    /// Gives the parts that call back into the node a way to it.
+    fn bind_parts(self: &Arc<Self>, capturer: Arc<crate::capturer::NodeCapturer>) {
+        let node = Arc::downgrade(self);
+        self.verifier.bind(node.clone());
+        capturer.bind(
+            Arc::new(crate::runner::AdapterSuspend::new(node.clone())),
+            Arc::new(crate::runner::NodeFactsNow::new(node.clone())),
+        );
+        let host = crate::runner::NodeHost::new(node, capturer);
+        self.runner.bind(Arc::new(host));
     }
 
     /// This node's id.
@@ -752,14 +756,6 @@ impl Node {
         let mut done = self.recovered.subscribe();
         let _ = done.wait_for(|done| *done).await;
     }
-}
-
-/// The exporter of this node's traces, if the user asked for one.
-fn tracer(cfg: &NodeConfig, node: NodeId) -> crate::otel::Tracer {
-    let endpoint = cfg.otlp.clone();
-    endpoint.map_or_else(crate::otel::Tracer::off, |endpoint| {
-        crate::otel::Tracer::start(endpoint, node)
-    })
 }
 
 fn saved_joined(state: &StateDir) -> BTreeSet<NodeId> {
