@@ -252,14 +252,8 @@ impl Placed {
 }
 
 /// Creates the job on the authority (`recovery`: `block` or
-/// `restart_from_acknowledged`) and waits until its first attempt runs on
-/// the runner node.
-async fn place_on_runner(p: &Partition, key: &str, recovery: &str) -> Fallible<Placed> {
-    let client = Client::new(p.authority.state().join("fabric.sock"));
-    let token = bearer(
-        &p.authority
-            .ok(&["facade", "mint", "--actor", "e2e", "--ttl-ms", "600000"])?,
-    )?;
+/// `restart_from_acknowledged`), which places it on the runner node.
+fn create_for_runner(p: &Partition, key: &str, recovery: &str) -> Fallible<JobId> {
     let made = p.authority.ok(&[
         "managed",
         "create",
@@ -277,7 +271,18 @@ async fn place_on_runner(p: &Partition, key: &str, recovery: &str) -> Fallible<P
         "--operation-key",
         key,
     ])?;
-    let job: JobId = made.lines().next().ok_or("nothing printed")?.parse()?;
+    Ok(made.lines().next().ok_or("nothing printed")?.parse()?)
+}
+
+/// Creates the job and waits until its first attempt runs on the runner
+/// node.
+async fn place_on_runner(p: &Partition, key: &str, recovery: &str) -> Fallible<Placed> {
+    let client = Client::new(p.authority.state().join("fabric.sock"));
+    let token = bearer(
+        &p.authority
+            .ok(&["facade", "mint", "--actor", "e2e", "--ttl-ms", "600000"])?,
+    )?;
+    let job = create_for_runner(p, key, recovery)?;
     let running = until(
         p,
         &client,
@@ -988,4 +993,93 @@ async fn captured_but_not_acknowledged_is_never_restarted_and_says_why() -> Fall
     p.runner.kill()?;
     p.authority.kill()?;
     Ok(())
+}
+
+/// Which daemon restarts in the silence.
+#[derive(Clone, Copy)]
+enum Restart {
+    Neither,
+    Authority,
+    Runner,
+}
+
+/// The link goes silent between a grant and its launch, so the runner
+/// never hears of the attempt and the authority makes it `unknown`. With
+/// `restart` one of the two is also killed and started in that silence.
+/// Once the link is back the runner takes that same attempt, once.
+async fn launch_lost_in_the_silence(restart: Restart) -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    let mut p = Partition::start_with(&env, Some("before_launch:hold"))?;
+    let client = Client::new(p.authority.state().join("fabric.sock"));
+    let job = create_for_runner(&p, "m6-lost-launch", "block")?;
+    let started = Instant::now();
+    while !p.authority.signal().exists() {
+        assert!(started.elapsed() < WITHIN, "no launch reached its hold");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    p.relay.pause()?;
+    p.relay.settled(Duration::from_secs(10))?;
+    std::fs::remove_file(p.authority.signal())?;
+    let unknown = until(&p, &client, job, "the attempt unknown", |i| {
+        i.job.attempts[0].status == "unknown"
+    })
+    .await?;
+    let attempt = unknown.job.attempts[0].attempt;
+    assert!(
+        marker(&p.runner, attempt).is_err(),
+        "the launch crossed the paused relay"
+    );
+    match restart {
+        Restart::Authority => {
+            p.authority.kill()?;
+            p.authority.start(None)?;
+        }
+        Restart::Runner => {
+            p.runner.kill()?;
+            p.runner.start(None)?;
+        }
+        Restart::Neither => {
+            // The session sends the lost packets again until it ends.
+            let held = Instant::now();
+            while !(p.runner.log().contains("session ended")
+                && p.authority.log().contains("a grant was not launched"))
+            {
+                assert!(held.elapsed() < WITHIN, "the session outlived the silence");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    p.relay.resume()?;
+    // Until here only the runner could dial, and only through the relay.
+    p.authority
+        .ok(&["node", "add", &p.runner.id, &p.runner.addr()])?;
+    let back = until(&p, &client, job, "the lost launch running", |i| {
+        i.job.attempts[0].status == "running"
+    })
+    .await?;
+    assert_eq!(back.job.attempts.len(), 1, "a second grant: {back:?}");
+    assert_eq!(back.job.attempts[0].attempt, attempt);
+    assert_eq!(back.job.generation, Generation::FIRST);
+    let taken = std::fs::read_dir(p.runner.state().join("runs").join("taken"))?.count();
+    assert_eq!(taken, 1, "the runner took more than one grant");
+    harness_group(&p.runner, attempt)?;
+    p.runner.kill()?;
+    p.authority.kill()?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_lost_in_a_silence_runs_once_the_link_is_back() -> Fallible {
+    launch_lost_in_the_silence(Restart::Neither).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_lost_in_a_silence_survives_a_restart_of_the_authority() -> Fallible {
+    launch_lost_in_the_silence(Restart::Authority).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_lost_in_a_silence_survives_a_restart_of_the_runner() -> Fallible {
+    launch_lost_in_the_silence(Restart::Runner).await
 }
