@@ -323,6 +323,7 @@ fn lossy(reason: Reason) -> Reason {
         | Reason::Forked { .. }
         | Reason::ForkBehind { .. }
         | Reason::Unreachable { .. }
+        | Reason::PeerSilent { .. }
         | Reason::UnknownPeer { .. }
         | Reason::Preflight { .. }
         | Reason::CarryRefused { .. }

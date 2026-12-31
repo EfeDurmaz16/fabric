@@ -110,6 +110,8 @@ pub struct Node {
     dialing: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     /// The peers a task dials because jobs still run there (`relink`).
     pub(crate) relinking: Mutex<BTreeSet<NodeId>>,
+    /// Peers a dial has reached and that have not answered the hello yet.
+    greeting: Mutex<BTreeSet<NodeId>>,
     pub(crate) harness_config: HarnessConfig,
     control: Mutex<Option<UnixListener>>,
     model_gate: Mutex<Option<UnixListener>>,
@@ -158,6 +160,26 @@ impl std::fmt::Debug for Node {
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Marks a peer as reached but not yet greeted, until dropped, so a dial
+/// that is given up during the hello leaves no mark.
+struct Greeting<'a> {
+    marks: &'a Mutex<BTreeSet<NodeId>>,
+    peer: NodeId,
+}
+
+impl<'a> Greeting<'a> {
+    fn begin(marks: &'a Mutex<BTreeSet<NodeId>>, peer: NodeId) -> Self {
+        lock(marks).insert(peer);
+        Self { marks, peer }
+    }
+}
+
+impl Drop for Greeting<'_> {
+    fn drop(&mut self) {
+        lock(self.marks).remove(&self.peer);
+    }
 }
 
 impl Node {
@@ -250,6 +272,7 @@ impl Node {
             opened: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashMap::new()),
             relinking: Mutex::default(),
+            greeting: Mutex::new(BTreeSet::new()),
             harness_config,
             control: Mutex::new(Some(control)),
             model_gate: Mutex::new(model_gate),
@@ -530,6 +553,11 @@ impl Node {
         session.close();
     }
 
+    /// Whether a dial has reached `peer` and waits for its hello.
+    pub(crate) fn is_greeting(&self, peer: NodeId) -> bool {
+        lock(&self.greeting).contains(&peer)
+    }
+
     /// Dials `peer` at the addresses the peer book holds for it.
     pub(crate) async fn dial(self: &Arc<Self>, peer: NodeId) -> Result<Arc<Session>, NodeError> {
         let book = self.peers.snapshot();
@@ -547,6 +575,7 @@ impl Node {
         if let Some(quic) = dialed.quic_failure() {
             tracing::info!(%peer, reason = %quic, "QUIC failed; the session runs on TCP with TLS");
         }
+        let _greeting = Greeting::begin(&self.greeting, peer);
         let session = Session::connect(
             Arc::from(dialed.into_connection()),
             self.id,
