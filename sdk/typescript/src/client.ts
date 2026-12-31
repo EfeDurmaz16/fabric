@@ -522,6 +522,19 @@ export class FabricClient {
     return this.call({ op: "managed_inspect", job }, options);
   }
 
+  /**
+   * Waits until one of `jobs` changed after the mark `seen` of an earlier answer, 10 s at most.
+   * Without `seen` it answers at once: take the mark, read the jobs, then wait. Empty means every job.
+   */
+  managedWait(
+    jobs: readonly JobId[],
+    seen: RequestOf<"managed_wait">["seen"],
+    waitMs: number,
+    options?: CallOptions,
+  ): Promise<ReplyTo<"managed_wait">> {
+    return this.call({ op: "managed_wait", jobs: [...jobs], seen, wait_ms: waitMs }, options);
+  }
+
   /** Control a runner at this authority. An accepted handoff still needs inspection. */
   managedDrain(
     node: NodeId,

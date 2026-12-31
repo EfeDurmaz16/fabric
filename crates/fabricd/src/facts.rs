@@ -65,7 +65,7 @@ pub mod name {
     pub const FABRIC: &str = "fabric.version";
     /// `sw_vers -productVersion`.
     pub const MACOS: &str = "macos.version";
-    /// `xcrun --show-sdk-version`.
+    /// `xcrun --sdk macosx --show-sdk-version`.
     pub const MACOS_SDK: &str = "macos.sdk";
     /// `node --version`.
     pub const NODE: &str = "node.version";
@@ -199,7 +199,7 @@ pub enum Tool {
     Git,
     /// `sw_vers -productVersion`.
     Macos,
-    /// `xcrun --show-sdk-version`.
+    /// `xcrun --sdk macosx --show-sdk-version`.
     MacosSdk,
     /// `node --version` and the ABI of its native addons.
     Node,
@@ -324,7 +324,11 @@ impl Tool {
             Tool::User => &[(name::USER, &["-un"], Output)],
             Tool::Git => &[(name::GIT, &["--version"], Output)],
             Tool::Macos => &[(name::MACOS, &["-productVersion"], Output)],
-            Tool::MacosSdk => &[(name::MACOS_SDK, &["--show-sdk-version"], Output)],
+            Tool::MacosSdk => &[(
+                name::MACOS_SDK,
+                &["--sdk", "macosx", "--show-sdk-version"],
+                Output,
+            )],
             Tool::Node => &[
                 (name::NODE, &["--version"], Output),
                 (name::NODE_ABI, &["-p", "process.versions.modules"], Output),
@@ -1294,12 +1298,14 @@ pub fn key_difference(source: &CarryKey, target: &CarryKey) -> String {
 
 /// What a capture records per cache: detection says each cache's
 /// ecosystem and what fills it, the facts give the strings.
+#[derive(Debug)]
 pub struct MeasuredKeys {
     facts: NodeFacts,
     detected: BTreeMap<RelPath, DetectedCache>,
 }
 
 /// What detection says about one cache.
+#[derive(Debug)]
 struct DetectedCache {
     ecosystem: Ecosystem,
     remake: Remake,
@@ -1464,6 +1470,79 @@ impl CarryKeys for MeasuredKeys {
                 CacheClass::Build | CacheClass::ToolCache => Remake::NextBuild,
             },
         }
+    }
+}
+
+/// The keys of the final capture of a finished job: a cache that can be
+/// made again stays on this node (ADR 0004), and every other row is as in
+/// any capture of a managed job, unmeasured and made again by nothing.
+///
+/// A cache is left out only when nothing speaks for keeping its bytes.
+/// Detection found it by a rule of its own and knows what makes it: setup
+/// steps, or the next build for a `target` that holds cargo's
+/// `CACHEDIR.TAG`, which tells it from a user's folder of that name. It is
+/// a directory and not a link, and the job's export list names nothing in
+/// it. A cache only the user declared, or one detection did not report,
+/// such as `dist` or a nested `node_modules`, is stored.
+#[derive(Debug)]
+pub(crate) struct FinalKeys {
+    measured: MeasuredKeys,
+    left_out: Vec<RelPath>,
+}
+
+impl FinalKeys {
+    /// Keys for the finished workspace at `root`, or `None` when all of it
+    /// is stored: detection failed, as on two lockfiles, or found no cache
+    /// to leave out.
+    pub(crate) fn of(root: &Path, export: &[RelPath]) -> Option<Self> {
+        let detection = fabric_env::detect::detect(root, &[])
+            .inspect_err(|error| tracing::debug!(%error, "every folder of the result is stored"))
+            .ok()?;
+        // No tool is asked for a key: a row without bytes is never compared.
+        let measured = MeasuredKeys::new(NodeFacts::default(), Some(&detection));
+        let left_out: Vec<RelPath> = detection
+            .caches()
+            .iter()
+            .filter(|cache| cache.origin == CacheOrigin::Detected)
+            .map(|cache| &cache.path)
+            .filter(|path| {
+                let dir = root.join(path.as_str());
+                std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+                    && match measured.detected.get(*path).map(|cache| &cache.remake) {
+                        Some(Remake::Setup { .. }) => true,
+                        Some(Remake::NextBuild) => dir.join("CACHEDIR.TAG").is_file(),
+                        Some(Remake::Nothing) | None => false,
+                    }
+            })
+            .filter(|path| !export.iter().any(|named| named.starts_with(path)))
+            .cloned()
+            .collect();
+        (!left_out.is_empty()).then_some(Self { measured, left_out })
+    }
+
+    /// Whether a target that restores `manifest` could make every cache
+    /// left out of it again: no file its steps read stayed on this node
+    /// (`MeasuredKeys::forget_lost_remakes`).
+    pub(crate) fn hold_for(&self, manifest: &mut SnapshotManifest) -> bool {
+        self.measured.forget_lost_remakes(manifest).is_empty()
+    }
+}
+
+impl CarryKeys for FinalKeys {
+    fn key(&self, _class: CacheClass, _path: &RelPath) -> CarryKey {
+        CarryKey::Unmeasured
+    }
+
+    fn remake(&self, class: CacheClass, path: &RelPath) -> Remake {
+        if self.left_out.contains(path) {
+            self.measured.remake(class, path)
+        } else {
+            Remake::Nothing
+        }
+    }
+
+    fn left_out(&self) -> &[RelPath] {
+        &self.left_out
     }
 }
 
@@ -1806,6 +1885,23 @@ pub(crate) mod tests {
         std::fs::write(&session, "Background\n").unwrap();
         std::fs::remove_file(&keychain).unwrap();
         assert_eq!(measured().await, (None, vec![]), "no login keychain");
+    }
+
+    /// The SDK is asked for by name. With Xcode selected, `/usr/bin/xcrun`
+    /// can set `SDKROOT` to the Command Line Tools SDK, which Xcode then
+    /// cannot locate, so a question that names no SDK fails. The `xcrun`
+    /// here fails for every other question, as that one does.
+    #[tokio::test]
+    async fn the_macos_sdk_is_asked_for_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = CountingTools::only(dir.path(), &[]);
+        tools.install(
+            "xcrun",
+            r#"[ "$*" = "--sdk macosx --show-sdk-version" ] && echo 27.3"#,
+        );
+        let sdk = Probes::NONE.with(Tool::MacosSdk);
+        let facts = NodeFacts::measure(dir.path(), &tools.env, sdk).await;
+        assert_eq!(facts.get(name::MACOS_SDK), Some("27.3"));
     }
 
     /// M2-13: a probe reads its output as it arrives and stops once the

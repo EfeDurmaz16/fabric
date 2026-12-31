@@ -25,11 +25,12 @@ use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{AttemptId, TaskId};
 use fabric_core::path::{AbsPath, RelPath};
 use fabric_core::session::SessionId;
-use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
+use fabric_store::capture::{CaptureRequest, CarryKeys, UnmeasuredKeys, capture};
 use fabric_store::policy::IgnorePolicy;
 use fabric_store::store::Store;
 
 use crate::executor::{Capturer, HarnessRun};
+use crate::facts::FinalKeys;
 use crate::node::lock;
 use crate::transfer::with_store;
 
@@ -154,7 +155,16 @@ impl NodeCapturer {
 
     /// Captures the attempt's root, and `state` as its harness state when
     /// given, into a published snapshot under the job's export allowlist.
-    async fn snapshot(&self, what: &Attempt, state: Option<PathBuf>) -> Result<SnapshotId, String> {
+    ///
+    /// The snapshot of a `finished` job leaves out the folders that can be
+    /// made again (`FinalKeys`); any other holds them all, since the job
+    /// goes on from it.
+    async fn snapshot(
+        &self,
+        what: &Attempt,
+        state: Option<PathBuf>,
+        finished: bool,
+    ) -> Result<SnapshotId, String> {
         let facts = Arc::clone(&lock(&self.facts));
         *lock(&self.measured) = facts.measure().await;
         let root = PathBuf::from(what.root.as_str());
@@ -166,29 +176,53 @@ impl NodeCapturer {
             policy
                 .load_fabricignore(&root)
                 .map_err(|e| crate::error::NodeError::Task(e.to_string()))?;
+            let last = finished.then(|| FinalKeys::of(&root, &export)).flatten();
             for path in export {
                 policy.allow_export(path);
             }
-            let captured = capture(
-                store,
-                &CaptureRequest {
-                    root: &root,
-                    job_id: job,
-                    created_by: node,
-                    created_at: crate::clock::now_ms(),
-                    parent: None,
-                    policy: &policy,
-                    carry_keys: &UnmeasuredKeys,
-                    harness_state: state.as_deref(),
-                    env_spec: None,
-                    allow_large_untracked: false,
-                },
-            )
-            .map_err(|e| crate::error::NodeError::Task(e.to_string()))?;
-            Ok(store.publish(&captured.manifest)?)
+            let capture_with = |keys: &dyn CarryKeys| {
+                capture(
+                    store,
+                    &CaptureRequest {
+                        root: &root,
+                        job_id: job,
+                        created_by: node,
+                        created_at: crate::clock::now_ms(),
+                        parent: None,
+                        policy: &policy,
+                        carry_keys: keys,
+                        harness_state: state.as_deref(),
+                        env_spec: None,
+                        allow_large_untracked: false,
+                    },
+                )
+                .map_err(|e| crate::error::NodeError::Task(e.to_string()))
+            };
+            if let Some(keys) = last {
+                let mut captured = capture_with(&keys)?;
+                if keys.hold_for(&mut captured.manifest) {
+                    return Ok(store.publish(&captured.manifest)?);
+                }
+            }
+            Ok(store.publish(&capture_with(&UnmeasuredKeys)?.manifest)?)
         })
         .await
         .map_err(|e| e.to_string())
+    }
+
+    /// The capture of a cut, of a job that `finished` or goes on.
+    async fn capture_cut(&self, attempt: AttemptId, finished: bool) -> Result<SnapshotId, String> {
+        let what = self.attempt(attempt)?;
+        // The cut carries the harness state the quiescence before it
+        // captured, once: a later cut without a checkpoint carries none.
+        let state = lock(&self.states_for_cut).remove(&attempt);
+        let snapshot = self.snapshot(&what, state.clone(), finished).await?;
+        let mut departing = lock(&self.departing);
+        match state {
+            Some(dir) => departing.insert(attempt, dir),
+            None => departing.remove(&attempt),
+        };
+        Ok(snapshot)
     }
 }
 
@@ -205,13 +239,13 @@ impl Capturer for NodeCapturer {
                 // No session to carry, or a harness that still holds it:
                 // the workspace is what the turn left.
                 lock(&self.states_for_cut).remove(&attempt);
-                return self.snapshot(&what, None).await;
+                return self.snapshot(&what, None, false).await;
             };
             let out = self.states.join(attempt.to_string());
             std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
             let suspend = Arc::clone(&lock(&self.suspend));
             suspend.suspend(&what, &session, &out).await?;
-            let snapshot = self.snapshot(&what, Some(out.clone())).await?;
+            let snapshot = self.snapshot(&what, Some(out.clone()), false).await?;
             lock(&self.states_for_cut).insert(attempt, out);
             Ok(snapshot)
         })
@@ -235,7 +269,7 @@ impl Capturer for NodeCapturer {
             {
                 return Err("native session does not match the running attempt".into());
             }
-            let id = self.snapshot(&what, Some(out.clone())).await?;
+            let id = self.snapshot(&what, Some(out.clone()), false).await?;
             with_store(&self.store, move |store| {
                 let manifest = store.manifest(id)?;
                 if manifest.harness_state.entries.is_empty() {
@@ -259,19 +293,11 @@ impl Capturer for NodeCapturer {
     }
 
     fn capture(&self, attempt: AttemptId) -> BoxFuture<'_, Result<SnapshotId, String>> {
-        Box::pin(async move {
-            let what = self.attempt(attempt)?;
-            // The cut carries the harness state the quiescence before it
-            // captured, once: a later cut without a checkpoint carries none.
-            let state = lock(&self.states_for_cut).remove(&attempt);
-            let snapshot = self.snapshot(&what, state.clone()).await?;
-            let mut departing = lock(&self.departing);
-            match state {
-                Some(dir) => departing.insert(attempt, dir),
-                None => departing.remove(&attempt),
-            };
-            Ok(snapshot)
-        })
+        Box::pin(self.capture_cut(attempt, false))
+    }
+
+    fn capture_finished(&self, attempt: AttemptId) -> BoxFuture<'_, Result<SnapshotId, String>> {
+        Box::pin(self.capture_cut(attempt, true))
     }
 
     fn confirm_departure(&self, attempt: AttemptId) -> BoxFuture<'_, Result<(), String>> {
@@ -292,6 +318,8 @@ impl Capturer for NodeCapturer {
 
 #[cfg(test)]
 mod tests {
+    use fabric_core::snapshot::{CarryState, Remake};
+
     use super::*;
 
     struct FakeSuspend {
@@ -302,13 +330,33 @@ mod tests {
     impl Suspend for FakeSuspend {
         fn suspend<'a>(
             &'a self,
-            _attempt: &'a Attempt,
+            attempt: &'a Attempt,
             session: &'a SessionId,
             out: &'a Path,
         ) -> BoxFuture<'a, Result<(), String>> {
             Box::pin(async move {
                 lock(&self.asked).push(session.clone());
                 std::fs::write(out.join("transcript.jsonl"), b"{\"turn\":1}\n")
+                    .map_err(|e| e.to_string())?;
+                // What `held_native` asks of a state before it counts.
+                let state = serde_json::json!({
+                    "format": 1,
+                    "kind": attempt.harness,
+                    "session": session,
+                    "root": attempt.root,
+                    "home": attempt.root,
+                    "harness_version": null,
+                    "captured_at_ms": 1,
+                    "files": [{
+                        "rel_path": "home/transcript.jsonl",
+                        "content": "JsonLines",
+                        "mutability": "AppendOnly",
+                        "size": 11,
+                        "blake3": "0".repeat(64),
+                    }],
+                    "redactions": [],
+                });
+                std::fs::write(out.join("manifest.json"), state.to_string())
                     .map_err(|e| e.to_string())
             })
         }
@@ -463,6 +511,215 @@ mod tests {
             held.contains(&".env".to_owned()),
             "the job allowed it: {held:?}"
         );
+    }
+
+    /// Writes `files` of `(path, text)` under `root`, with their directories.
+    fn write_all(root: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    /// The rows of `snapshot` as `(path, travelled, what makes it again)`.
+    fn rows(store: &Store, snapshot: SnapshotId) -> Vec<(String, bool, &'static str)> {
+        let manifest = store.manifest(snapshot).unwrap();
+        manifest
+            .caches
+            .iter()
+            .map(|row| {
+                (
+                    row.path.as_str().to_owned(),
+                    row.carry != CarryState::NotCarried,
+                    match &row.remake {
+                        Remake::Setup { .. } => "setup",
+                        Remake::NextBuild => "next build",
+                        Remake::Nothing => "nothing",
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// A workspace whose install and build can be run again, with output in
+    /// `dist` that detection has no rule for.
+    const REBUILDABLE: &[(&str, &str)] = &[
+        ("package.json", "{\"name\":\"app\"}\n"),
+        ("package-lock.json", "{}\n"),
+        ("node_modules/pkg/index.js", "1;\n"),
+        ("Cargo.toml", "[package]\nname = \"app\"\n"),
+        (
+            "target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        ),
+        ("target/debug/app", "app\n"),
+        ("dist/app.js", "1;\n"),
+    ];
+
+    /// Only the capture of a finished job leaves out what can be made
+    /// again. Every capture a job goes on from holds the folders: a
+    /// checkpoint with the harness stopped, with none to stop and with it
+    /// running, a native session captured under a hold, and any other cut.
+    #[tokio::test]
+    async fn only_a_finished_job_leaves_out_what_can_be_made_again() {
+        let session = SessionId::parse("019f233e-bb33-7342-85fa-f2d33b14368a").unwrap();
+        let attempt = AttemptId::from_bytes([7; 16]);
+        let task = TaskId::from_bytes([9; 16]);
+        let b = bench(Vec::new(), Some(session));
+        write_all(&b.root, REBUILDABLE);
+        let c = &b.capturer;
+        let whole = [
+            c.checkpoint_harness(attempt, task, HarnessRun::Stopped)
+                .await,
+            c.checkpoint_harness(attempt, task, HarnessRun::Running)
+                .await,
+            c.held_native(attempt).await,
+            c.capture(attempt).await,
+        ];
+        for (at, snapshot) in whole.into_iter().enumerate() {
+            let snapshot = snapshot.unwrap();
+            assert_eq!(
+                rows(&b.store, snapshot),
+                [
+                    ("dist".to_owned(), true, "nothing"),
+                    ("node_modules".to_owned(), true, "nothing"),
+                    ("target".to_owned(), true, "nothing"),
+                ],
+                "capture {at}"
+            );
+            let held = paths(&b.store, snapshot);
+            for path in ["node_modules/pkg/index.js", "target/debug/app"] {
+                assert!(held.contains(&path.to_owned()), "capture {at}: {held:?}");
+            }
+        }
+
+        let snapshot = c.capture_finished(attempt).await.unwrap();
+        assert_eq!(
+            rows(&b.store, snapshot),
+            [
+                ("dist".to_owned(), true, "nothing"),
+                ("node_modules".to_owned(), false, "setup"),
+                ("target".to_owned(), false, "next build"),
+            ]
+        );
+        assert_eq!(
+            paths(&b.store, snapshot),
+            [
+                "Cargo.toml",
+                "dist",
+                "dist/app.js",
+                "package-lock.json",
+                "package.json",
+                "src",
+                "src/main.rs"
+            ]
+        );
+    }
+
+    /// A folder whose bytes nothing is known to make again, or that only
+    /// has the name of one that can be, is stored by a finished job too.
+    #[tokio::test]
+    async fn a_finished_job_stores_every_folder_in_doubt() {
+        /// Why the folder is in doubt, the files, and the one that must be kept.
+        type Case = (
+            &'static str,
+            &'static [(&'static str, &'static str)],
+            &'static str,
+        );
+        let attempt = AttemptId::from_bytes([7; 16]);
+        let cases: &[Case] = &[
+            (
+                "no lockfile",
+                &[("package.json", "{}\n"), ("node_modules/a.js", "1;\n")],
+                "node_modules/a.js",
+            ),
+            (
+                "two lockfiles, so detection fails",
+                &[
+                    ("package.json", "{}\n"),
+                    ("package-lock.json", "{}\n"),
+                    ("yarn.lock", "\n"),
+                    ("node_modules/a.js", "1;\n"),
+                ],
+                "node_modules/a.js",
+            ),
+            (
+                "a target cargo did not make",
+                &[("Cargo.toml", ""), ("target/customers.csv", "a,b\n")],
+                "target/customers.csv",
+            ),
+            (
+                "build output detection has no rule for",
+                &[
+                    ("package.json", "{}\n"),
+                    ("package-lock.json", "{}\n"),
+                    ("dist/app.js", "1;\n"),
+                ],
+                "dist/app.js",
+            ),
+            (
+                "a cache only the user declared",
+                &[
+                    (
+                        ".fabric/env.toml",
+                        "[[cache]]\npath = \".venv\"\nclass = \"deps\"\n[[setup]]\nprogram = \"make\"\nargs = [\"deps\"]\n",
+                    ),
+                    (".venv/pyvenv.cfg", "home = /opt/py\n"),
+                ],
+                ".venv/pyvenv.cfg",
+            ),
+            (
+                "the lockfile stays on this node",
+                &[
+                    (".fabricignore", "package-lock.json\n"),
+                    ("package.json", "{}\n"),
+                    ("package-lock.json", "{}\n"),
+                    ("node_modules/a.js", "1;\n"),
+                ],
+                "node_modules/a.js",
+            ),
+            (
+                "the job's export list names a file in it",
+                &[
+                    ("package.json", "{}\n"),
+                    ("package-lock.json", "{}\n"),
+                    ("node_modules/.env", "MODE=test\n"),
+                    ("node_modules/a.js", "1;\n"),
+                ],
+                "node_modules/a.js",
+            ),
+        ];
+        for (why, files, kept) in cases {
+            let export = files
+                .iter()
+                .filter(|(path, _)| *path == "node_modules/.env")
+                .map(|(path, _)| RelPath::parse(path).unwrap())
+                .collect();
+            let b = bench(export, None);
+            write_all(&b.root, files);
+            let as_before = b.capturer.capture(attempt).await.unwrap();
+            let snapshot = b.capturer.capture_finished(attempt).await.unwrap();
+            assert!(
+                paths(&b.store, snapshot).contains(&(*kept).to_owned()),
+                "{why}"
+            );
+            let (finished, before) = (
+                b.store.manifest(snapshot).unwrap(),
+                b.store.manifest(as_before).unwrap(),
+            );
+            assert_eq!(finished.files, before.files, "{why}");
+            assert_eq!(finished.caches, before.caches, "{why}");
+        }
+        // A link is the user's own; what it leads to is not the job's.
+        let b = bench(Vec::new(), None);
+        write_all(
+            &b.root,
+            &[("package.json", "{}\n"), ("package-lock.json", "{}\n")],
+        );
+        std::os::unix::fs::symlink("/opt/shared", b.root.join("node_modules")).unwrap();
+        let snapshot = b.capturer.capture_finished(attempt).await.unwrap();
+        assert!(paths(&b.store, snapshot).contains(&"node_modules".to_owned()));
     }
 
     /// The cut of a quiescence that checkpointed the harness holds the

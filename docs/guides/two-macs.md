@@ -52,6 +52,8 @@ fabric job suspend <job>                   # stops the harness if it runs, snaps
 fabric job move <job> --to fab1<other-id>  # the other Mac owns the job from here
 ```
 
+`suspend` waits about a second for a Mac that does not answer. It then names it as having no copy yet, and this node goes on trying while this Mac is awake. `fabric job status <job>` names each Mac without a copy, so look there before you close the lid.
+
 You can type these inside a Claude Code session: the harness starts without the markers of the session it was typed in, so it is a session of its own.
 
 Before anything changes hands, `move` prints one line per ignored path, `carry`, `rebuild`, `refuse` or `leave`, and why. A refusal stops the move, and `--force` carries the path as it is. `move` also says when the snapshot holds no harness session, because then the conversation would not continue.
