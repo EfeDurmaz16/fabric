@@ -50,7 +50,7 @@ The resource names `service.name` `fabricd`, `service.version` and `service.inst
 | `runner.present` | A restarted runner presented a grant it had taken to its authority and wrote the answer into its taken marker: `done` for a live grant, `refused` with the verdict's name otherwise. |
 | `peer.launch`, `peer.instruct`, `report` | The launch path on the node that runs the attempt. |
 | `peer.append`, `peer.move_request`, `peer.offer`, `peer.move_abort` | A fenced request a peer sent. A managed one the authority's fence refused is `refused` with the verdict's name. |
-| `node.add`, `node.invite`, `node.join`, `node.remove`, `node.stop`, `node.close`, `job.new`, `job.run`, `job.resume`, `job.suspend`, `job.move`, `job.steal`, `job.decide`, `job.repair`, `gc` (with `remove` only), `harness.started`, `harness.session`, `harness.exited` | A client request that changed standalone state. |
+| `node.add`, `node.invite`, `node.join`, `node.remove`, `node.stop`, `node.close`, `node.tunnel`, `job.new`, `job.run`, `job.resume`, `job.suspend`, `job.move`, `job.steal`, `job.decide`, `job.repair`, `gc` (with `remove` only), `harness.started`, `harness.session`, `harness.exited` | A client request that changed standalone state. |
 
 Reads (status, list, log, inspect, audit export, pull, manifest, chunk, facts, ping) and heartbeats, which write nothing, get no span. An attempt a heartbeat brings back gets its `observe.resource_reachable`, and a restarted runner's presentation its `runner.present`, since each writes.
 

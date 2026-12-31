@@ -56,6 +56,11 @@ pub(crate) async fn run(
     } else {
         None
     };
+    let machines = if node.is_some() {
+        fabricd::ssh_machines(state)
+    } else {
+        Vec::new()
+    };
     let (ended, unfinished) = left.map_or((0, 0), |left| (left.ended, left.unfinished));
     if run.modes.json {
         contract::print_document(
@@ -63,6 +68,7 @@ pub(crate) async fn run(
             &json!({
                 "stopped": node.is_some(), "node": node.map(|node| node.to_string()),
                 "ended_agents": ended, "unfinished": unfinished,
+                "ssh_machines": machines,
             }),
         )?;
         return Ok(ExitCode::SUCCESS);
@@ -79,6 +85,12 @@ pub(crate) async fn run(
         };
         lines.push(format!(
             "{unfinished} unfinished {jobs}. fabric init --resume starts the node and goes on with that work."
+        ));
+    }
+    if !machines.is_empty() {
+        lines.push(format!(
+            "The SSH connection to {} ended too, and comes back with fabric init. Fabric and its jobs there go on.",
+            machines.join(", ")
         ));
     }
     if node.is_some() && crate::login::entry(state.root()).is_some() {

@@ -1,0 +1,8 @@
+{
+  "kind": "unreachable",
+  "reason": {
+    "code": "ssh_failed",
+    "destination": "me@box.example"
+  },
+  "message": "ssh could not connect to me@box.example: Connection refused"
+}

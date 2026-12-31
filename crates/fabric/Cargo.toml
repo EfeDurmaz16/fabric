@@ -110,6 +110,16 @@ doc = false
 bench = false
 required-features = ["fixtures"]
 
+# Stands in for `ssh` in the tests of `fabric add` (ADR 0035): the other
+# machine is another home directory here.
+[[bin]]
+name = "fabric-fake-ssh"
+path = "fixtures/fake_ssh.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fixtures"]
+
 [lib]
 path = "src/lib.rs"
 

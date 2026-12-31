@@ -198,6 +198,13 @@ impl Plan {
         if jobs.exists() {
             kept.push(format!("  {}, the files your jobs work on", jobs.display()));
         }
+        let machines = fabricd::ssh_machines(state);
+        if !machines.is_empty() {
+            kept.push(format!(
+                "  Fabric on {}, which you added over SSH. To remove it, run on that machine: fabric stop, then fabric uninstall",
+                machines.join(", ")
+            ));
+        }
         if !kept.is_empty() {
             lines.push("It keeps:".to_owned());
             lines.extend(kept);
@@ -288,6 +295,9 @@ pub(crate) async fn run(args: &Args, run: &contract::Run) -> Result<ExitCode> {
             return Ok(ExitCode::from(1));
         }
     }
+
+    // A node that was killed can have left one running.
+    fabricd::end_left_ssh(&state).await;
 
     // `fabric` goes last of all, so that a removal cut short can be run again.
     for file in &plan.startup {

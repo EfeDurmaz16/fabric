@@ -20,7 +20,7 @@ Each frame is a `u32` little-endian length, 1 byte to 16 MiB, then one UTF-8 JSO
 
 ## Requests in api 1
 
-`node_id`, `node_add`, `node_list`, `node_ping`, `node_invite`, `node_join`, `node_remove`, `node_stop`, `node_close`; `job_new`, `job_list`, `job_status`, `job_log`, `job_run`, `job_resume`, `job_suspend`, `job_move`, `job_steal`, `job_decide`, `job_repair`, `job_export`; `doctor`; `launch_check`, `harness_started`, `harness_session`, `harness_exited`; `managed_create`, `managed_cancel`, `managed_status`, `managed_list`. ADR 0018 gives every field.
+`node_id`, `node_add`, `node_list`, `node_ping`, `node_invite`, `node_join`, `node_remove`, `node_stop`, `node_close`, `node_tunnel`; `job_new`, `job_list`, `job_status`, `job_log`, `job_run`, `job_resume`, `job_suspend`, `job_move`, `job_steal`, `job_decide`, `job_repair`, `job_export`; `doctor`; `launch_check`, `harness_started`, `harness_session`, `harness_exited`; `managed_create`, `managed_cancel`, `managed_status`, `managed_list`. ADR 0018 gives every field.
 
 `job_run` and `job_resume` answer a run plan; they do not start the harness. The client launches it in its own process group and reports `harness_started`, `harness_session` and `harness_exited`, as the CLI does.
 

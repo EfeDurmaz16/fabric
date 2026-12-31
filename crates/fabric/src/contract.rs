@@ -88,6 +88,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "stop",
             "invite",
             "join",
+            "add",
             "connect",
             "serve",
             "node",
@@ -275,6 +276,16 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "fabric invite --addr <HOST:PORT>",
             ),
             ("Stop listening for other machines", "fabric invite --close"),
+        ],
+    ),
+    (
+        "add",
+        &[
+            (
+                "See what it would do there",
+                "fabric add <USER@HOST> --plan",
+            ),
+            ("Add the server", "fabric add <USER@HOST>"),
         ],
     ),
     (
@@ -2138,6 +2149,7 @@ impl Run {
                 when: Some(
                     match self.path().as_str() {
                         "fabric uninstall" => "Only after a human approves: removes the files the message names",
+                        "fabric add" => "Only after a human approves: makes the changes in data.plan on that machine and pairs it",
                         "fabric run" => "Only after a human approves: starts one agent run for each issue listed",
                         "fabric accept" => "Only after a human approves: pushes a branch and opens a draft pull request on GitHub",
                         _ => "Only after a human approves: runs the setup steps this node has not run for the job",

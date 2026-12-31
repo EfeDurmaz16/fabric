@@ -47,6 +47,9 @@ struct Open {
     closed: Option<Arc<Endpoint>>,
     /// The port paired machines know.
     port: Option<u16>,
+    /// A machine reaches this node through a tunnel to the port it has now,
+    /// so an invite must not move it.
+    tunneled: bool,
 }
 
 impl Listeners {
@@ -59,6 +62,7 @@ impl Listeners {
                 beside: Vec::new(),
                 closed: None,
                 port: None,
+                tunneled: false,
             }),
             failed: Notify::new(),
         }
@@ -107,6 +111,15 @@ impl Node {
         Ok(Endpoint::bind(&self.listeners.identity, &trust, addr)?.with_dial_order(self.cfg.dial))
     }
 
+    /// Where a tunnel to this node leads. From now on this node treats that
+    /// port as one its user chose.
+    pub(crate) fn keep_port(&self) -> Result<SocketAddr, NodeError> {
+        let _changing = lock(&self.listeners.changing);
+        let now = self.local_addr()?;
+        lock(&self.listeners.open).tunneled = true;
+        Ok(now)
+    }
+
     /// Makes this node reachable from other machines, if it is not, and
     /// returns the address it listens on.
     ///
@@ -124,7 +137,8 @@ impl Node {
         if !now.ip().is_loopback() {
             return Ok(now);
         }
-        let fixed = self.cfg.listen.ip().is_loopback() && self.cfg.listen.port() != 0;
+        let fixed = (self.cfg.listen.ip().is_loopback() && self.cfg.listen.port() != 0)
+            || lock(&self.listeners.open).tunneled;
         if fixed || named.is_some_and(|addr| addr.port() == now.port()) {
             if named.is_some() {
                 return Ok(now);

@@ -25,7 +25,7 @@ use crate::api::{
     ManagedJob, ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired,
     PeerList, PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered,
     Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Stopping,
-    Suspended, SystemPath, Unpaired, Waited, Welcome,
+    Suspended, SystemPath, Tunneled, Unpaired, Waited, Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -267,15 +267,24 @@ impl Client {
     }
 
     /// Opens a one-time invite, for at most `ttl_ms`, that names `addr` or
-    /// the addresses of the node's machine.
+    /// the addresses of the node's machine. With `tunnel`, `addr` is the end
+    /// of a tunnel to the node, which then opens no port to the network.
     pub async fn node_invite(
         &self,
         addr: Option<String>,
         ttl_ms: Option<u64>,
+        tunnel: bool,
         on_event: impl FnMut(Event),
     ) -> Result<Invited, ClientError> {
         match self
-            .call(&Request::NodeInvite { addr, ttl_ms }, on_event)
+            .call(
+                &Request::NodeInvite {
+                    addr,
+                    ttl_ms,
+                    tunnel,
+                },
+                on_event,
+            )
             .await?
         {
             Reply::NodeInvite(reply) => Ok(reply),
@@ -312,6 +321,24 @@ impl Client {
         match self.call(&Request::NodeClose, on_event).await? {
             Reply::NodeClose(reply) => Ok(reply),
             other => Err(unexpected(Op::NodeClose, &other)),
+        }
+    }
+
+    /// Opens an SSH connection to the loopback port `remote_port` on
+    /// `destination`, for [`Client::node_join`] to pair over.
+    pub async fn node_tunnel(
+        &self,
+        destination: String,
+        remote_port: u16,
+        on_event: impl FnMut(Event),
+    ) -> Result<Tunneled, ClientError> {
+        let request = Request::NodeTunnel {
+            destination,
+            remote_port,
+        };
+        match self.call(&request, on_event).await? {
+            Reply::NodeTunnel(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeTunnel, &other)),
         }
     }
 

@@ -127,6 +127,12 @@ impl StateDir {
         self.root.join("joined")
     }
 
+    /// The peers this node reaches through SSH, and where (ADR 0035).
+    #[must_use]
+    pub fn tunnels(&self) -> PathBuf {
+        self.root.join("tunnels")
+    }
+
     /// The optional authority configuration file.
     pub(crate) fn authority_config(&self) -> PathBuf {
         self.root.join("authority.toml")

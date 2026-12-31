@@ -61,9 +61,16 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
             "paired with {}",
             crate::names::label(paired.name.as_deref(), paired.node)
         )],
-        Reply::NodeRemove(gone) if gone.removed => vec![format!("removed {}", gone.node)],
+        Reply::NodeRemove(gone) if gone.removed => {
+            let mut lines = vec![format!("removed {}", gone.node)];
+            lines.extend(gone.tunnel.as_ref().map(|to| {
+                format!("the SSH connection to {to} ended; Fabric still runs there. To remove it, run on that machine: fabric stop, then fabric uninstall")
+            }));
+            lines
+        }
         Reply::NodeRemove(gone) => vec![format!("{} was not paired", gone.node)],
         Reply::NodeClose(closed) => vec![format!("listening on {}", closed.listen)],
+        Reply::NodeTunnel(tunnel) => vec![format!("SSH leads there from {}", tunnel.addr)],
         Reply::NodeStop(stopping) => vec![format!("stopping {}", stopping.node)],
         Reply::NodeList(list) if list.peers.is_empty() && list.left_out == 0 => {
             vec![
@@ -108,7 +115,17 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                         format!(", runs Fabric {version} and this machine {here}{cannot}")
                     })
                     .unwrap_or_default();
-                format!("{node} {addrs} ({state}{joined}{version})")
+                let ssh = peer
+                    .tunnel
+                    .as_ref()
+                    .map(|tunnel| match &tunnel.down {
+                        None => format!(", through ssh {}", tunnel.destination),
+                        Some(why) => {
+                            format!(", ssh {} is not connected: {why}", tunnel.destination)
+                        }
+                    })
+                    .unwrap_or_default();
+                format!("{node} {addrs} ({state}{ssh}{joined}{version})")
             }))
             .collect(),
         Reply::NodePing(pong) => vec![format!(
@@ -1082,6 +1099,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         Reply::NodeAdd(paired) | Reply::NodeJoin(paired) => id(paired.node.to_string(), lines),
         Reply::NodeRemove(gone) => id(gone.node.to_string(), lines),
         Reply::NodeClose(closed) => id(closed.listen.to_string(), lines),
+        Reply::NodeTunnel(tunnel) => id(tunnel.addr.clone(), lines),
         Reply::NodeStop(stopping) => id(stopping.node.to_string(), lines),
         Reply::JobNew(created) => id(created.job.to_string(), lines.split_off(1)),
         Reply::ManagedCreate(operation)
@@ -1194,6 +1212,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         Reply::NodeJoin(_) => json!({ "node": fields, "outcome": "joined" }),
         Reply::NodeRemove(_) => json!({ "node": fields, "outcome": "removed" }),
         Reply::NodeClose(_) => json!({ "node": fields, "outcome": "closed" }),
+        Reply::NodeTunnel(_) => json!({ "tunnel": fields }),
         Reply::NodeStop(_) => json!({ "node": fields, "outcome": "stopping" }),
         Reply::NodeAdd(_) => json!({ "node": fields, "outcome": "added" }),
         Reply::JobNew(_) => json!({ "job": fields, "outcome": "created" }),

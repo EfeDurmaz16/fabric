@@ -47,6 +47,10 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "invite.rs: a_second_machine_joins_with_one_command_and_stays_paired",
     ),
     (
+        "add",
+        "add.rs: a_server_joins_over_ssh_and_its_code_is_in_no_argument_or_file",
+    ),
+    (
         "connect",
         "placement/connect.rs: pinned pairing and reachability",
     ),

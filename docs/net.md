@@ -47,6 +47,14 @@ first invite, on port 7777 if it is free, and later starts use that address.
 Nothing running is interrupted. `fabric invite --close` closes that listener,
 also for later starts. Live connections go on until they end.
 
+`fabric add USER@HOST` does this over SSH, for a server that lets in only SSH
+([ADR 0035](adr/0035-add-a-machine-over-ssh.md)). This node keeps an `ssh -L`
+from its loopback to the loopback of the other, starts it again when it dies,
+and lists it in `tunnels` beside the book. The peer proves its id inside the
+tunnel as anywhere else. A tunnel carries TCP, so QUIC is not tried through
+it. The invite made for it, `fabric invite --addr HOST:PORT --tunnel`, opens
+no port and keeps the one the node has.
+
 In the join, each node also sends the name of its computer. Names are labels,
 kept in `names` beside the book: nothing trusts one, and a command that takes a
 node takes a name instead of an id.

@@ -27,6 +27,7 @@
 mod ab;
 mod accept;
 mod acp_cli;
+mod add;
 mod agents;
 mod awareness;
 mod bench;

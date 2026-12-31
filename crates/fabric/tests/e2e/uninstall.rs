@@ -72,7 +72,7 @@ fn uninstall_takes_only_what_the_installer_put_there() -> Fallible {
 
 /// Runs its arguments in a new terminal and types a line for each `?` or
 /// `:` prompt, from the lines on standard input.
-const TERMINAL: &str = r#"
+pub const TERMINAL: &str = r#"
 import os, pty, sys
 answers = sys.stdin.read().splitlines()
 pid, tty = pty.fork()

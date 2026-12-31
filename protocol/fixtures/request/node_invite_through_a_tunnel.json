@@ -1,0 +1,5 @@
+{
+  "op": "node_invite",
+  "addr": "127.0.0.1:52100",
+  "tunnel": true
+}

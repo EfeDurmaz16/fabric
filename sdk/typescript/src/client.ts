@@ -96,6 +96,7 @@ import {
   type Suspended,
   type SystemPath,
   type Closed,
+  type Tunneled,
   type Stopping,
   type Unpaired,
   type Welcome,
@@ -263,9 +264,12 @@ export class FabricClient {
    * Opens an invite another machine joins with once, at `addr` or this
    * machine's network addresses. It can open a port on a node that listens
    * on loopback only; start the node at the reply's `listen` from then on.
+   * With `tunnel`, `addr` is the end of a tunnel to the node and no port opens.
    */
-  nodeInvite(options: CallOptions & { readonly addr?: string; readonly ttlMs?: number } = {}): Promise<Invited> {
-    return this.call({ op: "node_invite", addr: options.addr, ttl_ms: options.ttlMs }, options);
+  nodeInvite(
+    options: CallOptions & { readonly addr?: string; readonly ttlMs?: number; readonly tunnel?: boolean } = {},
+  ): Promise<Invited> {
+    return this.call({ op: "node_invite", addr: options.addr, ttl_ms: options.ttlMs, tunnel: options.tunnel }, options);
   }
 
   /** Pairs the node with the one whose invite gave `code`. */
@@ -285,6 +289,15 @@ export class FabricClient {
    */
   nodeClose(options?: CallOptions): Promise<Closed> {
     return this.call({ op: "node_close" }, options);
+  }
+
+  /**
+   * Opens an SSH connection from the node to the loopback port `remotePort`
+   * on `destination`, a machine as the user names it to `ssh`. Pair with an
+   * invite made there with `tunnel` at the reply's `addr`.
+   */
+  nodeTunnel(destination: string, remotePort: number, options?: CallOptions): Promise<Tunneled> {
+    return this.call({ op: "node_tunnel", destination, remote_port: remotePort }, options);
   }
 
   /** Ends the node's process after it answers. Refused while jobs run there, unless `force`. */

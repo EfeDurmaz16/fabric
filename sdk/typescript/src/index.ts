@@ -189,6 +189,7 @@ export {
   PathDir,
   type Paired,
   type Closed,
+  type Tunneled,
   type Stopping,
   type Unpaired,
   Peer,

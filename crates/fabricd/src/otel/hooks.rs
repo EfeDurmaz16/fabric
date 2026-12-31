@@ -362,6 +362,7 @@ pub(crate) fn request_begin(request: &Request) -> Option<OpSpan> {
         Request::NodeJoin { .. } => (SpanOp::NODE_JOIN, None),
         Request::NodeRemove { .. } => (SpanOp::NODE_REMOVE, None),
         Request::NodeClose => (SpanOp::NODE_CLOSE, None),
+        Request::NodeTunnel { .. } => (SpanOp::NODE_TUNNEL, None),
         Request::NodeStop { .. } => (SpanOp::NODE_STOP, None),
         Request::JobNew { .. } => (SpanOp::JOB_NEW, None),
         Request::JobRun { job, .. } => (SpanOp::JOB_RUN, Some(*job)),

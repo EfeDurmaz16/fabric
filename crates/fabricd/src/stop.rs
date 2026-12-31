@@ -112,6 +112,7 @@ pub async fn clean_up_after_stop(state: &StateDir, wait: Duration) -> Result<Lef
     let _lock = tokio::task::spawn_blocking(move || take_lock(&root, &path, wait))
         .await
         .map_err(|e| NodeError::Task(e.to_string()))??;
+    crate::tunnel::end_left_ssh(state).await;
     let records = records(state.root());
     let ended = Executor::recover(&records, fabric_core::managed::DrainBudget::default())
         .await

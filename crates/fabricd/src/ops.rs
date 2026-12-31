@@ -152,15 +152,24 @@ impl Node {
                 Reply::NodeAdd(on_heap(|| self.node_add(node, addr.as_deref())).await?)
             }
             Request::NodeList => Reply::NodeList(self.node_list()),
-            Request::NodePing { node } => Reply::NodePing(on_heap(|| self.node_ping(node)).await?),
-            Request::NodeInvite { addr, ttl_ms } => {
-                Reply::NodeInvite(self.node_invite(addr.as_deref(), ttl_ms)?)
+            Request::NodePing { node } => {
+                on_heap(|| self.await_tunnel(node)).await;
+                Reply::NodePing(on_heap(|| self.node_ping(node)).await?)
             }
+            Request::NodeInvite {
+                addr,
+                ttl_ms,
+                tunnel,
+            } => Reply::NodeInvite(self.node_invite(addr.as_deref(), ttl_ms, tunnel)?),
             Request::NodeJoin { code } => Reply::NodeJoin(on_heap(|| self.node_join(&code)).await?),
             Request::NodeRemove { node } => {
                 Reply::NodeRemove(on_heap(|| self.node_remove(node)).await?)
             }
             Request::NodeClose => Reply::NodeClose(self.node_close()?),
+            Request::NodeTunnel {
+                destination,
+                remote_port,
+            } => Reply::NodeTunnel(on_heap(|| self.node_tunnel(&destination, remote_port)).await?),
             Request::NodeStop { force } => {
                 Reply::NodeStop(on_heap(|| self.node_stop(force)).await?)
             }
@@ -380,6 +389,7 @@ impl Node {
                 | Request::NodeRemove { .. }
                 | Request::NodeStop { .. }
                 | Request::NodeClose
+                | Request::NodeTunnel { .. }
                 | Request::Doctor { .. }
                 // Reads only the marks in memory, and must end in time.
                 | Request::ManagedWait { .. }
@@ -446,8 +456,13 @@ impl Node {
         .await
         .map_err(|e| NodeError::Task(e.to_string()))??;
         self.close_sessions(node);
+        let tunnel = self.end_tunnel(node).await;
         self.keep_joined(node, false)?;
-        Ok(Unpaired { node, removed })
+        Ok(Unpaired {
+            node,
+            removed,
+            tunnel: tunnel?,
+        })
     }
 
     /// What people call `node`, if it has a name here.
@@ -490,6 +505,7 @@ impl Node {
                 node: entry.node(),
                 addrs: entry.addrs().iter().map(ToString::to_string).collect(),
                 connected: self.open_session(entry.node()).is_some(),
+                tunnel: self.tunnel_state(entry.node()),
             })
             .collect();
         let (left_out, peers) = latest_within(peers, budget);

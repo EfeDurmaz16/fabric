@@ -52,7 +52,7 @@ fn saved(machine: &User) -> Fallible<Value> {
 }
 
 /// Whether any file under `dir` holds `needle`.
-fn holds(dir: &Path, needle: &[u8]) -> Fallible<bool> {
+pub fn holds(dir: &Path, needle: &[u8]) -> Fallible<bool> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
