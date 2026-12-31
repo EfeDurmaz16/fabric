@@ -7,6 +7,8 @@
 //! the projection is never anything but the replay of the events written
 //! beside it.
 
+use std::collections::HashSet;
+
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{
     Attempt, AttemptId, AttemptStatus, Checkpoint, CommandKind, CutDigest, EffectRequest,
@@ -128,34 +130,14 @@ fn progress_status(name: &str) -> Option<OperationStatus> {
     })
 }
 
-/// Reads a job's projection, or `None` when the journal has no such job.
-pub(crate) fn load_state(
-    conn: &Connection,
-    job: JobId,
-) -> Result<Option<ManagedState>, CommitError> {
-    let id = job.to_bytes();
-    let row = conn
-        .query_row(
-            "SELECT revision, generation, state, primary_task, intent, source, policy
-             FROM jobs WHERE job_id = ?1",
-            [id],
-            |r| {
-                Ok((
-                    counter(r, 0, WorkRevision::new)?,
-                    counter(r, 1, Generation::new)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, [u8; 16]>(3)?,
-                    r.get::<_, Vec<u8>>(4)?,
-                    r.get::<_, Vec<u8>>(5)?,
-                    r.get::<_, Vec<u8>>(6)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((revision, generation, state, primary, intent, source, policy)) = row else {
-        return Ok(None);
-    };
-    let managed = ManagedJob {
+/// A job from its row: the columns `load_state` selects, in their order.
+fn read_job(job: JobId, r: &Row<'_>) -> Result<ManagedJob, CommitError> {
+    let revision = counter(r, 0, WorkRevision::new)?;
+    let generation = counter(r, 1, Generation::new)?;
+    let state: String = r.get(2)?;
+    let primary = TaskId::from_bytes(r.get(3)?);
+    let (intent, source, policy): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(4)?, r.get(5)?, r.get(6)?);
+    Ok(ManagedJob {
         id: job,
         revision,
         generation,
@@ -163,7 +145,225 @@ pub(crate) fn load_state(
         source: part(job, &source, "source")?,
         policy: part(job, &policy, "policy")?,
         state: job_state(&state).ok_or_else(|| corrupt(job, format!("job state {state}")))?,
-        primary: TaskId::from_bytes(primary),
+        primary,
+    })
+}
+
+/// A task from its row: the columns `load_tasks` selects, in their order.
+fn read_task(job: JobId, r: &Row<'_>) -> Result<Task, CommitError> {
+    let id = TaskId::from_bytes(r.get(0)?);
+    let parent = r.get::<_, Option<[u8; 16]>>(1)?.map(TaskId::from_bytes);
+    let kind: Vec<u8> = r.get(2)?;
+    let (restart_name, state, class): (String, String, String) = (r.get(3)?, r.get(4)?, r.get(5)?);
+    let program: Option<Vec<u8>> = r.get(6)?;
+    Ok(Task {
+        id,
+        job,
+        parent,
+        kind: part::<TaskKind>(job, &kind, "task kind")?,
+        restart: restart(&restart_name)
+            .ok_or_else(|| corrupt(job, format!("restart {restart_name}")))?,
+        state: task_state(&state).ok_or_else(|| corrupt(job, format!("task state {state}")))?,
+        class: TaskClass::from_name(&class)
+            .ok_or_else(|| corrupt(job, format!("task class {class}")))?,
+        program: program
+            .map(|bytes| part::<Program>(job, &bytes, "task program"))
+            .transpose()?,
+    })
+}
+
+/// An attempt from its row: the columns `load_attempts` selects, in their order.
+fn read_attempt(job: JobId, r: &Row<'_>) -> Result<Attempt, CommitError> {
+    let id = AttemptId::from_bytes(r.get(0)?);
+    let task = TaskId::from_bytes(r.get(1)?);
+    let generation = counter(r, 2, Generation::new)?;
+    let resource: Vec<u8> = r.get(3)?;
+    let checkpoint: Option<[u8; 32]> = r.get(4)?;
+    let granted_by = OperationId::from_bytes(r.get(5)?);
+    let status: Vec<u8> = r.get(6)?;
+    let unavailable = match r.get::<_, Option<i64>>(7)? {
+        Some(_) => Some(get_u64(r, 7)?),
+        None => None,
+    };
+    Ok(Attempt {
+        id,
+        task,
+        job,
+        resource: part(job, &resource, "resource")?,
+        generation,
+        initial_checkpoint: checkpoint.map(SnapshotId::from_bytes),
+        granted_by,
+        status: part(job, &status, "attempt status")?,
+        unavailable_since_ms: unavailable,
+    })
+}
+
+fn read_operation(job: JobId, r: &Row<'_>) -> Result<OperationProgress, CommitError> {
+    let op: [u8; 16] = r.get(0)?;
+    let key: String = r.get(1)?;
+    let digest: [u8; 32] = r.get(2)?;
+    let kind: String = r.get(3)?;
+    let revision = counter(r, 4, WorkRevision::new)?;
+    let status: String = r.get(5)?;
+    Ok(OperationProgress {
+        id: OperationId::from_bytes(op),
+        key: OperationKey::parse(&key).map_err(|e| corrupt(job, e))?,
+        digest: RequestDigest::from_bytes(digest),
+        kind: CommandKind::from_name(&kind).ok_or_else(|| corrupt(job, format!("kind {kind}")))?,
+        revision,
+        status: progress_status(&status)
+            .ok_or_else(|| corrupt(job, format!("operation status {status}")))?,
+    })
+}
+
+/// Whether the loads of all jobs would read every operation and event they
+/// ask for. It reads each table once, in the order it is stored. It may say
+/// no of a row that no load asks for, but never yes of a row that a load
+/// refuses.
+pub(crate) fn rest_reads(conn: &Connection) -> Result<bool, CommitError> {
+    let mut operations = conn.prepare_cached(
+        "SELECT operation_id, op_key, request_digest, kind, accepted_rev, status, job_id
+         FROM operations WHERE status != 'rejected'",
+    )?;
+    let mut rows = operations.query([])?;
+    while let Some(row) = rows.next()? {
+        read_operation(JobId::from_bytes(row.get(6)?), row)?;
+    }
+    // Newest first, so an event that needs an earlier one waits for it here
+    // and the sets hold only the few that still wait.
+    let mut events = conn.prepare_cached(
+        "SELECT seq, body, kind, job_id FROM events
+         WHERE kind IN ('effect_requested', 'portable_cut_prepared', 'portable_cut_approved',
+                        'checkpoint_captured', 'checkpoint_acknowledged',
+                        'checkpoint_cut_recorded')
+         ORDER BY seq DESC",
+    )?;
+    let mut rows = events.query([])?;
+    let (mut acknowledged, mut approved) = (HashSet::new(), HashSet::new());
+    while let Some(row) = rows.next()? {
+        get_u64(row, 0)?;
+        let body = row.get_ref(1)?.as_blob().unwrap_or_default();
+        let Ok(EventFrame { event, .. }) = EventFrame::decode(body) else {
+            return Ok(false);
+        };
+        if row.get_ref(2)?.as_str() != Ok(event.name()) {
+            return Ok(false);
+        }
+        let job: [u8; 16] = row.get(3)?;
+        match event {
+            ManagedEvent::CheckpointAcknowledged { ack } => {
+                acknowledged.insert((job, ack.attempt, ack.snapshot));
+            }
+            ManagedEvent::CheckpointCaptured {
+                attempt, snapshot, ..
+            } => {
+                acknowledged.remove(&(job, attempt, snapshot));
+            }
+            ManagedEvent::PortableCutApproved { operation, .. } => {
+                approved.insert((job, operation));
+            }
+            ManagedEvent::PortableCutPrepared { prepared } => {
+                approved.remove(&(job, prepared.operation));
+            }
+            _ => {}
+        }
+    }
+    Ok(acknowledged.is_empty() && approved.is_empty())
+}
+
+/// A job with its tasks and attempts: what a list shows, without the
+/// job's operations and events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRows {
+    /// When the job was created, in Unix milliseconds. [`Journal::jobs`]
+    /// puts the jobs in the order of this and then of their ids.
+    ///
+    /// [`Journal::jobs`]: crate::Journal::jobs
+    pub created_ms: i64,
+    /// The job.
+    pub job: ManagedJob,
+    /// Its tasks, in the order they were registered.
+    pub tasks: Vec<Task>,
+    /// Its attempts, in the order they were granted.
+    pub attempts: Vec<Attempt>,
+}
+
+/// Hands `each` every job, the highest id first. The three reads walk
+/// their indexes back side by side, so none sorts and only one job is
+/// held. A row whose job is not in `jobs` is passed over, as a read by job
+/// id never meets it.
+pub(crate) fn each_job(
+    conn: &Connection,
+    mut each: impl FnMut(JobRows),
+) -> Result<(), CommitError> {
+    let mut jobs = conn.prepare_cached(
+        "SELECT revision, generation, state, primary_task, intent, source, policy,
+                job_id, created_ms
+         FROM jobs ORDER BY job_id DESC",
+    )?;
+    let mut tasks = conn.prepare_cached(
+        "SELECT task_id, parent_id, kind_body, restart, state, class, program, job_id
+         FROM tasks ORDER BY job_id DESC, created_rev DESC, rowid DESC",
+    )?;
+    let mut attempts = conn.prepare_cached(
+        "SELECT attempt_id, task_id, generation, resource, initial_checkpoint, granted_by,
+                status_body, unavailable_since_ms, job_id
+         FROM attempts ORDER BY job_id DESC, generation DESC",
+    )?;
+    let (mut jobs, mut tasks, mut attempts) =
+        (jobs.query([])?, tasks.query([])?, attempts.query([])?);
+    let (mut task, mut attempt) = (tasks.next()?, attempts.next()?);
+    while let Some(row) = jobs.next()? {
+        let id: [u8; 16] = row.get(7)?;
+        let job = JobId::from_bytes(id);
+        let mut rows = JobRows {
+            created_ms: row.get(8)?,
+            job: read_job(job, row)?,
+            tasks: Vec::new(),
+            attempts: Vec::new(),
+        };
+        while let Some(row) = task {
+            let of: [u8; 16] = row.get(7)?;
+            if of < id {
+                break;
+            }
+            if of == id {
+                rows.tasks.push(read_task(job, row)?);
+            }
+            task = tasks.next()?;
+        }
+        while let Some(row) = attempt {
+            let of: [u8; 16] = row.get(8)?;
+            if of < id {
+                break;
+            }
+            if of == id {
+                rows.attempts.push(read_attempt(job, row)?);
+            }
+            attempt = attempts.next()?;
+        }
+        rows.tasks.reverse();
+        rows.attempts.reverse();
+        each(rows);
+    }
+    Ok(())
+}
+
+/// Reads a job's projection, or `None` when the journal has no such job.
+pub(crate) fn load_state(
+    conn: &Connection,
+    job: JobId,
+) -> Result<Option<ManagedState>, CommitError> {
+    let row = conn
+        .query_row(
+            "SELECT revision, generation, state, primary_task, intent, source, policy
+             FROM jobs WHERE job_id = ?1",
+            [job.to_bytes()],
+            |r| Ok(read_job(job, r)),
+        )
+        .optional()?;
+    let Some(managed) = row.transpose()? else {
+        return Ok(None);
     };
 
     let requests = load_requests(conn, job)?;
@@ -305,82 +505,29 @@ fn load_requests(
 }
 
 fn load_tasks(conn: &Connection, job: JobId) -> Result<Vec<Task>, CommitError> {
-    let id = job.to_bytes();
     let mut stmt = conn.prepare_cached(
         "SELECT task_id, parent_id, kind_body, restart, state, class, program FROM tasks
          WHERE job_id = ?1 ORDER BY created_rev, rowid",
     )?;
-    let rows = stmt.query_map([id], |r| {
-        Ok((
-            r.get::<_, [u8; 16]>(0)?,
-            r.get::<_, Option<[u8; 16]>>(1)?,
-            r.get::<_, Vec<u8>>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, String>(5)?,
-            r.get::<_, Option<Vec<u8>>>(6)?,
-        ))
-    })?;
+    let mut rows = stmt.query([job.to_bytes()])?;
     let mut tasks = Vec::new();
-    for row in rows {
-        let (task, parent, kind, restart_name, state, class, program) = row?;
-        tasks.push(Task {
-            id: TaskId::from_bytes(task),
-            job,
-            parent: parent.map(TaskId::from_bytes),
-            kind: part::<TaskKind>(job, &kind, "task kind")?,
-            restart: restart(&restart_name)
-                .ok_or_else(|| corrupt(job, format!("restart {restart_name}")))?,
-            state: task_state(&state).ok_or_else(|| corrupt(job, format!("task state {state}")))?,
-            class: TaskClass::from_name(&class)
-                .ok_or_else(|| corrupt(job, format!("task class {class}")))?,
-            program: program
-                .map(|bytes| part::<Program>(job, &bytes, "task program"))
-                .transpose()?,
-        });
+    while let Some(row) = rows.next()? {
+        tasks.push(read_task(job, row)?);
     }
 
     Ok(tasks)
 }
 
 fn load_attempts(conn: &Connection, job: JobId) -> Result<Vec<Attempt>, CommitError> {
-    let id = job.to_bytes();
     let mut stmt = conn.prepare_cached(
         "SELECT attempt_id, task_id, generation, resource, initial_checkpoint, granted_by, status_body,
                 unavailable_since_ms
          FROM attempts WHERE job_id = ?1 ORDER BY generation",
     )?;
-    let rows = stmt.query_map([id], |r| {
-        Ok((
-            r.get::<_, [u8; 16]>(0)?,
-            r.get::<_, [u8; 16]>(1)?,
-            counter(r, 2, Generation::new)?,
-            r.get::<_, Vec<u8>>(3)?,
-            r.get::<_, Option<[u8; 32]>>(4)?,
-            r.get::<_, [u8; 16]>(5)?,
-            r.get::<_, Vec<u8>>(6)?,
-            r.get::<_, Option<i64>>(7)?
-                .map(|n| {
-                    u64::try_from(n).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(7, n))
-                })
-                .transpose()?,
-        ))
-    })?;
+    let mut rows = stmt.query([job.to_bytes()])?;
     let mut attempts = Vec::new();
-    for row in rows {
-        let (attempt, task, generation, resource, checkpoint, granted_by, status, unavailable) =
-            row?;
-        attempts.push(Attempt {
-            id: AttemptId::from_bytes(attempt),
-            task: TaskId::from_bytes(task),
-            job,
-            resource: part(job, &resource, "resource")?,
-            generation,
-            initial_checkpoint: checkpoint.map(SnapshotId::from_bytes),
-            granted_by: OperationId::from_bytes(granted_by),
-            status: part(job, &status, "attempt status")?,
-            unavailable_since_ms: unavailable,
-        });
+    while let Some(row) = rows.next()? {
+        attempts.push(read_attempt(job, row)?);
     }
 
     Ok(attempts)
@@ -392,29 +539,10 @@ fn load_operations(conn: &Connection, job: JobId) -> Result<Vec<OperationProgres
         "SELECT operation_id, op_key, request_digest, kind, accepted_rev, status FROM operations
          WHERE job_id = ?1 AND status != 'rejected' ORDER BY first_seq",
     )?;
-    let rows = stmt.query_map([id], |r| {
-        Ok((
-            r.get::<_, [u8; 16]>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, [u8; 32]>(2)?,
-            r.get::<_, String>(3)?,
-            counter(r, 4, WorkRevision::new)?,
-            r.get::<_, String>(5)?,
-        ))
-    })?;
+    let rows = stmt.query_map([id], |r| Ok(read_operation(job, r)))?;
     let mut operations = Vec::new();
     for row in rows {
-        let (op, key, digest, kind, revision, status) = row?;
-        operations.push(OperationProgress {
-            id: OperationId::from_bytes(op),
-            key: OperationKey::parse(&key).map_err(|e| corrupt(job, e))?,
-            digest: RequestDigest::from_bytes(digest),
-            kind: CommandKind::from_name(&kind)
-                .ok_or_else(|| corrupt(job, format!("kind {kind}")))?,
-            revision,
-            status: progress_status(&status)
-                .ok_or_else(|| corrupt(job, format!("operation status {status}")))?,
-        });
+        operations.push(row??);
     }
 
     Ok(operations)
@@ -764,7 +892,8 @@ pub(crate) fn write_transition(
 }
 
 /// Records evidence for an attempt's checkpoint, acknowledgement or end:
-/// a reference, never a claim.
+/// a reference, never a claim. `Journal::evidence_rows` finds a row only
+/// by an id made from its event's digest, as here.
 #[allow(
     clippy::too_many_arguments,
     reason = "one row's columns, written from one place"

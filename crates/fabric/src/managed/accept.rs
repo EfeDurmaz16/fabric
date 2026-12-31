@@ -801,13 +801,17 @@ async fn gather(
     // Rebuild the same patch for a set of jobs in any argument order.
     let mut indices = args.resolve_jobs(jobs)?;
     indices.sort_unstable();
+    let needs_base = args.verify.is_some() || indices.len() > 1;
     for index in indices {
         let job = &jobs[index];
         let (from, scope) = sources.goal(index)?;
         let request = diff::selection(client, job.parse()?, from, &args.batch, index)
             .await?
             .with_context(|| format!("job {job} has no verified output"))?;
-        let (local, changed) = diff::with_preview(client, request, |root| {
+        // A scope is compared with the whole source. The owner's script and
+        // an agent that merges run on a copy of the first job's source.
+        let whole = scope.is_some() || base.is_none() && needs_base;
+        let (local, changed) = super::changes::review(client, project, request, whole, |root| {
             collect(root, project, stage, tasks.len() + 1, &mut edits, scope)
         })
         .await?;

@@ -917,6 +917,30 @@ fn every_version_fixture_opens_migrates_and_verifies() {
     }
 }
 
+/// `inspect` finds evidence by an id made from its event's digest. Every
+/// version wrote that id, and no migration changes it.
+#[test]
+fn every_version_fixtures_evidence_is_found_by_its_job() {
+    for version in (1..=SCHEMA_VERSION).filter(|v| *v != 3) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::fs::copy(fixture(version), &path).unwrap();
+        let journal = Journal::open(&path).unwrap();
+        let mut found = 0;
+        for job in journal.jobs().unwrap() {
+            let (rows, _) = journal.evidence_rows(job, None, u32::MAX).unwrap();
+            assert!(rows.iter().all(|r| r.job == job), "v{version}");
+            found += rows.len();
+        }
+        let held: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+            .unwrap();
+        assert!(held > 0, "v{version}");
+        assert_eq!(i64::try_from(found).unwrap(), held, "v{version}");
+    }
+}
+
 /// The M5 history the v3 fixture adds to the v2 one: a note and a
 /// classed child on the first job, a third job parked by its initial
 /// placement with a secret no node resolved, and a fourth job placed,

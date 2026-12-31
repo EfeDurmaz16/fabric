@@ -69,11 +69,12 @@ mod stop;
 mod streams;
 mod sync_bench;
 mod terminal;
+mod waits;
 mod world;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fabric_env::materialize::TreeLock;
 
@@ -571,6 +572,50 @@ fn e2e_a_steal_needs_force_and_fences_the_sleeping_owner() -> Fallible {
     ])?;
     assert!(stolen.contains("no work is lost"), "{stolen}");
     // On waking, the stolen-from node learns the steal from its peer.
+    p.a.start(None)?;
+    assert_one_owner(&p.b, &p.a, &job, 2, "replica")?;
+    assert_continues(&p, &p.b, &job, &work, &["one"])?;
+    Ok(())
+}
+
+/// The machines without a copy that `fabric job <command> --json` names.
+fn no_copy_on(node: &Node, command: &str, job: &str) -> Fallible<serde_json::Value> {
+    let output = node.run(&["job", command, job, "--json"])?;
+    let mut document: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    Ok(document["job"]["no_copy_on"].take())
+}
+
+/// A machine that is off during a job's first suspend has no copy, and the
+/// command, its JSON and the job's status name it. The copy reaches it once
+/// it is back, with no command in between and although the node that
+/// suspended the job was killed, and the job can go on there.
+#[test]
+fn e2e_a_copy_a_suspend_missed_arrives_once_the_machine_is_back() -> Fallible {
+    let mut p = setup(Wire::TcpTls, None, None)?;
+    let (job, work) = job_with_work(&p)?;
+    p.b.kill()?;
+    let said = p.a.ok(&["job", "suspend", &job])?;
+    for part in [
+        format!("no copy on {} yet: ", p.b.id),
+        format!("while this machine is awake; `fabric job status {job}`"),
+    ] {
+        assert!(said.contains(&part), "{said}");
+    }
+    let named = serde_json::json!([p.b.id]);
+    assert_eq!(no_copy_on(&p.a, "suspend", &job)?, named);
+
+    p.a.kill()?;
+    p.a.start(None)?;
+    assert_eq!(no_copy_on(&p.a, "status", &job)?, named);
+    p.b.start(None)?;
+    let deadline = Instant::now() + GIVE_UP;
+    while !no_copy_on(&p.a, "status", &job)?.is_null() {
+        assert!(Instant::now() < deadline, "{}", p.a.log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    p.a.kill()?;
+    let stolen = p.b.ok(&["job", "steal", &job, "--force"])?;
+    assert!(stolen.contains("no work is lost"), "{stolen}");
     p.a.start(None)?;
     assert_one_owner(&p.b, &p.a, &job, 2, "replica")?;
     assert_continues(&p, &p.b, &job, &work, &["one"])?;

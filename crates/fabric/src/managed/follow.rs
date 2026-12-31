@@ -422,6 +422,106 @@ impl PollClock {
     }
 }
 
+// Between two looks the node tells when one of the jobs changed, so an end
+// shows at once instead of at the next poll. What is not in the journal,
+// such as an agent's activity, does not end a wait: the poll clock stays
+// the longest time between two looks. An older node gets plain polling.
+struct Changes {
+    asks: bool,
+    seen: Option<u64>,
+    /// When the running look began.
+    woke: tokio::time::Instant,
+    /// When the next regular look is due.
+    until: tokio::time::Instant,
+}
+
+impl Changes {
+    // Before the first look, so a change during that look is not missed.
+    async fn start(client: &Client) -> Self {
+        let (asks, seen) = match client.managed_wait(&[], None, 0).await {
+            Ok(now) => (true, Some(now.changes)),
+            Err(error) => (!matches!(error, ClientError::Unsupported { .. }), None),
+        };
+        let now = tokio::time::Instant::now();
+        Self {
+            asks,
+            seen,
+            woke: now,
+            until: now,
+        }
+    }
+
+    /// Whether the regular look is due.
+    fn due(&self) -> bool {
+        self.until <= tokio::time::Instant::now()
+    }
+
+    /// Rests after a look until one of the jobs that still run changed, at
+    /// most until the next regular look, which `wait` sets anew.
+    async fn rest(
+        &mut self,
+        client: &Client,
+        ids: &[JobId],
+        rows: &[Option<Observation>],
+        wait: Option<Duration>,
+    ) {
+        let now = tokio::time::Instant::now();
+        if let Some(wait) = wait {
+            self.until = now + wait;
+        }
+        let open: Vec<JobId> = ids
+            .iter()
+            .zip(rows)
+            .filter(|(_, row)| !row.as_ref().is_some_and(Observation::terminal))
+            .map(|(id, _)| *id)
+            .collect();
+        let gap = now + rest_after(now - self.woke);
+        tokio::time::sleep_until(self.until.min(gap)).await;
+        self.before(client, &open, self.until).await;
+        self.woke = tokio::time::Instant::now();
+    }
+
+    /// Whether a job changed before `until`. Returns at `until` otherwise.
+    async fn before(
+        &mut self,
+        client: &Client,
+        jobs: &[JobId],
+        until: tokio::time::Instant,
+    ) -> bool {
+        while self.asks {
+            let rest = until.saturating_duration_since(tokio::time::Instant::now());
+            if rest.is_zero() {
+                return false;
+            }
+            let ms = u32::try_from(rest.as_millis()).unwrap_or(u32::MAX).max(1);
+            match client.managed_wait(jobs, self.seen, ms).await {
+                Ok(now) => {
+                    // Without a mark, what happened until now is unknown.
+                    let changed = now.changed || self.seen.is_none();
+                    self.seen = Some(now.changes);
+                    if changed {
+                        return true;
+                    }
+                    // The time is over, or the node has no place for us.
+                    break;
+                }
+                Err(ClientError::Unsupported { .. }) => self.asks = false,
+                // The node restarts. Its marks start anew, so the next
+                // answer says that everything may have changed.
+                Err(_) => tokio::time::sleep(INITIAL.min(rest)).await,
+            }
+        }
+        tokio::time::sleep_until(until).await;
+        false
+    }
+}
+
+/// How long to rest after a look that took `look`: a follower spends at
+/// most about a tenth of its time on reading, however often jobs change.
+fn rest_after(look: Duration) -> Duration {
+    (look * 10).max(Duration::from_millis(20))
+}
+
 /// Observe the latest primary attempt through exit. A lost attempt can be
 /// replaced. A successful exit does not imply acceptance of its output.
 pub(crate) async fn follow(
@@ -509,6 +609,7 @@ async fn observe(
     let compact = run.modes.rich && run.modes.stdout_tty && !run.modes.debug && !run.modes.json;
     let mut parked_since = vec![None; ids.len()];
     let mut remaining = ids.len();
+    let mut waits = Changes::start(client).await;
     while remaining > 0 {
         let previous = remaining;
         let mut changed = false;
@@ -562,8 +663,11 @@ async fn observe(
             reporter.update(&rows, remaining);
         }
         if remaining > 0 {
-            let wait = clock.next(changed, awaiting_activity, remaining < previous, remaining);
-            tokio::time::sleep(wait).await;
+            // Woken early with nothing new to show: the regular look stays
+            // where it was, and its backoff does not grow.
+            let wait = (changed || waits.due())
+                .then(|| clock.next(changed, awaiting_activity, remaining < previous, remaining));
+            waits.rest(client, &ids, &rows, wait).await;
         }
     }
     let outcomes: Vec<_> = rows.into_iter().flatten().collect();
@@ -930,5 +1034,111 @@ mod tests {
         }
         assert_eq!(delay, MAX_DELAY);
         assert_eq!(delay_after(delay, true), INITIAL);
+    }
+
+    /// The node's directory, a client of it, and the requests it read.
+    type Scripted = (
+        tempfile::TempDir,
+        Client,
+        tokio::task::JoinHandle<Vec<Option<serde_json::Value>>>,
+    );
+
+    /// A node that answers each connection by the next of `script`: the ops
+    /// it lists, and the reply to the request, or none to drop the client.
+    /// Returns the requests it read.
+    fn scripted(script: Vec<(Vec<&'static str>, Option<serde_json::Value>)>) -> Result<Scripted> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let socket = dir.path().join("fabric.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let served = tokio::spawn(async move {
+            let mut read = Vec::new();
+            for (ops, reply) in script {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _: Option<serde_json::Value> =
+                    fabric_client::frame::read(&mut stream).await.unwrap();
+                let welcome = json!({
+                    "type": "welcome", "api": fabric_client::api::API_VERSION,
+                    "node": fabric_core::id::NodeId::from_bytes([7; 32]).to_string(),
+                    "node_version": "0.1.0", "capabilities": ops
+                });
+                fabric_client::frame::write(&mut stream, &welcome)
+                    .await
+                    .unwrap();
+                read.push(
+                    fabric_client::frame::read(&mut stream)
+                        .await
+                        .unwrap_or(None),
+                );
+                if let Some(reply) = reply {
+                    let answer = json!({"type": "done", "reply": reply});
+                    fabric_client::frame::write(&mut stream, &answer)
+                        .await
+                        .unwrap();
+                }
+            }
+            read
+        });
+        Ok((dir, Client::new(socket), served))
+    }
+
+    fn waited(mark: &str, changed: bool) -> serde_json::Value {
+        json!({"kind": "managed_wait", "changes": mark, "changed": changed})
+    }
+
+    const WAITS: &str = "managed_wait";
+
+    #[tokio::test]
+    async fn an_older_node_is_polled_and_never_asked_to_wait() -> Result<()> {
+        let (_dir, client, served) = scripted(vec![(vec!["managed_inspect"], None)])?;
+        let mut changes = Changes::start(&client).await;
+        assert!(!changes.asks);
+        assert_eq!(served.await?, [None], "no request was sent");
+        // The socket is gone: a second question would fail and retry.
+        let from = tokio::time::Instant::now();
+        let until = from + Duration::from_millis(60);
+        assert!(!changes.before(&client, &[], until).await);
+        assert!(from.elapsed() >= Duration::from_millis(60));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wait_passes_the_mark_from_before_the_look_and_a_restart_ends_it() -> Result<()> {
+        let (_dir, client, served) = scripted(vec![
+            (vec![WAITS], Some(waited("7", false))),
+            // The node goes away during the wait and comes back.
+            (vec![WAITS], None),
+            (vec![WAITS], Some(waited("90", true))),
+        ])?;
+        let job = JobId::from_bytes([3; 16]);
+        let mut changes = Changes::start(&client).await;
+        let from = tokio::time::Instant::now();
+        let until = from + Duration::from_secs(20);
+        assert!(changes.before(&client, &[job], until).await);
+        assert!(from.elapsed() < Duration::from_secs(5));
+        assert_eq!(changes.seen, Some(90));
+        let read = served.await?;
+        for request in &read[1..] {
+            let request = request.as_ref().unwrap();
+            assert_eq!(request["seen"], "7");
+            assert_eq!(request["jobs"], json!([job.to_string()]));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_a_place_the_follower_keeps_its_polling_interval() -> Result<()> {
+        let (_dir, client, served) = scripted(vec![
+            (vec![WAITS], Some(waited("7", false))),
+            (vec![WAITS], Some(waited("8", false))),
+        ])?;
+        let mut changes = Changes::start(&client).await;
+        let from = tokio::time::Instant::now();
+        let until = from + Duration::from_millis(300);
+        assert!(!changes.before(&client, &[], until).await);
+        assert!(from.elapsed() >= Duration::from_millis(300));
+        assert_eq!(served.await?.len(), 2, "asked once, not in a loop");
+        Ok(())
     }
 }
