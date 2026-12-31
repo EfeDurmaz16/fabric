@@ -30,24 +30,9 @@ opt-level = 2
 [profile.release.package.fabricd]
 opt-level = "s"
 
-# SQLite's code and the parsers of settings, options, patterns and JSON stay
-# resident in a node too, and none of them is where a node spends its time.
-[profile.release.package.libsqlite3-sys]
-opt-level = "s"
-
-[profile.release.package.clap_builder]
-opt-level = "s"
-
-[profile.release.package.regex-automata]
-opt-level = "s"
-
-[profile.release.package.regex-syntax]
-opt-level = "s"
-
-[profile.release.package.serde_json]
-opt-level = "s"
-
-[profile.release.package.toml]
+# Dependencies are most of the code a daemon keeps resident, so they are
+# built for size as well.
+[profile.release.package."*"]
 opt-level = "s"
 
 # The profile cargo-dist builds release archives with: the release profile
