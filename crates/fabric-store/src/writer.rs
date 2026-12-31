@@ -91,6 +91,29 @@ pub(crate) struct TreeWriter {
     root: OwnedFd,
 }
 
+/// Creates files like [`TreeWriter::create_file`] and keeps the directory of
+/// the last one open, so neighbors in path order do not walk to it again.
+///
+/// The kept handle was resolved component by component like any other, so a
+/// link put in its place later is not followed either.
+pub(crate) struct FileMaker<'t, 'e> {
+    tree: &'t TreeWriter,
+    dir: Option<(&'e str, OwnedFd)>,
+}
+
+impl<'e> FileMaker<'_, 'e> {
+    /// Creates a new file with `bits` and returns it open for writing.
+    pub fn create_file(&mut self, rel: &'e RelPath, bits: EntryMode) -> Result<File, WriteError> {
+        let (parent, name) = rel.as_str().rsplit_once('/').unwrap_or(("", rel.as_str()));
+        let dir = match self.dir.take() {
+            Some((held, dir)) if held == parent => dir,
+            _ => self.tree.parent_of(rel, true)?.0,
+        };
+        let (_, dir) = self.dir.insert((parent, dir));
+        TreeWriter::create_in(dir, name, rel, bits)
+    }
+}
+
 impl TreeWriter {
     /// Opens `root`, which must be a directory and not a symlink to one.
     pub fn open(root: &Path) -> Result<TreeWriter, WriteError> {
@@ -238,12 +261,35 @@ impl TreeWriter {
     /// Creates a new file with `bits` and returns it open for writing.
     pub fn create_file(&self, rel: &RelPath, bits: EntryMode) -> Result<File, WriteError> {
         let (parent, name) = self.parent_of(rel, true)?;
+        Self::create_in(&parent, name, rel, bits)
+    }
+
+    fn create_in(
+        parent: &OwnedFd,
+        name: &str,
+        rel: &RelPath,
+        bits: EntryMode,
+    ) -> Result<File, WriteError> {
         let path = Path::new(rel.as_str());
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = fs::openat(&parent, name, flags, mode(bits)).map_err(|e| map(e, path))?;
+        let fd = fs::openat(parent, name, flags, mode(bits)).map_err(|e| map(e, path))?;
         fs::fchmod(&fd, mode(bits)).map_err(|e| map(e, path))?;
         Ok(File::from(fd))
+    }
+
+    /// The device number of the volume that holds the root.
+    pub fn volume(&self) -> Result<i128, WriteError> {
+        let stat = fs::fstat(&self.root).map_err(|e| map(e, Path::new(".")))?;
+        Ok(i128::from(stat.st_dev))
+    }
+
+    /// A maker of many files in this tree.
+    pub fn maker<'e>(&self) -> FileMaker<'_, 'e> {
+        FileMaker {
+            tree: self,
+            dir: None,
+        }
     }
 
     /// Creates a symlink with the target written verbatim.
@@ -262,6 +308,17 @@ impl TreeWriter {
             AtFlags::SYMLINK_NOFOLLOW,
         )
         .map_err(|e| map(e, Path::new(rel.as_str())))
+    }
+
+    /// Sets the modification time of the open file of `rel`.
+    pub fn set_file_mtime(file: &File, rel: &RelPath, mtime_ns: u64) -> Result<(), WriteError> {
+        fs::futimens(file, &timestamps(mtime_ns)).map_err(|e| map(e, Path::new(rel.as_str())))
+    }
+
+    /// Removes the file at `rel`.
+    pub fn remove_file(&self, rel: &RelPath) -> Result<(), WriteError> {
+        let (parent, name) = self.parent_of(rel, false)?;
+        fs::unlinkat(&parent, name, AtFlags::empty()).map_err(|e| map(e, Path::new(rel.as_str())))
     }
 
     /// Says whether a directory, not a link to one, is at `rel`.

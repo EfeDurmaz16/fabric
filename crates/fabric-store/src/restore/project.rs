@@ -7,7 +7,7 @@ use std::path::Path;
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::Mode;
 
-use super::{TreeMode, cat_file_batch, io_err, parse_tree};
+use super::{TreeItem, TreeMode, cat_file_batch, io_err, parse_tree};
 use crate::capture::LARGE_UNTRACKED_LIMIT;
 use crate::git::Git;
 use crate::policy::{FABRICIGNORE, IgnorePolicy};
@@ -64,20 +64,31 @@ fn copy_file(
     Ok(())
 }
 
-fn from_head(
-    root: &Path,
-    output: &TreeWriter,
-    policy: &mut IgnorePolicy,
-) -> io::Result<Vec<String>> {
+/// The committed files Fabric may send from a repository, listed from one
+/// read of `HEAD` and not yet copied.
+pub struct Head {
+    git: Git,
+    replaced: bool,
+    entries: Vec<TreeItem>,
+}
+
+fn list_head(root: &Path, policy: &mut IgnorePolicy) -> io::Result<Head> {
     let git = Git::new(root);
     let prefix = git
-        .run_text(&["rev-parse", "--show-prefix"])
+        .run(&["rev-parse", "--show-prefix", "--glob=refs/replace/*"])
         .map_err(|_| refuse("run from a Git root with a commit or select files with --include"))?;
-    if !prefix.is_empty() {
+    if !prefix.starts_with(b"\n") {
         return Err(refuse(
             "use the Git checkout root or select files with --include",
         ));
     }
+    // Without a replacement now, one added later must not change the bytes.
+    let replaced = prefix.len() > 1;
+    let git = if replaced {
+        git
+    } else {
+        git.without_replacements()
+    };
     // One tree read pins the object IDs even if HEAD changes during export.
     // Never run checkout filters or allow archive attributes to rewrite bytes.
     let tree = git
@@ -105,17 +116,70 @@ fn from_head(
             "HEAD contains a symlink or submodule, select regular files with --include",
         ));
     }
-    let objects: Vec<_> = entries.iter().map(|entry| entry.oid.clone()).collect();
-    cat_file_batch(&git, &objects, |index, size, body| {
-        let item = &entries[index];
-        copy_file(output, &item.rel, item.mode == TreeMode::Exec, size, body)
-            .map_err(|e| io_err(Path::new(item.rel.as_str()), e))
+    Ok(Head {
+        git,
+        replaced,
+        entries,
     })
-    .map_err(io::Error::other)?;
-    Ok(entries
-        .into_iter()
-        .map(|e| e.rel.as_str().to_owned())
-        .collect())
+}
+
+impl Head {
+    /// Lists `HEAD` at `root`. Refuses what [`stage_project`] refuses before it copies.
+    pub fn read(root: &Path) -> io::Result<Head> {
+        let input = TreeWriter::open(root).map_err(io::Error::other)?;
+        list_head(root, &mut checkout_policy(&input)?)
+    }
+
+    /// Each file's path, whether it is executable, and its blob ID.
+    pub fn files(&self) -> impl Iterator<Item = (&str, bool, &str)> {
+        let entries = self.entries.iter();
+        entries.map(|item| {
+            let executable = item.mode == TreeMode::Exec;
+            (item.rel.as_str(), executable, item.oid.as_str())
+        })
+    }
+
+    /// The mode, blob ID and path of each file, which decide every byte of a
+    /// copy. None when `git replace` can answer for a blob ID with other bytes.
+    #[must_use]
+    pub fn list(&self) -> Option<String> {
+        let mut list = String::new();
+        for item in &self.entries {
+            // No path holds a NUL, so two selections never give the same text.
+            let mode = if item.mode == TreeMode::Exec {
+                "x "
+            } else {
+                "- "
+            };
+            list.extend([mode, item.oid.as_str(), " ", item.rel.as_str(), "\0"]);
+        }
+        (!self.replaced).then_some(list)
+    }
+
+    /// Copies each file whose path and blob ID are `wanted` to `target`.
+    pub fn copy(&self, target: &Path, wanted: impl Fn(&str, &str) -> bool) -> io::Result<()> {
+        let output = TreeWriter::open(target).map_err(io::Error::other)?;
+        let entries: Vec<_> = (self.entries.iter())
+            .filter(|item| wanted(item.rel.as_str(), item.oid.as_str()))
+            .collect();
+        let objects: Vec<_> = entries.iter().map(|entry| entry.oid.clone()).collect();
+        cat_file_batch(&self.git, &objects, |index, size, body| {
+            let item = entries[index];
+            copy_file(&output, &item.rel, item.mode == TreeMode::Exec, size, body)
+                .map_err(|e| io_err(Path::new(item.rel.as_str()), e))
+        })
+        .map_err(io::Error::other)
+    }
+}
+
+fn checkout_policy(input: &TreeWriter) -> io::Result<IgnorePolicy> {
+    let mut policy = IgnorePolicy::default();
+    match input.open_file(&RelPath::parse(FABRICIGNORE).map_err(io::Error::other)?) {
+        Ok(file) => excludes(&mut policy, file)?,
+        Err(WriteError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io::Error::other(error)),
+    }
+    Ok(policy)
 }
 
 /// Copy committed regular files or **only** the explicitly named local
@@ -125,14 +189,11 @@ fn from_head(
 pub fn stage_project(root: &Path, target: &Path, include: &[RelPath]) -> io::Result<Vec<String>> {
     let input = TreeWriter::open(root).map_err(io::Error::other)?;
     let output = TreeWriter::open(target).map_err(io::Error::other)?;
-    let mut policy = IgnorePolicy::default();
-    match input.open_file(&RelPath::parse(FABRICIGNORE).map_err(io::Error::other)?) {
-        Ok(file) => excludes(&mut policy, file)?,
-        Err(WriteError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io::Error::other(error)),
-    }
+    let mut policy = checkout_policy(&input)?;
     if include.is_empty() {
-        return from_head(root, &output, &mut policy);
+        let head = list_head(root, &mut policy)?;
+        head.copy(target, |_, _| true)?;
+        return Ok(head.files().map(|(path, ..)| path.to_owned()).collect());
     }
     let mut files = Vec::with_capacity(include.len());
     for path in include {

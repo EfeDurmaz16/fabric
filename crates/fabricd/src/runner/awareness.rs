@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::activity::Recent;
 use fabric_core::managed::{
-    GrantToken,
+    GrantToken, HEARTBEAT_INTERVAL_MS,
     launch::{AgentActivity, AgentChild, AgentDecision, AgentPermission, AgentState},
 };
 use fabric_harness::TurnActivity;
@@ -14,6 +14,10 @@ use tokio::sync::oneshot;
 
 const FRESH: Duration = Duration::from_secs(7);
 const LIMIT: usize = 1024;
+
+/// How soon a runner beats again for an open question, so that the
+/// owner's answer does not wait for the next heartbeat interval.
+pub(super) const ASK_AGAIN: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Default)]
 pub(super) struct Latest(Arc<Mutex<Index>>);
@@ -28,6 +32,8 @@ struct Sample {
     seen: Instant,
     value: AgentActivity,
     pending: Option<oneshot::Sender<bool>>,
+    /// When a beat with this activity last counted as a whole one.
+    counted: Option<Instant>,
 }
 
 fn state(value: &str) -> AgentState {
@@ -60,6 +66,7 @@ impl Index {
             seen: Instant::now(),
             value: AgentActivity::default(),
             pending: None,
+            counted: None,
         })
     }
 }
@@ -103,6 +110,23 @@ impl Recent {
         }
         slot.value = value;
         true
+    }
+
+    /// Whether this beat only asks for an answer: a question is open, and a
+    /// beat of the same grant counted less than an interval ago. `ASK_AGAIN`
+    /// is the room for the jitter of a runner that keeps the interval.
+    fn asks_again(&self, token: GrantToken, activity: &AgentActivity) -> bool {
+        let Ok(mut guard) = self.1.0.lock() else {
+            return false;
+        };
+        let slot = guard.slot(token);
+        let interval = Duration::from_millis(HEARTBEAT_INTERVAL_MS).saturating_sub(ASK_AGAIN);
+        let again =
+            activity.permission.is_some() && slot.counted.is_some_and(|at| at.elapsed() < interval);
+        if !again {
+            slot.counted = Some(Instant::now());
+        }
+        again
     }
 
     pub(super) fn event(&self, token: GrantToken, start: Instant, event: TurnActivity) {
@@ -246,6 +270,10 @@ impl super::Runner {
         self.first_activity.observe(token, activity)
     }
 
+    pub(crate) fn asks_again(&self, token: GrantToken, activity: &AgentActivity) -> bool {
+        self.first_activity.asks_again(token, activity)
+    }
+
     pub(crate) fn approval_for(
         &self,
         token: GrantToken,
@@ -338,5 +366,29 @@ mod tests {
             },
         );
         assert!(!b.await.unwrap());
+    }
+
+    #[test]
+    fn a_question_counts_as_a_beat_once_an_interval() {
+        let store = Recent::default();
+        let token = grant();
+        let idle = AgentActivity::default();
+        let question = AgentActivity {
+            permission: Some(AgentPermission {
+                request: "00".repeat(16),
+                kind: "read".into(),
+            }),
+            ..idle.clone()
+        };
+        assert!(!store.asks_again(token, &question));
+        assert!(store.asks_again(token, &question));
+        assert!(!store.asks_again(token, &idle));
+        assert!(store.asks_again(token, &question));
+        // As long ago as a runner that keeps the interval beat.
+        let interval = Duration::from_millis(HEARTBEAT_INTERVAL_MS);
+        let mut index = store.1.0.lock().unwrap();
+        index.slot(token).counted = Instant::now().checked_sub(interval);
+        drop(index);
+        assert!(!store.asks_again(token, &question));
     }
 }
