@@ -258,13 +258,21 @@ impl Node {
             // nothing of theirs can be fetched from it on its word.
             return answer;
         }
+        let mut again = false;
+        if let Some((token, activity)) = live_activity(beat, &answer) {
+            again = self.runner.asks_again(token, activity);
+            if self.runner.observe_activity(token, activity.clone()) {
+                answer.decision = self.runner.approval_for(token, activity);
+            }
+        }
+        if again {
+            // An open question beats several times an interval. What counts
+            // beats sees one of them: how full the runner is, and the tries
+            // a capture has left.
+            return answer;
+        }
         if let Some(peer) = from {
             self.capacity_index.observe_running(peer, received, &answer);
-        }
-        if let Some((token, activity)) = live_activity(beat, &answer)
-            && self.runner.observe_activity(token, activity.clone())
-        {
-            answer.decision = self.runner.approval_for(token, activity);
         }
         let mut jobs: Vec<_> = beat
             .attempts

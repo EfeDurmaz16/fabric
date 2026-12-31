@@ -39,7 +39,8 @@ preview again. Keep the plan files in your private Fabric home.
 
 For managed Codex jobs on the owner node, `fabric run --follow` and
 `fabric ps "$BATCH" --watch` show the first observed tool start, tool completion
-or nonempty agent message on stderr. The CLI polls owner inspection. With
+or nonempty agent message on stderr. The CLI reads owner inspection when a job
+changed, and at regular intervals for this activity. With
 `--json` the final outcome has an optional `first_activity` object with
 `kind` and `launch_elapsed_ms`. The runner starts its monotonic timer when
 it begins launching the harness. This excludes queueing and workspace setup.

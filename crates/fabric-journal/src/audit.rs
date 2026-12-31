@@ -294,6 +294,16 @@ fn event_row(r: &Row<'_>) -> rusqlite::Result<EventRow> {
 const EVIDENCE_COLUMNS: &str =
     "v.evidence_id, v.job_id, v.attempt_id, v.revision, v.kind, v.ref, v.digest, v.seq, e.at_ms";
 
+/// One job's evidence, found through its events: an evidence row's id is
+/// the first 16 bytes of its event's digest, and no index holds
+/// `evidence.job_id`. Every event is looked up, whatever its kind, so a new
+/// kind that writes evidence is found too. The order and both indexes are
+/// named because `SQLite`, given old statistics, would scan a table.
+pub(crate) const EVIDENCE_OF_JOB: &str = "FROM events e INDEXED BY events_by_job
+     CROSS JOIN evidence v INDEXED BY sqlite_autoindex_evidence_1
+       ON v.evidence_id = substr(e.digest, 1, 16)
+     WHERE e.job_id = ?1 AND (?2 IS NULL OR v.attempt_id = ?2)";
+
 fn evidence_row(r: &Row<'_>) -> rusqlite::Result<EvidenceRow> {
     Ok(EvidenceRow {
         evidence: r.get(0)?,
@@ -402,17 +412,18 @@ impl Journal {
     ) -> Result<(Vec<EvidenceRow>, u64), CommitError> {
         let attempt = attempt.map(AttemptId::to_bytes);
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {EVIDENCE_COLUMNS} FROM evidence v JOIN events e ON e.seq = v.seq
-             WHERE v.job_id = ?1 AND (?2 IS NULL OR v.attempt_id = ?2)
-             ORDER BY v.seq DESC LIMIT ?3"
+            "SELECT {EVIDENCE_COLUMNS} {EVIDENCE_OF_JOB} ORDER BY e.seq DESC LIMIT ?3"
         ))?;
         let mut rows = stmt
             .query_map(params![job.to_bytes(), attempt, limit], evidence_row)?
             .collect::<Result<Vec<_>, _>>()?;
         rows.reverse();
+        let shown = rows.len() as u64;
+        if shown < u64::from(limit) {
+            return Ok((rows, shown));
+        }
         let total: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM evidence
-             WHERE job_id = ?1 AND (?2 IS NULL OR attempt_id = ?2)",
+            &format!("SELECT COUNT(*) {EVIDENCE_OF_JOB}"),
             params![job.to_bytes(), attempt],
             |r| r.get(0),
         )?;

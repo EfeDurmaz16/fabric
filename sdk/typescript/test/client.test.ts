@@ -345,6 +345,23 @@ describe("the client", () => {
     expect(received).toHaveLength(1);
   });
 
+  test("never sends a list of files to a daemon that would take the few beside it for all", async () => {
+    const node = await fakeNode(async (connection) => {
+      await connection.read();
+      connection.send(welcome(["managed_import"]));
+    });
+    const client = new FabricClient({ socketPath: node.socketPath });
+    const error = await rejection(client.call({
+      op: "managed_import",
+      path: SystemPath.parse("/tmp/fabric-source-1"),
+      known: SNAPSHOT,
+    }));
+    expect(error).toBeInstanceOf(UnsupportedFieldError);
+    expect(error).toMatchObject({ capability: "managed_import.known" });
+    const [received] = await Promise.all(node.connections);
+    expect(received).toHaveLength(1);
+  });
+
   test("rejects an op the node does not list with Unsupported and sends no request", async () => {
     const node = await fakeNode(async (connection) => {
       await connection.read();
