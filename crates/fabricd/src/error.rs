@@ -339,6 +339,18 @@ pub enum NodeError {
         /// What failed.
         reason: String,
     },
+    /// A connected peer did not say in time whether it has the job.
+    #[error(
+        "{peer} is connected but did not answer within {waited_s} s, so job {job} may have moved there; it was not started here"
+    )]
+    PeerSilent {
+        /// The job.
+        job: JobId,
+        /// The peer.
+        peer: NodeId,
+        /// How long the node waited, in seconds.
+        waited_s: u64,
+    },
     /// The peer answered with something the protocol does not allow here.
     #[error("{peer} answered: {reason}")]
     Peer {
@@ -543,6 +555,15 @@ impl NodeError {
                 epoch: *epoch,
             },
             NodeError::Unreachable { peer, .. } => Reason::Unreachable { peer: *peer },
+            NodeError::PeerSilent {
+                job,
+                peer,
+                waited_s,
+            } => Reason::PeerSilent {
+                job: *job,
+                peer: *peer,
+                waited_s: *waited_s,
+            },
             NodeError::UnknownPeer(node) => Reason::UnknownPeer { node: *node },
             NodeError::Preflight(facts) => Reason::Preflight {
                 facts: facts.clone(),

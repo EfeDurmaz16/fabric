@@ -68,6 +68,8 @@ The resume carries the settings the session ran with, not the ones this Mac has 
 
 To bring the job back, run `fabric job resume <job>` on the first Mac. It pulls the job from the other one.
 
+If the other Mac is connected but does not answer, for example just after you closed its lid, `run` and `resume` stop with exit 83, because the job may run there. Try again in half a minute. If you know the job does not run there, add `--ignore-silent-peer`.
+
 ## When it refuses
 
 - Different Claude Code versions: `doctor` refuses the row for a Claude job; `fabric job move ... --force` (or `fabric job resume ... --force` for a pull) waives it and prints the row.

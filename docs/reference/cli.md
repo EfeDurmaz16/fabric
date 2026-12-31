@@ -433,9 +433,10 @@ Arguments:
   <JOB>  The job
 
 Options:
-      --headless       Run one turn without a terminal, print the answer and the session, and exit
-      --prompt <TEXT>  The first message to send; the goal for a new session
-      --yes            Run setup steps this node has not approved for the job, as the workspace now is, without asking
+      --headless            Run one turn without a terminal, print the answer and the session, and exit
+      --ignore-silent-peer  Run although a connected node did not say whether it has the job; it may then run on both
+      --prompt <TEXT>       The first message to send; the goal for a new session
+      --yes                 Run setup steps this node has not approved for the job, as the workspace now is, without asking
 
 Global Options: See `fabric --help`
 
@@ -477,12 +478,13 @@ Arguments:
   <JOB>  The job
 
 Options:
-      --force              Waive the preflight refusals that can be waived when pulling
-      --harness <HARNESS>  Continue under another harness: claude, codex, opencode, pi, gemini, cursor or acp:<program>
-      --headless           Run one turn without a terminal, print the answer and the session, and exit
-      --on <NODE>          The node that holds the job, when this node has never seen it
-      --prompt <TEXT>      The first message to send
-      --yes                Run setup steps this node has not approved for the job, as the workspace now is, without asking
+      --force               Waive the preflight refusals that can be waived when pulling
+      --harness <HARNESS>   Continue under another harness: claude, codex, opencode, pi, gemini, cursor or acp:<program>
+      --headless            Run one turn without a terminal, print the answer and the session, and exit
+      --ignore-silent-peer  Run although a connected node did not say whether it has the job; it may then run on both
+      --on <NODE>           The node that holds the job, when this node has never seen it
+      --prompt <TEXT>       The first message to send
+      --yes                 Run setup steps this node has not approved for the job, as the workspace now is, without asking
 
 Global Options: See `fabric --help`
 
