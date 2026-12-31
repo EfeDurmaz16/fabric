@@ -18,6 +18,7 @@ type Diff = { batch: string; alternatives: Output[] }
 type Props = {
   project: string
   batch: string
+  titles: Record<string, string>
   writable: boolean
   writing: (active: boolean) => void
   done: (message: string) => void
@@ -75,7 +76,14 @@ export function Review(props: Props) {
   return <BatchReview key={props.batch} {...props} />
 }
 
-function BatchReview({ project, batch, writable, writing, done }: Props) {
+function BatchReview({
+  project,
+  batch,
+  titles,
+  writable,
+  writing,
+  done,
+}: Props) {
   const path = `/api/batches/${encodeURIComponent(batch)}/diff`
   const [rows, setRows] = useState<Output[]>()
   const [selected, setSelected] = useState<string[]>([])
@@ -221,7 +229,9 @@ function BatchReview({ project, batch, writable, writing, done }: Props) {
                   }}
                 />
               )}{" "}
-              <code title={row.job}>{row.job.slice(-10)}</code>{" "}
+              <span title={row.job}>
+                {titles[row.job] ?? <code>{row.job.slice(-10)}</code>}
+              </span>{" "}
               <span className="muted">
                 {!row.input
                   ? "No verified output yet"

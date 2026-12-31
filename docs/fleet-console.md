@@ -315,15 +315,29 @@ or share the link. The tab holds permission to start jobs and edit this
 checkout. Restart the server for a fresh link. Ctrl+C stops the dashboard,
 leaving submitted jobs with the daemon.
 
+* **Overview** starts with what waits for you: a job with a question, or an
+  agent that is signed out. Then come the running jobs and your machines.
 * **Jobs** shows recent jobs across the local node, including other projects.
-  It polls every three seconds. **Runners** lists machines observed in those
-  jobs, not an inventory of idle machines.
+  It polls every three seconds, but not while its tab is hidden. Open a job
+  for its progress and **Stop**.
+  An agent's request for permission is
+  [decided in the terminal](agent-permission.md).
 * **New run** previews a plan. **Approve and run** submits it.
-* **Review** opens the batch. Expand files, select jobs, preview changes and
-  check the destination before applying. Only the launch checkout is writable.
-  Reload a batch link to revisit its specific jobs. The batch view compares
-  elapsed time with summed running time across attempts. Concurrent work
-  can make the sum larger. Neither value measures savings or a cloud bill.
+* **Reviews** lists the runs with finished jobs. Open one, expand files, select
+  jobs, preview changes and check the destination before applying. Only the
+  launch checkout is writable.
+* **Machines** lists this machine and the ones it knows. **Add a machine** makes
+  the `fabric join` line for the other one, as [`fabric invite`](guides/two-macs.md)
+  does. **Remove** ends the connection.
+* **Agents** shows where Claude Code and Codex are signed in. For the rest it
+  gives the command to run on that machine. Fabric never sees the login.
+
+A run has its own address, so a reload keeps it. Its page compares elapsed time
+with summed running time across attempts. Concurrent work can make the sum
+larger. Neither value measures savings or a cloud bill.
+
+The dashboard follows the light or dark setting of your system until you pick
+one at the bottom of the menu.
 
 The dashboard uses Laravel Rust and Inertia with React. Its assets ship inside
 its binary. It binds to loopback and requires a session cookie and

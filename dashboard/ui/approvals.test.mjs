@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, jest, mock, test } from "bun:test"
 import {
   matchesPreview,
   matchesPlacement,
@@ -137,4 +137,64 @@ test("only a new digest for the same verified selection is acceptable", () => {
     { applied: true },
   ])
     expect(verifiedSelection(preview, { ...result, ...change })).toBe(false)
+})
+
+test("a hidden tab stops asking and asks at once when it is shown", async () => {
+  // Enough of React to mount a hook without a browser.
+  let unmount
+  mock.module("react", () => ({
+    useCallback: (f) => f,
+    useEffect: (f) => (unmount = f()),
+    useState: (value) => [value, () => {}],
+  }))
+  const { useDetails, usePoll } = await import("./fleet")
+  const page = Object.assign(new EventTarget(), { hidden: false })
+  const fetch = mock(async () => Response.json({}))
+  Object.assign(globalThis, {
+    document: page,
+    fetch,
+    sessionStorage: { getItem: () => "token" },
+    window: globalThis,
+  })
+  const asked = async (times) => {
+    for (let i = 0; i < 20; i++) await Promise.resolve()
+    expect(fetch).toHaveBeenCalledTimes(times)
+    fetch.mockClear()
+  }
+  const turn = (hidden) => {
+    page.hidden = hidden
+    page.dispatchEvent(new Event("visibilitychange"))
+  }
+  const machine = { node: "node", this: true, connected: true }
+  jest.useFakeTimers()
+  try {
+    for (const [mount, every] of [
+      [() => usePoll("/api/fleet", 3000), 3000],
+      [() => useDetails([machine], true), 60_000],
+    ]) {
+      mount()
+      await asked(1)
+      turn(true)
+      for (let i = 0; i < 3; i++) {
+        jest.advanceTimersByTime(every)
+        await asked(0)
+      }
+      turn(false)
+      await asked(1)
+      // One timer goes on, and a short look away does not add to it.
+      turn(true)
+      turn(false)
+      await asked(0)
+      jest.advanceTimersByTime(every)
+      await asked(1)
+      turn(true)
+      jest.advanceTimersByTime(every)
+      unmount()
+      turn(false)
+      jest.advanceTimersByTime(every)
+      await asked(0)
+    }
+  } finally {
+    jest.useRealTimers()
+  }
 })

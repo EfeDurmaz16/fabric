@@ -1,12 +1,28 @@
 use axum::{Json, extract::Query, http::StatusCode};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap, env, ffi::OsString, path::PathBuf, process::Stdio, time::Duration,
+    collections::{BTreeMap, HashMap},
+    env,
+    ffi::OsString,
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    sync::{Mutex, Semaphore},
+    time::timeout,
+};
 
 const LIMIT: u64 = 8 << 20;
 static READERS: Semaphore = Semaphore::const_new(4);
+
+/// The jobs that were looked for, each with the title a listing gave it.
+type Titles = BTreeMap<String, Option<String>>;
+static TITLES: Mutex<Titles> = Mutex::const_new(BTreeMap::new());
+/// More jobs than one listing can hold.
+const KEPT: usize = 1 << 16;
 
 pub fn batch_id(name: &str) -> bool {
     lower_hex(name, 64)
@@ -73,31 +89,50 @@ fn project_activity(value: &Value) -> Option<Value> {
     Some(activity)
 }
 
-async fn command(args: &[&str]) -> Option<Value> {
-    let _permit = READERS.try_acquire().ok()?;
+/// A machine's facts. They have their own places, so the job list never waits
+/// for a tool on another machine. A comparison that finds a difference a move
+/// would refuse, such as another home directory, is a failure to the CLI. Its
+/// error line still holds the whole report, which is all that is asked here.
+pub(crate) async fn doctor(args: &[&str]) -> Option<Value> {
+    static DOCTORS: Semaphore = Semaphore::const_new(2);
+    let (done, out, err) = read(args, &DOCTORS, Duration::from_secs(30)).await?;
+    if done {
+        return serde_json::from_slice(&out).ok();
+    }
+    let mut refused: Value = serde_json::from_slice(&err).ok()?;
+    (refused["reason"] == "preflight").then(|| refused["data"].take())
+}
+
+pub(crate) async fn command(args: &[&str]) -> Option<Value> {
+    let (done, out, _) = read(args, &READERS, Duration::from_secs(10)).await?;
+    done.then(|| serde_json::from_slice(&out).ok())?
+}
+
+async fn read(
+    args: &[&str],
+    places: &'static Semaphore,
+    limit: Duration,
+) -> Option<(bool, Vec<u8>, Vec<u8>)> {
     let exe = env::var_os("FABRIC_BIN").unwrap_or_else(|| OsString::from("fabric"));
-    timeout(Duration::from_secs(10), async {
+    timeout(limit, async {
+        let _permit = places.acquire().await.ok()?;
         let mut child = Command::new(exe)
             .args(args)
             .arg("--json")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .ok()?;
-        let mut data = Vec::new();
-        let n = child
-            .stdout
-            .take()?
-            .take(LIMIT + 1)
-            .read_to_end(&mut data)
-            .await
-            .ok()?;
-        if n as u64 > LIMIT || !child.wait().await.ok()?.success() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut stdout = child.stdout.take()?.take(LIMIT + 1);
+        let mut stderr = child.stderr.take()?.take(LIMIT + 1);
+        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)).ok()?;
+        if out.len().max(err.len()) as u64 > LIMIT {
             return None;
         }
-        serde_json::from_slice(&data).ok()
+        Some((child.wait().await.ok()?.success(), out, err))
     })
     .await
     .ok()
@@ -132,6 +167,55 @@ fn read_batches(home: PathBuf) -> HashMap<String, String> {
         }
     }
     groups
+}
+
+/// The first line of each goal, to name a job by. The rest of a goal, like
+/// everything else the listing holds, stays here.
+fn titles(listing: &Value) -> Titles {
+    let jobs = listing["jobs"].as_array().into_iter().flatten();
+    jobs.filter_map(|job| {
+        let line = job["goal"].as_str()?.lines().find(|l| !l.trim().is_empty())?;
+        // Invisible and direction characters could make one job look like another.
+        let title: String = line
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(*c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff))
+            .take(160)
+            .collect();
+        Some((job["job"].as_str()?.to_owned(), Some(title)))
+    })
+    .collect()
+}
+
+/// Names each job. A job's goal never changes, so the jobs are listed only when
+/// there is one that was not looked for yet. Answers at the same time wait here
+/// and share the listing. A job without a name is still shown, so a failed
+/// listing is no error: the next answer tries again.
+async fn name_jobs(
+    fleet: &mut Value,
+    known: &Mutex<Titles>,
+    listing: impl Future<Output = Option<Value>>,
+) {
+    let Some(rows) = fleet["outcomes"].as_array_mut() else {
+        return;
+    };
+    let mut known = known.lock().await;
+    let mut jobs = rows.iter().filter_map(|row| row["job"].as_str());
+    if jobs.any(|job| !known.contains_key(job))
+        && let Some(listing) = listing.await
+    {
+        if known.len() > KEPT {
+            known.clear();
+        }
+        // The listing leaves out the oldest jobs, which a batch can still show.
+        for job in rows.iter().filter_map(|row| row["job"].as_str()) {
+            known.entry(job.to_owned()).or_default();
+        }
+        known.extend(titles(&listing));
+    }
+    for row in rows {
+        row["title"] = json!(row["job"].as_str().and_then(|job| known.get(job)));
+    }
 }
 
 fn project(ps: &Value, groups: &HashMap<String, String>) -> Option<Value> {
@@ -219,10 +303,12 @@ fn project_batch(ps: &Value, batch: &str) -> Option<Value> {
 async fn read_status(batch: Option<&str>) -> Value {
     // Ask for the exact batch even after it leaves the authority's list
     // window. A failed lookup must never fall back to unrelated jobs.
+    let listing = command(&["managed", "ls"]);
     if let Some(batch) = batch {
         if let Some(ps) = command(&["ps", batch]).await
-            && let Some(fleet) = project_batch(&ps, batch)
+            && let Some(mut fleet) = project_batch(&ps, batch)
         {
+            name_jobs(&mut fleet, &TITLES, listing).await;
             return json!({"fleet":fleet,"error":null});
         }
         return json!({"fleet":{"jobs":[],"outcomes":[],"left_out":0},"error":"Cannot read this batch. Check its ID and the Fabric home used by this dashboard."});
@@ -235,7 +321,8 @@ async fn read_status(batch: Option<&str>) -> Value {
             tokio::task::spawn_blocking(move || home.map(read_batches).unwrap_or_default())
                 .await
                 .unwrap_or_default();
-        if let Some(fleet) = project(&ps, &groups) {
+        if let Some(mut fleet) = project(&ps, &groups) {
+            name_jobs(&mut fleet, &TITLES, listing).await;
             return json!({"fleet":fleet,"error":null});
         }
     }
@@ -370,6 +457,68 @@ mod tests {
         ps["outcomes"][0]["activity"]["state"] = json!("private");
         let fleet = project(&ps, &HashMap::new()).unwrap();
         assert!(fleet["outcomes"][0].get("activity").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_job_is_named_by_the_first_line_of_its_goal() {
+        let listing = json!({"jobs":[
+            {"job":"J","goal":"\n Fix \u{202e}login\u{7}\nprivate","tasks":["private"]},
+            {"job":"K","goal":"x".repeat(500)},
+        ]});
+        let mut fleet = json!({"outcomes":[{"job":"J"},{"job":"K"},{"job":"L"}]});
+        name_jobs(&mut fleet, &Mutex::default(), async { Some(listing) }).await;
+        assert_eq!(fleet["outcomes"][0]["title"], "Fix login");
+        assert_eq!(fleet["outcomes"][1]["title"].as_str().unwrap().len(), 160);
+        assert!(fleet["outcomes"][2]["title"].is_null());
+        assert!(!fleet.to_string().contains("private"));
+    }
+
+    /// Names `jobs` from a listing of `listed`, or from one that fails.
+    /// Returns the titles and whether the jobs were listed.
+    async fn name(known: &Mutex<Titles>, jobs: &[&str], listed: Option<&[&str]>) -> (Value, bool) {
+        let rows = |key: &str, jobs: &[&str]| -> Vec<Value> {
+            jobs.iter().map(|job| json!({"job":job,key:job})).collect()
+        };
+        let mut fleet = json!({"outcomes":rows("state", jobs)});
+        let mut asked = false;
+        name_jobs(&mut fleet, known, async {
+            asked = true;
+            tokio::task::yield_now().await;
+            Some(json!({"jobs":rows("goal", listed?)}))
+        })
+        .await;
+        let titles = fleet["outcomes"].as_array().unwrap().iter();
+        (titles.map(|row| row["title"].clone()).collect(), asked)
+    }
+
+    #[tokio::test]
+    async fn jobs_are_listed_again_only_for_one_not_seen_before() {
+        let known = Mutex::default();
+        // A failed listing leaves a job without its name until the next answer.
+        assert_eq!(name(&known, &["A"], None).await, (json!([null]), true));
+        let window = Some(&["A", "B"][..]);
+        assert_eq!(name(&known, &["A"], window).await, (json!(["A"]), true));
+        // The listing leaves out OLD, which is not looked for again.
+        let named = (json!(["A", null]), true);
+        assert_eq!(name(&known, &["A", "OLD"], window).await, named);
+        let named = (json!(["A", null]), false);
+        assert_eq!(name(&known, &["A", "OLD"], None).await, named);
+        assert_eq!(name(&known, &["B"], None).await, (json!(["B"]), false));
+        // Two answers at the same time share one listing.
+        let two = tokio::join!(
+            name(&known, &["C"], Some(&["C"])),
+            name(&known, &["A", "C"], Some(&["C"])),
+        );
+        assert_eq!(two, ((json!(["C"]), true), (json!(["A", "C"]), false)));
+    }
+
+    #[tokio::test]
+    async fn names_of_jobs_that_are_gone_do_not_pile_up() {
+        let gone = (0..=KEPT).map(|n| (n.to_string(), None)).collect();
+        let known = Mutex::new(gone);
+        let named = name(&known, &["A", "OLD"], Some(&["A"])).await;
+        assert_eq!(named, (json!(["A", null]), true));
+        assert_eq!(known.lock().await.len(), 2);
     }
 
     #[test]
