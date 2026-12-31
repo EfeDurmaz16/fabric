@@ -180,6 +180,32 @@ pub(crate) fn run(home: &Path, command: &Command, run: &contract::Run) -> Result
     }
 }
 
+/// The skill files under `home` that Fabric wrote and nobody edited.
+pub(crate) fn written(home: &Path) -> Vec<PathBuf> {
+    places(home)
+        .into_iter()
+        .flatten()
+        .map(|(path, _)| path)
+        .filter(|path| matches!(look(path), Ok(State::Unchanged | State::Outdated)))
+        .collect()
+}
+
+/// Removes a file `written` named, and its directory when that is then empty.
+pub(crate) fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        // One place can be a link to the other.
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("remove {}", path.display()));
+        }
+        _ => {}
+    }
+    // What the user keeps there stays.
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
 fn add(skills: &mut [Skill]) -> Result<()> {
     // Looked at before the first write, so a refusal changes nothing.
     if let Some(theirs) = skills.iter().find(|s| s.state == State::NotOurs) {
@@ -212,17 +238,8 @@ fn remove(skills: &mut [Skill]) -> Result<()> {
         if !matches!(skill.state, State::Unchanged | State::Outdated) {
             continue;
         }
-        match std::fs::remove_file(&skill.path) {
-            // One place can be a link to the other.
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("remove {}", skill.path.display()));
-            }
-            _ => skill.state = State::Removed,
-        }
-        // Only an empty directory goes; what the user keeps there stays.
-        if let Some(dir) = skill.path.parent() {
-            let _ = std::fs::remove_dir(dir);
-        }
+        remove_file(&skill.path)?;
+        skill.state = State::Removed;
     }
     Ok(())
 }

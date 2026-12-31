@@ -122,7 +122,7 @@ pub enum RpcError {
     Deadline(Duration),
     /// The peer speaks another protocol version.
     #[error(
-        "it runs Fabric {version}, which this machine's Fabric cannot work with (protocol {theirs}, here {ours}); install the same version on both"
+        "it runs Fabric {version}, which this machine's Fabric cannot work with (protocol {theirs}, here {ours}); run fabric update on the older one"
     )]
     ProtocolVersion {
         /// The peer.

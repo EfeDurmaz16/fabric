@@ -26,6 +26,14 @@ const ELSEWHERE: &[(&str, &str)] = &[
         "scripts/zero-fleet-smoke.py: fresh setup and a second check",
     ),
     (
+        "update",
+        "update.rs: update_replaces_both_programs_and_leaves_the_node_alone",
+    ),
+    (
+        "uninstall",
+        "uninstall.rs: uninstall_takes_only_what_the_installer_put_there",
+    ),
+    (
         "node rename",
         "names.rs: a_machine_is_shown_and_named_by_its_name",
     ),

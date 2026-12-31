@@ -26,8 +26,37 @@ In releases after 0.5.0:
 
 - both ways also install the dashboard. Run `fabric dashboard` in your project to open it.
 - there is a build for Linux arm64 with glibc 2.35 or newer.
+- the installer makes a new terminal find `fabric`, and `fabric update` and `fabric uninstall` exist. [Update and uninstall](#update-and-uninstall) says what each one changes.
 
-Release 0.5.0 has neither. For its dashboard, install the [fleet bundle](../fleet-install.md), which also has the Capsule bridge.
+Release 0.5.0 has none of these. For its dashboard, install the [fleet bundle](../fleet-install.md), which also has the Capsule bridge.
+
+## Update and uninstall
+
+This section is about releases after 0.5.0.
+
+**The PATH line.** When `~/.local/bin` is not on your `PATH`, the installer adds one line to the end of your shell's startup file and prints both. The line ends in `# Added by the Fabric installer`. The file is `.zshrc` for zsh, `.bashrc` for bash on Linux, the first of `.bash_profile`, `.bash_login` and `.profile` for bash on macOS, and `config.fish` for fish. If the file is a symlink or cannot be written, or your shell is another one, the installer changes nothing and prints the line for you to add. Two options go after `sh -s --` in the install command:
+
+- `--no-modify-path` leaves the startup file alone.
+- `--non-interactive` asks nothing. Without it, an install in a terminal asks whether to run `fabric init` next. In CI, or with no terminal, it never asks.
+
+**Update.**
+
+```sh
+fabric update --check   # is there a newer release?
+fabric update
+```
+
+It downloads the newest release, checks it, and replaces `fabric` and `fabric-dashboard` together. If a check fails, the installed files stay as they were. [What an update trusts](../release.md#what-an-update-trusts) names each check and its limits. A node that is running keeps the version it started with, and its jobs go on; the command says how to restart it. Homebrew and Cargo update their own installs, so there the command changes nothing and names the one to run.
+
+**Uninstall.**
+
+```sh
+fabric uninstall
+```
+
+It lists what goes and what stays, then asks. It removes the two programs, if they are still the files the installer put there, the PATH line, the file that starts the node at login, and the skill files `fabric skills add` wrote, unless you edited them. It refuses while a node or an agent works, and says how to stop it. In a script it needs `--yes`.
+
+It keeps `~/.fabric`, which has this machine's identity key and its job history. `--delete-state` deletes that too, after a second question. The files your jobs work on, in `~/fabric/jobs`, always stay.
 
 ## Download a release
 
@@ -51,6 +80,8 @@ mkdir -p ~/.local/bin && cp "fabric-$target/fabric" ~/.local/bin/
 export PATH="$HOME/.local/bin:$PATH"
 fabric --version
 ```
+
+`fabric update` and `fabric uninstall` do not change a copy you placed by hand.
 
 **macOS Gatekeeper.** The binaries are unsigned and lack notarization. If macOS blocks an archive you downloaded using a browser, verify it first and clear quarantine on the extracted directory:
 

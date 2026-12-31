@@ -84,7 +84,18 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up a node",
         &[
-            "init", "stop", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo",
+            "init",
+            "stop",
+            "invite",
+            "join",
+            "connect",
+            "serve",
+            "node",
+            "doctor",
+            "gc",
+            "demo",
+            "update",
+            "uninstall",
         ],
     ),
     (
@@ -241,6 +252,20 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
         &[("Try Mac and Linux workers", "fabric demo herdr")],
     ),
     ("init", &[("Check the local worker", "fabric init --check")]),
+    (
+        "update",
+        &[
+            ("Update to the newest release", "fabric update"),
+            ("Only look for a newer release", "fabric update --check"),
+        ],
+    ),
+    (
+        "uninstall",
+        &[
+            ("Remove Fabric and keep its data", "fabric uninstall"),
+            ("Remove the data too", "fabric uninstall --delete-state"),
+        ],
+    ),
     (
         "invite",
         &[
@@ -2070,7 +2095,12 @@ impl Run {
                 label: "Approve and run again".to_owned(),
                 argv: self.again_with("--yes"),
                 when: Some(
-                    "Only after a human approves: runs the setup steps this node has not run for the job".to_owned(),
+                    if self.path() == "fabric uninstall" {
+                        "Only after a human approves: removes the files the message names"
+                    } else {
+                        "Only after a human approves: runs the setup steps this node has not run for the job"
+                    }
+                    .to_owned(),
                 ),
             })
         } else if refused.code == "peer_silent" {

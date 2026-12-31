@@ -101,7 +101,7 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
                     .map(|version| {
                         let here = env!("CARGO_PKG_VERSION");
                         let cannot = if peer.incompatible {
-                            "; the two cannot work together, so install the same version on both"
+                            "; the two cannot work together, so run fabric update on the older one"
                         } else {
                             ""
                         };

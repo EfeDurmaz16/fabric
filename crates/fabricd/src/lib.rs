@@ -11,6 +11,8 @@
 //! anything acts on it, so a `kill -9` at any point leaves state the next
 //! command finishes or refuses with the command that resolves it.
 
+mod agents;
+pub use agents::agents_at_work;
 mod audit;
 mod authority;
 pub use authority::unfinished_jobs;

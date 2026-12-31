@@ -79,6 +79,7 @@ mod gateway;
 mod gc;
 mod guard;
 mod init;
+mod install;
 mod invite;
 mod llms;
 mod login;
@@ -91,6 +92,8 @@ mod setup;
 mod skills;
 mod stop;
 mod terminal;
+mod uninstall;
+mod update;
 mod workspace;
 
 /// Move a development job between your machines and harnesses.
@@ -108,6 +111,10 @@ enum Command {
     Demo(demo::Commands),
     /// Prepare a private local fleet and check the harness.
     Init(init::Args),
+    /// Replace this Fabric with the newest release.
+    Update(update::Args),
+    /// Remove this Fabric from the machine. It keeps your jobs and this machine's identity.
+    Uninstall(uninstall::Args),
     /// Stop this machine's node. It asks first when jobs run here.
     Stop(stop::Args),
     /// Let another machine join this one: print a code that works once, for 10 minutes.
@@ -873,6 +880,8 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Diff(args) => Box::pin(managed::diff::run(&client, args, run)).await,
         Command::Ps(args) => Box::pin(managed::ps::run(&client, args, run)).await,
         Command::Init(args) => Box::pin(init::run(args, run)).await,
+        Command::Update(args) => Box::pin(update::run(&args, run)).await,
+        Command::Uninstall(args) => Box::pin(uninstall::run(&args, run)).await,
         Command::Stop(args) => stop::run(&client, &state, &args, run).await,
         Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
         Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
@@ -904,31 +913,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor { peer, job, model } => {
-            let request = Request::Doctor {
-                peer,
-                job,
-                env: Some(ClientEnv::current()?),
-            };
-            let mut reply = ask(&client, &request, run.notes()).await?;
-            doctor::add_hints(&mut reply, &home, model.as_ref());
-            // The node reports; a row or a path that would stop a move
-            // still fails the command, as a preflight does. In words the
-            // rows print first; under `--json` they are the failure's data.
-            if let Reply::Doctor {
-                report: DoctorReport::Compared { rows, carry, .. },
-            } = &reply
-                && let Some(message) = render::refused_move(rows, carry.as_ref())
-            {
-                let mut refused = Refused::local(RefusalKind::NeedsForce, "preflight", message);
-                if run.modes.json {
-                    refused.data = Some(render::document(&reply, None));
-                } else {
-                    answer(run, &reply, None)?;
-                }
-                return Err(refused.into());
-            }
-            answer(run, &reply, None)?;
-            Ok(ExitCode::SUCCESS)
+            diagnose(&client, &home, (peer, job), model.as_ref(), run).await
         }
         Command::Job(command) => job(&client, &state, &home, command, run).await,
         Command::Managed(managed::ManagedCommand::Branch(args)) => {
@@ -953,6 +938,41 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Inspect(args) => audit::inspect(&client, args, run).await,
         Command::Audit(command) => audit::audit(&client, command, run).await,
     }
+}
+
+/// `fabric doctor`: this machine, or what a move to a peer would meet.
+async fn diagnose(
+    client: &Client,
+    home: &Path,
+    (peer, job): (Option<NodeId>, Option<JobId>),
+    model: Option<&fabric_harness::ModelName>,
+    run: &contract::Run,
+) -> Result<ExitCode> {
+    let request = Request::Doctor {
+        peer,
+        job,
+        env: Some(ClientEnv::current()?),
+    };
+    let mut reply = ask(client, &request, run.notes()).await?;
+    doctor::add_hints(&mut reply, home, model);
+    // The node reports; a row or a path that would stop a move
+    // still fails the command, as a preflight does. In words the
+    // rows print first; under `--json` they are the failure's data.
+    if let Reply::Doctor {
+        report: DoctorReport::Compared { rows, carry, .. },
+    } = &reply
+        && let Some(message) = render::refused_move(rows, carry.as_ref())
+    {
+        let mut refused = Refused::local(RefusalKind::NeedsForce, "preflight", message);
+        if run.modes.json {
+            refused.data = Some(render::document(&reply, None));
+        } else {
+            answer(run, &reply, None)?;
+        }
+        return Err(refused.into());
+    }
+    answer(run, &reply, None)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn serve(
