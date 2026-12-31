@@ -320,10 +320,7 @@ async fn pass_with_pool(
                             .create_pin
                             .is_some_and(|pin| full_pins.contains(&pin))
                             || seen.failed.contains(&key)
-                            || seen
-                                .probe_again
-                                .get(&key)
-                                .is_some_and(|next| Instant::now() < *next)
+                            || seen.waits(key)
                         {
                             continue;
                         }
@@ -410,6 +407,13 @@ async fn pass_with_pool(
 }
 
 impl Seen {
+    /// Whether it is too early to ask the machines for this create again.
+    fn waits(&self, key: (JobId, OperationId)) -> bool {
+        self.probe_again
+            .get(&key)
+            .is_some_and(|next| Instant::now() < *next)
+    }
+
     fn back_off_pending_read(&mut self) {
         // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
         let next = Instant::now() + RETRY;
