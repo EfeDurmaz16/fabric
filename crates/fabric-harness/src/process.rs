@@ -1580,17 +1580,30 @@ mod tests {
                     "{wiring:?}: the harness ran after its hold ended"
                 );
 
-                let (_dir, ran, mut late) = hold_marker(ENDS, wiring);
-                late.hold_settled().await;
-                let status = ends(&mut late).await;
-                assert!(!status.success(), "{wiring:?}: {status}");
-                let err = late.release().unwrap_err();
+                // On Linux a process that another test starts holds a copy of
+                // the pipe's read end until its exec, and the line is then
+                // written though the trampoline is gone: take a fresh hold.
+                let deadline = tokio::time::Instant::now() + ENDS_WITHIN;
+                let (late, err) = loop {
+                    let (_dir, ran, mut late) = hold_marker(ENDS, wiring);
+                    late.hold_settled().await;
+                    let status = ends(&mut late).await;
+                    assert!(!status.success(), "{wiring:?}: {status}");
+                    let released = late.release();
+                    assert!(!ran.exists(), "{wiring:?}");
+                    if let Err(err) = released {
+                        break (late, err);
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "{wiring:?}: no release failed after its hold ended"
+                    );
+                };
                 assert!(
                     matches!(err, HarnessError::Spawn { .. }),
                     "{wiring:?}: {err}"
                 );
                 assert!(late.is_held(), "{wiring:?}: a failed release still holds");
-                assert!(!ran.exists(), "{wiring:?}");
             }
         }
 
