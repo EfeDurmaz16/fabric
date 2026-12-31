@@ -206,11 +206,15 @@ pub enum Op {
     NodeJoin,
     /// [`Request::NodeRemove`].
     NodeRemove,
+    /// [`Request::NodeStop`].
+    NodeStop,
+    /// [`Request::NodeClose`].
+    NodeClose,
 }
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 54] = [
+    pub const ALL: [Op; 56] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -265,6 +269,8 @@ impl Op {
         Op::NodeInvite,
         Op::NodeJoin,
         Op::NodeRemove,
+        Op::NodeStop,
+        Op::NodeClose,
     ];
 
     /// The op's name on the wire: the request's `op` and the reply's `kind`.
@@ -325,6 +331,8 @@ impl Op {
             Op::NodeInvite => "node_invite",
             Op::NodeJoin => "node_join",
             Op::NodeRemove => "node_remove",
+            Op::NodeStop => "node_stop",
+            Op::NodeClose => "node_close",
         }
     }
 }
@@ -815,6 +823,18 @@ pub enum Request {
         /// The node to unpair.
         #[serde(with = "text")]
         node: NodeId,
+    },
+    /// Undoes what [`Request::NodeInvite`] opened: closes the open invite
+    /// and every listener other machines reach. Live connections go on until
+    /// they end. The caller keeps the change for the next start.
+    NodeClose,
+    /// Ends the node's own process once this is answered, so a client never
+    /// has to signal a pid that may belong to another program by now.
+    NodeStop {
+        /// Stop though jobs run here; without it that is refused as
+        /// [`Reason::JobsRunning`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// Makes a job from a repository, rooted at `~/fabric/jobs/<id>/work`.
     JobNew {
@@ -1644,6 +1664,8 @@ impl Request {
             | Request::NodeInvite { .. }
             | Request::NodeJoin { .. }
             | Request::NodeRemove { .. }
+            | Request::NodeStop { .. }
+            | Request::NodeClose
             | Request::JobNew { .. }
             | Request::JobList
             | Request::JobStatus { .. }
@@ -1701,6 +1723,8 @@ impl Request {
             Request::NodeInvite { .. } => Op::NodeInvite,
             Request::NodeJoin { .. } => Op::NodeJoin,
             Request::NodeRemove { .. } => Op::NodeRemove,
+            Request::NodeStop { .. } => Op::NodeStop,
+            Request::NodeClose => Op::NodeClose,
             Request::JobNew { .. } => Op::JobNew,
             Request::JobList => Op::JobList,
             Request::JobStatus { .. } => Op::JobStatus,
@@ -2080,6 +2104,10 @@ pub enum Reply {
     NodeJoin(Paired),
     /// For [`Request::NodeRemove`].
     NodeRemove(Unpaired),
+    /// For [`Request::NodeStop`].
+    NodeStop(Stopping),
+    /// For [`Request::NodeClose`].
+    NodeClose(Closed),
     /// For [`Request::JobNew`].
     JobNew(JobCreated),
     /// For [`Request::JobList`].
@@ -2221,6 +2249,8 @@ impl Reply {
             Reply::NodeInvite(_) => Op::NodeInvite,
             Reply::NodeJoin(_) => Op::NodeJoin,
             Reply::NodeRemove(_) => Op::NodeRemove,
+            Reply::NodeStop(_) => Op::NodeStop,
+            Reply::NodeClose(_) => Op::NodeClose,
             Reply::JobNew(_) => Op::JobNew,
             Reply::JobList(_) => Op::JobList,
             Reply::JobStatus(_) => Op::JobStatus,
@@ -3860,6 +3890,10 @@ pub struct NodeIdentity {
     pub node: NodeId,
     /// The address both transports listen on.
     pub listen: SocketAddr,
+    /// What people call it here: a label, never an identity. Two nodes may
+    /// have one name. Absent when it has none, or from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A peer just paired.
@@ -3871,6 +3905,10 @@ pub struct Paired {
     /// The address this node dials it at; absent when this node never dials it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
+    /// What people call it here: a label, never an identity. Two nodes may
+    /// have one name. Absent when it has none, or from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A join code. It lets its holder pair a machine with the node that made
@@ -3907,6 +3945,25 @@ pub struct Unpaired {
     pub node: NodeId,
     /// Whether it was paired before.
     pub removed: bool,
+}
+
+/// A node that stops now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopping {
+    /// The node.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// How many jobs ran here when it was told to stop.
+    pub jobs: u64,
+}
+
+/// A node that other machines cannot dial any more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closed {
+    /// Where the node listens now, on this machine only.
+    pub listen: SocketAddr,
+    /// The addresses it stopped listening on; empty when there were none.
+    pub closed: Vec<SocketAddr>,
 }
 
 /// An open invite.
@@ -3947,6 +4004,19 @@ pub struct Peer {
     pub addrs: Vec<String>,
     /// Whether a session with it is open now.
     pub connected: bool,
+    /// What people call it here: a label, never an identity. Two nodes may
+    /// have one name. Absent when it has none, or from an older node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When it and this node paired with a join code, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_ms: Option<u64>,
+    /// The Fabric it ran when it last connected since this node started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Whether that Fabric and this node's cannot work together.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incompatible: bool,
 }
 
 /// A peer's answer to a ping.
@@ -5648,6 +5718,11 @@ pub enum Reason {
     InviteRefused,
     /// This node has no address another machine could join at.
     NoInviteAddress,
+    /// Jobs run on this node, which a stop would cut off.
+    JobsRunning {
+        /// How many.
+        jobs: u64,
+    },
     /// A peer answered with something the protocol does not allow here.
     Peer {
         /// The peer.
@@ -5847,6 +5922,7 @@ impl Reason {
             }
             Reason::Preflight { .. }
             | Reason::CarryRefused { .. }
+            | Reason::JobsRunning { .. }
             | Reason::StealNeedsForce { .. } => RefusalKind::NeedsForce,
             Reason::HarnessRunning { .. }
             | Reason::HarnessGone { .. }

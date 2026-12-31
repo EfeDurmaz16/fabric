@@ -217,8 +217,11 @@ async fn run(node: Arc<Node>, request: Request, mut stream: UnixStream) {
         return;
     }
     let (live, made) = events(frame::encode::<Answer>);
-    let command = async move { node.handle(request, Out::streaming(live)).await };
+    let serving = Arc::clone(&node);
+    let command = async move { serving.handle(request, Out::streaming(live)).await };
     relay(command, made, stream).await;
+    // After the answer, so the client that asked for a stop reads it.
+    node.stop_if_asked();
 }
 
 /// Returns once the client closed its connection, or sent more than its one request.
@@ -342,6 +345,7 @@ fn lossy(reason: Reason) -> Reason {
         | Reason::BadAddress { .. }
         | Reason::InviteRefused
         | Reason::NoInviteAddress
+        | Reason::JobsRunning { .. }
         | Reason::Peer { .. }
         | Reason::Fetch { .. }
         | Reason::PeerAhead { .. }

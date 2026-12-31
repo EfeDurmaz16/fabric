@@ -16,10 +16,12 @@
 //!
 //! Each operation measures only the tools whose facts it reads
 //! ([`Probes`]), so a fact it did not ask for is absent too; each set of
-//! tools is tested against the function that reads the facts. A login is
-//! measured only where it gates a move or a resume target, never by a
+//! tools is tested against the function that reads the facts. A login fact
+//! is measured only where it gates a move or a resume target, never by a
 //! suspend. Every measure runs its probes anew and keeps no answer for the
-//! next ([`NodeFacts::measure`]).
+//! next ([`NodeFacts::measure`]). A placement asks about a login apart
+//! from the facts ([`signed_in`]), and `placement::readiness` says how long
+//! that answer is kept.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -912,6 +914,32 @@ async fn probe_command(
     };
     tracing::debug!(?binary, ?args, done = answer.is_ok(), "measured");
     answer.ok().flatten()
+}
+
+/// Whether the agent behind `login`, a login probe, says somebody is signed
+/// in: exit 0 is yes and exit 1 is no, as `claude auth status` and `codex
+/// login status` answer. Another code, a signal, a program that is not
+/// there and no answer `within` the bound say nothing: `None`. Only the
+/// exit code is read, never the account the command prints.
+pub(crate) async fn signed_in(
+    home: &Path,
+    env: &ToolEnv,
+    login: Tool,
+    within: Duration,
+) -> Option<bool> {
+    let binary = find_on_path(login.program(), env.path_var())?;
+    let &(_, args, probe) = login.commands().first()?;
+    let inherited: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let mut child = start(&binary, args, probe, (env, home, &inherited), &Null::open())?;
+    let status = tokio::time::timeout(within, child.wait())
+        .await
+        .ok()?
+        .ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
 }
 
 /// Starts one measuring command, or `None` if it could not start; the

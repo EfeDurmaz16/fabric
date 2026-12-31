@@ -37,6 +37,7 @@ use fabric_core::managed::launch::{
     TaskLaunch,
 };
 use fabric_core::managed::placement::PathLayout;
+use fabric_core::managed::readiness::UsageLimit;
 use fabric_core::managed::{
     AllowedFidelity, AttemptId, DrainBudget, ExitOutcome, Fidelity, GrantToken, NodeAdvert,
     Observation, OperationId, Program, ReceiptStatus, TaskClass, TaskReceipt,
@@ -184,6 +185,8 @@ impl HarnessPlan {
 pub(crate) struct HarnessExit {
     code: Option<i32>,
     turn_ok: bool,
+    /// The usage limit of this node's account that ended the turn.
+    limit: Option<UsageLimit>,
 }
 
 /// A harness process its adapter started held in a group of its own.
@@ -972,7 +975,7 @@ impl Runner {
                             return Err(Ended::Stale(verdict));
                         }
                     }
-                    HarnessExit { code, turn_ok } = &mut exit => {
+                    HarnessExit { code, turn_ok, limit } = &mut exit => {
                         // Step 8: the harness ended; what still runs is stopped.
                         let mut receipts = self.executor.stop(attempt, budget).await.unwrap_or_default();
                         for receipt in &mut receipts {
@@ -980,6 +983,12 @@ impl Runner {
                                 receipt.status = ReceiptStatus::Exited;
                                 receipt.exit = code;
                                 receipt.interrupted = false;
+                                if let Some(limit) = &limit {
+                                    // The authority and the clients read the
+                                    // reason back; the outcome stays a failure.
+                                    receipt.status = ReceiptStatus::Blocked { reason: limit.to_string() };
+                                    receipt.exit = None;
+                                }
                             }
                         }
                         let capture = turn_ok && code == Some(0) && request.intent.acceptance.iter()
@@ -1561,7 +1570,48 @@ impl NodeHost {
 struct AdapterHarness(
     fabric_harness::Running,
     Option<tokio::task::JoinHandle<bool>>,
+    Account,
 );
+
+/// How long a failed turn's output is awaited after its process ended.
+const LAST_OUTPUT: Duration = Duration::from_secs(2);
+
+/// The turn as the account it runs on sees it: what its end says of the
+/// next turn on this node (`placement::readiness`).
+struct Account {
+    node: std::sync::Weak<crate::node::Node>,
+    harness: HarnessKind,
+    /// The job brought its own account, so its end says nothing of this node's.
+    own: bool,
+    /// The failure the turn printed, from the task that reads its output.
+    failure: Option<tokio::task::JoinHandle<Option<String>>>,
+}
+
+impl Account {
+    /// Records how the turn that exited with `code` ended, and returns the
+    /// usage limit that ended it. The failure text goes no further.
+    async fn settle(self, code: Option<i32>) -> Option<UsageLimit> {
+        let node = self.node.upgrade().filter(|_| !self.own)?;
+        let code = code?;
+        node.readiness.turn_ended(&self.harness, code == 0).await;
+        if code == 0 {
+            return None;
+        }
+        let failure = tokio::time::timeout(LAST_OUTPUT, self.failure?).await;
+        let failure = failure.ok()?.ok()??;
+        let limit = fabric_harness::usage_limit::UsageLimit::read(
+            &self.harness,
+            &failure,
+            crate::clock::now_ms(),
+        )?;
+        node.readiness.limited(&self.harness, limit.resets_ms);
+        Some(UsageLimit {
+            agent: self.harness.to_string(),
+            node: node.id,
+            until_ms: limit.resets_ms,
+        })
+    }
+}
 
 impl HarnessProcess for AdapterHarness {
     fn pid(&self) -> u32 {
@@ -1571,7 +1621,7 @@ impl HarnessProcess for AdapterHarness {
         self.0.release().map_err(|e| e.to_string())
     }
     fn wait(self: Box<Self>) -> BoxFuture<'static, HarnessExit> {
-        let Self(mut running, turn) = *self;
+        let Self(mut running, turn, account) = *self;
         Box::pin(async move {
             let code = running
                 .child_mut()
@@ -1595,7 +1645,12 @@ impl HarnessProcess for AdapterHarness {
                     ok
                 }
             };
-            HarnessExit { code, turn_ok }
+            let limit = account.settle(code).await;
+            HarnessExit {
+                code,
+                turn_ok,
+                limit,
+            }
         })
     }
 }
@@ -1691,7 +1746,7 @@ async fn native_offer(
         snapshot: request.initial_checkpoint,
         secrets: Vec::new(),
     };
-    let advert = crate::placement::advert_from_wire(&node.own_advert(&wire).await);
+    let advert = crate::placement::advert_from_wire(&node.installed_advert(&wire).await);
     let harness_env = node
         .harness_env(&node.node_env())
         .map_err(|e| e.to_string())?;
@@ -1760,6 +1815,46 @@ fn set_aside(root: &std::path::Path, attempt: AttemptId) -> Result<(), String> {
         .ok_or_else(|| format!("{} has no name", root.display()))?;
     let aside = root.with_file_name(format!("{name}.before-{attempt}"));
     std::fs::rename(root, &aside).map_err(|e| format!("{}: {e}", root.display()))
+}
+
+/// Reads the turn a headless harness prints to its end: for its session,
+/// which `capturer` keeps, and its failure, which it returns. The rest is
+/// dropped, so a full pipe never stops the harness.
+async fn read_turn(
+    stdout: tokio::process::ChildStdout,
+    harness: HarnessKind,
+    capturer: Arc<crate::capturer::NodeCapturer>,
+    recent: activity::Recent,
+    token: GrantToken,
+    launch_start: Instant,
+) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+
+    let read_line: Option<fn(&mut fabric_harness::TurnReport, &str) -> bool> = match harness {
+        HarnessKind::ClaudeCode => Some(fabric_harness::claude::ClaudeCode::read_headless_line),
+        HarnessKind::OpenCode => Some(fabric_harness::opencode::OpenCode::read_headless_line),
+        HarnessKind::Pi => Some(fabric_harness::pi::Pi::read_headless_line),
+        HarnessKind::GeminiCli => Some(fabric_harness::gemini::GeminiCli::read_headless_line),
+        HarnessKind::CursorAgent => Some(fabric_harness::cursor::CursorAgent::read_headless_line),
+        HarnessKind::Codex => {
+            return activity::capture_codex(stdout, &capturer, Some(&recent), token, launch_start)
+                .await;
+        }
+        HarnessKind::Acp { .. } => None,
+    };
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let mut report = fabric_harness::TurnReport::default();
+    let mut named = false;
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(read) = read_line {
+            read(&mut report, &line);
+            if !named && let Some(session) = report.session.clone() {
+                capturer.set_session(token.attempt, session);
+                named = true;
+            }
+        }
+    }
+    report.failure
 }
 
 impl Host for NodeHost {
@@ -1889,6 +1984,9 @@ impl Host for NodeHost {
             let token = plan.token;
             let recent = node.runner.first_activity.clone();
             let adapter = plan.managed_adapter(&harness_env, &node.runner, launch_start)?;
+            let own = crate::placement::readiness::own_account(
+                plan.env.iter().map(|(name, _)| name.as_str()),
+            );
             let env = HarnessPlan::environment(plan.env);
             let launch = fabric_harness::Launch::Headless {
                 resume: plan.resume,
@@ -1899,57 +1997,20 @@ impl Host for NodeHost {
                 .await
                 .map_err(|e| e.to_string())?;
             drop(env);
-            // A headless harness prints its turn; it is read for the
-            // session and dropped, so a full pipe never stops the harness.
-            let read_line: Option<fn(&mut fabric_harness::TurnReport, &str) -> bool> =
-                match plan.harness {
-                    HarnessKind::ClaudeCode => {
-                        Some(fabric_harness::claude::ClaudeCode::read_headless_line)
-                    }
-                    HarnessKind::OpenCode => {
-                        Some(fabric_harness::opencode::OpenCode::read_headless_line)
-                    }
-                    HarnessKind::Pi => Some(fabric_harness::pi::Pi::read_headless_line),
-                    HarnessKind::GeminiCli => {
-                        Some(fabric_harness::gemini::GeminiCli::read_headless_line)
-                    }
-                    HarnessKind::CursorAgent => {
-                        Some(fabric_harness::cursor::CursorAgent::read_headless_line)
-                    }
-                    HarnessKind::Codex | HarnessKind::Acp { .. } => None,
-                };
             let capturer = Arc::clone(&self.capturer);
             let attempt = plan.token.attempt;
-            if let Some(stdout) = running.child_mut().stdout.take() {
+            let failure = running.child_mut().stdout.take().map(|stdout| {
                 let recent = node.runner.first_activity.clone();
-                let codex = plan.harness == HarnessKind::Codex;
-                tokio::spawn(async move {
-                    use tokio::io::AsyncBufReadExt;
-                    if codex {
-                        activity::capture_codex(
-                            stdout,
-                            &capturer,
-                            Some(&recent),
-                            plan.token,
-                            launch_start,
-                        )
-                        .await;
-                        return;
-                    }
-                    let mut lines = tokio::io::BufReader::new(stdout).lines();
-                    let mut report = fabric_harness::TurnReport::default();
-                    let mut named = false;
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if let Some(read) = read_line {
-                            read(&mut report, &line);
-                            if !named && let Some(session) = report.session.clone() {
-                                capturer.set_session(attempt, session);
-                                named = true;
-                            }
-                        }
-                    }
-                });
-            }
+                let kind = plan.harness.clone();
+                tokio::spawn(read_turn(
+                    stdout,
+                    kind,
+                    capturer,
+                    recent,
+                    token,
+                    launch_start,
+                ))
+            });
             if let Some(stderr) = running.child_mut().stderr.take() {
                 tokio::spawn(async move {
                     let mut stderr = stderr;
@@ -1975,7 +2036,13 @@ impl Host for NodeHost {
                     false
                 })
             });
-            Ok(Box::new(AdapterHarness(running, turn)) as Box<dyn HarnessProcess>)
+            let account = Account {
+                node: self.node.clone(),
+                harness: plan.harness,
+                own,
+                failure,
+            };
+            Ok(Box::new(AdapterHarness(running, turn, account)) as Box<dyn HarnessProcess>)
         })
     }
 
@@ -2263,6 +2330,7 @@ pub(crate) mod tests {
                 HarnessExit {
                     code,
                     turn_ok: true,
+                    limit: None,
                 }
             })
         }
@@ -3869,6 +3937,7 @@ pub(crate) mod tests {
                 kind: HarnessKind::Codex,
                 version: HarnessVersion::parse("0.155.1").unwrap(),
             }],
+            unready: Vec::new(),
             layout: here.clone(),
             capacity: Capacity {
                 load_1m_milli: 0,

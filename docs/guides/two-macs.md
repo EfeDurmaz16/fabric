@@ -25,11 +25,11 @@ cp target/release/fabric /usr/local/bin/fabric
 fabric serve            # listens on 0.0.0.0:7777; --wire tcp-tls if UDP is blocked
 ```
 
-Start it from the Mac's desktop session: a Terminal window there, or a launchd user agent. A node started over SSH cannot read the Claude Code login in the Keychain, and `fabric doctor` then says `claude.login: no`.
+Start it from the Mac's desktop session: a Terminal window there, or at each login with `fabric init --at-login`. A node started over SSH cannot read the Claude Code login in the Keychain, and `fabric doctor` then says `claude.login: no`. `fabric stop` stops it.
 
 ## Pair
 
-The short way is `fabric invite` on the Mac that listens, and the line it prints on the Mac that dials. By hand, each Mac prints its id with `fabric node id`.
+The short way is `fabric invite` on the Mac that listens, and the line it prints on the Mac that dials. After that, each Mac knows the other by its name: `fabric job move <job> --to mac-mini`. `fabric invite --close` on the Mac that listens closes its port again. By hand, each Mac prints its id with `fabric node id`.
 
 ```sh
 # on the Mac that dials: the other's id and an address it reaches today

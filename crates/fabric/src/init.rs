@@ -15,8 +15,9 @@ use fabricd::paths::StateDir;
 use serde_json::json;
 use tokio::time::{sleep, timeout};
 
+use crate::login::{self, Toggle};
 use crate::setup::{self, AGENTS, Serve};
-use crate::{Refused, client, contract, home, state_dir};
+use crate::{Notes, Refused, client, contract, home, state_dir};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -29,8 +30,11 @@ pub(crate) struct Args {
     /// Check an existing daemon without starting one.
     #[arg(long)]
     check: bool,
+    /// Also start the node each time you log in, or stop doing that with `off`.
+    #[arg(long, value_enum, value_name = "on|off", num_args = 0..=1, default_missing_value = "on", hide_possible_values = true, conflicts_with = "check")]
+    at_login: Option<Toggle>,
     /// Validate a pinned Linux worker image spec without starting a node.
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["check", "harness", "resume"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["check", "harness", "resume", "at_login"])]
     image_spec: Option<PathBuf>,
     /// Write a new Docker build context. No image is built or published.
     #[arg(long, value_name = "DIR", requires = "image_spec")]
@@ -55,7 +59,7 @@ const USER_BINS: [&str; 5] = [
     ".volta/bin",
 ];
 
-fn node_path(home: &Path) -> Result<OsString> {
+pub(crate) fn node_path(home: &Path) -> Result<OsString> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
     for dir in USER_BINS.map(|dir| home.join(dir)) {
@@ -91,32 +95,43 @@ fn start_args(state: &StateDir, resume: bool) -> Result<Vec<String>> {
     let saved = Serve::read(state.root())?.context(
         "An earlier Fabric set this node up and did not save its settings. Start it once with its original fabric serve settings. After that, fabric init can start it.",
     )?;
-    // A start can run waiting jobs, and those cost money.
     if !resume {
-        let unfinished = fabricd::unfinished_jobs(state)
-            .context("Cannot tell whether this node has unfinished jobs. To start it anyway, run fabric init --resume")?;
-        if unfinished > 0 {
-            let jobs = if unfinished == 1 { "job" } else { "jobs" };
-            let mut refusal = Refused::local(
-                RefusalKind::Failed,
-                "unfinished_jobs",
-                format!(
-                    "This node stopped with {unfinished} unfinished {jobs}. Starting it can run that work and use your model account. To go on, run fabric init --resume."
-                ),
-            );
-            refusal.data = Some(json!({ "unfinished": unfinished }));
-            return Err(refusal.into());
-        }
+        refuse_unfinished(state)?;
     }
     Ok(saved.args())
 }
 
+/// Refuses a start that can run waiting jobs, because those cost money.
+pub(crate) fn refuse_unfinished(state: &StateDir) -> Result<()> {
+    let unfinished = fabricd::unfinished_jobs(state)
+            .context("Cannot tell whether this node has unfinished jobs. To start it anyway, run fabric init --resume")?;
+    if unfinished > 0 {
+        let jobs = if unfinished == 1 { "job" } else { "jobs" };
+        let mut refusal = Refused::local(
+            RefusalKind::Failed,
+            "unfinished_jobs",
+            format!(
+                "This node stopped with {unfinished} unfinished {jobs}. Starting it can run that work and use your model account. To go on, run fabric init --resume."
+            ),
+        );
+        refusal.data = Some(json!({ "unfinished": unfinished }));
+        return Err(refusal.into());
+    }
+    Ok(())
+}
+
 /// The port the node was told to use, when another program holds it.
-fn taken_port(args: &[String]) -> Option<u16> {
+pub(crate) fn taken_port(args: &[String]) -> Option<u16> {
     let at = args.iter().position(|arg| arg == "--listen")?;
     let listen: SocketAddr = args.get(at + 1)?.parse().ok()?;
     let error = std::net::TcpListener::bind(listen).err()?;
     (error.kind() == ErrorKind::AddrInUse).then_some(listen.port())
+}
+
+pub(crate) fn port_taken(port: u16) -> String {
+    format!(
+        "Another program on this machine uses port {port}, where this node listens for its paired machines. Stop that program and run fabric init again. To move the node, start it with fabric serve --listen 0.0.0.0:PORT, then run fabric invite and join again from each machine."
+    )
 }
 
 async fn ready(client: &Client, child: &mut Child, args: &[String]) -> Result<NodeIdentity> {
@@ -126,9 +141,7 @@ async fn ready(client: &Client, child: &mut Child, args: &[String]) -> Result<No
         }
         if let Some(status) = child.try_wait()? {
             if let Some(port) = taken_port(args) {
-                bail!(
-                    "Another program on this machine uses port {port}, where this node listens for its paired machines. Stop that program and run this again. To move the node, start it with fabric serve --listen 0.0.0.0:PORT, then run fabric invite and join again from each machine."
-                );
+                bail!(port_taken(port));
             }
             bail!(
                 "Local node exited ({status}). Run fabric {} to see why.",
@@ -308,7 +321,6 @@ pub(crate) async fn local_node(
 /// The wanted agents that are ready on the running node, or why none is.
 pub(crate) async fn ready_agents(
     client: &Client,
-    state: &StateDir,
     wanted: Option<&str>,
     started: bool,
 ) -> Result<Result<Vec<&'static str>, (&'static str, String)>> {
@@ -327,12 +339,8 @@ pub(crate) async fn ready_agents(
         && !started
         && let Some(found) = shell_finds(wanted)
     {
-        let stop = Serve::read(state.root()).ok().flatten().map_or_else(
-            || "Stop the node".to_owned(),
-            |saved| format!("Stop the node with kill {}", saved.pid),
-        );
         *fix = format!(
-            "This shell finds {}, but the node started without that directory. {stop}, then run fabric init again. Jobs running on it now will be interrupted.",
+            "This shell finds {}, but the node started without that directory. Run fabric stop, then fabric init.",
             found.display()
         );
     }
@@ -367,6 +375,16 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     }
     let home = home()?;
     let state = state_dir(&home)?;
+    // Turning it off is no reason to start a node.
+    if args.at_login == Some(Toggle::Off) {
+        let said = login::turn(&home, &state, Toggle::Off)?;
+        if run.modes.json {
+            contract::print_document(run.modes, &json!({ "at_login": null }))?;
+        } else {
+            Notes::Stdout.print(&said)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let client = client(&state);
     let (identity, pid) = if args.check {
         let running = client.node_id(|_| {}).await;
@@ -377,13 +395,12 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     let node = identity.node.to_string();
     let listen = identity.listen.to_string();
     let wanted = args.harness.as_deref();
-    let mut info =
-        json!({"node":node, "listen":listen, "started":pid.is_some(), "pid":pid, "harness":wanted});
+    let mut info = json!({"node":node, "name":identity.name, "listen":listen, "started":pid.is_some(), "pid":pid, "harness":wanted});
     let action = pid.map_or_else(
         || "Using running node".to_owned(),
         |pid| format!("Started node (PID {pid})"),
     );
-    let ready = match ready_agents(&client, &state, wanted, pid.is_some()).await? {
+    let ready = match ready_agents(&client, wanted, pid.is_some()).await? {
         Ok(ready) => ready,
         Err((reason, fix)) => {
             let mut refusal = Refused::local(
@@ -402,14 +419,25 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     info["harness"] = harness.into();
     info["agents"] = json!(ready);
     info["ready"] = true.into();
+    let notes = match args.at_login {
+        Some(to) => login::turn(&home, &state, to)?,
+        None => login::broken(state.root()).into_iter().collect(),
+    };
+    info["at_login"] = json!(login::entry(state.root()));
     if run.modes.json {
+        info["notes"] = json!(notes);
         contract::print_document(run.modes, &info)?;
     } else {
         writeln!(
             std::io::stdout().lock(),
-            "{action} at {listen}\nNode: {node}\n{}",
+            "{action} at {listen}\nNode: {node}{}\n{}",
+            identity
+                .name
+                .map(|name| format!(" ({name})"))
+                .unwrap_or_default(),
             agents_line(&ready, harness)
         )?;
+        Notes::Stdout.print(&notes)?;
     }
     Ok(ExitCode::SUCCESS)
 }

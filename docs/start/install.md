@@ -118,8 +118,26 @@ The fleet commands require Fabric 0.2.0 or later. If the first command is missin
 A fresh `fabric init` starts a local daemon and makes no model call. In releases after 0.5.0 it also:
 
 - finds Claude Code and Codex by itself, and `fabric run` uses the one it found. With both, new jobs use Codex until you run `fabric init --harness claude`.
-- finds an agent installed later in a usual user directory such as `~/.local/bin`. For any other directory it says which node to stop first.
+- finds an agent installed later in a usual user directory such as `~/.local/bin`. For any other directory it asks you to run `fabric stop` first.
 - starts a stopped node, such as after a reboot, with the settings it last ran with. If jobs were unfinished it stops and asks, because running them can use your model account. `fabric init --resume` goes on.
+
+`fabric stop` stops the node. If jobs run on this machine it says how many and stops nothing until you add `--force`. That ends their agents, and the jobs wait until the node starts again.
+
+### Start at login
+
+`fabric init` changes nothing about your login. To have the node start each time you log in:
+
+```sh
+fabric init --at-login        # fabric init --at-login off turns it off
+```
+
+It writes one file, a launchd agent in `~/Library/LaunchAgents` or a systemd user unit in `~/.config/systemd/user`, and prints where. The file takes effect at your next login.
+
+- The node gets the `PATH` of the shell you ran this in, so it finds the same agents. API keys from your shell are not copied. Run it again after you move an agent or Fabric itself; if Fabric is gone from where the file points, `fabric init` says so.
+- With unfinished jobs the node does not start at login, because they can use your model account. The next `fabric` command says so and names `fabric init --resume`.
+- It starts once per login and is not kept alive, so `fabric stop` lasts until the next one.
+- On a Mac it starts in your desktop session, where Claude Code's login is readable. A login over SSH does not start it.
+- On Linux systemd ends the node when you log out, unless lingering is on for your user. Fabric tells you the command and does not run it.
 
 Release 0.5.0 checks Codex unless you pass `--harness claude`, and a stopped node needs its original `fabric serve` command. The first start after an upgrade from 0.5.0 needs that command once more.
 

@@ -108,7 +108,7 @@ impl Node {
         };
         let reached = self
             .endpoint()
-            .join(&code, &ours)
+            .join(&code, &ours, &self.peers.own_name())
             .await
             .map_err(|e| match e {
                 JoinError::Refused => NodeError::InviteRefused(
@@ -130,23 +130,31 @@ impl Node {
             })?;
         // The address that worked first, then the others it named, for a
         // machine that moves between its networks.
-        let mut addrs = vec![reached.clone()];
+        let mut addrs = vec![reached.addr.clone()];
         addrs.extend(
             code.addrs()
                 .iter()
-                .filter(|addr| **addr != reached)
+                .filter(|addr| **addr != reached.addr)
                 .cloned(),
         );
+        let shown = reached.addr.to_string();
         let peers: Arc<Peers> = Arc::clone(&self.peers);
-        tokio::task::spawn_blocking(move || peers.update(|book| book.pair_at(node, &addrs)))
-            .await
-            .map_err(|e| NodeError::Task(e.to_string()))??;
+        tokio::task::spawn_blocking(move || {
+            peers.update(|book| book.pair_at(node, &addrs))?;
+            if let Err(error) = peers.names().joined(node, &reached.name) {
+                tracing::warn!(peer = %node, %error, "the name of the inviting node was not kept");
+            }
+            Ok::<_, NodeError>(())
+        })
+        .await
+        .map_err(|e| NodeError::Task(e.to_string()))??;
         if ours.is_empty() {
             self.keep_joined(node, true)?;
         }
         Ok(Paired {
             node,
-            addr: Some(reached.to_string()),
+            addr: Some(shown),
+            name: self.name_of(node),
         })
     }
 }

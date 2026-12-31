@@ -63,7 +63,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up a node",
         &[
-            "init", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo",
+            "init", "stop", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo",
         ],
     ),
     (
@@ -227,6 +227,7 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "Name the address the other machine uses",
                 "fabric invite --addr <HOST:PORT>",
             ),
+            ("Stop listening for other machines", "fabric invite --close"),
         ],
     ),
     (
@@ -288,6 +289,7 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
             ),
         ],
     ),
+    ("stop", &[("Stop this machine's node", "fabric stop")]),
     (
         "node rm",
         &[("Stop trusting a machine", "fabric node rm <NODE>")],
@@ -295,6 +297,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     (
         "node ls",
         &[("List the paired nodes as JSON", "fabric node ls --json")],
+    ),
+    (
+        "node rename",
+        &[("Name a machine", "fabric node rename <NODE> <NAME>")],
     ),
     (
         "node ping",
@@ -917,7 +923,8 @@ fn decorate(cmd: Command, path: &[&str]) -> Command {
             // Options sort by long name: one display order for all of them.
             // A global option is shown in the root help; every other help
             // points there.
-            arg.display_order(0).hide(global && !root)
+            let hidden = arg.is_hide_set() || (global && !root);
+            arg.display_order(0).hide(hidden)
         })
         .help_template(if root {
             root_template()
@@ -1286,6 +1293,7 @@ fn simple_serve(words: &[OsString]) -> Option<crate::ServeArgs> {
         wire: wire.unwrap_or(crate::Wire::Auto),
         standby_for: None,
         otlp_endpoint: None,
+        at_login: false,
     })
 }
 
@@ -2030,18 +2038,25 @@ fn client_failure(error: &ClientError) -> Failure {
         retryable: None,
         user_action_required: false,
     };
+    let login = match error {
+        ClientError::NoDaemon { path, .. } => path.parent().and_then(crate::login::why_not_running),
+        _ => None,
+    };
     match error {
         ClientError::NoDaemon { path, source } => Failure {
             reason: "no_daemon".to_owned(),
             exit: NO_DAEMON_EXIT,
             action_required: false,
             headline: "No Fabric node is running for this user.".to_owned(),
-            rows: vec![
+            rows: [
                 ("Socket".to_owned(), path.display().to_string()),
                 ("Cause".to_owned(), source.to_string()),
-            ],
+            ]
+            .into_iter()
+            .chain(login.clone().map(|why| ("Login".to_owned(), why)))
+            .collect(),
             next: Some(Next::text("Start one", "fabric init", None)),
-            data: Some(json!({ "socket": path.display().to_string() })),
+            data: Some(json!({ "socket": path.display().to_string(), "login": login })),
             retryable: Some(true),
             user_action_required: false,
         },

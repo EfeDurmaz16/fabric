@@ -45,10 +45,12 @@ use fabric_core::managed::launch::{
 use fabric_core::managed::placement::{
     Candidate, CurrentPlacement, Exclusion, PlacementDecision, PlacementKind, Verdict,
 };
+use fabric_core::managed::readiness::UsageLimit;
 use fabric_core::managed::{
     Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedEvent,
     ManagedState, Observation, OperationId, OperationMark, OperationStatus, ReceiptStatus,
-    RecoveryPolicy, ResourceRef, TaskClass, TaskId, TaskReceipt, Transition, continue_start,
+    RecoveryPolicy, ResourceRef, SourceBinding, TaskClass, TaskId, TaskReceipt, Transition,
+    continue_start,
 };
 
 use crate::authority::{Authority, AuthorityError, PendingEffect, Replaceable};
@@ -1014,7 +1016,8 @@ async fn place_failover(
     else {
         return Ok(PlacementProgress::Settled);
     };
-    let mut ask = failover_ask(task, lost, from);
+    let tried = limited_nodes(authority, effect.job, task).await?;
+    let mut ask = failover_ask(task, lost, from, tried);
     // The original approval includes the steady pool. After a burst wait for
     // durable release before probing it. With no Capsule lease or spare in
     // this ask, placement excludes every pool identity, including warm ones.
@@ -1098,7 +1101,7 @@ async fn place_failover(
     Ok(PlacementProgress::Settled)
 }
 
-fn failover_ask(task: TaskId, lost: NodeId, from: SnapshotId) -> PlacementAsk {
+fn failover_ask(task: TaskId, lost: NodeId, from: SnapshotId, tried: Vec<NodeId>) -> PlacementAsk {
     PlacementAsk {
         task,
         kind: PlacementKind::Failover,
@@ -1110,6 +1113,7 @@ fn failover_ask(task: TaskId, lost: NodeId, from: SnapshotId) -> PlacementAsk {
         snapshot: Some(from),
         capsule_lease: None,
         prewarmed_replacement: None,
+        tried,
     }
 }
 
@@ -1135,14 +1139,119 @@ async fn replaceable_over(
                 continue;
             }
         };
-        let mut job = state.job.clone();
-        job.intent.harness = state.task_harness(lost.task).clone();
-        let ask = failover_ask(lost.task, lost.lost, lost.from);
-        if link.place(&job, &ask).await.chosen.is_some() {
-            ready.insert(lost.attempt);
+        match takeable(authority, link, &state, &lost).await {
+            Ok(true) => {
+                ready.insert(lost.attempt);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(job = %lost.job, %error, "could not look for another machine");
+            }
         }
     }
     ready
+}
+
+/// Whether a machine other than the lost one, and than those where this
+/// task already met a usage limit, could take it now.
+async fn takeable(
+    authority: &Authority,
+    link: &dyn Link,
+    state: &ManagedState,
+    lost: &Replaceable,
+) -> Result<bool, AuthorityError> {
+    let tried = limited_nodes(authority, lost.job, lost.task).await?;
+    let mut job = state.job.clone();
+    job.intent.harness = state.task_harness(lost.task).clone();
+    let ask = failover_ask(lost.task, lost.lost, lost.from, tried);
+    Ok(link.place(&job, &ask).await.chosen.is_some())
+}
+
+/// The nodes where an attempt of `task` ended at a usage limit, as the
+/// receipts in the journal say.
+async fn limited_nodes(
+    authority: &Authority,
+    job: JobId,
+    task: TaskId,
+) -> Result<Vec<NodeId>, AuthorityError> {
+    authority
+        .read_journal(move |journal| {
+            let Some(journal) = journal else {
+                return Ok(Vec::new());
+            };
+            let Some(state) = journal.job(job)? else {
+                return Ok(Vec::new());
+            };
+            let mut nodes = Vec::new();
+            for attempt in state.attempts.iter().filter(|a| a.task == task) {
+                if met_usage_limit(&journal.receipts(job, attempt.id)?, task) {
+                    let ResourceRef::Node { node } = attempt.resource;
+                    nodes.push(node);
+                }
+            }
+            Ok(nodes)
+        })
+        .await
+}
+
+fn met_usage_limit(receipts: &[TaskReceipt], task: TaskId) -> bool {
+    receipts.iter().any(|receipt| {
+        receipt.task == task
+            && matches!(&receipt.status, ReceiptStatus::Blocked { reason }
+                if UsageLimit::parse(reason).is_some())
+    })
+}
+
+/// Before a failed attempt is recorded: a job that may start again from its
+/// source, and whose agent met a usage limit on `from`, leaves that machine
+/// when another one can take it. Its grant is then superseded, so the fence
+/// refuses the failed result. Nothing changes when no other machine can:
+/// the failure is recorded, with the limit in its receipt.
+pub(crate) async fn leave_limited(
+    authority: &Authority,
+    link: &dyn Link,
+    token: GrantToken,
+    from: NodeId,
+) -> Result<(), AuthorityError> {
+    let Some(state) = authority.job(token.job).await? else {
+        return Ok(());
+    };
+    let SourceBinding::Snapshot { snapshot: source } = state.job.source else {
+        return Ok(());
+    };
+    let Some(attempt) = state.attempt(token.attempt) else {
+        return Ok(());
+    };
+    // A burst worker's replacement waits for the release of its machine,
+    // which a usage limit does not bring about.
+    if state.job.policy.recovery != RecoveryPolicy::RestartFromSource
+        || state.automatic_placement().is_some()
+        || attempt.task != state.job.primary
+    {
+        return Ok(());
+    }
+    let task = attempt.task;
+    let limited = authority
+        .read_journal(move |journal| match journal {
+            Some(journal) => Ok(met_usage_limit(
+                &journal.receipts(token.job, token.attempt)?,
+                task,
+            )),
+            None => Ok(false),
+        })
+        .await?;
+    let lost = Replaceable {
+        job: token.job,
+        attempt: token.attempt,
+        task,
+        lost: from,
+        from: state.acknowledged().first().map_or(source, |a| a.snapshot),
+    };
+    if limited && takeable(authority, link, &state, &lost).await? {
+        let left = authority.leave_limited(token, from).await?;
+        tracing::info!(job = %token.job, attempt = %token.attempt, node = %from, left, "an agent met its usage limit; the job may run on another machine");
+    }
+    Ok(())
 }
 
 /// The committed choice may differ from the first ranked probe.
@@ -1251,6 +1360,7 @@ async fn place_handoff(
         snapshot: start.from,
         capsule_lease: None,
         prewarmed_replacement: None,
+        tried: Vec::new(),
     };
     let job = continuation_job(state, operation, task);
     let decision = link.place(&job, &ask).await;
@@ -1368,6 +1478,7 @@ async fn switch_blocker(
         snapshot: Some(snapshot),
         capsule_lease: None,
         prewarmed_replacement: None,
+        tried: Vec::new(),
     };
     let job = continuation_job(state, operation, attempt.task);
     Ok(link

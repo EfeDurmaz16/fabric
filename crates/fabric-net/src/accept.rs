@@ -66,6 +66,12 @@ impl Inbox {
         }
     }
 
+    /// Ends the accept loop. A connection whose handshake is done still
+    /// comes out of `next`.
+    pub(crate) fn stop(&self) {
+        self.accept_loop.abort();
+    }
+
     /// Waits for the next finished connection; cancelling the wait loses nothing.
     pub(crate) async fn next(&self) -> Result<Box<dyn Connection>, TransportError> {
         self.queue

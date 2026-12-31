@@ -71,6 +71,11 @@ impl TcpTlsTransport {
         })
     }
 
+    /// Closes the listener.
+    pub(crate) fn stop_accepting(&self) {
+        self.inbox.stop();
+    }
+
     /// Sets how long a dial may take, TCP connect and TLS handshake together.
     #[must_use]
     pub fn with_dial_timeout(mut self, timeout: Duration) -> Self {
@@ -109,14 +114,14 @@ impl TcpTlsTransport {
 
     /// Runs the join exchange with the inviting node `peer` at `addr`.
     ///
-    /// The secret in `request` leaves only after the handshake proved the
+    /// Returns that node's name. The secret in `request` leaves only after the handshake proved the
     /// node there is `peer`.
     pub(crate) async fn join(
         &self,
         peer: NodeId,
         addr: SocketAddr,
         request: &[u8],
-    ) -> Result<(), JoinTry> {
+    ) -> Result<String, JoinTry> {
         let handshake = async {
             let refusal = Arc::new(Refusal::default());
             let config = self.credentials.join_client_config(peer, &refusal)?;

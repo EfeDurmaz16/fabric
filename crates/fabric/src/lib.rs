@@ -54,6 +54,7 @@ use fabric_harness::{
     TurnReport,
 };
 use fabric_net::endpoint::DialOrder;
+use fabric_net::names::NodeName;
 use fabricd::harnesses::{HarnessConfig, HarnessEnv, acp_adapter, parse_harness};
 use fabricd::node::{Node, NodeConfig, Standby};
 use fabricd::otel::OtlpEndpoint;
@@ -78,10 +79,13 @@ mod gateway;
 mod gc;
 mod init;
 mod invite;
+mod login;
 mod managed;
+mod names;
 mod psf;
 mod render;
 mod setup;
+mod stop;
 mod terminal;
 mod workspace;
 
@@ -100,6 +104,8 @@ enum Command {
     Demo(demo::Commands),
     /// Prepare a private local fleet and check the harness.
     Init(init::Args),
+    /// Stop this machine's node. It asks first when jobs run here.
+    Stop(stop::Args),
     /// Let another machine join this one: print a code that works once, for 10 minutes.
     Invite(invite::InviteArgs),
     /// Join the machine that made a code with fabric invite, starting this machine's node if needed.
@@ -172,7 +178,7 @@ enum Command {
         #[arg(long, conflicts_with = "peer", value_name = "NAME", value_parser = fabric_harness::ModelName::parse)]
         model: Option<fabric_harness::ModelName>,
         /// The node to compare with.
-        #[arg(long, value_name = "NODE")]
+        #[arg(long, value_name = "NODE", value_parser = names::node_arg)]
         peer: Option<NodeId>,
         /// The job a move would carry; only with --peer.
         #[arg(long, requires = "peer", value_name = "JOB")]
@@ -192,7 +198,7 @@ const DEFAULT_LISTEN: &str = "0.0.0.0:7777";
 #[derive(Debug, Args)]
 struct ServeArgs {
     /// Wait for this active local authority to release its state lock, then serve its journal.
-    #[arg(long, value_name = "NODE")]
+    #[arg(long, value_name = "NODE", value_parser = names::node_arg)]
     standby_for: Option<NodeId>,
     /// Where both transports listen.
     #[arg(long, default_value = DEFAULT_LISTEN, value_name = "ADDR")]
@@ -206,6 +212,9 @@ struct ServeArgs {
     /// exported.
     #[arg(long, value_name = "URL")]
     otlp_endpoint: Option<OtlpEndpoint>,
+    /// What the entry of fabric init --at-login runs: the saved settings, and no start that could run unfinished jobs.
+    #[arg(long, hide = true, conflicts_with_all = ["standby_for", "listen", "wire", "otlp_endpoint"])]
+    at_login: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -226,20 +235,31 @@ enum NodeCommand {
     /// Pair a node; give its address when this node can dial it.
     Add {
         /// The node's id, as `fabric node id` prints it there.
+        #[arg(value_parser = names::node_arg)]
         node: NodeId,
         /// Where it listens, `host:port`; leave it out for a node behind a NAT that dials in.
         addr: Option<String>,
     },
     /// Unpair a node and end its connection. It can run nothing here from then on.
     Rm {
-        /// The node.
+        /// The node: its name, its id, or the start of its id.
+        #[arg(value_parser = names::node_arg)]
         node: NodeId,
     },
-    /// List the paired nodes.
+    /// List the paired nodes, the one that joined last first.
     Ls,
+    /// Name a machine, this one included. Machines that know it keep the name they have.
+    Rename {
+        /// The node: its name, its id, or the start of its id.
+        #[arg(value_parser = names::node_arg)]
+        node: NodeId,
+        /// Its name here: up to 40 letters, digits, dots, dashes and underscores.
+        name: NodeName,
+    },
     /// Ping a paired node over its session, dialing it when none is open.
     Ping {
-        /// The node.
+        /// The node: its name, its id, or the start of its id.
+        #[arg(value_parser = names::node_arg)]
         node: NodeId,
     },
 }
@@ -286,7 +306,7 @@ enum JobCommand {
         /// The job.
         job: JobId,
         /// The node that holds the job, when this node has never seen it.
-        #[arg(long, value_name = "NODE")]
+        #[arg(long, value_name = "NODE", value_parser = names::node_arg)]
         on: Option<NodeId>,
         /// Continue under another harness: claude, codex, opencode, pi, gemini, cursor or acp:<program>.
         #[arg(long, value_parser = harness_arg, value_name = "HARNESS")]
@@ -312,7 +332,7 @@ enum JobCommand {
         /// The job.
         job: JobId,
         /// The node to move it to.
-        #[arg(long, value_name = "NODE")]
+        #[arg(long, value_name = "NODE", value_parser = names::node_arg)]
         to: NodeId,
         /// Waive the preflight refusals that can be waived.
         #[arg(long)]
@@ -798,14 +818,25 @@ async fn run(cli: Cli, run: &contract::Run) -> Result<ExitCode> {
     }
 }
 
-fn node_request(command: NodeCommand) -> Request {
-    match command {
+/// The request of a node command; a rename needs none.
+fn node_request(command: NodeCommand) -> std::result::Result<Request, (NodeId, NodeName)> {
+    Ok(match command {
+        NodeCommand::Rename { node, name } => return Err((node, name)),
         NodeCommand::Id => Request::NodeId,
         NodeCommand::Add { node, addr } => Request::NodeAdd { node, addr },
         NodeCommand::Rm { node } => Request::NodeRemove { node },
         NodeCommand::Ls => Request::NodeList,
         NodeCommand::Ping { node } => Request::NodePing { node },
+    })
+}
+
+/// Refuses `--json` for a command that has no JSON answer.
+fn without_json(run: &contract::Run, command: &str) -> Result<()> {
+    if run.modes.json {
+        let message = format!("Can't use --json with fabric {command}.");
+        return Err(contract::Usage(message).into());
     }
+    Ok(())
 }
 
 async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
@@ -831,6 +862,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Diff(args) => Box::pin(managed::diff::run(&client, args, run)).await,
         Command::Ps(args) => Box::pin(managed::ps::run(&client, args, run)).await,
         Command::Init(args) => Box::pin(init::run(args, run)).await,
+        Command::Stop(args) => stop::run(&client, &state, &args, run).await,
         Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
         Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
         Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,
@@ -838,28 +870,25 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Workspace(command) => workspace::run(&state, &command, run),
         // Keep the server state machines off the stack of ordinary CLI calls.
         // Only the selected server command pays for its pinned allocation.
+        Command::Serve(ServeArgs { at_login: true, .. }) => {
+            Box::pin(login::serve(&client, state, home, run)).await
+        }
         Command::Serve(args) => Box::pin(serve(state, home, args, run)).await,
         Command::Gateway(args) => gateway::serve(client, args).await,
         Command::CodexRunner(args) => {
-            if run.modes.json {
-                return Err(contract::Usage(
-                    "Can't use --json with fabric codex-runner.".to_owned(),
-                )
-                .into());
-            }
+            without_json(run, "codex-runner")?;
             Box::pin(codex_runner::run(args, &home)).await
         }
         Command::CodexHandoff(args) => {
-            if run.modes.json {
-                return Err(contract::Usage(
-                    "Can't use --json with fabric codex-handoff.".to_owned(),
-                )
-                .into());
-            }
+            without_json(run, "codex-handoff")?;
             codex_handoff::run(args).await
         }
         Command::Node(command) => {
-            let reply = ask(&client, &node_request(command), run.notes()).await?;
+            let request = match node_request(command) {
+                Ok(request) => request,
+                Err((node, name)) => return names::rename(&state, node, &name, run),
+            };
+            let reply = ask(&client, &request, run.notes()).await?;
             answer(run, &reply, None)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -962,6 +991,7 @@ async fn serve(
             "fabric init may not start this node the same way again: {error:#}"
         )])?;
     }
+    login::forget_notice(&root);
     // The node runs until stopped, so its identity is context, on
     // standard error; under `--json` it is the one document.
     let listen = node.local_addr()?;
@@ -981,6 +1011,7 @@ async fn serve(
         ended = node.clone().run() => ended?,
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
+        () = node.stop_requested() => {}
     }
     node.stopping().await;
     Ok(ExitCode::SUCCESS)

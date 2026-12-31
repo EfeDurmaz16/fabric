@@ -1789,6 +1789,7 @@ pub struct NodeAdvert {
     pub node: NodeId,
     pub platform: Platform,
     pub harnesses: Vec<HarnessInventory>,
+    pub unready: Vec<(HarnessKind, Unready)>, // installed, but signed out or out of quota
     pub layout: PathLayout,
     pub capacity: Capacity,
     pub warmth: Warmth,
@@ -1822,6 +1823,9 @@ pub enum Exclusion {
     Secret { name: SecretName },
     Disk { need: u64, free: u64 },
     Pin { pinned: NodeId },
+    // later reasons are appended, so old journal rows keep their meaning; the last two:
+    HarnessSignedOut { kind: HarnessKind },
+    HarnessLimited { kind: HarnessKind, until_ms: u64 },
 }
 pub enum RankReason { CurrentHealthy, BundleChain, Workspace, Load { milli: u32 }, Identity }
 pub enum Verdict { Eligible { rank: Vec<RankReason> }, Excluded { reasons: Vec<Exclusion> } }

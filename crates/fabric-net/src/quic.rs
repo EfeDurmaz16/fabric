@@ -58,6 +58,39 @@ impl QuicTransport {
         trust: Arc<dyn Trust>,
         addr: SocketAddr,
     ) -> Result<Self, TransportError> {
+        Self::serve(identity, trust, |server| {
+            quinn::Endpoint::server(server, addr)
+        })
+    }
+
+    /// Accepts again on the socket of an endpoint that stopped.
+    pub(crate) fn reopen(
+        &self,
+        identity: &NodeIdentity,
+        trust: Arc<dyn Trust>,
+    ) -> Result<Self, TransportError> {
+        Self::serve(identity, trust, |server| {
+            self.endpoint.set_server_config(Some(server));
+            Ok(self.endpoint.clone())
+        })
+    }
+
+    /// Refuses new connections; live ones go on.
+    pub(crate) fn stop_accepting(&self) {
+        self.endpoint.set_server_config(None);
+        self.inbox.stop();
+    }
+
+    /// Whether a connection uses this endpoint's socket.
+    pub(crate) fn has_connections(&self) -> bool {
+        self.endpoint.open_connections() > 0
+    }
+
+    fn serve(
+        identity: &NodeIdentity,
+        trust: Arc<dyn Trust>,
+        open: impl FnOnce(quinn::ServerConfig) -> std::io::Result<quinn::Endpoint>,
+    ) -> Result<Self, TransportError> {
         let credentials = Arc::new(Credentials::new(identity)?);
         let transport = Arc::new(transport_config()?);
         let rustls_config = credentials.server_config(Arc::clone(&trust))?;
@@ -65,7 +98,7 @@ impl QuicTransport {
             .map_err(|err| TransportError::Config(Box::new(err)))?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
         server.transport_config(transport.clone());
-        let endpoint = quinn::Endpoint::server(server, addr)?;
+        let endpoint = open(server)?;
         let inbox = Inbox::spawn(trust, |handshakes| {
             accept_loop(endpoint.clone(), handshakes)
         });

@@ -500,6 +500,7 @@ fn advert(harnesses: Vec<HarnessInventory>) -> NodeAdvert {
             arch: "arm64".into(),
         },
         harnesses,
+        unready: Vec::new(),
         layout: PathLayout {
             home: AbsPath::parse("/Users/u").unwrap(),
             root: AbsPath::parse("/Users/u/w").unwrap(),

@@ -121,8 +121,14 @@ pub enum RpcError {
     #[error("no answer within {0:?}")]
     Deadline(Duration),
     /// The peer speaks another protocol version.
-    #[error("peer speaks protocol {theirs}, this node speaks {ours}")]
+    #[error(
+        "it runs Fabric {version}, which this machine's Fabric cannot work with (protocol {theirs}, here {ours}); install the same version on both"
+    )]
     ProtocolVersion {
+        /// The peer.
+        peer: NodeId,
+        /// The Fabric the peer runs.
+        version: VersionText,
         /// This node's version.
         ours: u16,
         /// The peer's version.
@@ -651,6 +657,8 @@ impl Session {
         if remote.protocol_version != PROTOCOL_VERSION {
             connection.close();
             return Err(RpcError::ProtocolVersion {
+                peer: proved,
+                version: remote.fabric_version,
                 ours: PROTOCOL_VERSION,
                 theirs: remote.protocol_version,
             });
@@ -1949,8 +1957,8 @@ mod tests {
         let _answer = send_request(&dialer, &newer).await.unwrap();
         assert!(matches!(
             accepting.await.unwrap(),
-            Err(RpcError::ProtocolVersion { ours: PROTOCOL_VERSION, theirs })
-                if theirs == PROTOCOL_VERSION + 1
+            Err(RpcError::ProtocolVersion { peer, version, ours: PROTOCOL_VERSION, theirs })
+                if theirs == PROTOCOL_VERSION + 1 && peer == node && version.as_str() == "next"
         ));
     }
 

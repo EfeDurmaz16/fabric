@@ -40,6 +40,14 @@ fn world(
     b_env: &[(&'static str, &str)],
 ) -> Fallible<(Node, Node, String)> {
     env.install_fake_codex()?;
+    nodes(env, b_env)
+}
+
+/// As [`world`], with the `codex` the test installed.
+fn nodes(
+    env: &std::sync::Arc<Env>,
+    b_env: &[(&'static str, &str)],
+) -> Fallible<(Node, Node, String)> {
     let mut a = Node::new(env, "a", Wire::TcpTls)?;
     let mut b = Node::new(env, "b", Wire::TcpTls)?;
     for (name, value) in b_env {
@@ -1286,6 +1294,7 @@ async fn late_runner_makespan() -> Fallible {
 mod connect;
 mod fleet_capsule;
 mod overflow;
+mod readiness;
 
 #[test]
 fn e2e_routing_explains_scarce_capacity_in_preview_and_dispatch() -> Fallible {

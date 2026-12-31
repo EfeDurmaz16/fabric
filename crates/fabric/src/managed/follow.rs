@@ -1,4 +1,5 @@
 //! Observe admitted jobs without reissuing placement or mutating their attempts.
+use std::borrow::Cow;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,8 @@ use fabric_client::{Client, ClientError};
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::JobId;
 use fabric_core::managed::launch::AgentActivity;
+use fabric_core::managed::readiness::UsageLimit;
+use fabric_core::time::iso_utc;
 use serde::Serialize;
 use serde_json::json;
 
@@ -43,14 +46,14 @@ struct Diagnostic {
     reason: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
-    hint: &'static str,
+    hint: Cow<'static, str>,
 }
 
 impl Diagnostic {
-    fn new(reason: &'static str, hint: &'static str) -> Self {
+    fn new(reason: &'static str, hint: impl Into<Cow<'static, str>>) -> Self {
         Self {
             reason,
-            hint,
+            hint: hint.into(),
             exit_code: None,
         }
     }
@@ -66,6 +69,20 @@ impl Diagnostic {
                     "Model unavailable. Check fabric doctor --model NAME on the runner. For direct goals retry with an available --model NAME.",
                 );
             }
+            // Only what the parsed reason names is shown, never its text.
+            if let Some(limit) = r.reason.as_deref().and_then(UsageLimit::parse) {
+                let resets = limit.until_ms.map_or_else(
+                    || "It gave no reset time.".to_owned(),
+                    |until| format!("The limit resets at {}.", iso_utc(until)),
+                );
+                return Self::new(
+                    "agent_limit_reached",
+                    format!(
+                        "{} reached its usage limit on {}. {resets} Run the goal again after the reset, or connect a machine with quota left.",
+                        limit.agent, limit.node
+                    ),
+                );
+            }
             return Self::new(
                 "harness_blocked",
                 "Check the runner with fabric doctor and verify its workspace and harness installation.",
@@ -78,7 +95,7 @@ impl Diagnostic {
             return Self {
                 reason: "attempt_failed_after_exit",
                 exit_code: code,
-                hint: "The process succeeded but the attempt failed. Check the final workspace checkpoint before retrying.",
+                hint: "The process succeeded but the attempt failed. Check the final workspace checkpoint before retrying.".into(),
             };
         }
         let hint = if codex {
@@ -93,7 +110,7 @@ impl Diagnostic {
                 "attempt_failed"
             },
             exit_code: code,
-            hint,
+            hint: hint.into(),
         }
     }
 
@@ -122,6 +139,25 @@ impl Diagnostic {
                     return Self::new(
                         "harness_unavailable",
                         "Check the harness installation and version with fabric doctor on the runner.",
+                    );
+                }
+                "harness_signed_out" => {
+                    return Self::new(
+                        "agent_signed_out",
+                        "The agent is installed on the runner and nobody is signed in to it. Sign in there, then run the goal again.",
+                    );
+                }
+                "harness_limited" => {
+                    let until = match reason {
+                        ExclusionWire::Detailed(m) => m[key]["until_ms"].as_u64(),
+                        ExclusionWire::Named(_) => None,
+                    };
+                    return Self::new(
+                        "agent_limit_reached",
+                        until.map_or_else(
+                            || "The agent reached its usage limit on the runner. Run the goal again after the reset.".to_owned(),
+                            |until| format!("The agent reached its usage limit on the runner, which tries it again at {}. Run the goal again after that.", iso_utc(until)),
+                        ),
                     );
                 }
                 "runner_capacity" | "runner_resource" => {
@@ -270,12 +306,17 @@ impl Observation {
             _ => bail!("unrecognized primary state for job {id}"),
         };
         // A task receipt can come from a previous attempt. The wire does
-        // not identify its attempt, so never attribute it after a retry.
+        // not identify its attempt, so never attribute it after a retry,
+        // except a usage limit, which names the machine it was met on.
         let diagnostic = (state == "failed").then(|| {
             let mut attempts = job.attempts.iter().filter(|a| a.task == job.primary_task);
+            let receipt = primary.and_then(|t| t.receipt.as_ref());
             let receipt = match (attempts.next(), attempts.next()) {
-                (Some(a), None) if a.status == "failed" => primary.and_then(|t| t.receipt.as_ref()),
-                _ => None,
+                (Some(a), None) if a.status == "failed" => receipt,
+                _ => receipt.filter(|r| {
+                    let limit = r.reason.as_deref().and_then(UsageLimit::parse);
+                    limit.is_some_and(|l| last.and_then(|a| a.assigned_runner) == Some(l.node))
+                }),
             };
             Diagnostic::failed(&job.harness, receipt)
         });
@@ -868,6 +909,19 @@ mod tests {
         );
         assert_eq!(row.diagnostic.unwrap().reason, "model_not_found");
 
+        let node = fabric_core::id::NodeId::from_bytes([7; 32]);
+        let limit = format!("usage limit: codex on {node} until 2026-12-27T10:00:00.000Z");
+        data.job.tasks[0].receipt.as_mut().unwrap().reason = Some(limit.clone());
+        let row = Observation::read(id, &data)?;
+        let hint = row.guidance().unwrap();
+        assert!(hint.contains(&format!("codex reached its usage limit on {node}")));
+        assert!(hint.contains("resets at 2026-12-27T10:00:00.000Z"));
+        assert_eq!(row.diagnostic.unwrap().reason, "agent_limit_reached");
+        data.job.tasks[0].receipt.as_mut().unwrap().reason = Some(format!("{limit} private"));
+        let row = Observation::read(id, &data)?;
+        assert!(!serde_json::to_string(&row)?.contains("private"));
+        assert_eq!(row.diagnostic.unwrap().reason, "harness_blocked");
+
         data.job.tasks[0].receipt = Some(serde_json::from_value(json!({
             "status":"exited","exit":1,"interrupted":false
         }))?);
@@ -883,6 +937,26 @@ mod tests {
         data.job.attempts[1].task = data.job.primary_task;
         let row = Observation::read(id, &data)?;
         assert_eq!(row.diagnostic.unwrap().exit_code, None);
+        // After a retry only a limit on the last attempt's machine is its own.
+        data.job.attempts[1].status = "failed".into();
+        for (receipt, expected) in [
+            (
+                json!({"status":"blocked","interrupted":false,"reason":limit}),
+                "agent_limit_reached",
+            ),
+            (
+                json!({"status":"exited","exit":1,"interrupted":false}),
+                "attempt_failed",
+            ),
+        ] {
+            data.job.tasks[0].receipt = Some(serde_json::from_value(receipt)?);
+            data.job.attempts[1].assigned_runner = Some(node);
+            let row = Observation::read(id, &data)?;
+            assert_eq!(row.diagnostic.unwrap().reason, expected);
+            data.job.attempts[1].assigned_runner = None;
+            let row = Observation::read(id, &data)?;
+            assert_eq!(row.diagnostic.unwrap().reason, "attempt_failed");
+        }
         data.job.attempts[1].status = "succeeded".into();
         assert!(Observation::read(id, &data)?.diagnostic.is_none());
         Ok(())
@@ -902,6 +976,33 @@ mod tests {
         assert_eq!(row.state, "parked");
         assert!(!serde_json::to_string(&row)?.contains("private"));
         assert_eq!(row.diagnostic.unwrap().reason, "harness_unavailable");
+        for (reason, expected, words) in [
+            (
+                json!({"harness_signed_out":{"harness":"private"}}),
+                "agent_signed_out",
+                "Sign in",
+            ),
+            (
+                json!({"harness_limited":{"harness":"private","until_ms":1_798_365_600_000_u64}}),
+                "agent_limit_reached",
+                "2026-12-27T10:00:00.000Z",
+            ),
+            (
+                json!({"harness_limited":"private"}),
+                "agent_limit_reached",
+                "after the reset",
+            ),
+        ] {
+            let VerdictWire::Excluded { reasons } = &mut data.placements[0].candidates[0].verdict
+            else {
+                anyhow::bail!("the fixture is excluded");
+            };
+            *reasons = vec![serde_json::from_value(reason)?];
+            let row = Observation::read(data.job.job, &data)?;
+            assert!(row.guidance().unwrap().contains(words));
+            assert!(!serde_json::to_string(&row)?.contains("private"));
+            assert_eq!(row.diagnostic.unwrap().reason, expected);
+        }
         Ok(())
     }
 

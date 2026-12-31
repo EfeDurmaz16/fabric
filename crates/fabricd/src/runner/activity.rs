@@ -99,13 +99,14 @@ fn hint(line: &str) -> Option<AgentState> {
     })
 }
 
+/// Reads a Codex turn to its end and returns the failure it printed, if any.
 pub(super) async fn capture_codex(
     stdout: impl AsyncRead + Unpin,
     capturer: &crate::capturer::NodeCapturer,
     recent: Option<&Recent>,
     token: GrantToken,
     start: Instant,
-) {
+) -> Option<String> {
     let stream = std::env::var("FABRIC_ACTIVITY_STREAM").as_deref() == Ok("1");
     let hints = std::env::var("FABRIC_ACTIVITY_HINTS").as_deref() == Ok("1");
     drain_codex(
@@ -137,7 +138,7 @@ pub(super) async fn capture_codex(
             }
         },
     )
-    .await;
+    .await
 }
 
 fn record(
@@ -192,27 +193,29 @@ fn classify(line: &str) -> Option<ActivityKind> {
 
 /// Read each event once from the existing stdout pipe. Discard the rest of an
 /// oversized frame through its newline, including any JSON-looking suffix.
+/// Past the event limit only the failure of the turn, its last event, counts.
 async fn drain_codex(
     stdout: impl AsyncRead + Unpin,
     mut signal: impl FnMut(&str),
     stream: bool,
     mut session: impl FnMut(SessionId),
     mut activity: impl FnMut(u16, ActivityKind),
-) {
+) -> Option<String> {
+    let mut failure = None;
     let mut input = BufReader::new(stdout);
     let mut bytes = Vec::new();
     let limit = if stream { MAX_EVENTS } else { 1 };
     let mut seen = 0;
     let mut named = false;
     let mut skipping = false;
-    while seen < limit || !named {
+    loop {
         bytes.clear();
         match (&mut input)
             .take((MAX_LINE + 1) as u64)
             .read_until(b'\n', &mut bytes)
             .await
         {
-            Err(_) | Ok(0) => return,
+            Err(_) | Ok(0) => return failure,
             Ok(n) if skipping || n > MAX_LINE => {
                 skipping = bytes.last() != Some(&b'\n');
                 continue;
@@ -222,6 +225,14 @@ async fn drain_codex(
         let Ok(line) = std::str::from_utf8(&bytes) else {
             continue;
         };
+        if line.contains("turn.failed") {
+            let mut report = TurnReport::default();
+            Codex::read_headless_line(&mut report, line);
+            failure = report.failure.or(failure);
+        }
+        if seen >= limit && named {
+            continue;
+        }
         signal(line);
         if !named {
             let mut report = TurnReport::default();
@@ -239,7 +250,6 @@ async fn drain_codex(
             activity(seen, kind);
         }
     }
-    let _ = tokio::io::copy(&mut input, &mut tokio::io::sink()).await;
 }
 
 #[cfg(test)]
@@ -416,5 +426,22 @@ mod tests {
             record(Some(&recent), next, start, 1, ActivityKind::AgentMessage);
         }
         assert_eq!(recent.get(token), None);
+    }
+
+    /// The failure is the last event of a turn, so it is found behind any
+    /// number of events, and only as an event of its own.
+    #[tokio::test]
+    async fn the_failure_of_a_long_turn_is_returned() {
+        let read = async |last: &str| {
+            let item = r#"{"type":"item.completed","item":{"type":"agent_message","text":"turn.failed: no"}}"#;
+            let text = format!(
+                "{{\"type\":\"thread.started\",\"thread_id\":\"valid\"}}\n{}{last}\n",
+                format!("{item}\n").repeat(usize::from(MAX_EVENTS) + 1),
+            );
+            drain_codex(text.as_bytes(), |_| {}, true, |_| {}, |_, _| {}).await
+        };
+        let failed = r#"{"type":"turn.failed","error":{"message":"out of quota"}}"#;
+        assert_eq!(read(failed).await.as_deref(), Some("out of quota"));
+        assert_eq!(read(r#"{"type":"turn.completed"}"#).await, None);
     }
 }

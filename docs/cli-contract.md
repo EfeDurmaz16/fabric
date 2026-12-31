@@ -18,6 +18,7 @@ This page describes the behaviour, not the names: the command vocabulary (`job n
   | `checkpoint-fork` | the new directory containing `a/` and `b/` |
   | `job export --psf` | the document digest of the container it wrote |
   | `node add` | the node id |
+  | `node rename` | the node id |
   | `node id` | this node's id |
   | `gc --yes` | one row per residual it removed, as `gc` lists them |
 

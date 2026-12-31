@@ -13,6 +13,7 @@ use fabric_core::managed::placement::{
     Capacity, CurrentPlacement, Exclusion, HarnessInventory, PathLayout, PlacementInput,
     PlacementKind, Probe, RankReason, Verdict, Warmth,
 };
+use fabric_core::managed::readiness::Unready;
 use fabric_core::managed::{
     Generation, Intent, JobPolicy, JobState, ManagedJob, NodeAdvert, PlacementPolicy,
     RestartPolicy, SecretName, SourceBinding, TaskId, WorkRevision, place,
@@ -70,6 +71,7 @@ fn advert(n: u8, load: u32, free: u64, warmth: Warmth) -> NodeAdvert {
             kind: HarnessKind::Codex,
             version: HarnessVersion::parse("0.50.0").unwrap(),
         }],
+        unready: Vec::new(),
         layout: layout(),
         capacity: Capacity {
             load_1m_milli: load,
@@ -865,4 +867,62 @@ fn a_busy_node_yields_to_an_idle_one_however_warm_it_is() {
         healthy: true,
     });
     assert_eq!(choose(&request, None, &busy).chosen, Some(node(1)));
+}
+
+/// An installed harness that cannot run a turn is excluded with its own
+/// reason, and only for a job that needs it.
+#[test]
+fn an_unready_harness_excludes_with_its_reason() {
+    let job = job(PlacementPolicy::DEFAULT);
+    let until_ms = NOW + 60_000;
+    let unready = |n, kind, state| {
+        let mut advert = advert(n, 0, 1 << 40, WARM);
+        advert.harnesses.clear();
+        advert.unready = vec![(kind, state)];
+        probe(advert)
+    };
+    let decision = place(&input(
+        &job,
+        None,
+        vec![
+            unready(1, HarnessKind::Codex, Unready::SignedOut),
+            unready(2, HarnessKind::Codex, Unready::Limited { until_ms }),
+            unready(3, HarnessKind::ClaudeCode, Unready::SignedOut),
+            probe(advert(4, 9_000, 1 << 40, COLD)),
+        ],
+    ));
+    assert_eq!(decision.chosen, Some(node(4)));
+    let kind = HarnessKind::Codex;
+    assert_eq!(
+        reasons(&decision, 1),
+        [Exclusion::HarnessSignedOut { kind: kind.clone() }]
+    );
+    assert_eq!(
+        reasons(&decision, 2),
+        [Exclusion::HarnessLimited {
+            kind: kind.clone(),
+            until_ms
+        }]
+    );
+    assert_eq!(reasons(&decision, 3), [Exclusion::HarnessMissing { kind }]);
+}
+
+/// A journal keeps a decision as postcard, which names a reason by its
+/// place in the enum: a new reason goes at the end, so old rows read as
+/// they were written.
+#[test]
+fn an_exclusion_keeps_its_place_in_the_journal() {
+    let missing = HarnessKind::Codex;
+    let kind = missing.clone();
+    for (place, reason) in [
+        (3, Exclusion::HarnessMissing { kind: missing }),
+        (9, Exclusion::Unavailable),
+        (14, Exclusion::UnknownPrice),
+        (15, Exclusion::HarnessSignedOut { kind: kind.clone() }),
+        (16, Exclusion::HarnessLimited { kind, until_ms: 7 }),
+    ] {
+        let bytes = postcard::to_stdvec(&reason).unwrap();
+        assert_eq!(bytes[0], place, "{reason:?}");
+        assert_eq!(postcard::from_bytes::<Exclusion>(&bytes).unwrap(), reason);
+    }
 }

@@ -72,6 +72,18 @@ A harness job that is lost before its first acknowledged checkpoint had nothing 
 
 The default stays `block` for every other job, so alternative 4 below stands.
 
+### Amendment 2026-12-27: a usage limit is a reason to leave
+
+Selected by the implementation agent for the first-use sprint. Efe can veto it at the pull request.
+
+A job under `restart_from_source` whose agent met a usage limit (ADR 0026) leaves the machine as if it were lost, because no turn can run there until the limit resets.
+
+- The runner reports the harness receipt as `blocked`, with the agent, the node and the reset time in its reason, and then the failed exit. Before the authority records that exit, it asks the other machines. If one can take the job, the attempt is recorded unavailable and recovered in one step of the authority's thread. The failed exit then carries an old generation and is refused.
+- A machine where an attempt of this job already met a limit is never asked again. The journal's receipts say which those are, so a restart of the authority changes nothing. The bound of 3 restarts still holds.
+- The agent and the model stay the same.
+- If no other machine can take the job, the failure is recorded as before, and the client shows the reason. Every other policy, and a job with a Capsule route, does the same.
+- If the other machine disappears between the probe and the placement, the recover waits and asks again every 10 s, as above.
+
 ## Alternatives considered
 
 1. Treat a missed heartbeat as a stop and mark the attempt `lost`. Rejected: P02 and ADR 0020 forbid it, and the SIGSTOP scenario shows exactly the runner that comes back and writes.
