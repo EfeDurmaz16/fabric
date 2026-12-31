@@ -61,7 +61,7 @@ fn a_detected_uv_step_never_follows_an_inherited_uv_location() {
     let uv = bin.path().join("uv");
     fs::write(
         &uv,
-        "#!/bin/sh\ncd \"${UV_WORKING_DIR:-.}\" || exit 1\nvenv=\"${UV_PROJECT_ENVIRONMENT:-${UV_PROJECT:-.}/.venv}\"\nmkdir -p \"$venv\" && echo x > \"$venv/installed\"\n",
+        "#!/bin/sh\ncd \"${UV_WORKING_DIR:-.}\" || exit 1\nvenv=\"${UV_PROJECT_ENVIRONMENT:-${UV_PROJECT:-.}/.venv}\"\nmkdir -p \"$venv\" && echo \"$FABRIC_IN_JOB\" > \"$venv/installed\"\n",
     )
     .unwrap();
     fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
@@ -80,6 +80,7 @@ fn a_detected_uv_step_never_follows_an_inherited_uv_location() {
         .env("UV_PROJECT_ENVIRONMENT", elsewhere.path().join("venv"))
         .env("UV_PROJECT", elsewhere.path().join("project"))
         .env("UV_WORKING_DIR", elsewhere.path().join("cwd"))
+        .env_remove("FABRIC_IN_JOB")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -87,7 +88,8 @@ fn a_detected_uv_step_never_follows_an_inherited_uv_location() {
         .unwrap();
     assert!(status.success(), "{status}");
 
-    assert!(dir.path().join(".venv/installed").is_file());
+    let installed = fs::read_to_string(dir.path().join(".venv/installed")).unwrap();
+    assert_eq!(installed, "1\n", "a setup step carries the job's mark");
     for outside in ["venv", "project/.venv", "cwd/.venv"] {
         assert!(!elsewhere.path().join(outside).exists(), "{outside}");
     }

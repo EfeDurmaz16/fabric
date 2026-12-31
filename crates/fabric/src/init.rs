@@ -17,7 +17,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::login::{self, Toggle};
 use crate::setup::{self, AGENTS, Serve};
-use crate::{Notes, Refused, client, contract, home, state_dir};
+use crate::{Notes, Refused, client, contract, home, next, state_dir};
 
 #[derive(clap::Args, Debug)]
 pub(crate) struct Args {
@@ -29,7 +29,7 @@ pub(crate) struct Args {
     resume: bool,
     /// Check an existing daemon without starting one.
     #[arg(long)]
-    check: bool,
+    pub(crate) check: bool,
     /// Also start the node each time you log in, or stop doing that with `off`.
     #[arg(long, value_enum, value_name = "on|off", num_args = 0..=1, default_missing_value = "on", hide_possible_values = true, conflicts_with = "check")]
     at_login: Option<Toggle>,
@@ -426,7 +426,7 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
     info["at_login"] = json!(login::entry(state.root()));
     if run.modes.json {
         info["notes"] = json!(notes);
-        contract::print_document(run.modes, &info)?;
+        next::print_document(run, info, Some(&next::preview_goal()))?;
     } else {
         writeln!(
             std::io::stdout().lock(),
@@ -438,6 +438,7 @@ pub(crate) async fn run(args: Args, run: &contract::Run) -> Result<ExitCode> {
             agents_line(&ready, harness)
         )?;
         Notes::Stdout.print(&notes)?;
+        next::note(run, &next::preview_goal())?;
     }
     Ok(ExitCode::SUCCESS)
 }

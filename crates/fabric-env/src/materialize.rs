@@ -107,7 +107,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fabric_core::env::{EnvVarName, RunWhen, SetupArg, SetupStep};
+use fabric_core::env::{EnvVarName, IN_JOB_ENV, RunWhen, SetupArg, SetupStep};
 use fabric_core::harness::ProgramName;
 use fabric_core::path::RelPath;
 use tracing::Dispatch;
@@ -1004,6 +1004,7 @@ fn run_step(planned: &ReadyStep, lock: &fs::File) -> Result<(), MaterializeError
         command.env_remove(name);
     }
     let spawned = command
+        .env(IN_JOB_ENV, "1")
         .args(planned.step.args.iter().map(SetupArg::as_str))
         .current_dir(&planned.dir)
         .stdin(Stdio::from(stdin))

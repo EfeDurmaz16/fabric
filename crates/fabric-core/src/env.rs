@@ -26,6 +26,14 @@ pub const ENV_SPEC_VERSION: u16 = 0;
 /// Where a workspace's override file lives, relative to its root (ADR 0007).
 pub const OVERRIDE_FILE: &str = ".fabric/env.toml";
 
+/// Set to `1` in the environment of every process a node starts for a job:
+/// the agent, a task's program and a setup step. The `fabric` command reads
+/// it and refuses to start more work from there (docs/agents.md).
+///
+/// It stops accidents, such as an agent that runs `fabric run` on itself.
+/// It is no security boundary: a process may clear its own environment.
+pub const IN_JOB_ENV: &str = "FABRIC_IN_JOB";
+
 /// Why an environment spec was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum EnvSpecError {

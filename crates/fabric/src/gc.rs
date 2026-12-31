@@ -25,7 +25,7 @@ use crate::{Refused, contract, render};
 pub(crate) struct GcArgs {
     /// Remove what the report lists; without it gc only reports.
     #[arg(long)]
-    yes: bool,
+    pub(crate) yes: bool,
     /// Remove the provider resource this create made, with an approval given for it in this run alone; repeat for each.
     #[arg(
         long = "approve",

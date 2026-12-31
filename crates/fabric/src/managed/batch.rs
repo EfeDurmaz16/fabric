@@ -26,7 +26,7 @@ use super::{
     scope::{self, Scope},
     sent, source, submit_ready,
 };
-use crate::{Notes, contract, harness_arg};
+use crate::{Notes, contract, harness_arg, next};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Direct {
@@ -355,6 +355,14 @@ fn display_id<'a>(dir: &Path, batch: &'a str, modes: contract::Modes) -> &'a str
     }
 }
 
+/// The batch ID as a person needs to type it here: the short one where it is enough.
+pub(super) fn shown(batch: &str, modes: contract::Modes) -> String {
+    directory().map_or_else(
+        |_| batch.to_owned(),
+        |dir| display_id(&dir, batch, modes).to_owned(),
+    )
+}
+
 pub(super) fn resolve_id(batch: &str) -> Result<String> {
     if batch.len() == 64 {
         // The existing index reader validates canonical full IDs.
@@ -560,7 +568,7 @@ async fn manual_plan(
         doc["model"] = json!(model.as_str());
     }
     if run.modes.json {
-        contract::print_document(run.modes, &doc)?;
+        next::print_document(run, doc, Some(&next::submit(run)))?;
     } else {
         Notes::Stdout.print(&[
             format!(
@@ -582,6 +590,7 @@ async fn manual_plan(
                 Notes::Stdout.print(&[format!("  {name:?}")])?;
             }
         }
+        next::note(run, &next::submit(run))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -925,9 +934,11 @@ async fn submit_staged(
         return super::follow::follow_batch(client, &jobs, run, batch).await;
     }
     if run.modes.json {
-        contract::print_document(run.modes, &json!({"batch":batch,"base":base,"jobs":jobs}))?;
+        let doc = json!({"batch":batch,"base":base,"jobs":jobs});
+        next::print_document(run, doc, Some(&next::watch(batch)))?;
     } else {
         Notes::Stdout.print(&jobs)?;
+        next::note(run, &next::watch(&shown(batch, run.modes)))?;
     }
     Ok(ExitCode::SUCCESS)
 }

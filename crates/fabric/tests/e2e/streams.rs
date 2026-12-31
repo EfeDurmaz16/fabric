@@ -68,6 +68,14 @@ const ELSEWHERE: &[(&str, &str)] = &[
     ),
     ("ps", "direct_fleet.rs: reconnect to submitted attempts"),
     ("accept", "accept.rs: preview and apply verified outputs"),
+    (
+        "skills add",
+        "tests/skills.rs: add_writes_where_the_agents_read_and_rm_takes_it_back",
+    ),
+    (
+        "skills rm",
+        "tests/skills.rs: add_writes_where_the_agents_read_and_rm_takes_it_back",
+    ),
     ("dashboard", "dashboard.rs: launch only the trusted sibling"),
     (
         "demo herdr",

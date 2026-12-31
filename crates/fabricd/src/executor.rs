@@ -613,6 +613,7 @@ impl Executor {
             command.env(key, value);
         }
         drop(env);
+        command.env(fabric_core::env::IN_JOB_ENV, "1");
         if self.traceparent.load(Ordering::Relaxed) {
             command.env(
                 "TRACEPARENT",
@@ -2219,6 +2220,7 @@ mod tests {
         assert!(env.lines().any(|l| l == "GITHUB_TOKEN=declared"), "{env}");
         assert!(!env.contains("FABRIC_SECRET_"), "{env}");
         assert!(!env.contains("undeclared"), "{env}");
+        assert!(env.lines().any(|l| l == "FABRIC_IN_JOB=1"), "{env}");
     }
 
     /// A quiescence that drains one attempt for its whole budget does not

@@ -17,7 +17,7 @@ use serde_json::json;
 
 use super::resolve::{Merge, Merged, Start, Task};
 use super::{diff, fleet, resolve, source};
-use crate::{Refused, contract};
+use crate::{Refused, contract, next};
 
 // What the owner lets the check run on: one previewed result, or whatever the
 // jobs and an agent's merge of them turn out to be.
@@ -919,6 +919,18 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
     report(&args, run, shown, proposal, &digest, check.as_ref())
 }
 
+impl Args {
+    /// The preview of the same jobs, to which `--apply` or `--verify` goes.
+    fn command(&self) -> String {
+        let selection = if self.all {
+            "--all".to_owned()
+        } else {
+            format!("--job {}", self.jobs.join(" --job "))
+        };
+        format!("fabric accept {} {selection}", self.batch)
+    }
+}
+
 fn report(
     args: &Args,
     run: &contract::Run,
@@ -941,16 +953,24 @@ fn report(
             "status": if passed { "passed" } else { "pending" }, "script_digest": c.script_digest,
         })
     });
+    let command = args.command();
     if run.modes.json {
         let text = json_patch(&bytes, applied);
-        contract::print_document(
-            run.modes,
-            &json!({
+        let option = if check.is_some() && !passed {
+            "--verify"
+        } else {
+            "--apply"
+        };
+        let next = (!applied).then(|| next::use_patch(&command, option, digest));
+        next::print_document(
+            run,
+            json!({
                 "batch":args.batch,"jobs":args.jobs,"files":files,"digest":digest,"applied":applied,
                 "head":head,"project":project.file_name().and_then(|s| s.to_str()),
                 "patch":text,"patch_bytes":bytes.len(),"patch_digest":hash,
                 "verification":verification,"merge":merged,
             }),
+            next.as_ref(),
         )?;
     } else {
         let mut out = std::io::stdout().lock();
@@ -992,12 +1012,6 @@ fn report(
             writeln!(out, "Applied to the working tree. Review with git status.")?;
         } else {
             write_patch(&mut out, &bytes)?;
-            let selection = if args.all {
-                "--all".to_owned()
-            } else {
-                format!("--job {}", args.jobs.join(" --job "))
-            };
-            let command = format!("fabric accept {} {selection}", args.batch);
             match check {
                 Some(c) if !passed => {
                     writeln!(

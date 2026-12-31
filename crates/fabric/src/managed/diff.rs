@@ -21,7 +21,7 @@ use fabric_store::capture::LARGE_UNTRACKED_LIMIT;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{Refused, contract};
+use crate::{Refused, contract, next};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
@@ -653,13 +653,20 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
         .into_iter()
         .filter_map(|(name, count)| (count > 1).then_some(name))
         .collect();
+    let changed: Vec<_> = rows.iter().filter(|row| !row.changes.is_empty()).collect();
+    let selection = if changed.len() == rows.len() {
+        "--all".to_owned()
+    } else {
+        let jobs = changed.iter().map(|row| format!("--job {}", row.job));
+        jobs.collect::<Vec<_>>().join(" ")
+    };
+    // With no edit there is nothing to accept.
+    let next = |batch: &str| (!changed.is_empty()).then(|| next::preview_patch(batch, &selection));
     if run.modes.json {
-        contract::print_document(
-            run.modes,
-            &json!({
-                "batch":args.batch, "base":base.to_string(), "alternatives":rows, "overlaps":overlaps,
-            }),
-        )?;
+        let doc = json!({
+            "batch":args.batch, "base":base.to_string(), "alternatives":rows, "overlaps":overlaps,
+        });
+        next::print_document(run, doc, next(&args.batch).as_ref())?;
     } else {
         render(
             &mut std::io::stdout().lock(),
@@ -668,6 +675,9 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
             &overlaps,
             run.modes.stdout_tty,
         )?;
+        if let Some(next) = next(&super::batch::shown(&args.batch, run.modes)) {
+            next::note(run, &next)?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

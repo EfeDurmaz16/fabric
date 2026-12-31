@@ -17,7 +17,7 @@ use fabric_core::time::iso_utc;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{Refused, contract, write_lines};
+use crate::{Refused, contract, next, write_lines};
 
 mod rex;
 
@@ -691,11 +691,14 @@ async fn observe(
         return Err(failure.into());
     }
     if run.modes.json {
-        contract::print_document(run.modes, &doc)?;
+        next::print_document(run, doc, batch.map(next::compare).as_ref())?;
     } else {
         run.notes().print(&[message])?;
         if !compact || batch.is_none() {
             write_lines(&mut std::io::stdout().lock(), jobs)?;
+        }
+        if let Some(batch) = batch {
+            next::note(run, &next::compare(&super::batch::shown(batch, run.modes)))?;
         }
     }
     Ok(ExitCode::SUCCESS)

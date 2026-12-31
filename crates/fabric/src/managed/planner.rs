@@ -137,7 +137,9 @@ async fn propose(
             cmd.env(name, value);
         }
     }
-    cmd.current_dir(scratch.path())
+    // Not a job, but an agent all the same: it plans jobs and starts none.
+    cmd.env(fabric_core::env::IN_JOB_ENV, "1")
+        .current_dir(scratch.path())
         .args([
             "exec",
             "--sandbox",
@@ -274,6 +276,8 @@ fn save(dir: &Path, plan: &Plan, staged: &source::Staged, run: &contract::Run) -
         if let Some(route) = &plan.automatic {
             preview["automatic"] = json!(route);
         }
+        // No `next`: released TypeScript SDKs refuse a plan with a field they
+        // do not know, since a person approves what it holds.
         contract::print_document(run.modes, &preview)?;
     } else {
         let name = plan.model.as_deref().unwrap_or("runner default");

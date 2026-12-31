@@ -87,6 +87,9 @@ impl Sandbox {
             .env_remove("CLICOLOR_FORCE")
             .env_remove("CI")
             .env_remove("FABRIC_LOG")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            // These tests may themselves run inside a Fabric job.
+            .env_remove("FABRIC_IN_JOB")
             .env("TERM", "xterm-256color");
         command
     }
@@ -682,9 +685,10 @@ fn does_no_work(path: &[String]) -> bool {
 }
 
 /// The commands that read only files and never ask a node, so no node
-/// is missing for them; their failure is input that does not read.
+/// is missing for them; their failure is input that does not read. Those
+/// of `skills` succeed without one: tests/skills.rs holds their failure.
 fn asks_no_node(path: &[String]) -> bool {
-    matches!(path, [group, _] if group == "psf")
+    matches!(path, [group, _] if group == "psf" || group == "skills")
 }
 
 /// The command that ends the node, which passes when none runs.
@@ -738,7 +742,8 @@ fn misses_input(path: &[String]) -> bool {
 #[test]
 fn a_failure_is_one_document_under_json_and_stdout_stays_empty() {
     let sandbox = Sandbox::new();
-    for path in contract::paths().into_iter().filter(|path| is_leaf(path)) {
+    let held_here = |path: &Vec<String>| is_leaf(path) && path[0] != "skills";
+    for path in contract::paths().into_iter().filter(held_here) {
         let name = joined(&path);
         let mut args = runnable(&path, &sandbox);
         let harness = runs_a_harness(&path);
@@ -1029,4 +1034,182 @@ fn herdr_requires_a_trusted_driver_and_literal_goals() {
         .output()
         .unwrap();
     assert_eq!(rejected.status.code(), Some(2));
+}
+
+/// The commands that run inside a Fabric job: they read, or leave a note.
+/// Written out here so that widening the list is a change someone reviews.
+const RUNS_IN_A_JOB: &[&str] = &[
+    "help",
+    "doctor",
+    "init",
+    "gc",
+    "ps",
+    "diff",
+    "inspect",
+    "audit export",
+    "checkpoint-fork",
+    "psf inspect",
+    "psf verdicts",
+    "node id",
+    "node ls",
+    "node ping",
+    "job status",
+    "job ls",
+    "job log",
+    "job import",
+    "managed status",
+    "managed ls",
+    "managed inspect",
+    "managed placement-plan",
+    "managed note",
+    "facade inspect",
+    "facade watch",
+    "workspace create",
+    "workspace save",
+    "workspace history",
+    "workspace restore",
+    "workspace fork",
+    "codex-runner status",
+];
+
+/// An agent inside a Fabric job can read, and cannot start jobs, add
+/// machines, stop the node or apply a patch by accident. A command added
+/// later is refused there until it is listed.
+#[test]
+fn inside_a_job_only_the_listed_commands_run() {
+    let sandbox = Sandbox::new();
+    let mut ran = BTreeSet::new();
+    for path in contract::paths().into_iter().filter(|path| is_leaf(path)) {
+        let name = joined(&path);
+        let mut args = runnable(&path, &sandbox);
+        if !runs_a_harness(&path) {
+            add_option(&mut args, "--json");
+        }
+        let output = sandbox
+            .command(&args)
+            .env("FABRIC_IN_JOB", "1")
+            // Whatever is not refused stops here, before it does anything.
+            .env("FABRIC_HOME", "state")
+            .output()
+            .unwrap();
+        if !stderr(&output).contains("inside a Fabric job") {
+            ran.insert(path.join(" "));
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+        if !runs_a_harness(&path) {
+            let doc = error_document(&output, &name);
+            assert_eq!(doc["reason"], "inside_job", "{name}: {doc}");
+            assert_eq!(doc["next"][0]["command"], "fabric ps", "{name}: {doc}");
+            assert_eq!(doc["retryable"], false, "{name}: {doc}");
+        }
+    }
+    let listed: BTreeSet<String> = RUNS_IN_A_JOB.iter().map(|n| (*n).to_owned()).collect();
+    assert_eq!(ran, listed);
+}
+
+/// `init` and `gc` read by default or on request; what changes the machine
+/// is refused inside a job.
+#[test]
+fn inside_a_job_init_only_checks_and_gc_only_reports() {
+    let sandbox = Sandbox::new();
+    for args in [&["init"][..], &["gc", "--yes"]] {
+        let output = sandbox
+            .command(&words(args))
+            .env("FABRIC_IN_JOB", "1")
+            // Were it not refused, it would stop here and start no node.
+            .env("FABRIC_HOME", "state")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("inside a Fabric job"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// `--llms` lists every command once, and after a command describes its
+/// arguments. Both come from the definitions the parser runs on.
+#[test]
+fn llms_lists_every_command_and_describes_the_arguments_of_each() {
+    let sandbox = Sandbox::new();
+    let llms = |path: &[&str]| -> serde_json::Value {
+        let output = sandbox.run(&[words(path), words(&["--llms", "--json"])].concat());
+        assert_eq!(output.status.code(), Some(0), "{path:?}: {output:?}");
+        assert_eq!(stderr(&output), "", "{path:?}");
+        serde_json::from_str(&stdout(&output)).unwrap()
+    };
+    let names = |doc: &serde_json::Value| -> Vec<String> {
+        let commands = doc["commands"].as_array().unwrap();
+        commands
+            .iter()
+            .map(|c| c["command"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let leaves: Vec<String> = contract::paths()
+        .into_iter()
+        // `psf verdicts` is hidden, from the help as well.
+        .filter(|path| is_leaf(path) && path.join(" ") != "psf verdicts")
+        .map(|path| format!("fabric {}", path.join(" ")))
+        .collect();
+    assert_eq!(names(&llms(&[])), leaves);
+    let group: Vec<String> = leaves
+        .iter()
+        .filter(|name| name.starts_with("fabric node "))
+        .cloned()
+        .collect();
+    assert_eq!(names(&llms(&["node"])), group);
+
+    // Without `--json` the list is one line per command, for a small context.
+    let output = sandbox.run(&words(&["--llms"]));
+    let text = stdout(&output);
+    assert_eq!(text.lines().count(), leaves.len());
+    for (line, name) in text.lines().zip(&leaves) {
+        assert!(line.starts_with(name.as_str()), "{line}");
+    }
+
+    // A command's missing arguments are no error here, and nothing runs.
+    let ping = llms(&["node", "ping"]);
+    assert_eq!(ping["title"], "fabric node ping");
+    assert_eq!(ping["required"], serde_json::json!(["node"]));
+    assert_eq!(ping["properties"]["node"]["type"], "string");
+    assert_eq!(ping["properties"]["node"]["x-cli"], "<NODE>");
+    let run = llms(&["run"]);
+    let goal = &run["properties"]["goal"];
+    assert_eq!(goal["type"], "array", "{goal}");
+    assert_eq!(goal["items"]["type"], "string", "{goal}");
+    assert_eq!(goal["x-cli"], "--goal <TEXT>", "{goal}");
+    assert_eq!(run["properties"]["plan"]["type"], "boolean");
+    assert_eq!(run["properties"]["agents"]["type"], "integer");
+    assert!(
+        goal["x-conflicts-with"]
+            .as_array()
+            .unwrap()
+            .contains(&"approve".into())
+    );
+    let wire = &llms(&["serve"])["properties"]["wire"];
+    assert!(wire["enum"].as_array().unwrap().len() > 1, "{wire}");
+    assert!(wire["default"].is_string(), "{wire}");
+    let allow = &llms(&["facade", "mint"])["properties"]["allow"];
+    assert_eq!(allow["default"], serde_json::json!(["inspect", "watch"]));
+    // Declared on `question` alone, and it holds on both sides.
+    let answer = &llms(&["managed", "note"])["properties"]["answer"];
+    let conflicts = answer["x-conflicts-with"].as_array().unwrap();
+    assert!(conflicts.contains(&"question".into()), "{answer}");
+    // One of several, which `required` cannot say.
+    let note = llms(&["managed", "note"]);
+    let one = serde_json::json!([
+        { "required": ["question"] },
+        { "required": ["decision"] },
+        { "required": ["answer"] },
+    ]);
+    assert_eq!(note["anyOf"], one, "{note}");
+
+    // As with `--version`, invalid input still fails.
+    let output = sandbox.run(&words(&["job", "mvoe", "--llms"]));
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout(&output), "");
 }

@@ -44,10 +44,14 @@ Managed jobs:
   inspect          Read a managed job's whole state, or one attempt's, from its authority
   audit            Export the authority's journal for an audit, as JSON lines
 
+Use Fabric from a coding agent:
+  skills           Tell coding agents about Fabric: write or remove a skill they read
+
 Global Options:
   -d, --debug            Print diagnostic detail on stderr
   -h, --help             Print help
       --json             Print the result as one JSON document on stdout, and a failure as one JSON line on stderr
+      --llms             List the commands for a coding agent; after a command, print its arguments as a JSON Schema
       --no-color         Disable color
       --non-interactive  Never prompt; fail with the input or approval needed instead
   -v, --version          Print the version
@@ -2170,6 +2174,59 @@ Examples:
     fabric audit export --json
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-audit-export
+```
+
+### `fabric skills`
+
+```text
+Usage: fabric skills <COMMAND>
+Tell coding agents about Fabric: write or remove a skill they read
+
+Commands:
+  add  Write the Fabric skill where Claude Code, Codex and Cursor read skills
+  rm   Remove the Fabric skill. A file you wrote or edited stays [alias: remove]
+
+Global Options: See `fabric --help`
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-skills
+```
+
+#### `fabric skills add`
+
+```text
+Usage: fabric skills add [OPTIONS]
+Write the Fabric skill where Claude Code, Codex and Cursor read skills
+
+Options:
+      --plan  Print the skill and where it would go. Nothing is written
+
+Global Options: See `fabric --help`
+
+Examples:
+  Read the skill before adding it
+    fabric skills add --plan
+
+  Add it for this user
+    fabric skills add
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-skills-add
+```
+
+#### `fabric skills rm`
+
+```text
+Usage: fabric skills rm
+Remove the Fabric skill. A file you wrote or edited stays
+
+
+
+Global Options: See `fabric --help`
+
+Examples:
+  Remove what Fabric wrote
+    fabric skills rm
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-skills-rm
 ```
 
 ### `fabric help`
