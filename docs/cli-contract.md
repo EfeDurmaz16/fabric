@@ -95,7 +95,7 @@ Error: No Fabric node is running for this user.
 
 - The first line is the headline: what failed and the known cause, as one sentence. On a terminal it starts with `✗` instead of `Error:`.
 - Context and identifiers follow as rows, the label in a 16-character column.
-- After a blank line comes the recovery: an instruction ending in `:` and the command, indented 4 spaces, on its own line so it can be copied. A refusal whose sentence names a `fabric` command offers that command; a refusal `--force` would waive offers the same command with `--force`, for after a human approves; unapproved setup steps offer it with `--yes`.
+- After a blank line comes the recovery: an instruction ending in `:` and the command, indented 4 spaces, on its own line so it can be copied. A refusal whose sentence names a `fabric` command offers that command; a refusal `--force` would waive offers the same command with `--force`, for after a human approves; unapproved setup steps offer it with `--yes`; a launch stopped by a silent peer offers it with `--ignore-silent-peer`, for when the job is known not to run there.
 - A usage error names the unknown option, the stray argument or the unknown command and the command path, gives clap's one suggestion as a `Did you mean` row, and points to the command's help: `Error: Unknown option --bogus for fabric job ls.` or `Error: Unexpected argument extra for fabric job ls.`, then `fabric job ls --help`.
 - Text that came from a node, a peer or an agent prints with its control characters escaped, in errors as everywhere else (`write_lines`, `fabric_client::sentences::printable`) [Files, stdin & sensitive data: remote text is data].
 
