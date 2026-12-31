@@ -156,6 +156,7 @@ pub(crate) struct Git {
     repo: PathBuf,
     date: Option<String>,
     full_fsync: bool,
+    replacements: bool,
 }
 
 impl Git {
@@ -166,7 +167,15 @@ impl Git {
             repo: repo.to_owned(),
             date: None,
             full_fsync: false,
+            replacements: true,
         }
+    }
+
+    /// Makes git answer for an object ID with that object, whatever `git replace` says.
+    #[must_use]
+    pub fn without_replacements(mut self) -> Git {
+        self.replacements = false;
+        self
     }
 
     /// Gives every commit and reflog entry git writes the date `unix_ms`; without it git reads the clock.
@@ -221,6 +230,9 @@ impl Git {
             .env("GIT_COMMITTER_NAME", "fabric")
             .env("GIT_COMMITTER_EMAIL", "fabric@localhost")
             .stdin(Stdio::null());
+        if !self.replacements {
+            cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+        }
         if let Some(date) = &self.date {
             cmd.env("GIT_AUTHOR_DATE", date)
                 .env("GIT_COMMITTER_DATE", date);

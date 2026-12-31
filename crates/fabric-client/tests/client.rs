@@ -96,6 +96,28 @@ async fn a_daemon_that_would_drop_the_runner_platform_never_receives_the_job() {
     assert!(served.await.unwrap().unwrap().is_none());
 }
 
+/// Such a daemon would capture the few copied files as the whole directory.
+#[tokio::test]
+async fn a_daemon_that_cannot_read_a_list_of_files_never_receives_one() {
+    let (_dir, socket, served) = node(Script::Hello(welcome(&["managed_import"]))).unwrap();
+    let request: Request = serde_json::from_str(include_str!(
+        "../../../protocol/fixtures/request/managed_import_known.json"
+    ))
+    .unwrap();
+    let result = Client::new(&socket).call(&request, |_| {}).await;
+    assert!(
+        matches!(
+            result,
+            Err(ClientError::UnsupportedField {
+                capability: "managed_import.known",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(served.await.unwrap().unwrap().is_none());
+}
+
 #[test]
 fn facade_rejects_missing_platform_components_and_preserves_the_requirement() {
     use fabric_client::facade::ClientMessage;

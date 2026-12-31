@@ -81,11 +81,30 @@ pub(crate) mod list {
         T::Err: Display,
         D: Deserializer<'de>,
     {
-        Vec::<String>::deserialize(d)?
+        parse(Vec::deserialize(d)?)
+    }
+
+    /// Reads a list of texts, taking `null` as an empty one (ADR 0018).
+    pub(crate) fn null_as_empty<'de, T, D>(d: D) -> Result<Vec<T>, D::Error>
+    where
+        T: FromStr,
+        T::Err: Display,
+        D: Deserializer<'de>,
+    {
+        parse(Option::deserialize(d)?.unwrap_or_default())
+    }
+
+    fn parse<T, E>(texts: Vec<String>) -> Result<Vec<T>, E>
+    where
+        T: FromStr,
+        T::Err: Display,
+        E: Error,
+    {
+        texts
             .into_iter()
             .map(|text| {
                 text.parse()
-                    .map_err(|e| D::Error::custom(format!("{text:?}: {e}")))
+                    .map_err(|e| E::custom(format!("{text:?}: {e}")))
             })
             .collect()
     }

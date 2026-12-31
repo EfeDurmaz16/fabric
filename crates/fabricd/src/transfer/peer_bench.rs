@@ -14,7 +14,7 @@ use fabric_store::policy::IgnorePolicy;
 use fabric_store::restore::{Durability, RestoreRequest, Verify, restore};
 use fabric_store::store::Store;
 
-use super::fetch_snapshot;
+use super::{Turns, fetch_snapshot};
 use crate::node::Node;
 use crate::ops::tests::{node, paired};
 
@@ -55,7 +55,9 @@ async fn measure(
 ) -> Sample {
     let start_bytes = source.served_bytes.load(Ordering::Relaxed);
     let start = Instant::now();
-    fetch_snapshot(store, session, snapshot).await.unwrap();
+    fetch_snapshot(&Turns::default(), store, session, snapshot)
+        .await
+        .unwrap();
     let fetched = Instant::now();
     restore(
         store,

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use fabric_core::git::{GitConfigKey, RefName};
-use fabric_core::id::{JobId, NodeId, SnapshotId};
+use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
 use fabric_core::path::RelPath;
 use fabric_core::snapshot::{
     CacheClass, CacheEntry, CarryKey, CarryState, Entry, EntryKind, GitHead, LeaveReason,
@@ -22,7 +22,7 @@ use fabric_store::capture::{
     MAX_BUNDLE_CHAIN, UnmeasuredKeys, capture,
 };
 use fabric_store::git::GitError;
-use fabric_store::objects::ChunkParams;
+use fabric_store::objects::{ChunkParams, ObjectError};
 use fabric_store::policy::{IgnorePolicy, PolicyError, SECRET_PATTERNS};
 use fabric_store::restore::{
     Durability, RestoreError, RestoreReport, RestoreRequest, RestoreState, Verify, Written,
@@ -1225,6 +1225,42 @@ fn a_secret_in_the_harness_state_is_left_behind_and_named() {
     );
 }
 
+/// Files go into the store before the manifest is built, so a file that must
+/// stay behind must not become an object either.
+#[test]
+fn bytes_that_stay_behind_never_become_an_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("plain");
+    let state = dir.path().join("state");
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    for i in 0..40 {
+        fs::write(root.join(format!("f{i}.txt")), format!("file {i}\n")).unwrap();
+        fs::write(state.join(format!("s{i}.jsonl")), format!("line {i}\n")).unwrap();
+    }
+    fs::write(root.join(".env"), "TOKEN=1\n").unwrap();
+    fs::write(root.join("node_modules/pkg/.env"), "TOKEN=2\n").unwrap();
+    fs::write(root.join("out.skip"), "excluded\n").unwrap();
+    fs::write(state.join(".credentials.json"), "{\"token\":3}\n").unwrap();
+
+    let store = store_in(dir.path()).unwrap();
+    let mut policy = IgnorePolicy::default();
+    policy.add_exclude("*.skip").unwrap();
+    let mut req = request(&root, &policy, None);
+    req.harness_state = Some(&state);
+    capture(&store, &req).unwrap();
+    let held = |bytes: &str| store.objects().stored_len(ChunkId::of(bytes.as_bytes()));
+    for carried in ["file 0\n", "file 39\n", "line 0\n", "line 39\n"] {
+        assert!(held(carried).is_ok(), "{carried}");
+    }
+    for left in ["TOKEN=1\n", "TOKEN=2\n", "excluded\n", "{\"token\":3}\n"] {
+        assert!(
+            matches!(held(left), Err(ObjectError::Missing { .. })),
+            "{left}"
+        );
+    }
+}
+
 #[test]
 fn a_git_file_in_a_plain_directory_is_left_behind_and_named() {
     let dir = tempfile::tempdir().unwrap();
@@ -1445,6 +1481,120 @@ impl CarryKeys for WritesAside<'_> {
 
     fn remake(&self, _class: CacheClass, _path: &RelPath) -> Remake {
         Remake::Nothing
+    }
+}
+
+/// Carry keys that leave out `node_modules` and `target`, and write a file
+/// into the first the first time capture asks, after the listing.
+struct LeavesOut<'a> {
+    paths: Vec<RelPath>,
+    appears: &'a Path,
+}
+
+impl CarryKeys for LeavesOut<'_> {
+    fn key(&self, _class: CacheClass, _path: &RelPath) -> CarryKey {
+        // A failed write leaves nothing changed, and the test's assertion fails.
+        let _ = fs::write(self.appears, "2;\n");
+        CarryKey::Unmeasured
+    }
+
+    fn remake(&self, _class: CacheClass, path: &RelPath) -> Remake {
+        if self.paths.contains(path) {
+            Remake::NextBuild
+        } else {
+            Remake::Nothing
+        }
+    }
+
+    fn left_out(&self) -> &[RelPath] {
+        &self.paths
+    }
+}
+
+/// A cache the keys leave out keeps its row, which says it did not travel
+/// and what makes it again, and nothing of it is stored, waited for or
+/// restored; a secret under it is still named. The directory of a cache's
+/// name that holds a tracked file is the project's own and is stored whole.
+#[test]
+fn a_cache_the_keys_leave_out_keeps_only_its_row() {
+    for repository in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        for (path, text) in [
+            ("Cargo.toml", ""),
+            ("package.json", "{}\n"),
+            (".gitignore", "node_modules/\ntarget/\ndist/\n"),
+            ("node_modules/pkg/index.js", "1;\n"),
+            ("node_modules/pkg/addon.node", "addon"),
+            ("node_modules/pkg/.env", "TOKEN=1\n"),
+            ("target/notes.txt", "tracked\n"),
+            ("target/debug/app", "app\n"),
+            ("dist/app.js", "app\n"),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        fs::create_dir(root.join("node_modules/empty")).unwrap();
+        if repository {
+            let g = git(&root);
+            g.run(&["init", "-q", "-b", "main"]).unwrap();
+            g.run(&["add", "-A"]).unwrap();
+            g.run(&["add", "-f", "target/notes.txt"]).unwrap();
+            g.run(&["commit", "-q", "-m", "one"]).unwrap();
+        }
+        let mut store = store_in(dir.path()).unwrap();
+        let policy = IgnorePolicy::default();
+        let appears = root.join("node_modules/pkg/late.js");
+        let keys = LeavesOut {
+            paths: ["node_modules", "target"]
+                .map(|path| RelPath::parse(path).unwrap())
+                .to_vec(),
+            appears: &appears,
+        };
+        let mut req = request(&root, &policy, None);
+        req.carry_keys = &keys;
+        let captured = capture(&store, &req).unwrap();
+        assert!(appears.exists(), "nothing was written");
+        let row = |path: &str| {
+            let at = captured.manifest.caches.iter();
+            at.clone()
+                .find(|row| row.path.as_str() == path)
+                .map(|row| (row.carry, row.remake.clone(), row.native_files))
+        };
+        assert_eq!(
+            row("node_modules"),
+            Some((CarryState::NotCarried, Remake::NextBuild, 0)),
+            "repository {repository}"
+        );
+        assert_eq!(
+            row("dist"),
+            Some((CarryState::Carried, Remake::Nothing, 0)),
+            "repository {repository}"
+        );
+        assert_eq!(
+            captured.manifest.left_behind,
+            vec![LeftBehind {
+                path: RelPath::parse("node_modules/pkg/.env").unwrap(),
+                reason: LeaveReason::Secret,
+            }],
+            "repository {repository}"
+        );
+        let snapshot = store.publish(&captured.manifest).unwrap();
+        let target = dir.path().join("restored");
+        restore_into(&store, snapshot, &target).unwrap();
+        assert!(!target.join("node_modules").exists());
+        assert_eq!(fs::read(target.join("dist/app.js")).unwrap(), b"app\n");
+        // Only a repository says which files are the project's own.
+        assert_eq!(
+            row("target").map(|(carry, ..)| carry),
+            Some(if repository {
+                CarryState::Carried
+            } else {
+                CarryState::NotCarried
+            })
+        );
+        assert_eq!(target.join("target/debug/app").exists(), repository);
     }
 }
 

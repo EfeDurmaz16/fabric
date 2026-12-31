@@ -22,6 +22,7 @@ use fabric_core::harness::HarnessKind;
 use fabric_core::id::{
     EnvSpecId, Epoch, EventId, JobId, MoveId, NodeId, RecordHash, ReviewCandidateId, SnapshotId,
 };
+use fabric_core::managed::review_diff::LeftOut;
 use fabric_core::managed::{
     AttemptId, AttemptStatus, EventSeq, Generation, JobState, ManagedState, OperationId,
     OperationKey, TaskId, TaskKind, TaskState, WorkRevision,
@@ -155,6 +156,8 @@ pub enum Op {
     ManagedContinue,
     /// [`Request::ManagedInspect`].
     ManagedInspect,
+    /// [`Request::ManagedWait`].
+    ManagedWait,
     /// [`Request::ManagedDrain`].
     ManagedDrain,
     /// [`Request::ManagedPlacementPlan`].
@@ -207,7 +210,7 @@ pub enum Op {
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 53] = [
+    pub const ALL: [Op; 54] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -237,6 +240,7 @@ impl Op {
         Op::ManagedCheckpoint,
         Op::ManagedContinue,
         Op::ManagedInspect,
+        Op::ManagedWait,
         Op::ManagedDrain,
         Op::ManagedPlacementPlan,
         Op::ManagedSubmit,
@@ -296,6 +300,7 @@ impl Op {
             Op::ManagedCheckpoint => "managed_checkpoint",
             Op::ManagedContinue => "managed_continue",
             Op::ManagedInspect => "managed_inspect",
+            Op::ManagedWait => "managed_wait",
             Op::ManagedDrain => "managed_drain",
             Op::ManagedPlacementPlan => "managed_placement_plan",
             Op::ManagedSubmit => "managed_submit",
@@ -372,6 +377,11 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// Whether every result of a batch holds every folder it names.
+fn none_left_out(results: &[LeftOut]) -> bool {
+    results.iter().all(LeftOut::is_empty)
 }
 
 /// Whether a count is zero, for a count written only when it is not.
@@ -1288,6 +1298,26 @@ pub enum Request {
         #[serde(with = "text")]
         job: JobId,
     },
+    /// Wait until one of `jobs` changed in the journal, then answer. Reads
+    /// and writes nothing: the client reads what changed itself. The node
+    /// ends the wait after 10 s at most, and answers at once when too many
+    /// clients wait already.
+    ManagedWait {
+        /// The jobs to wait for. Empty means every job.
+        #[serde(with = "text::list")]
+        jobs: Vec<JobId>,
+        /// `changes` of an earlier answer. A change after it ends the wait,
+        /// also one from before this request. Without it the node answers
+        /// at once, so a client asks once, reads its jobs, then waits.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        seen: Option<u64>,
+        /// How long to wait, in milliseconds.
+        wait_ms: u32,
+    },
     /// Change or read the local authority's admission barrier on a runner.
     ManagedDrain {
         /// The runner under maintenance.
@@ -1337,6 +1367,17 @@ pub enum Request {
             deserialize_with = "null_as_default"
         )]
         export_allowlist: Vec<String>,
+        /// A snapshot this node made of an earlier copy of the directory.
+        /// Then `path` holds a list of all its files at `.fabric/list` and
+        /// only the files whose bytes that snapshot may lack. The node
+        /// refuses the request unless it can make the same snapshot as from
+        /// the whole directory. Needs `managed_import.known`.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "text::option"
+        )]
+        known: Option<SnapshotId>,
     },
     /// Mints a facade token on this node's authority (ADR 0027): the
     /// bearer comes back once and is never stored.
@@ -1507,13 +1548,14 @@ pub fn capabilities() -> Vec<&'static str> {
 impl Request {
     /// The optional fields of requests a node lists as `<op>.<field>` once
     /// it applies them; a node that does not know one ignores it.
-    pub const FIELDS: [&'static str; 6] = [
+    pub const FIELDS: [&'static str; 7] = [
         "harness_started.planned",
         "harness_started.version",
         "managed_submit.policy.platform",
         "managed_create.policy.platform",
         "managed_consumer_plan.plan.policy.platform",
         "managed_consumer_admit.plan.policy.platform",
+        "managed_import.known",
     ];
 
     /// The capabilities, beyond its op, a node must list for this request
@@ -1554,6 +1596,11 @@ impl Request {
             && policy.platform.is_some()
         {
             needs.push(capability);
+        }
+        // An older daemon would take the few files for the whole directory.
+        // Named, not numbered: a wrong number would let it.
+        if let Request::ManagedImport { known: Some(_), .. } = self {
+            needs.push("managed_import.known");
         }
         needs
     }
@@ -1606,6 +1653,7 @@ impl Request {
             | Request::ManagedSupersede { .. }
             | Request::ManagedRecover { .. }
             | Request::ManagedInspect { .. }
+            | Request::ManagedWait { .. }
             | Request::ManagedDrain { .. }
             | Request::ManagedPlacementPlan { .. }
             | Request::ManagedImport { .. }
@@ -1660,6 +1708,7 @@ impl Request {
             Request::ManagedSupersede { .. } => Op::ManagedSupersede,
             Request::ManagedRecover { .. } => Op::ManagedRecover,
             Request::ManagedInspect { .. } => Op::ManagedInspect,
+            Request::ManagedWait { .. } => Op::ManagedWait,
             Request::ManagedDrain { .. } => Op::ManagedDrain,
             Request::ManagedPlacementPlan { .. } => Op::ManagedPlacementPlan,
             Request::ManagedSubmit { .. } => Op::ManagedSubmit,
@@ -2066,6 +2115,8 @@ pub enum Reply {
     ManagedRecover(Box<ManagedOperation>),
     /// For [`Request::ManagedInspect`].
     ManagedInspect(Box<Inspection>),
+    /// For [`Request::ManagedWait`].
+    ManagedWait(Waited),
     /// For [`Request::ManagedDrain`].
     ManagedDrain(DrainReport),
     /// For [`Request::ManagedPlacementPlan`].
@@ -2089,6 +2140,14 @@ pub enum Reply {
         selection: ManagedReviewApprovalPreview,
         /// All changed paths, or none when the caller needs a materialized preview.
         changes: Option<Vec<fabric_core::managed::review_diff::Change>>,
+        /// Folders the result names but does not hold, also without `changes`.
+        /// Absent when there are none, and from a node before this field.
+        #[serde(
+            default,
+            skip_serializing_if = "LeftOut::is_empty",
+            deserialize_with = "null_as_default"
+        )]
+        left_out: LeftOut,
     },
     /// Owner-only comparisons with shared object verification.
     ManagedReviewBatchDiff {
@@ -2098,6 +2157,13 @@ pub enum Reply {
         /// An omitted field is a malformed response, never a fallback.
         #[serde(deserialize_with = "Deserialize::deserialize")]
         changes: Option<Vec<Vec<fabric_core::managed::review_diff::Change>>>,
+        /// One entry per selection, or absent as in [`Reply::ManagedReviewDiff`].
+        #[serde(
+            default,
+            skip_serializing_if = "none_left_out",
+            deserialize_with = "null_as_default"
+        )]
+        left_out: Vec<LeftOut>,
     },
     /// The locally recorded approval or its exact replay.
     ManagedReviewApprove(Box<ManagedReviewApproval>),
@@ -2160,6 +2226,7 @@ impl Reply {
             Reply::ManagedSupersede(_) => Op::ManagedSupersede,
             Reply::ManagedRecover(_) => Op::ManagedRecover,
             Reply::ManagedInspect(_) => Op::ManagedInspect,
+            Reply::ManagedWait(_) => Op::ManagedWait,
             Reply::ManagedDrain(_) => Op::ManagedDrain,
             Reply::ManagedPlacementPlan(_) => Op::ManagedPlacementPlan,
             Reply::ManagedSubmit(_) => Op::ManagedSubmit,
@@ -2426,6 +2493,18 @@ pub struct DrainBlocker {
     pub attempt: AttemptId,
     /// Its state or why an automatic handoff was skipped.
     pub reason: String,
+}
+
+/// How a [`Request::ManagedWait`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waited {
+    /// The mark to pass as `seen` next time. It means nothing by itself.
+    #[serde(with = "text")]
+    pub changes: u64,
+    /// Whether one of the jobs may have changed. `false` when the time is
+    /// over, for the first request without `seen`, and when the node has no
+    /// place for one more waiting client.
+    pub changed: bool,
 }
 
 /// A single authority's view, never proof a host is empty globally.
@@ -3669,21 +3748,33 @@ pub struct Imported {
 
 impl From<&ManagedState> for ManagedJob {
     fn from(state: &ManagedState) -> Self {
+        ManagedJob::new(&state.job, &state.tasks, &state.attempts)
+    }
+}
+
+impl ManagedJob {
+    /// The job as the client API shows it, from the job, its tasks and its
+    /// attempts alone.
+    #[must_use]
+    pub fn new(
+        job: &fabric_core::managed::ManagedJob,
+        tasks: &[fabric_core::managed::Task],
+        attempts: &[fabric_core::managed::Attempt],
+    ) -> Self {
         ManagedJob {
-            job: state.job.id,
-            revision: state.job.revision,
-            generation: state.job.generation,
-            state: match state.job.state {
+            job: job.id,
+            revision: job.revision,
+            generation: job.generation,
+            state: match job.state {
                 JobState::Active => "active",
                 JobState::Finished => "finished",
                 JobState::Cancelled => "cancelled",
             }
             .to_owned(),
-            goal: state.job.intent.goal.clone(),
-            harness: state.job.intent.harness.clone(),
-            primary_task: state.job.primary,
-            tasks: state
-                .tasks
+            goal: job.intent.goal.clone(),
+            harness: job.intent.harness.clone(),
+            primary_task: job.primary,
+            tasks: tasks
                 .iter()
                 .map(|task| ManagedTask {
                     task: task.id,
@@ -3704,8 +3795,7 @@ impl From<&ManagedState> for ManagedJob {
                     program: task.program.as_ref().map(ProgramWire::from),
                 })
                 .collect(),
-            attempts: state
-                .attempts
+            attempts: attempts
                 .iter()
                 .map(|attempt| ManagedAttempt {
                     attempt: attempt.id,
@@ -3996,6 +4086,15 @@ pub struct JobStatus {
     pub process: Process,
     /// How many records the ledger holds.
     pub records: u64,
+    /// The paired peers that have not acknowledged a copy of the owner's
+    /// last suspend, as far as the node knows; absent when there is none.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "text::list::serialize",
+        deserialize_with = "text::list::null_as_empty"
+    )]
+    pub no_copy_on: Vec<NodeId>,
 }
 
 /// What a node is for a job, with what it knows about the others.
@@ -4354,11 +4453,20 @@ pub struct AcpSettings {
 }
 
 /// A suspend's result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suspended {
     /// The snapshot the job is suspended in.
     #[serde(with = "text")]
     pub snapshot: SnapshotId,
+    /// The paired peers without a copy of it yet; absent when each has one.
+    /// The node goes on copying after this answer.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "text::list::serialize",
+        deserialize_with = "text::list::null_as_empty"
+    )]
+    pub no_copy_on: Vec<NodeId>,
 }
 
 /// Who owns a job, at which epoch.

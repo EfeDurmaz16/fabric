@@ -406,3 +406,53 @@ fn common_edited_bytes_are_read_once_for_all_excerpts() -> Fallible {
     assert_eq!(batch.reads, 11);
     Ok(())
 }
+
+#[test]
+fn left_out_folders_come_from_the_rows_with_a_bounded_list() {
+    let row = |path: String, carry, remake| CacheEntry {
+        path: RelPath::parse(&path).unwrap(),
+        class: CacheClass::Deps,
+        carry,
+        key: CarryKey::Unmeasured,
+        remake,
+        native_files: 0,
+    };
+    let mut result = snapshot(vec![]);
+    assert_eq!(LeftOut::of(&result), LeftOut::default());
+    // The rows a build from before the final capture left folders out can hold.
+    result.caches = (0..40)
+        .map(|i| {
+            row(
+                format!("a{i:02}/.cache"),
+                CarryState::NotCarried,
+                Remake::Nothing,
+            )
+        })
+        .collect();
+    let setup = Remake::Setup {
+        steps: Vec::new(),
+        installed: false,
+    };
+    result.caches.extend([
+        row("held".into(), CarryState::Carried, setup.clone()),
+        row("node_modules".into(), CarryState::NotCarried, setup),
+        row("part".into(), CarryState::Partial, Remake::NextBuild),
+        row("target".into(), CarryState::NotCarried, Remake::NextBuild),
+    ]);
+    let left_out = LeftOut::of(&result);
+    assert_eq!((left_out.total, left_out.folders.len()), (42, 32));
+    let named: Vec<_> = left_out
+        .folders
+        .iter()
+        .take(3)
+        .map(|folder| (folder.path.as_str(), folder.reason.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("node_modules", "setup"),
+            ("target", "next_build"),
+            ("a00/.cache", "excluded")
+        ]
+    );
+}
