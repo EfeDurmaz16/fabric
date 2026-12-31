@@ -621,7 +621,7 @@ impl Node {
         let session = self
             .open_session(peer)
             .ok_or_else(|| internal(&"no session with the sender to fetch the snapshot over"))?;
-        fetch_snapshot(&self.store, &session, snapshot)
+        fetch_snapshot(&self.turns, &self.store, &session, snapshot)
             .await
             .map_err(|e| internal(&e))
     }

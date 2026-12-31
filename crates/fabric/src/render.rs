@@ -16,7 +16,7 @@
 use fabric_client::api::{
     CarryReport, DoctorReport, Event, GcLabel, GcReport, JobStatus, LedgerEvent, Marker,
     PreflightRow, Process, Registered, RepairOutcome, Reply, SessionRecorded, SnapshotSession,
-    View, WorkspaceState,
+    Suspended, View, WorkspaceState,
 };
 use fabric_client::sentences::{NO_SESSION, carry_lines, named, row};
 use fabric_core::id::JobId;
@@ -359,6 +359,7 @@ pub(crate) fn reply(reply: &Reply) -> Vec<String> {
         | Reply::JobMove(_)
         | Reply::JobSteal(_)
         | Reply::HarnessExited
+        | Reply::ManagedWait(_)
         | Reply::LaunchCheck => Vec::new(),
     }
 }
@@ -585,6 +586,13 @@ fn job_status(status: &JobStatus) -> Vec<String> {
                 format!("session: snapshot {id} could not be read: {error}")
             }
         });
+    }
+    if !status.no_copy_on.is_empty() {
+        let peers: Vec<_> = status.no_copy_on.iter().map(ToString::to_string).collect();
+        lines.push(format!(
+            "no copy yet on: {}; this node keeps trying while this machine is awake",
+            peers.join(", ")
+        ));
     }
     if status.workspace_unreadable.is_some() {
         return lines;
@@ -950,6 +958,7 @@ mod tests {
             workspace_unreadable: None,
             process: Process::NotRunning,
             records: 5,
+            no_copy_on: Vec::new(),
         };
         let list = JobList {
             jobs: vec![JobSummary {
@@ -1116,8 +1125,8 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         Reply::ManagedReviewPreview(review) => id(review.directory.to_string(), lines),
         Reply::JobExport(exported) => id(exported.snapshot.to_string(), lines),
         Reply::JobExportPsf(exported) => id(exported.digest.clone(), lines),
-        Reply::JobSuspend(_)
-        | Reply::JobMove(_)
+        Reply::JobSuspend(suspended) => suspend(suspended, job),
+        Reply::JobMove(_)
         | Reply::JobSteal(_)
         | Reply::JobDecide(_)
         | Reply::JobRepair(_) => Answer {
@@ -1150,6 +1159,7 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
         | Reply::ManagedStatus(_)
         | Reply::ManagedList(_)
         | Reply::ManagedInspect(_)
+        | Reply::ManagedWait(_)
         | Reply::ManagedDrain(_)
         | Reply::ManagedPlacementPlan(_)
         | Reply::Inspect(_)
@@ -1169,6 +1179,20 @@ pub(crate) fn answer(reply: &Reply, job: Option<JobId>) -> Answer {
             result: lines,
             notes: Vec::new(),
         },
+    }
+}
+
+/// Prints the job, and what happens next when a machine has no copy yet.
+fn suspend(suspended: &Suspended, job: Option<JobId>) -> Answer {
+    let missing = job.filter(|_| !suspended.no_copy_on.is_empty());
+    let keeps_trying = missing.map(|job| {
+        format!(
+            "this node keeps trying while this machine is awake; `fabric job status {job}` names each machine until its copy is there"
+        )
+    });
+    Answer {
+        result: job.map(|job| vec![job.to_string()]).unwrap_or_default(),
+        notes: keeps_trying.into_iter().collect(),
     }
 }
 
@@ -1275,6 +1299,7 @@ pub(crate) fn document(reply: &Reply, job: Option<JobId>) -> Value {
         | Reply::HarnessStarted(_)
         | Reply::HarnessSession(_)
         | Reply::HarnessExited
+        | Reply::ManagedWait(_)
         | Reply::LaunchCheck => fields,
     }
 }

@@ -48,6 +48,7 @@ nix = { version = "0.32", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3.27"
+tokio = { version = "1.54", features = ["test-util"] }
 
 [lints]
 workspace = true

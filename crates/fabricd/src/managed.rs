@@ -8,6 +8,7 @@
 //! and a standalone op that names a managed job is refused as
 //! `managed_job`, never answered as an unknown job.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use fabric_client::api::{
@@ -141,6 +142,53 @@ fn source(repo: &SystemPath) -> Result<SourceBinding, NodeError> {
     Ok(SourceBinding::Repository { path })
 }
 
+/// The newest jobs that fit in `budget` bytes together, offered in any
+/// order. It holds no job that does not fit.
+struct Newest<T> {
+    budget: usize,
+    /// The bytes of the kept jobs.
+    bytes: usize,
+    /// Each kept job with its size, by its creation time and id, oldest first.
+    /// A tree filled from one end has half-empty nodes, so they hold pointers.
+    kept: BTreeMap<(i64, JobId), (usize, Box<T>)>,
+    /// The newest job that did not fit. No older one is kept, not even a
+    /// smaller one, so a list has no gap.
+    gone: Option<(i64, JobId)>,
+    left_out: u64,
+}
+
+impl<T> Newest<T> {
+    fn within(budget: usize) -> Self {
+        Newest {
+            budget,
+            bytes: 0,
+            kept: BTreeMap::new(),
+            gone: None,
+            left_out: 0,
+        }
+    }
+
+    /// Offers the job at `at`; `make` gives its size and value.
+    fn offer(&mut self, at: (i64, JobId), make: impl FnOnce() -> (usize, T)) {
+        if self.gone.is_some_and(|gone| at < gone) {
+            self.left_out += 1;
+            return;
+        }
+        let (size, value) = make();
+        // A size over the budget says no more than that it does not fit.
+        let size = size.min(self.budget.saturating_add(1));
+        self.bytes += size;
+        self.kept.insert(at, (size, Box::new(value)));
+        while self.bytes > self.budget
+            && let Some((oldest, (size, _))) = self.kept.pop_first()
+        {
+            self.bytes -= size;
+            self.gone = Some(oldest);
+            self.left_out += 1;
+        }
+    }
+}
+
 impl Node {
     /// Serves one managed op.
     pub(crate) async fn managed(self: &Arc<Self>, request: Request) -> Result<Reply, NodeError> {
@@ -194,31 +242,31 @@ impl Node {
                 Ok(Reply::ManagedStatus(Box::new(value)))
             }
             Request::ManagedList => {
-                let mut jobs: Vec<ManagedJob> = self
+                let (node, activity) = (self.id, self.runner.activity());
+                let newest = self
                     .authority
-                    .list()
-                    .await?
-                    .iter()
-                    .map(|state| {
-                        let mut value = ManagedJob::from(state);
-                        self.runner.annotate_activity(self.id, &mut value);
-                        value
+                    .read_journal(move |journal| {
+                        let mut newest = Newest::within(LIST_BUDGET);
+                        if let Some(journal) = journal {
+                            let mut json = Vec::new();
+                            journal.each_job(|rows| {
+                                newest.offer((rows.created_ms, rows.job.id), || {
+                                    let mut value =
+                                        ManagedJob::new(&rows.job, &rows.tasks, &rows.attempts);
+                                    activity.annotate(node, &mut value);
+                                    json.clear();
+                                    let size = serde_json::to_writer(&mut json, &value)
+                                        .map_or(usize::MAX, |()| json.len());
+                                    (size, value)
+                                });
+                            })?;
+                        }
+                        Ok(newest)
                     })
-                    .collect();
-                let mut start = jobs.len();
-                let mut bytes = 0_usize;
-                while let Some(job) = start.checked_sub(1).map(|i| &jobs[i]) {
-                    let size = serde_json::to_vec(job).map_or(usize::MAX, |json| json.len());
-                    if bytes.saturating_add(size) > LIST_BUDGET {
-                        break;
-                    }
-                    bytes += size;
-                    start -= 1;
-                }
-                let jobs = jobs.split_off(start);
+                    .await?;
                 Ok(Reply::ManagedList(ManagedJobs {
-                    jobs,
-                    left_out: u64::try_from(start).unwrap_or(u64::MAX),
+                    jobs: newest.kept.into_values().map(|(_, job)| *job).collect(),
+                    left_out: newest.left_out,
                 }))
             }
             other => Err(refused(
@@ -335,4 +383,162 @@ pub(crate) fn refuse_facade_key(key: &OperationKey) -> Result<(), NodeError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use fabric_core::harness::HarnessKind;
+    use fabric_core::managed::launch::AgentActivity;
+    use fabric_core::managed::{AttemptId, GrantToken, NewIds, OperationId, TaskId};
+
+    use super::*;
+    use crate::launch::fixture::World;
+
+    type At = (i64, JobId);
+    type Job = (At, usize);
+
+    /// The rule of a list, over every job at once: from the newest one
+    /// back, up to the first that does not fit.
+    fn newest_that_fit(jobs: &[Job], budget: usize) -> (Vec<At>, u64) {
+        let mut jobs = jobs.to_vec();
+        jobs.sort_unstable();
+        let mut start = jobs.len();
+        let mut bytes = 0_usize;
+        while let Some((_, size)) = start.checked_sub(1).map(|i| jobs[i]) {
+            if bytes.saturating_add(size) > budget {
+                break;
+            }
+            bytes += size;
+            start -= 1;
+        }
+        let kept = jobs.split_off(start);
+        (kept.into_iter().map(|(at, _)| at).collect(), start as u64)
+    }
+
+    /// Every order of `jobs`, by swapping each into the place `from`.
+    fn orders(jobs: &mut [Job], from: usize, check: &mut dyn FnMut(&[Job])) {
+        if from == jobs.len() {
+            return check(jobs);
+        }
+        for i in from..jobs.len() {
+            jobs.swap(from, i);
+            orders(jobs, from + 1, check);
+            jobs.swap(from, i);
+        }
+    }
+
+    /// Five jobs, two pairs of them made in the same millisecond, of every
+    /// mix of sizes, offered in every order. Newest first, which is how a
+    /// list offers them, only one job that is not kept is measured.
+    #[test]
+    fn the_newest_jobs_that_fit_are_kept_in_whatever_order_they_come() {
+        const BUDGET: usize = 6;
+        const SIZES: [usize; 5] = [0, 1, 3, BUDGET, usize::MAX];
+        for mix in 0..SIZES.len().pow(5) {
+            let mut jobs: Vec<Job> = (0..5_u8)
+                .map(|n| {
+                    let at = (i64::from(n / 2), JobId::from_bytes([n; 16]));
+                    let size = SIZES[mix / SIZES.len().pow(n.into()) % SIZES.len()];
+                    (at, size)
+                })
+                .collect();
+            let expected = newest_that_fit(&jobs, BUDGET);
+            orders(&mut jobs, 0, &mut |jobs| {
+                let mut newest = Newest::within(BUDGET);
+                let mut sized = 0;
+                for &(at, size) in jobs {
+                    newest.offer(at, || {
+                        sized += 1;
+                        (size, at)
+                    });
+                    let held: usize = newest.kept.values().map(|(size, _)| size).sum();
+                    assert!(held <= BUDGET && held == newest.bytes);
+                }
+                let kept: Vec<At> = newest.kept.into_values().map(|(_, at)| *at).collect();
+                if jobs.is_sorted_by(|a, b| a.0 > b.0) {
+                    let one_more = usize::from(newest.left_out > 0);
+                    assert_eq!(sized, kept.len() + one_more, "{jobs:?}");
+                }
+                assert_eq!((kept, newest.left_out), expected, "{jobs:?}");
+            });
+        }
+    }
+
+    async fn list(node: &Arc<Node>) -> ManagedJobs {
+        match node.managed(Request::ManagedList).await.unwrap() {
+            Reply::ManagedList(list) => list,
+            other => panic!("not a list: {other:?}"),
+        }
+    }
+
+    async fn status(node: &Arc<Node>, job: JobId) -> ManagedJob {
+        match node.managed(Request::ManagedStatus { job }).await.unwrap() {
+            Reply::ManagedStatus(job) => *job,
+            other => panic!("not a status: {other:?}"),
+        }
+    }
+
+    /// Ten jobs with goals of 1 MiB do not fit. The newest that do are each
+    /// what `managed_status` shows, what the agent does now included. Each
+    /// job has a lower id than the one before it, as after a clock moved.
+    #[tokio::test]
+    async fn a_list_over_its_budget_shows_the_newest_jobs_as_their_status_does() {
+        let (_dir, node) = crate::ops::tests::node();
+        let empty = list(&node).await;
+        assert_eq!((empty.jobs.len(), empty.left_out), (0, 0));
+        assert_eq!(node.authority.threads(), 0, "a read started the authority");
+        let made: Vec<JobId> = (0..10_u8)
+            .map(|n| JobId::from_bytes([100 - n; 16]))
+            .collect();
+        for (n, &job) in (0..10_u8).zip(&made) {
+            let envelope = Envelope {
+                key: OperationKey::parse(&format!("job-{n}")).unwrap(),
+                job: None,
+                expected: None,
+                body: Command::CreateJob {
+                    intent: Intent {
+                        goal: n.to_string().repeat(1 << 20),
+                        harness: HarnessKind::Codex,
+                        acceptance: Vec::new(),
+                    },
+                    source: SourceBinding::Empty,
+                    policy: JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly),
+                },
+            };
+            let ids = NewIds {
+                job,
+                task: TaskId::from_bytes([n; 16]),
+                attempt: AttemptId::from_bytes([n; 16]),
+                operation: OperationId::from_bytes([n; 16]),
+                at_ms: 1_000 + u64::from(n),
+            };
+            node.authority
+                .with_journal(true, move |journal| Ok(journal.submit(&envelope, ids)?))
+                .await
+                .unwrap();
+        }
+        let mut world = World::new();
+        world.authority = node.authority.clone();
+        let last = made[9];
+        let attempt = world.granted(last, node.id).await;
+        world.started(last, attempt).await;
+        let token = GrantToken {
+            job: last,
+            attempt,
+            generation: world.state(last).await.job.generation,
+        };
+        let activity = AgentActivity {
+            seq: 1,
+            ..AgentActivity::default()
+        };
+        assert!(node.runner.observe_activity(token, activity.clone()));
+
+        let shown = list(&node).await;
+        let ids: Vec<JobId> = shown.jobs.iter().map(|job| job.job).collect();
+        assert_eq!((ids.as_slice(), shown.left_out), (&made[3..], 3));
+        assert_eq!(shown.jobs[6].attempts[0].activity, Some(activity));
+        for job in &shown.jobs {
+            assert_eq!(*job, status(&node, job.job).await);
+        }
+    }
 }

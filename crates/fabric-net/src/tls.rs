@@ -436,7 +436,7 @@ impl ClientCertVerifier for PairedClients {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -501,6 +501,20 @@ mod tests {
         ) -> Option<Arc<rustls::sign::CertifiedKey>> {
             Some(self.0.clone())
         }
+    }
+
+    /// A server that shows `node`'s certificate and signs with another node's key.
+    pub(crate) fn forged_server(
+        node: &NodeIdentity,
+        trust: Arc<dyn Trust>,
+    ) -> Arc<rustls::ServerConfig> {
+        let cert = Credentials::new(node).unwrap().cert;
+        let thief = NodeIdentity::generate().unwrap();
+        Arc::new(finish_server(
+            server_builder(trust)
+                .unwrap()
+                .with_cert_resolver(Forged::new(&cert, &thief)),
+        ))
     }
 
     struct Outcome {
@@ -598,13 +612,8 @@ mod tests {
             outcome.server
         );
 
-        let forged_server = finish_server(
-            server_builder(trust)
-                .unwrap()
-                .with_cert_resolver(Forged::new(&server_creds.cert, &thief)),
-        );
         let outcome = handshake(
-            Arc::new(forged_server),
+            forged_server(&server, trust),
             Arc::new(
                 client_creds
                     .client_config(server.node_id(), &Arc::default())

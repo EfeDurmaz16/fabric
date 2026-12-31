@@ -946,7 +946,14 @@ impl Node {
             }
             let here = match is_complete(&self.store, file).await {
                 Ok(true) => true,
-                _ => match fetch_snapshot(&self.store, &*self.session(from).await?, file).await {
+                _ => match fetch_snapshot(
+                    &self.turns,
+                    &self.store,
+                    &*self.session(from).await?,
+                    file,
+                )
+                .await
+                {
                     Ok(()) => true,
                     Err(error) => {
                         tracing::info!(snapshot = %file, %error, "the backup does not have a snapshot yet");

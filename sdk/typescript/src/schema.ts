@@ -51,6 +51,7 @@ export const OPS = [
   "managed_checkpoint",
   "managed_continue",
   "managed_inspect",
+  "managed_wait",
   "managed_drain",
   "managed_placement_plan",
   "managed_submit",
@@ -1322,6 +1323,11 @@ const ReviewChange = z.object({
   after: ReviewVersion.nullish(),
   edit: z.object({ line: count, removed: UnicodeText, added: UnicodeText }).nullish(),
 });
+// Folders the result names but does not hold; `total` counts also those past the listed ones.
+const ReviewLeftOut = z.object({
+  total: count,
+  folders: z.array(z.object({ path: Path, reason: UnicodeText })),
+});
 
 /** How managed jobs change hands: the last manager answers and stops first, or it does not answer. */
 export const TakeoverKind = z.enum(["planned", "lost"]);
@@ -1447,6 +1453,12 @@ export const Request = z.discriminatedUnion("op", [
   }),
   z.object({ op: z.literal("managed_inspect"), job: JobId }),
   z.object({
+    op: z.literal("managed_wait"),
+    jobs: z.array(JobId),
+    seen: optional(Counter),
+    wait_ms: z.number().int().min(0).max(U32_MAX),
+  }),
+  z.object({
     op: z.literal("managed_drain"),
     node: NodeId,
     action: z.discriminatedUnion("kind", [
@@ -1510,6 +1522,7 @@ export const Request = z.discriminatedUnion("op", [
     op: z.literal("managed_import"),
     path: SystemPath,
     export_allowlist: optional(z.array(UnicodeText)),
+    known: optional(SnapshotId),
   }),
   z.object({
     op: z.literal("facade_mint"),
@@ -1728,11 +1741,14 @@ export const Reply = z.discriminatedUnion("kind", [
     workspace_unreadable: optional(UnicodeText),
     process: Process,
     records: count,
+    /** The paired nodes that have not acknowledged a copy of the owner's last suspend; absent when there is none. */
+    no_copy_on: optional(z.array(NodeId)),
   }),
   z.object({ kind: z.literal("job_log"), left_out: nullAsAbsent(count.default(0)), records: z.array(LogRecord) }),
   z.strictObject({ kind: z.literal("job_run"), ...runPlan }),
   z.strictObject({ kind: z.literal("job_resume"), ...runPlan }),
-  z.object({ kind: z.literal("job_suspend"), snapshot: SnapshotId }),
+  /** `no_copy_on` names the paired nodes without a copy yet, and the node goes on copying; absent when each has one. */
+  z.object({ kind: z.literal("job_suspend"), snapshot: SnapshotId, no_copy_on: optional(z.array(NodeId)) }),
   z.object({ kind: z.literal("job_move"), ...lease }),
   z.object({ kind: z.literal("job_steal"), ...lease }),
   z.object({ kind: z.literal("job_decide"), text: UnicodeText }),
@@ -1765,6 +1781,7 @@ export const Reply = z.discriminatedUnion("kind", [
       }),
     ),
   }),
+  z.object({ kind: z.literal("managed_wait"), changes: Counter, changed: z.boolean() }),
   z.object({
     kind: z.literal("managed_drain"),
     node: NodeId,
@@ -1814,11 +1831,13 @@ export const Reply = z.discriminatedUnion("kind", [
     kind: z.literal("managed_review_diff"),
     selection: z.object(reviewProvenance),
     changes: z.array(ReviewChange).nullish(),
+    left_out: optional(ReviewLeftOut),
   }),
   z.object({
     kind: z.literal("managed_review_batch_diff"),
     selections: z.array(z.object(reviewProvenance)),
     changes: z.array(z.array(ReviewChange)).nullable(),
+    left_out: optional(z.array(ReviewLeftOut)),
   }),
   z.object({
     kind: z.literal("managed_review_approve"),
@@ -1990,6 +2009,7 @@ export const REQUEST_FIELDS = [
   "harness_started.planned", "harness_started.version",
   "managed_submit.policy.platform", "managed_create.policy.platform",
   "managed_consumer_plan.plan.policy.platform", "managed_consumer_admit.plan.policy.platform",
+  "managed_import.known",
   "node_invite.tunnel",
 ] as const;
 
@@ -2025,8 +2045,11 @@ export function capabilitiesNeeded(request: Request): readonly string[] {
   if ((request.op === "managed_consumer_plan" || request.op === "managed_consumer_admit") && request.plan.policy?.platform !== undefined) {
     needs.push(request.op === "managed_consumer_plan" ? REQUEST_FIELDS[4] : REQUEST_FIELDS[5]);
   }
+  if (request.op === "managed_import" && request.known !== undefined) {
+    needs.push("managed_import.known");
+  }
   if (request.op === "node_invite" && request.tunnel === true) {
-    needs.push(REQUEST_FIELDS[6]);
+    needs.push("node_invite.tunnel");
   }
   return needs;
 }

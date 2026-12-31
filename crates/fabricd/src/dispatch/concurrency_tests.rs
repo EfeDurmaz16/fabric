@@ -67,7 +67,7 @@ impl Link for GatedLink {
         target: NodeId,
         token: GrantToken,
         instruction: Instruction,
-    ) -> BoxFuture<'_, Result<InstructAnswer, NodeError>> {
+    ) -> BoxFuture<'static, Result<InstructAnswer, NodeError>> {
         self.inner.instruct(target, token, instruction)
     }
 

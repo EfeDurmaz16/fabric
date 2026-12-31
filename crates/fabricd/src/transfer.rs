@@ -24,6 +24,9 @@ use fabric_store::store::{Store, StoreError};
 use crate::error::NodeError;
 use crate::faults::{self, Point};
 
+mod turns;
+pub use turns::Turns;
+
 /// How long a chunk stream may go without a byte before it is cut.
 pub const CHUNK_IDLE: Duration = Duration::from_secs(30);
 
@@ -65,32 +68,38 @@ pub(crate) async fn is_complete(store: &Store, snapshot: SnapshotId) -> Result<b
     .await
 }
 
-/// Fetches `snapshot`, and the bundle bases it needs, from the peer behind `session`.
+/// Fetches `snapshot`, and the bundle bases it needs, from the peer behind
+/// `session`. Tasks that ask for one snapshot of one peer take turns.
 pub async fn fetch_snapshot(
+    turns: &Turns,
     store: &Store,
     session: &Session,
     snapshot: SnapshotId,
 ) -> Result<(), NodeError> {
-    fetch_snapshot_inner(store, session, snapshot, None, None).await
+    fetch_snapshot_inner(Some(turns), store, session, snapshot, None, None).await
 }
 
 pub(crate) async fn fetch_recovery_snapshot(
+    turns: &Turns,
     store: &Store,
     session: &Session,
     snapshot: SnapshotId,
     token: GrantToken,
 ) -> Result<(), NodeError> {
-    fetch_snapshot_inner(store, session, snapshot, Some(token), None).await
+    fetch_snapshot_inner(Some(turns), store, session, snapshot, Some(token), None).await
 }
 
 /// Fetches one snapshot with a shared budget for manifests and missing data.
+///
+/// It takes no turn: a launch never waits for a prefetch, whose budget may
+/// end it before the snapshot is here.
 pub(crate) async fn fetch_bounded_snapshot(
     store: &Store,
     session: &Session,
     snapshot: SnapshotId,
     limit: u64,
 ) -> Result<(), NodeError> {
-    fetch_snapshot_inner(store, session, snapshot, None, Some(limit)).await
+    fetch_snapshot_inner(None, store, session, snapshot, None, Some(limit)).await
 }
 
 pub(crate) fn log_transfer_phase(token: Option<GrantToken>, phase: &'static str, start: Instant) {
@@ -142,6 +151,7 @@ impl DataFetchTiming {
 }
 
 async fn fetch_snapshot_inner(
+    turns: Option<&Turns>,
     store: &Store,
     session: &Session,
     snapshot: SnapshotId,
@@ -155,25 +165,35 @@ async fn fetch_snapshot_inner(
     };
     // Bundle bases are published first: publish refuses a base it lacks.
     let mut pending = vec![snapshot];
-    let mut manifests: Vec<(SnapshotId, SnapshotManifest)> = Vec::new();
+    let mut manifests: Vec<(Option<turns::Turn>, SnapshotId, SnapshotManifest)> = Vec::new();
     while let Some(next) = pending.pop() {
         if is_complete(store, next).await? {
             continue;
         }
+        let mut turn = None;
+        if let Some(turns) = turns {
+            turn = turns.take(session.peer(), next).await;
+            // Whoever had the turn before may have published it.
+            if is_complete(store, next).await? {
+                continue;
+            }
+        }
         if manifests.len() >= MAX_CHAIN {
             return Err(fail(format!("the bundle chain is longer than {MAX_CHAIN}")));
         }
-        let manifest = fetch_manifest(store, session, next, trace, &mut remaining).await?;
+        let manifest = fetch_manifest(turns, store, session, next, trace, &mut remaining).await?;
         if let Some(base) = manifest.git.as_ref().and_then(|git| git.bundle_base) {
             pending.push(base);
         }
-        manifests.push((next, manifest));
+        manifests.push((turn, next, manifest));
     }
-    for (id, manifest) in manifests.into_iter().rev() {
+    // Each turn ends when its snapshot is in the catalog.
+    for (_turn, id, manifest) in manifests.into_iter().rev() {
         // The manifest hashed to its id, so its chunk ids are its own.
         let data_start = Instant::now();
         let mut timing = trace.map(|_| DataFetchTiming::default());
         let fetched = fetch_chunks(
+            turns,
             store,
             session,
             Store::data_chunks(&manifest),
@@ -204,6 +224,7 @@ async fn fetch_snapshot_inner(
 }
 
 async fn fetch_manifest(
+    turns: Option<&Turns>,
     store: &Store,
     session: &Session,
     snapshot: SnapshotId,
@@ -231,7 +252,7 @@ async fn fetch_manifest(
     // The ids are the peer's word until the joined bytes hash to the
     // snapshot id, so what they hold is bounded by the declared length.
     let fetch_start = Instant::now();
-    fetch_chunks(store, session, ids.clone(), false, Some(len), None).await?;
+    fetch_chunks(turns, store, session, ids.clone(), false, Some(len), None).await?;
     log_transfer_phase(trace, "checkpoint_manifest_fetch", fetch_start);
     let decode_start = Instant::now();
     let peer = session.peer();
@@ -266,6 +287,7 @@ async fn fetch_manifest(
 /// `mid_transfer` fault point sits. With `limit`, the fetch stops before
 /// it stores a chunk that takes the bytes fetched past it.
 async fn fetch_chunks(
+    turns: Option<&Turns>,
     store: &Store,
     session: &Session,
     ids: Vec<ChunkId>,
@@ -303,6 +325,7 @@ async fn fetch_chunks(
         let mut attempt = 0;
         while !wanted.is_empty() {
             match fetch_batch(
+                turns,
                 store,
                 session,
                 wanted.clone(),
@@ -352,6 +375,7 @@ enum BatchError {
 /// Fetches one batch, storing no chunk that does not fit in `room`, which
 /// each stored chunk shrinks.
 async fn fetch_batch(
+    turns: Option<&Turns>,
     store: &Store,
     session: &Session,
     ids: Vec<ChunkId>,
@@ -413,6 +437,9 @@ async fn fetch_batch(
                     let mut left: Vec<ChunkId> = stream.missing().collect();
                     left.push(id);
                     return Err(BatchError::Retry(left, reason));
+                }
+                if let Some(turns) = turns {
+                    turns.heard(session.peer());
                 }
                 if let Some(room) = room.as_mut() {
                     *room -= len;
@@ -579,6 +606,7 @@ mod tests {
         let mut timing = DataFetchTiming::default();
 
         fetch_chunks(
+            None,
             &here,
             &session,
             vec![id, id, held],
@@ -646,7 +674,13 @@ mod tests {
         let here = Store::create(&dir.path().join("here"), ChunkParams::DEFAULT).unwrap();
         let session = ask_liar(source, ids.clone()).await;
 
-        let fetched = fetch_snapshot(&here, &session, SnapshotId::of(b"a snapshot")).await;
+        let fetched = fetch_snapshot(
+            &Turns::default(),
+            &here,
+            &session,
+            SnapshotId::of(b"a snapshot"),
+        )
+        .await;
         assert!(fetched.is_err(), "{fetched:?}");
         let stored: Vec<&ChunkId> = ids
             .iter()
@@ -672,7 +706,13 @@ mod tests {
         here.objects().put(&vec![7; 1 << 20]).unwrap();
         let session = ask_liar(source, vec![held; 16]).await;
 
-        let fetched = fetch_snapshot(&here, &session, SnapshotId::of(b"a snapshot")).await;
+        let fetched = fetch_snapshot(
+            &Turns::default(),
+            &here,
+            &session,
+            SnapshotId::of(b"a snapshot"),
+        )
+        .await;
         assert!(
             matches!(
                 &fetched,

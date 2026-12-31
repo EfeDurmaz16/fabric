@@ -292,7 +292,7 @@ pub(crate) trait Link: Send + Sync {
         target: NodeId,
         token: GrantToken,
         instruction: Instruction,
-    ) -> BoxFuture<'_, Result<InstructAnswer, NodeError>>;
+    ) -> BoxFuture<'static, Result<InstructAnswer, NodeError>>;
     /// One probe round and the decision for `job` (ADR 0026).
     fn place<'a>(
         &'a self,
@@ -365,9 +365,9 @@ impl Link for NodeLink {
         target: NodeId,
         token: GrantToken,
         instruction: Instruction,
-    ) -> BoxFuture<'_, Result<InstructAnswer, NodeError>> {
+    ) -> BoxFuture<'static, Result<InstructAnswer, NodeError>> {
+        let node = Arc::clone(&self.0);
         Box::pin(async move {
-            let node = &self.0;
             if target == node.id {
                 return Service::instruct(node.as_ref(), node.id, token, instruction)
                     .await
@@ -828,7 +828,7 @@ pub(crate) mod fixture {
             target: NodeId,
             token: GrantToken,
             instruction: Instruction,
-        ) -> BoxFuture<'_, Result<InstructAnswer, NodeError>> {
+        ) -> BoxFuture<'static, Result<InstructAnswer, NodeError>> {
             self.asked
                 .lock()
                 .unwrap()
