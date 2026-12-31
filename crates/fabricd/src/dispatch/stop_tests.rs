@@ -52,6 +52,10 @@ impl Held {
 }
 
 impl Link for Held {
+    fn answers(&self, target: NodeId) -> BoxFuture<'_, bool> {
+        self.inner.answers(target)
+    }
+
     fn launch(
         &self,
         target: NodeId,
@@ -421,6 +425,11 @@ impl Machine {
 }
 
 impl Link for Machine {
+    fn answers(&self, _target: NodeId) -> BoxFuture<'_, bool> {
+        let awake = !self.power.lock().unwrap().asleep;
+        Box::pin(async move { awake })
+    }
+
     fn launch(
         &self,
         target: NodeId,

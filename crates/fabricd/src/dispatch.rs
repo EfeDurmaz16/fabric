@@ -17,13 +17,18 @@
 //! it runs there, and a grant with a cancel pending is never launched. A grant is launched by sending its plan again after a
 //! restart: the node answers a launch of an attempt it already runs
 //! `AlreadyLaunched`, so nothing runs twice and the authority keeps no
-//! "launch sent" fact. A launch the node refuses for any other reason
+//! "launch sent" fact. The same holds for an attempt that silence made
+//! `unknown` before it was seen started (`unheard`): once its node answers
+//! a ping, that node gets the launch of that attempt again, never another
+//! node or another attempt. `Accepted` says it never had it and has it now.
+//! Any other answer changes nothing and the attempt stays `unknown`. A
+//! launch of a `granted` attempt that the node refuses for any other reason
 //! fails its attempt with the harness receipt `Blocked`, so the task is
 //! free for another continue. A create with a repository source is the
 //! M2 form and is settled by its explicit `StartAttempt`, as before M5;
 //! its grant is the CLI's to start.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -33,18 +38,19 @@ use tokio::time::Instant;
 
 use fabric_core::id::{ChunkId, JobId, NodeId, SnapshotId};
 use fabric_core::managed::launch::{
-    AfterCut, AutomaticPlacement, DIRECT_CAPSULE_AUTO, DIRECT_CODEX_MODEL, InstructAnswer,
-    InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal, TaskLaunch, direct_fleet_key,
+    AfterCut, AutomaticPlacement, DIRECT_CAPSULE_AUTO, DIRECT_CODEX_MODEL, GrantToken,
+    InstructAnswer, InstructRefusal, Instruction, LaunchAnswer, LaunchRefusal, TaskLaunch,
+    direct_fleet_key,
 };
 use fabric_core::managed::placement::{
     Candidate, CurrentPlacement, Exclusion, PlacementDecision, PlacementKind, Verdict,
 };
 use fabric_core::managed::readiness::UsageLimit;
 use fabric_core::managed::{
-    Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, GrantToken,
-    ManagedEvent, ManagedState, Observation, OperationId, OperationMark, OperationStatus,
-    ReceiptStatus, RecoveryPolicy, ResourceRef, SourceBinding, TaskClass, TaskId, TaskReceipt,
-    Transition, continue_start,
+    Attempt, AttemptId, AttemptStatus, CommandKind, EffectRequest, ExitOutcome, ManagedEvent,
+    ManagedState, Observation, OperationId, OperationMark, OperationStatus, ReceiptStatus,
+    RecoveryPolicy, ResourceRef, SourceBinding, TaskClass, TaskId, TaskReceipt, Transition,
+    continue_start,
 };
 
 use crate::authority::{Authority, AuthorityError, PendingEffect, Replaceable};
@@ -59,6 +65,7 @@ pub(crate) mod batch;
 mod policy;
 #[cfg(test)]
 mod stop_tests;
+mod unheard;
 
 /// The least pause before silent peers are asked again for a waiting create.
 /// Commits that come faster start a pass, which asks them.
@@ -84,10 +91,14 @@ pub(crate) struct Seen {
     failed: HashSet<(JobId, OperationId)>,
     /// Continues placed as a planned handoff.
     placed: HashSet<(JobId, OperationId)>,
-    /// Grants sent and taken, or refused for good.
+    /// Grants sent and taken, or refused for good: never sent again.
     launched: HashSet<AttemptId>,
     /// Skip the second scan of this pass after a temporary refusal.
     deferred: HashSet<AttemptId>,
+    /// Silent peers found in this pass that may never have had a launch.
+    unheard: BTreeSet<NodeId>,
+    /// Silent peers that answered a ping since the last pass.
+    answered: HashSet<NodeId>,
     /// Cancels whose stop its node took, or answered for good.
     stopped: HashSet<(JobId, OperationId)>,
     /// Cancels whose stop did not reach its node or found it busy.
@@ -124,7 +135,8 @@ pub(crate) async fn run(node: Arc<Node>) {
     let Some(mut commits) = node.authority.started().await else {
         return;
     };
-    let link = NodeLink(Arc::clone(&node));
+    let link: Arc<dyn Link> = Arc::new(NodeLink(Arc::clone(&node)));
+    let mut probes = unheard::Probes::new(Arc::clone(&link));
     let mut seen = Seen::default();
     let pool = node.capsule_pool.as_ref();
     loop {
@@ -139,12 +151,14 @@ pub(crate) async fn run(node: Arc<Node>) {
                     .retain(|(job, _), _| !released.contains(job));
             }
         }
-        pass_with_pool(&node.authority, &link, &mut seen, pool).await;
+        pass_with_pool(&node.authority, link.as_ref(), &mut seen, pool).await;
+        probes.keep(&seen.unheard);
         let next = next_wake(&mut seen, pool.is_some_and(Pool::has_leases));
         tokio::select! {
             biased;
             () = async { if let Some(pool) = pool { pool.wait_for_exit().await; } }, if pool.is_some() => {}
             changed = commits.changed() => if changed.is_err() { return },
+            peer = probes.answered() => { seen.answered.insert(peer); }
             () = async { if let Some(at) = next { tokio::time::sleep_until(at).await; } }, if next.is_some() => {}
             () = backfill(&node, arrival, &seen.capacity_waiters), if !seen.capacity_waiters.is_empty() => {}
             Some(answer) = seen.stops.join_next_with_id() => seen.answer = Some(answer),
@@ -287,6 +301,7 @@ async fn pass_with_pool(
     pool: Option<&Pool>,
 ) {
     seen.deferred.clear();
+    seen.unheard.clear();
     launch_grants(authority, link, seen).await;
     resend(authority, link, seen).await;
     match authority.pending().await {
@@ -307,10 +322,7 @@ async fn pass_with_pool(
                             .create_pin
                             .is_some_and(|pin| full_pins.contains(&pin))
                             || seen.failed.contains(&key)
-                            || seen
-                                .probe_again
-                                .get(&key)
-                                .is_some_and(|next| Instant::now() < *next)
+                            || seen.waits(key)
                         {
                             continue;
                         }
@@ -392,9 +404,18 @@ async fn pass_with_pool(
     }
     place_cut_continues(authority, link, seen).await;
     launch_grants(authority, link, seen).await;
+    // An answer is good for one pass. A peer still waited for is asked anew.
+    seen.answered.clear();
 }
 
 impl Seen {
+    /// Whether it is too early to ask the machines for this create again.
+    fn waits(&self, key: (JobId, OperationId)) -> bool {
+        self.probe_again
+            .get(&key)
+            .is_some_and(|next| Instant::now() < *next)
+    }
+
     fn back_off_pending_read(&mut self) {
         // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
         let next = Instant::now() + RETRY;
@@ -1924,9 +1945,26 @@ fn cancel_pending(state: &ManagedState, task: TaskId) -> bool {
 /// A job has at most one live attempt. A pending cancel leaves its grant
 /// to the stop path, which can end the attempt without launching it.
 fn launchable(state: &ManagedState) -> Option<&Attempt> {
+    dispatched(state).filter(|a| a.status == AttemptStatus::Granted)
+}
+
+/// An attempt silence made `unknown` before anything was heard of it: its
+/// node may never have had the launch. Only that node can tell, and it
+/// does when it gets the same launch again.
+fn unheard(state: &ManagedState) -> Option<&Attempt> {
+    dispatched(state).filter(|a| {
+        a.status == AttemptStatus::Unknown
+            && a.unavailable_since_ms.is_some()
+            && state
+                .operation(a.granted_by)
+                .is_some_and(|op| op.status != OperationStatus::Succeeded)
+    })
+}
+
+/// The live attempt, when its launch is the dispatch's to send.
+fn dispatched(state: &ManagedState) -> Option<&Attempt> {
     state.live_attempt().filter(|a| {
-        a.status == AttemptStatus::Granted
-            && a.generation == state.job.generation
+        a.generation == state.job.generation
             && !cancel_pending(state, a.task)
             && state.operation(a.granted_by).is_some_and(|op| {
                 matches!(
@@ -1961,20 +1999,29 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
     let mut queues = HashMap::new();
     let mut ready = VecDeque::new();
     for state in &jobs {
-        let Some(grant) = launchable(state) else {
+        let Some(grant) = launchable(state).or_else(|| unheard(state)) else {
             continue;
         };
-        if seen.launched.contains(&grant.id) || seen.deferred.contains(&grant.id) {
+        if seen.launched.contains(&grant.id) {
             continue;
         }
         let ResourceRef::Node { node } = grant.resource;
+        let silent = grant.status == AttemptStatus::Unknown;
+        // A node that is off would hold the pass until the send times out.
+        if silent && !seen.answered.contains(&node) {
+            seen.unheard.insert(node);
+            continue;
+        }
+        if seen.deferred.contains(&grant.id) {
+            continue;
+        }
         queues
             .entry(node)
             .or_insert_with(|| {
                 ready.push_back(node);
                 VecDeque::new()
             })
-            .push_back((state, grant.id));
+            .push_back((state, grant.id, silent));
     }
 
     let mut running = Vec::new();
@@ -1982,9 +2029,17 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
         while running.len() < MAX_LAUNCH_PEERS
             && let Some(node) = ready.pop_front()
         {
-            let Some((state, attempt)) = queues.get_mut(&node).and_then(VecDeque::pop_front) else {
+            let Some((state, attempt, silent)) =
+                queues.get_mut(&node).and_then(VecDeque::pop_front)
+            else {
                 continue;
             };
+            if silent && !seen.answered.contains(&node) {
+                // It went silent again behind an earlier send of this pass.
+                seen.unheard.insert(node);
+                ready.push_back(node);
+                continue;
+            }
             running.push(Box::pin(async move {
                 let result = launch_one(authority, link, state.job.id, attempt).await;
                 (node, state, attempt, result)
@@ -2005,6 +2060,9 @@ async fn launch_grants(authority: &Authority, link: &dyn Link, seen: &mut Seen) 
             Poll::Pending
         })
         .await;
+        if result.is_err() {
+            seen.answered.remove(&node);
+        }
         if queues.get(&node).is_some_and(|queue| !queue.is_empty()) {
             ready.push_back(node);
         }
@@ -2077,6 +2135,8 @@ pub(crate) enum CurrentLaunch {
     Obsolete,
     Blocked(String),
     Send(Box<crate::launch::LaunchPlan>),
+    /// The attempt is `unknown`: its node may have it already.
+    Ask(Box<crate::launch::LaunchPlan>),
 }
 
 pub(crate) fn current_launch(
@@ -2092,7 +2152,19 @@ pub(crate) fn current_launch(
     // Cancellation or a newer generation may have committed while
     // this grant was queued behind another send to its peer.
     if launchable(&state).map(|a| a.id) != Some(attempt) {
-        return Ok(CurrentLaunch::Obsolete);
+        // A stopped or fenced VM never comes back, whatever its node says.
+        if unheard(&state).map(|a| a.id) != Some(attempt)
+            || journal.runner_stop_confirmed(attempt)?
+            || journal.runner_model_fenced(attempt)?
+        {
+            return Ok(CurrentLaunch::Obsolete);
+        }
+        return match plan(journal, &state, attempt) {
+            Ok(plan) => Ok(CurrentLaunch::Ask(Box::new(plan))),
+            // Not sent, so nothing is learned and the attempt stays as it is.
+            Err(PlanError::Blocked(_)) => Ok(CurrentLaunch::Obsolete),
+            Err(PlanError::Authority(e)) => Err(e),
+        };
     }
     match plan(journal, &state, attempt) {
         Ok(plan) => Ok(CurrentLaunch::Send(Box::new(plan))),
@@ -2112,6 +2184,7 @@ async fn launch_one(
     let planning = Instant::now();
     let plan = match authority.plan_launch(job, attempt).await? {
         CurrentLaunch::Send(plan) => plan,
+        CurrentLaunch::Ask(plan) => return ask(authority, link, *plan).await,
         CurrentLaunch::Obsolete => return Ok(LaunchProgress::Skipped),
         CurrentLaunch::Blocked(reason) => return Ok(LaunchProgress::Refused(reason)),
     };
@@ -2148,6 +2221,39 @@ async fn launch_one(
         }
         Err(e) => Err(AuthorityError::Unavailable(format!(
             "the launch did not reach {target}: {e}"
+        ))),
+    }
+}
+
+/// Sends the launch of an `unknown` attempt to its own node again and
+/// writes nothing, whatever the answer: a node that takes it heartbeats,
+/// and that brings the attempt back. A refusal never fails the attempt:
+/// not every refusal says that nothing of it ran.
+async fn ask(
+    authority: &Authority,
+    link: &dyn Link,
+    plan: crate::launch::LaunchPlan,
+) -> Result<LaunchProgress, AuthorityError> {
+    let (target, token) = (plan.node, plan.request.token);
+    let GrantToken { job, attempt, .. } = token;
+    let answer = link.launch(target, plan.request).await;
+    authority
+        .asked(attempt, matches!(answer, Ok(LaunchAnswer::Accepted)))
+        .await?;
+    match answer {
+        Ok(LaunchAnswer::Accepted) => {
+            tracing::info!(%job, %attempt, node = %target, "the node never had the launch and took it now");
+            Ok(LaunchProgress::Launched)
+        }
+        Ok(LaunchAnswer::Refused {
+            reason: LaunchRefusal::AtCapacity | LaunchRefusal::Internal { .. },
+        }) => Ok(LaunchProgress::Deferred),
+        Ok(LaunchAnswer::Refused { reason }) => {
+            tracing::info!(%job, %attempt, node = %target, %reason, "the attempt stays unknown");
+            Ok(LaunchProgress::Launched)
+        }
+        Err(e) => Err(AuthorityError::Unavailable(format!(
+            "{target} went silent again: {e}"
         ))),
     }
 }
@@ -3271,3 +3377,6 @@ mod restart_tests;
 
 #[cfg(test)]
 mod concurrency_tests;
+
+#[cfg(test)]
+mod unheard_tests;

@@ -40,6 +40,10 @@ impl Link for GatedLink {
         self.local == Some(target)
     }
 
+    fn answers(&self, target: NodeId) -> BoxFuture<'_, bool> {
+        self.inner.answers(target)
+    }
+
     fn launch(
         &self,
         target: NodeId,
