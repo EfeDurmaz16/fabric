@@ -450,6 +450,7 @@ const reasonOptions = [
   z.object({ code: z.literal("forked"), job: JobId, peer: NodeId, epoch: Epoch }),
   z.object({ code: z.literal("fork_behind"), job: JobId, peer: NodeId, epoch: Epoch }),
   z.object({ code: z.literal("unreachable"), peer: NodeId }),
+  z.object({ code: z.literal("peer_silent"), job: JobId, peer: NodeId, waited_s: count }),
   z.object({ code: z.literal("unknown_peer"), node: NodeId }),
   z.object({ code: z.literal("preflight"), facts: z.array(UnicodeText) }),
   z.object({ code: z.literal("steal_needs_force"), warning: StealWarning }),
@@ -537,6 +538,7 @@ export const REASON_KIND: Readonly<Record<KnownReason["code"], RefusalKind>> = {
   departing: "frozen",
   forked: "frozen",
   unreachable: "unreachable",
+  peer_silent: "unreachable",
   unknown_peer: "unreachable",
   preflight: "needs_force",
   carry_refused: "needs_force",
@@ -1329,7 +1331,8 @@ export const Request = z.discriminatedUnion("op", [
   z.object({ op: z.literal("job_list") }),
   z.object({ op: z.literal("job_status"), job: JobId }),
   z.object({ op: z.literal("job_log"), job: JobId }),
-  z.object({ op: z.literal("job_run"), job: JobId, env }),
+  /** `ignore_silent_peer` is sent only to a node that lists `<op>.ignore_silent_peer`; absent is false. */
+  z.object({ op: z.literal("job_run"), job: JobId, env, ignore_silent_peer: optional(z.boolean()) }),
   z.object({
     op: z.literal("job_resume"),
     job: JobId,
@@ -1337,6 +1340,7 @@ export const Request = z.discriminatedUnion("op", [
     harness: optional(RequestHarness),
     force: z.boolean(),
     env,
+    ignore_silent_peer: optional(z.boolean()),
   }),
   z.object({ op: z.literal("job_suspend"), job: JobId, env }),
   z.object({ op: z.literal("job_move"), job: JobId, to: NodeId, force: z.boolean(), env }),
@@ -1944,6 +1948,7 @@ export const REQUEST_FIELDS = [
   "managed_submit.policy.platform", "managed_create.policy.platform",
   "managed_consumer_plan.plan.policy.platform", "managed_consumer_admit.plan.policy.platform",
   "managed_import.known",
+  "job_run.ignore_silent_peer", "job_resume.ignore_silent_peer",
 ] as const;
 
 /**
@@ -1980,6 +1985,9 @@ export function capabilitiesNeeded(request: Request): readonly string[] {
   }
   if (request.op === "managed_import" && request.known !== undefined) {
     needs.push("managed_import.known");
+  }
+  if ((request.op === "job_run" || request.op === "job_resume") && request.ignore_silent_peer === true) {
+    needs.push(request.op === "job_run" ? "job_run.ignore_silent_peer" : "job_resume.ignore_silent_peer");
   }
   return needs;
 }
