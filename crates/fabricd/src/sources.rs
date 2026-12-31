@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use fabric_core::id::{JobId, NodeId, SnapshotId};
 use fabric_core::managed::{CommitId, SourceBinding, SourceError};
 use fabric_core::path::{AbsPath, RelPath};
+use fabric_store::capture::listed::import_listed;
 use fabric_store::capture::{CaptureRequest, UnmeasuredKeys, capture};
 use fabric_store::policy::IgnorePolicy;
 use fabric_store::restore::{Durability, RestoreRequest, Verify, restore};
@@ -215,6 +216,18 @@ pub fn import_from(
     directory: &Path,
     allowlist: &[RelPath],
 ) -> Result<SnapshotId, SourceError> {
+    import_over(store, node, directory, allowlist, None)
+}
+
+/// As [`import_from`]. With `known`, `directory` holds a list of its files
+/// and only those that this snapshot may lack.
+fn import_over(
+    store: &mut Store,
+    node: NodeId,
+    directory: &Path,
+    allowlist: &[RelPath],
+    known: Option<SnapshotId>,
+) -> Result<SnapshotId, SourceError> {
     if !directory.is_dir() {
         return Err(unavailable(format!(
             "{} is not a directory",
@@ -226,22 +239,22 @@ pub fn import_from(
     for path in allowlist {
         policy.allow_export(path.clone());
     }
-    let captured = capture(
-        store,
-        &CaptureRequest {
-            root: directory,
-            job_id: JobId::from_bytes(Ulid::generate().to_bytes()),
-            created_by: node,
-            created_at: now_ms(),
-            parent: None,
-            policy: &policy,
-            carry_keys: &UnmeasuredKeys,
-            harness_state: None,
-            env_spec: None,
-            allow_large_untracked: false,
-        },
-    )
-    .map_err(unavailable)?;
+    let request = CaptureRequest {
+        root: directory,
+        job_id: JobId::from_bytes(Ulid::generate().to_bytes()),
+        created_by: node,
+        created_at: now_ms(),
+        parent: None,
+        policy: &policy,
+        carry_keys: &UnmeasuredKeys,
+        harness_state: None,
+        env_spec: None,
+        allow_large_untracked: false,
+    };
+    if let Some(base) = known {
+        return import_listed(store, &request, base).map_err(unavailable);
+    }
+    let captured = capture(store, &request).map_err(unavailable)?;
     store.publish(&captured.manifest).map_err(unavailable)
 }
 
@@ -284,12 +297,13 @@ pub async fn import(
     node: &Node,
     directory: &AbsPath,
     allowlist: &[RelPath],
+    known: Option<SnapshotId>,
 ) -> Result<SnapshotId, SourceError> {
     let directory = PathBuf::from(directory.as_str());
     let allowlist = allowlist.to_vec();
     let me = node.id;
     with_store(&node.store, move |store| {
-        Ok(import_from(store, me, &directory, &allowlist))
+        Ok(import_over(store, me, &directory, &allowlist, known))
     })
     .await
     .map_err(unavailable)?

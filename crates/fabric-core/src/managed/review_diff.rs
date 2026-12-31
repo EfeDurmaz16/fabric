@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::snapshot::{CarryState, Remake, SnapshotManifest};
+
 /// Maximum combined excerpt size across all jobs in one CLI comparison.
 pub const EDIT_BUDGET: usize = 1024 * 1024;
 
@@ -44,6 +46,61 @@ impl Edit {
     /// Size deducted from the shared batch budget.
     pub fn bytes(&self) -> usize {
         self.removed.len() + self.added.len()
+    }
+}
+
+/// How many left out folders one result names; [`LeftOut::total`] counts all.
+pub const LEFT_OUT_LIMIT: usize = 32;
+
+/// Cache folders a result names but does not hold. They are not deletions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOut {
+    /// How many there are, also past [`LEFT_OUT_LIMIT`].
+    pub total: usize,
+    /// The first ones, those that can be made again before the excluded ones.
+    pub folders: Vec<LeftOutFolder>,
+}
+
+/// One folder and why its bytes are not in the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftOutFolder {
+    /// Path relative to the workspace root.
+    pub path: String,
+    /// `setup` or `next_build`: what makes it again. `excluded`:
+    /// `.fabricignore` or a secret rule kept all of it out.
+    pub reason: String,
+}
+
+impl LeftOut {
+    /// Reads the rows a capture recorded. Nothing looks at the disk.
+    pub fn of(result: &SnapshotManifest) -> Self {
+        let mut rows: Vec<_> = result
+            .caches
+            .iter()
+            .filter(|cache| cache.carry == CarryState::NotCarried)
+            .collect();
+        rows.sort_by_key(|cache| cache.remake == Remake::Nothing);
+        Self {
+            total: rows.len(),
+            folders: rows
+                .into_iter()
+                .take(LEFT_OUT_LIMIT)
+                .map(|cache| LeftOutFolder {
+                    path: cache.path.as_str().to_owned(),
+                    reason: match cache.remake {
+                        Remake::Setup { .. } => "setup",
+                        Remake::NextBuild => "next_build",
+                        Remake::Nothing => "excluded",
+                    }
+                    .to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether the result holds every folder it names.
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
     }
 }
 

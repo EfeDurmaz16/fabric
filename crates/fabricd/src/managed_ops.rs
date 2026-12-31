@@ -21,7 +21,7 @@ use fabric_client::facade::{Refusal, RefusalCode, Submit};
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::JobId;
 use fabric_core::managed::facade::{JobScope, ResourceScope};
-use fabric_core::managed::launch::AutomaticPlacement;
+use fabric_core::managed::launch::{AutomaticPlacement, direct_fleet_key};
 use fabric_core::managed::{
     Command, Envelope, Note, OperationKey, RestartPolicy, SourceBinding, TaskId, TaskKind,
 };
@@ -32,6 +32,7 @@ use crate::error::NodeError;
 use crate::facade::{allowance, create_command, fidelity_bytes, remote_source, revision_bytes};
 use crate::harnesses::refuse_secret_kind;
 use crate::node::Node;
+use crate::transfer::with_store;
 
 fn refused(reason: Reason, message: impl Into<String>) -> NodeError {
     NodeError::Managed {
@@ -127,6 +128,9 @@ impl Node {
                         remote_source(remote).map_err(|r| from_refusal(&r, &operation_key, None))?
                     }
                 };
+                if let SourceBinding::Snapshot { snapshot } = source {
+                    self.refuse_lost_source(&operation_key, snapshot).await?;
+                }
                 let operation = self
                     .submit_create(operation_key, goal, harness, acceptance, source, policy)
                     .await?;
@@ -153,19 +157,28 @@ impl Node {
                 requests,
                 edit_budget,
             } => {
-                let changes = self.review_batch_diff(&requests, edit_budget).await?;
+                let (changes, mut left_out) =
+                    self.review_batch_diff(&requests, edit_budget).await?;
+                if changes.is_none() {
+                    left_out.clear(); // The individual comparisons name them.
+                }
                 Ok(Reply::ManagedReviewBatchDiff {
                     selections: requests.into_iter().map(Into::into).collect(),
                     changes,
+                    left_out,
                 })
             }
             Request::ManagedReviewDiff {
                 request,
                 edit_budget,
-            } => Ok(Reply::ManagedReviewDiff {
-                selection: (*request).into(),
-                changes: self.review_diff(*request, edit_budget).await?,
-            }),
+            } => {
+                let (changes, left_out) = self.review_diff(*request, edit_budget).await?;
+                Ok(Reply::ManagedReviewDiff {
+                    selection: (*request).into(),
+                    changes,
+                    left_out,
+                })
+            }
             Request::ManagedCancel {
                 operation_key,
                 job,
@@ -435,8 +448,9 @@ impl Node {
             Request::ManagedImport {
                 path,
                 export_allowlist,
+                known,
             } => {
-                let snapshot = self.import_directory(&path, &export_allowlist).await?;
+                let snapshot = self.import_over(&path, &export_allowlist, known).await?;
                 Ok(Reply::ManagedImport(fabric_client::api::Imported {
                     snapshot,
                 }))
@@ -488,6 +502,7 @@ impl Node {
         }
         let mut keys = Vec::with_capacity(jobs.len());
         let mut ready = Vec::with_capacity(jobs.len());
+        let mut held = None;
         for job in jobs {
             let key = job.operation_key;
             if keys.contains(&key) {
@@ -499,6 +514,10 @@ impl Node {
             refuse_secret_kind(&job.harness)?;
             crate::managed::refuse_facade_key(&key)?;
             keys.push(key.clone());
+            if held != Some(job.snapshot) {
+                self.refuse_lost_source(&key, job.snapshot).await?;
+                held = Some(job.snapshot);
+            }
             let source = SourceBinding::Snapshot {
                 snapshot: job.snapshot,
             };
@@ -594,6 +613,31 @@ impl Node {
         })
     }
 
+    /// Refuses a new job of `fabric run` whose snapshot is no longer whole in
+    /// the store. The CLI may remember a snapshot from an earlier run and
+    /// answers this by importing the files again.
+    async fn refuse_lost_source(
+        &self,
+        key: &OperationKey,
+        snapshot: fabric_core::id::SnapshotId,
+    ) -> Result<(), NodeError> {
+        if !direct_fleet_key(key.as_str())
+            || with_store(&self.store, move |store| Ok(store.holds(snapshot)?)).await?
+            || self.recorded_operation(key.clone()).await?
+        {
+            return Ok(());
+        }
+        Err(refused(
+            Reason::ManagedRefused {
+                refusal: "source_unavailable".into(),
+                job: None,
+                operation_key: key.clone(),
+                replayed: false,
+            },
+            format!("the store does not hold snapshot {snapshot}"),
+        ))
+    }
+
     async fn recorded_operation(&self, key: OperationKey) -> Result<bool, NodeError> {
         Ok(self
             .authority
@@ -613,6 +657,16 @@ impl Node {
         &self,
         path: &SystemPath,
         export_allowlist: &[String],
+    ) -> Result<fabric_core::id::SnapshotId, NodeError> {
+        self.import_over(path, export_allowlist, None).await
+    }
+
+    /// As `import_directory`. With `known`, `path` lacks files that snapshot holds.
+    async fn import_over(
+        &self,
+        path: &SystemPath,
+        export_allowlist: &[String],
+        known: Option<fabric_core::id::SnapshotId>,
     ) -> Result<fabric_core::id::SnapshotId, NodeError> {
         let directory = path
             .as_path()
@@ -635,7 +689,7 @@ impl Node {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        crate::sources::import(self, &directory, &allowlist)
+        crate::sources::import(self, &directory, &allowlist, known)
             .await
             .map_err(|e| {
                 refused(
@@ -732,6 +786,71 @@ mod tests {
         }
     }
 
+    /// A snapshot of one file.
+    async fn imported(node: &Node, dir: &std::path::Path) -> SnapshotId {
+        let source = dir.join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), "bytes").unwrap();
+        let source = SystemPath::parse(source.to_str().unwrap()).unwrap();
+        node.import_directory(&source, &[]).await.unwrap()
+    }
+
+    /// The CLI may name a snapshot it remembers. A job that was admitted with
+    /// it replays, and other callers get what they got before.
+    #[tokio::test]
+    async fn a_new_fleet_job_needs_its_snapshot_whole_in_the_store() {
+        let (dir, node) = crate::ops::tests::node();
+        let batch = ChunkId::of(b"batch");
+        let held = imported(&node, dir.path()).await;
+        let group = |keys: [String; 2], snapshot| Request::ManagedSubmitGroup {
+            jobs: keys
+                .map(|key| SnapshotSubmit {
+                    operation_key: OperationKey::parse(&key).unwrap(),
+                    goal: "Edit".into(),
+                    harness: HarnessKind::Codex,
+                    acceptance: vec![],
+                    snapshot,
+                    policy: None,
+                })
+                .into(),
+        };
+        let single = |key: &str, snapshot| Request::ManagedSubmit {
+            operation_key: OperationKey::parse(key).unwrap(),
+            goal: "Edit".into(),
+            harness: HarnessKind::Codex,
+            acceptance: vec![],
+            source: ManagedSource::Snapshot { snapshot },
+            policy: None,
+        };
+        let fleet = |index: usize| format!("direct-fleet-v1:{batch}:{index}");
+        let lost = |answer: Result<Reply, NodeError>| {
+            matches!(
+                answer,
+                Err(NodeError::Managed { reason, .. })
+                    if matches!(&*reason, Reason::ManagedRefused { refusal, .. } if refusal == "source_unavailable")
+            )
+        };
+        let gone = SnapshotId::of(b"gone");
+        assert!(lost(
+            node.managed_m5(group([fleet(0), fleet(1)], gone)).await
+        ));
+        assert!(lost(node.managed_m5(single(&fleet(2), gone)).await));
+        assert!(node.managed_m5(single("another", gone)).await.is_ok());
+
+        node.managed_m5(group([fleet(0), fleet(1)], held))
+            .await
+            .unwrap();
+        node.managed_m5(single(&fleet(2), held)).await.unwrap();
+        let object = ChunkId::of(b"bytes").to_string();
+        let objects = node.cfg.state.root().join("store/objects");
+        std::fs::remove_file(objects.join(&object[..2]).join(&object)).unwrap();
+        assert!(lost(node.managed_m5(single(&fleet(3), held)).await));
+        node.managed_m5(group([fleet(0), fleet(1)], held))
+            .await
+            .unwrap();
+        node.managed_m5(single(&fleet(2), held)).await.unwrap();
+    }
+
     #[tokio::test]
     async fn snapshot_group_identifies_a_refused_member_and_rolls_back_new_keys() {
         let (_dir, node) = crate::ops::tests::node();
@@ -796,7 +915,8 @@ mod tests {
 
     #[tokio::test]
     async fn removed_pool_permits_only_identical_automatic_replays() {
-        let (_dir, node) = crate::ops::tests::node();
+        let (dir, node) = crate::ops::tests::node();
+        let snapshot = imported(&node, dir.path()).await;
         let cfg = node.cfg.clone();
         drop(node);
         let path = cfg.state.root().join("capsule-pool.toml");
@@ -828,9 +948,7 @@ disk_bytes = 4294967296
                 format!("{DIRECT_CODEX_MODEL}provider/model"),
                 format!("{DIRECT_CAPSULE_AUTO}{REMOTE}:1"),
             ],
-            source: ManagedSource::Snapshot {
-                snapshot: SnapshotId::of(b"source"),
-            },
+            source: ManagedSource::Snapshot { snapshot },
             policy: Some(ManagedPolicy {
                 recovery: Some(RecoveryName::RestartFromAcknowledged),
                 ..Default::default()
