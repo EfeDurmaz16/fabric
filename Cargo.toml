@@ -30,6 +30,11 @@ opt-level = 2
 [profile.release.package.fabricd]
 opt-level = "s"
 
+# Dependencies are most of the code a daemon keeps resident, so they are
+# built for size as well.
+[profile.release.package."*"]
+opt-level = "s"
+
 # The profile cargo-dist builds release archives with: the release profile
 # above, unchanged.
 [profile.dist]
