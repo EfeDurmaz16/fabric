@@ -52,6 +52,10 @@ impl Held {
 }
 
 impl Link for Held {
+    fn answers(&self, target: NodeId) -> BoxFuture<'_, bool> {
+        self.inner.answers(target)
+    }
+
     fn launch(
         &self,
         target: NodeId,
@@ -350,10 +354,11 @@ async fn no_stop_outlives_the_loop() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_loop_takes_the_answer_of_a_peer() {
     let ((_here, node), (_there, peer)) = (crate::ops::tests::node(), crate::ops::tests::node());
-    crate::ops::tests::paired(&node, &peer).await;
     let mut world = World::new();
     world.authority = node.authority.clone();
+    // Before the loops run, or this one places the create itself.
     let (job, _) = running(&world, "lost", peer.id).await;
+    crate::ops::tests::paired(&node, &peer).await;
     cancel(&world, job).await;
     let ended = async {
         while world.state(job).await.job.state != JobState::Cancelled {
@@ -420,6 +425,11 @@ impl Machine {
 }
 
 impl Link for Machine {
+    fn answers(&self, _target: NodeId) -> BoxFuture<'_, bool> {
+        let awake = !self.power.lock().unwrap().asleep;
+        Box::pin(async move { awake })
+    }
+
     fn launch(
         &self,
         target: NodeId,
