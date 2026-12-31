@@ -13,7 +13,9 @@
 //! attempt once per silence: after `mark_unavailable` it is named again
 //! only after `returned`. `unavailable` names an attempt only once it has
 //! been unavailable for `UNAVAILABLE_AFTER_MS`, the dwell the recovery
-//! policy waits for. An attempt on the authority's own node is never
+//! policy waits for, and never while its runner is being asked whether it
+//! had the launch, so the policy cannot replace an attempt that the same
+//! answer starts. An attempt on the authority's own node is never
 //! tracked: it never heartbeats and replay rule 4 covers it.
 
 use std::collections::HashMap;
@@ -46,6 +48,8 @@ struct Tracked {
     /// When `ResourceUnavailable` was observed for the current silence, on
     /// the monotonic clock; `None` while the attempt is reachable.
     unavailable_since: Option<u64>,
+    /// Whether the launch is on its way again and not answered yet.
+    asking: bool,
     /// The last `RecoveryBlocked` reason recorded for this silence, so the
     /// same reason is not recorded every tick.
     blocked: Option<RecoveryBlock>,
@@ -123,6 +127,7 @@ impl Presence {
             since: now,
             last_seen: None,
             unavailable_since,
+            asking: false,
             blocked: None,
         });
     }
@@ -155,6 +160,25 @@ impl Presence {
             && t.unavailable_since.is_none()
         {
             t.launch = Launch::Queued;
+        }
+    }
+
+    /// The writer handed out the launch of an unavailable attempt again.
+    pub(crate) fn asking(&mut self, attempt: AttemptId) {
+        if let Some(t) = self.tracked.get_mut(&attempt) {
+            t.asking = true;
+        }
+    }
+
+    /// The runner answered, or did not. If it took the attempt just now,
+    /// the dwell starts anew, so its first heartbeat comes before the
+    /// recovery policy.
+    pub(crate) fn asked(&mut self, attempt: AttemptId, accepted: bool, now: u64) {
+        if let Some(t) = self.tracked.get_mut(&attempt) {
+            t.asking = false;
+            if accepted && let Some(since) = &mut t.unavailable_since {
+                *since = now;
+            }
         }
     }
 
@@ -249,8 +273,9 @@ impl Presence {
             .tracked
             .iter()
             .filter(|(_, t)| {
-                t.unavailable_since
-                    .is_some_and(|since| now.saturating_sub(since) >= UNAVAILABLE_AFTER_MS)
+                !t.asking
+                    && t.unavailable_since
+                        .is_some_and(|since| now.saturating_sub(since) >= UNAVAILABLE_AFTER_MS)
             })
             .map(|(attempt, t)| Overdue {
                 job: t.job,
@@ -359,5 +384,22 @@ mod tests {
         assert_eq!(p.unavailable(7_000 + UNAVAILABLE_AFTER_MS).len(), 1);
         p.returned(A, 8_000, WALL);
         assert!(p.unavailable(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn an_attempt_its_runner_just_took_dwells_anew_and_any_other_does_not() {
+        let mut p = Presence::default();
+        p.track_unavailable(JOB, A, Generation::FIRST, RUNNER, 0);
+        p.asking(A);
+        assert!(p.unavailable(u64::MAX).is_empty());
+        p.asked(A, true, 60_000);
+        assert!(
+            p.unavailable(60_000 + UNAVAILABLE_AFTER_MS - 1).is_empty(),
+            "replaced before its first heartbeat"
+        );
+        assert_eq!(p.unavailable(60_000 + UNAVAILABLE_AFTER_MS).len(), 1);
+        p.asking(A);
+        p.asked(A, false, 80_000);
+        assert_eq!(p.unavailable(80_000).len(), 1, "recovery put off");
     }
 }
