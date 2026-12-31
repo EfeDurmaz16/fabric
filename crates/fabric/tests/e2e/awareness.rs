@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use fabric_client::Client;
 use fabric_client::api::ManagedAttempt;
 use fabric_core::id::JobId;
+use fabric_core::managed::HEARTBEAT_INTERVAL_MS;
 use fabric_core::managed::launch::AgentState;
 use serde_json::{Value, json};
 
@@ -231,4 +232,33 @@ async fn e2e_remote_acp_permission_is_bound_to_one_request() -> Fallible {
     assert_eq!(finished.attempt, first.attempt);
     assert!(finished.activity.is_none());
     selected(&home, 102, "r")
+}
+
+/// The owner sees a request just after a beat, so an answer that waited
+/// for the next regular one would take almost the whole interval.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_remote_acp_answer_does_not_wait_for_the_heartbeat_interval() -> Fallible {
+    let (owner, runner, job, home) = submit(true)?;
+    let waiting = Some(AgentState::WaitingForPermission);
+    let asked = wait_for_attempt(&owner, &runner, job, waiting).await?;
+    let permission = asked.activity.and_then(|a| a.permission);
+    recorded(&owner.run(&[
+        "managed",
+        "permission",
+        &job.to_string(),
+        "--attempt",
+        &asked.attempt.to_string(),
+        "--generation",
+        &asked.generation.to_string(),
+        "--request",
+        &permission.ok_or("missing permission")?.request,
+        "--deny",
+    ])?);
+    let start = Instant::now();
+    let half = Duration::from_millis(HEARTBEAT_INTERVAL_MS / 2);
+    while !home.join("answer-101").exists() {
+        assert!(start.elapsed() < half, "{}", runner.log());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
 }

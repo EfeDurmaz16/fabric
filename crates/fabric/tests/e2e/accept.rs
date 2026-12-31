@@ -31,6 +31,10 @@ if [ "$1" = exec ]; then
         printf '%s' "$last" > "$last"
     elif [ "$last" = add ]; then
         mkdir sub && printf 'new\000file' > 'sub/a b'
+    elif [ "$last" = kinds ]; then
+        chmod +x tool && rm gone && : > empty && printf tail >> large
+    elif [ "$last" = sharpen ]; then
+        echo sharp > tool
     else
         printf '%s\n' "$last" > hello.txt
     fi
@@ -305,5 +309,100 @@ fn all_verifies_ten_outputs_before_exact_approval_and_never_skips_a_job() -> Fal
     for name in slots {
         assert_eq!(fs::read_to_string(env.repo.join(&name))?, name);
     }
+    Ok(())
+}
+
+// The preview shows only the changed files and the check lays out the whole
+// trees. The digest of one approves the other only if both found the same.
+#[test]
+fn a_preview_of_changed_files_agrees_with_a_check_of_the_whole_trees() -> Fallible {
+    let env = Env::new()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    setup(&env)?;
+    node.start(None)?;
+    // The store keeps a file above 8 MiB in several objects.
+    let large = "0123456789abcde\n".repeat(600_000);
+    for (name, text) in [("tool", "tool\n"), ("gone", "gone\n"), ("large", &large)] {
+        fs::write(env.repo.join(name), text)?;
+    }
+    let git = |args: &[&str]| git(&env, node.state(), &env.repo, args);
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "kinds"])?;
+    let script = env.repo.join(".git/fabric-verify");
+    fs::write(
+        &script,
+        "test -x tool && test ! -e gone && test -e src/greet.txt",
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o600))?;
+    let repo = env.repo.to_str().ok_or("repo")?;
+    let run = |goal: &str| -> Fallible<String> {
+        let result = answer(&node.ok(&["run", "--repo", repo, "--goal", goal, "--json"])?)?;
+        let batch = result["batch"].as_str().ok_or("batch")?;
+        let watch = answer(&node.ok(&["ps", batch, "--watch", "--json"])?)?;
+        assert_eq!(watch["succeeded"], 1, "{watch}");
+        Ok(batch.to_owned())
+    };
+    let accept = |args: &[&str]| {
+        env.command(env.fabric(), node.state())
+            .current_dir(&env.repo)
+            .args(["accept", "--all", "--json"])
+            .args(args)
+            .output()
+    };
+    let accepted = |args: &[&str]| -> Fallible<serde_json::Value> {
+        let output = accept(args)?;
+        assert!(output.status.success(), "{output:?}");
+        answer(&String::from_utf8(output.stdout)?)
+    };
+    let digest = |answer: &serde_json::Value| -> Fallible<String> {
+        Ok(answer["digest"].as_str().ok_or("digest")?.to_owned())
+    };
+    let batch = run("kinds")?;
+    // Whole trees would go into this directory.
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o500))?;
+    let preview = accepted(&[&batch]);
+    fs::set_permissions(node.state(), fs::Permissions::from_mode(0o700))?;
+    let preview = preview?;
+    let files = serde_json::json!(["empty", "gone", "large", "tool"]);
+    assert_eq!(preview["files"], files);
+    let checked = accepted(&[&batch, "--verify", &digest(&preview)?])?;
+    assert_eq!(checked["patch_digest"], preview["patch_digest"]);
+
+    // An edit that Git was told not to report, in a file that no job changed.
+    let approved = digest(&checked)?;
+    let index = |flag| git(&["update-index", flag, "README.md"]);
+    index("--assume-unchanged")?;
+    fs::write(env.repo.join("README.md"), "HELLO\n")?;
+    let refused = accept(&[&batch, "--apply", &approved])?;
+    assert!(!refused.status.success(), "{refused:?}");
+    let why = String::from_utf8(refused.stderr)? + &String::from_utf8(refused.stdout)?;
+    assert!(
+        why.contains("checkout differs from the batch source"),
+        "{why}"
+    );
+    assert!(env.repo.join("gone").exists());
+    fs::write(env.repo.join("README.md"), "hello\n")?;
+    index("--no-assume-unchanged")?;
+
+    accepted(&[&batch, "--apply", &approved])?;
+    let mode = |name: &str| -> Fallible<u32> {
+        Ok(fs::metadata(env.repo.join(name))?.permissions().mode() & 0o100)
+    };
+    assert_eq!((mode("tool")?, mode("large")?), (0o100, 0));
+    assert_eq!(fs::read(env.repo.join("tool"))?, b"tool\n");
+    assert_eq!(fs::read(env.repo.join("empty"))?, b"");
+    assert!(!env.repo.join("gone").exists());
+    // A failed comparison must not print both files.
+    let same = fs::read_to_string(env.repo.join("large"))? == large + "tail";
+    assert!(same, "the large file differs");
+
+    // A goal's scope names every file its job saw, also one it left alone.
+    git(&["add", "."])?;
+    git(&["commit", "-qm", "accepted"])?;
+    let scope = env.repo.join(".git/fabric-scope.json");
+    fs::write(&scope, r#"{"goals":[["README.md","tool"]]}"#)?;
+    fs::set_permissions(&scope, fs::Permissions::from_mode(0o600))?;
+    let preview = accepted(&[&run("sharpen")?])?;
+    assert_eq!(preview["files"], serde_json::json!(["tool"]));
     Ok(())
 }

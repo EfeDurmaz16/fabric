@@ -30,7 +30,7 @@ use fabric_client::api::{
     API_VERSION, Answer, Event, Hello, HelloAnswer, Reason, Refusal, Request, Welcome,
 };
 use fabric_client::frame::{self, FrameError};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
@@ -206,13 +206,27 @@ pub(crate) async fn serve(node: Arc<Node>, mut stream: UnixStream) {
 }
 
 /// Runs `request`, writing each event the moment the client takes it, then the final answer.
-async fn run(node: Arc<Node>, request: Request, stream: UnixStream) {
+async fn run(node: Arc<Node>, request: Request, mut stream: UnixStream) {
+    if matches!(request, Request::ManagedWait { .. }) {
+        // It changes nothing, so unlike a command it ends with its client.
+        let answer = tokio::select! {
+            answer = node.handle(request, Out::default()) => answer,
+            () = left(&mut stream) => return,
+        };
+        let _ = send(&mut stream, &answer).await;
+        return;
+    }
     let (live, made) = events(frame::encode::<Answer>);
     let serving = Arc::clone(&node);
     let command = async move { serving.handle(request, Out::streaming(live)).await };
     relay(command, made, stream).await;
     // After the answer, so the client that asked for a stop reads it.
     node.stop_if_asked();
+}
+
+/// Returns once the client closed its connection, or sent more than its one request.
+async fn left(stream: &mut UnixStream) {
+    let _ = stream.read(&mut [0; 1]).await;
 }
 
 /// Runs `command` as its own task and writes the events it sends on
@@ -764,5 +778,36 @@ mod tests {
                 "{answer:?}"
             );
         }
+    }
+
+    /// A follower that leaves ends its wait: its place is free at once, not
+    /// when the wait would have ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wait_ends_with_its_client() {
+        let (_dir, node) = crate::ops::tests::node();
+        let changes = node.authority.changes();
+        let api = format!("{{\"api\":{API_VERSION},\"client\":\"test\"");
+        let mut clients = Vec::new();
+        let (seen, _) = changes.wait(&[], None, Duration::ZERO).await;
+        for _ in 0..3 {
+            let (mut client, _) = hello(&node, &padded(&api, 64)).await;
+            let request = Request::ManagedWait {
+                jobs: Vec::new(),
+                seen: Some(seen),
+                wait_ms: 9_000,
+            };
+            frame::write(&mut client, &request).await.unwrap();
+            clients.push(client);
+        }
+        let reached = async |waiting: usize| {
+            let from = std::time::Instant::now();
+            while changes.waiting() != waiting {
+                assert!(from.elapsed() < Duration::from_secs(5), "{waiting}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        reached(3).await;
+        drop(clients);
+        reached(0).await;
     }
 }

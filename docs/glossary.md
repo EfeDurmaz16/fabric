@@ -150,7 +150,7 @@ Terms used in the architecture page and the ADRs. One meaning each. If a word is
 
 **Supervisor.** The process that kills a job's harness when a higher epoch is learned and keeps the harness record current. Always the holder of the data directory lock: the node process, or else the `fabric resume` command that launched the harness, which stays resident until the harness exits.
 
-**Suspend.** Stop the harness cleanly, publish a snapshot, push it to paired peers. The owner does not change.
+**Suspend.** Stop the harness cleanly, publish a snapshot, push it to paired peers. A peer that does not answer within 1 s is named and gets its copy later, in the background (ADR 0003, Replication). The owner does not change.
 
 **Taken marker.** The record a node writes when it takes a grant (`runs/taken/<attempt>.json`): the grant token, the authority that granted it, and how this node's part ended. After a restart the node presents every grant whose marker has not ended to its authority, writes the verdict into the marker and resumes none (ADR 0028).
 

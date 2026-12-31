@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, hash_map};
 
 use fabric_core::id::{ChunkId, SnapshotId};
 use fabric_core::managed::AcceptedCheckpointPair;
-use fabric_core::managed::review_diff::{Change, Version, edit};
+use fabric_core::managed::review_diff::{Change, LeftOut, Version, edit};
 use fabric_core::snapshot::{EntryKind, SnapshotManifest};
 
 use super::{
@@ -23,7 +23,7 @@ pub fn verified_changes(
     edit_budget: u32,
 ) -> Result<Option<Vec<Change>>, CheckpointDiffError> {
     Ok(
-        verified_batch_changes(store, &[(*pair, target)], edit_budget)?
+        verified_batch_changes(store, &[(*pair, target)], edit_budget, &mut Vec::new())?
             .and_then(|mut rows| rows.pop()),
     )
 }
@@ -31,10 +31,12 @@ pub fn verified_changes(
 /// Compare selections in order with one set of verified object lengths.
 /// Drop the ID map at the end of this call. Later batches must reread the
 /// stored bytes. A preview fallback returns no partial rows or excerpts.
+/// `left_out` gets one entry per result read, also before a fallback.
 pub fn verified_batch_changes(
     store: &Store,
     selections: &[(AcceptedCheckpointPair, SnapshotId)],
     edit_budget: u32,
+    left_out: &mut Vec<LeftOut>,
 ) -> Result<Option<Vec<Vec<Change>>>, CheckpointDiffError> {
     let mut batch = Batch::new(edit_budget as usize);
     let mut rows = Vec::new();
@@ -62,6 +64,7 @@ pub fn verified_batch_changes(
                 }
                 let result = loaded
                     .unwrap_or_else(|| verified_result(store, pair.result(), pair.token().job))?;
+                left_out.push(LeftOut::of(&result));
                 let retry;
                 let base = if pair.base() == *target_id {
                     &target

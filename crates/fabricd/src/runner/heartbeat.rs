@@ -1,5 +1,6 @@
 //! One cadence per authority. Newly running grants join the next tick,
 //! so no grant waits an extra collection window for its neighbours.
+//! Only a grant whose agent waits for its owner's answer beats in between.
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -10,8 +11,9 @@ use fabric_core::managed::launch::{
     AgentActivity, Heartbeat, HeartbeatAnswer, MAX_HEARTBEAT_ATTEMPTS,
 };
 use tokio::sync::{Notify, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, timeout_at};
 
+use super::awareness::ASK_AGAIN;
 use super::{Host, LINK_DEADLINE, Runner};
 use crate::node::lock;
 
@@ -25,6 +27,35 @@ pub(super) struct Grant {
     stale: watch::Sender<Option<&'static str>>,
     retry: Arc<Notify>,
     pending: AtomicBool,
+    /// Whether the last beat was answered with a live verdict. A dead link
+    /// or a closed journal gets no beats beside the regular ones.
+    live: AtomicBool,
+}
+
+/// `Recent::ask`, with a beat at once and every `ASK_AGAIN` until the
+/// question is answered or dropped.
+pub(super) async fn ask_owner(
+    runner: &Weak<Runner>,
+    token: GrantToken,
+    start: std::time::Instant,
+    kind: &str,
+) -> bool {
+    let Some(recent) = runner.upgrade().map(|r| r.first_activity.clone()) else {
+        return false;
+    };
+    let mut answer = std::pin::pin!(recent.ask(token, start, kind));
+    let mut again = interval(ASK_AGAIN);
+    again.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            // The question opens before its first beat.
+            biased;
+            allowed = &mut answer => return allowed,
+            _ = again.tick() => if let Some(runner) = runner.upgrade() {
+                runner.beat_question(token);
+            },
+        }
+    }
 }
 
 impl Runner {
@@ -40,6 +71,7 @@ impl Runner {
             stale,
             retry,
             pending: AtomicBool::new(false),
+            live: AtomicBool::new(true),
         });
         let mut groups = lock(&self.beats.0);
         let group = groups.entry(to).or_default();
@@ -105,6 +137,23 @@ impl Runner {
         true
     }
 
+    /// Beats for `token` now, unless a beat of it is on its way.
+    fn beat_question(self: &Arc<Self>, token: GrantToken) {
+        let found = lock(&self.beats.0).iter().find_map(|(to, group)| {
+            let of = |g: &&Weak<Grant>| g.upgrade().is_some_and(|g| g.token == token);
+            Some((*to, group.iter().find(of)?.clone()))
+        });
+        if let Some((to, weak)) = found
+            && let Some(grant) = weak.upgrade()
+            && grant.live.load(Ordering::Relaxed)
+            && !grant.pending.swap(true, Ordering::Relaxed)
+        {
+            let activity = self.first_activity.outgoing(&token);
+            let deadline = Instant::now() + LINK_DEADLINE;
+            tokio::spawn(Arc::clone(self).send_beat(to, vec![weak], activity, deadline));
+        }
+    }
+
     async fn send_beat(
         self: Arc<Self>,
         to: Option<NodeId>,
@@ -129,6 +178,11 @@ impl Runner {
             _ => None,
         };
         for grant in group.iter().filter_map(Weak::upgrade) {
+            let live = answer.as_ref().is_some_and(|answer| {
+                let mut verdicts = answer.verdicts.iter();
+                verdicts.any(|(id, verdict)| *id == grant.token.attempt && verdict.allows())
+            });
+            grant.live.store(live, Ordering::Relaxed);
             if let Some(answer) = &answer {
                 self.heartbeats.fetch_add(1, Ordering::Relaxed);
                 // A closed journal may omit a verdict. Never correlate by position.

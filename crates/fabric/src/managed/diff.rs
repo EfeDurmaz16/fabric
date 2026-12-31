@@ -16,7 +16,7 @@ use fabric_client::api::{
 use fabric_core::id::{ChunkId, JobId, SnapshotId};
 use fabric_core::managed::GrantToken;
 pub(super) use fabric_core::managed::review_diff::Version;
-use fabric_core::managed::review_diff::{Change, EDIT_BUDGET, edit};
+use fabric_core::managed::review_diff::{Change, EDIT_BUDGET, LeftOut, edit};
 use fabric_store::capture::LARGE_UNTRACKED_LIMIT;
 use serde::Serialize;
 use serde_json::json;
@@ -214,24 +214,32 @@ fn changes(root: &Path, budget: &mut usize) -> Result<Vec<Change>> {
     Ok(result)
 }
 
+type Compared = (Vec<Change>, LeftOut);
+
 // Older daemons can only materialize reviews. Never retry a refused or
 // corrupt selection via the legacy operation.
 async fn compare(
     client: &Client,
     expected: ManagedReviewPreviewRequest,
     budget: &mut usize,
-) -> Result<Vec<Change>> {
+) -> Result<Compared> {
+    let mut folders = LeftOut::default();
     let request = Request::ManagedReviewDiff {
         request: Box::new(expected),
         edit_budget: u32::try_from(*budget)?,
     };
     match client.call(&request, |_| {}).await {
-        Ok(Reply::ManagedReviewDiff { selection, changes }) => {
+        Ok(Reply::ManagedReviewDiff {
+            selection,
+            changes,
+            left_out,
+        }) => {
             ensure!(selection == expected.into(), "review selection changed");
             if let Some(rows) = changes {
                 debit_excerpts(&rows, budget)?;
-                return Ok(rows);
+                return Ok((rows, left_out));
             }
+            folders = left_out;
         }
         Err(fabric_client::ClientError::Unsupported {
             op: Op::ManagedReviewDiff,
@@ -239,7 +247,8 @@ async fn compare(
         Err(error) => return Err(Refused::from_client(error)),
         Ok(_) => bail!("review diff reply missing"),
     }
-    with_preview(client, expected, |root| changes(root, budget)).await
+    let rows = with_preview(client, expected, |root| changes(root, budget)).await?;
+    Ok((rows, folders))
 }
 
 fn debit_excerpts(rows: &[Change], budget: &mut usize) -> Result<()> {
@@ -257,11 +266,12 @@ fn batch_reply(
     expected: &[(usize, ManagedReviewPreviewRequest)],
     reply: Result<Reply, fabric_client::ClientError>,
     budget: &mut usize,
-) -> Result<Option<Vec<Vec<Change>>>> {
+) -> Result<Option<Vec<Compared>>> {
     match reply {
         Ok(Reply::ManagedReviewBatchDiff {
             selections,
             changes,
+            mut left_out,
         }) => {
             ensure!(
                 selections.into_iter().eq(expected
@@ -269,16 +279,20 @@ fn batch_reply(
                     .map(|(_, r)| ManagedReviewApprovalPreview::from(*r))),
                 "review selections changed"
             );
-            if let Some(groups) = &changes {
-                ensure!(
-                    groups.len() == expected.len(),
-                    "review result count changed"
-                );
-                for group in groups {
-                    debit_excerpts(group, budget)?;
-                }
+            let Some(groups) = changes else {
+                return Ok(None);
+            };
+            if left_out.is_empty() {
+                left_out.resize_with(expected.len(), LeftOut::default);
             }
-            Ok(changes)
+            ensure!(
+                groups.len() == expected.len() && left_out.len() == expected.len(),
+                "review result count changed"
+            );
+            for group in &groups {
+                debit_excerpts(group, budget)?;
+            }
+            Ok(Some(groups.into_iter().zip(left_out).collect()))
         }
         Err(fabric_client::ClientError::Unsupported {
             op: Op::ManagedReviewBatchDiff,
@@ -302,14 +316,14 @@ async fn compare_group(
         };
         let reply = client.call(&request, |_| {}).await;
         if let Some(changes) = batch_reply(group, reply, budget)? {
-            for ((index, _), paths) in group.iter().zip(changes) {
-                rows[*index].changes = paths;
+            for ((index, _), compared) in group.iter().zip(changes) {
+                (rows[*index].changes, rows[*index].left_out) = compared;
             }
             return Ok(());
         }
     }
     for &(index, expected) in group {
-        rows[index].changes = compare(client, expected, budget).await?;
+        (rows[index].changes, rows[index].left_out) = compare(client, expected, budget).await?;
     }
     Ok(())
 }
@@ -429,6 +443,8 @@ struct Alternative {
     job: String,
     input: Option<ManagedConsumerSelection>,
     changes: Vec<Change>,
+    #[serde(skip_serializing_if = "LeftOut::is_empty")]
+    left_out: LeftOut,
 }
 
 fn describe(version: Option<&Version>, compact: bool) -> String {
@@ -441,6 +457,24 @@ fn describe(version: Option<&Version>, compact: bool) -> String {
     } else {
         format!("{} {:03o} {hash}", v.kind, v.mode)
     }
+}
+
+// Say that these are no deletions. The job wrote the paths, so escape them.
+fn render_left_out(out: &mut impl Write, start: &str, left_out: &LeftOut) -> Result<()> {
+    for folder in &left_out.folders {
+        write!(out, "{start}left out, not deleted: {:?}", folder.path)?;
+        match folder.reason.as_str() {
+            "setup" => writeln!(out, " (an install makes it again)")?,
+            "next_build" => writeln!(out, " (the next build makes it again)")?,
+            "excluded" => writeln!(out, " (excluded by .fabricignore or a secret rule)")?,
+            other => writeln!(out, " ({})", other.escape_debug())?,
+        }
+    }
+    let more = left_out.total.saturating_sub(left_out.folders.len());
+    if more > 0 {
+        writeln!(out, "{start}left out, not deleted: {more} more")?;
+    }
+    Ok(())
 }
 
 fn render(
@@ -521,6 +555,12 @@ fn render(
                 }
             }
         }
+        let start = if compact {
+            format!("[{index}] ")
+        } else {
+            "  ".to_owned()
+        };
+        render_left_out(out, &start, &row.left_out)?;
     }
     for name in overlaps {
         writeln!(out, "Changed by multiple jobs: {name:?}")?;
@@ -587,6 +627,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
             job,
             input: request.map(|r| r.input),
             changes: Vec::new(),
+            left_out: LeftOut::default(),
         });
     }
     let mut budget = EDIT_BUDGET;
@@ -644,7 +685,7 @@ pub(crate) async fn run(client: &Client, mut args: Args, run: &contract::Run) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fabric_core::managed::review_diff::Edit;
+    use fabric_core::managed::review_diff::{Edit, LeftOutFolder};
     use fabric_core::managed::{AttemptId, Generation, TaskId};
 
     #[test]
@@ -678,6 +719,7 @@ mod tests {
                     added: "run 'example' \"hello\"\n\x1b[2J\n".into(),
                 }),
             }],
+            left_out: LeftOut::default(),
         }];
         let show = |rows: &[Alternative], compact| -> Result<String> {
             let mut bytes = Vec::new();
@@ -703,6 +745,63 @@ mod tests {
     }
 
     #[test]
+    fn left_out_folders_are_named_apart_from_the_changes() -> Result<()> {
+        let base = SnapshotId::from_bytes([1; 32]);
+        let job = JobId::from_bytes([2; 16]);
+        let mut row = Alternative {
+            base,
+            job: job.to_string(),
+            input: Some(ManagedConsumerSelection {
+                job,
+                attempt: AttemptId::from_bytes([4; 16]),
+                generation: Generation::FIRST,
+                result: SnapshotId::from_bytes([3; 32]),
+            }),
+            changes: Vec::new(),
+            left_out: LeftOut::default(),
+        };
+        let show = |row: &Alternative, compact| -> Result<String> {
+            let mut bytes = Vec::new();
+            render(&mut bytes, base, std::slice::from_ref(row), &[], compact)?;
+            Ok(String::from_utf8(bytes)?)
+        };
+        let (tty, piped) = (show(&row, true)?, show(&row, false)?);
+        assert_eq!(tty.lines().count(), 2);
+        assert_eq!(piped.lines().count(), 2);
+        assert!(serde_json::to_value(&row)?.get("left_out").is_none());
+
+        let folder = |path: &str, reason: &str| LeftOutFolder {
+            path: path.into(),
+            reason: reason.into(),
+        };
+        row.left_out = LeftOut {
+            total: 7,
+            folders: vec![
+                folder("node_modules", "setup"),
+                folder("target", "next_build"),
+                folder("a\x1b[2J/.cache", "excluded"),
+                folder("later", "new\x1breason"),
+            ],
+        };
+        let lines = [
+            r#"left out, not deleted: "node_modules" (an install makes it again)"#,
+            r#"left out, not deleted: "target" (the next build makes it again)"#,
+            r#"left out, not deleted: "a\u{1b}[2J/.cache" (excluded by .fabricignore or a secret rule)"#,
+            r#"left out, not deleted: "later" (new\u{1b}reason)"#,
+            "left out, not deleted: 3 more",
+        ];
+        for (old, compact, start) in [(tty, true, "[0] "), (piped, false, "  ")] {
+            let added = lines.map(|line| format!("{start}{line}\n")).concat();
+            assert_eq!(show(&row, compact)?, old + &added);
+        }
+        assert_eq!(
+            serde_json::to_value(&row)?["left_out"]["folders"][0],
+            json!({"path":"node_modules","reason":"setup"})
+        );
+        Ok(())
+    }
+
+    #[test]
     fn batch_replies_pin_each_selection_and_share_one_budget() -> Result<()> {
         let request = |n| ManagedReviewPreviewRequest {
             base: SnapshotId::from_bytes([1; 32]),
@@ -721,6 +820,7 @@ mod tests {
             Ok(Reply::ManagedReviewBatchDiff {
                 selections,
                 changes,
+                left_out: Vec::new(),
             })
         };
         let mut budget = 4;
@@ -757,9 +857,29 @@ mod tests {
                 reply(selections.clone(), Some(rows.clone())),
                 &mut budget
             )?,
-            Some(rows.clone())
+            Some(
+                rows.iter()
+                    .cloned()
+                    .map(|r| (r, LeftOut::default()))
+                    .collect()
+            )
         );
         assert_eq!(budget, 0);
+        let named = |count| {
+            Ok(Reply::ManagedReviewBatchDiff {
+                selections: selections.clone(),
+                changes: Some(vec![Vec::new(); 2]),
+                left_out: (0..count)
+                    .map(|total| LeftOut {
+                        total,
+                        folders: Vec::new(),
+                    })
+                    .collect(),
+            })
+        };
+        let groups = batch_reply(&selected, named(2), &mut budget)?.unwrap();
+        assert_eq!((groups[0].1.total, groups[1].1.total), (0, 1));
+        assert!(batch_reply(&selected, named(1), &mut budget).is_err());
         assert!(batch_reply(&selected, reply(selections, Some(rows)), &mut budget).is_err());
         Ok(())
     }
