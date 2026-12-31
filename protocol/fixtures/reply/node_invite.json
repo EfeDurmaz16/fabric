@@ -1,0 +1,10 @@
+{
+  "kind": "node_invite",
+  "code": "fabjoin1exampleexampleexampleexample",
+  "listen": "0.0.0.0:7777",
+  "addrs": [
+    "192.168.1.20:7777",
+    "100.101.102.103:7777"
+  ],
+  "ttl_ms": 600000
+}

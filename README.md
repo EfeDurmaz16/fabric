@@ -2,9 +2,25 @@
 
 Run coding agents in parallel on your own machines. Fabric picks an eligible worker for each job. Close your terminal, then come back to compare their edits.
 
-## Try Fabric without a model
+## Install
 
-[Install Fabric](#install-the-released-cli), then run
+In Bash or Zsh on macOS, or on Linux x86_64 with glibc 2.35 or newer:
+
+```sh
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/552fa9c1ed644cf4cd0bead402be86cc2985fcd7/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
+```
+
+It downloads a built release and checks its SHA256. You need no compiler and no source code. In releases after 0.5.0 it also installs the dashboard, `fabric dashboard`, and works on Linux arm64.
+
+Homebrew on macOS works too:
+
+```sh
+brew install EfeDurmaz16/tap/fabric-node
+```
+
+[Other ways to install](docs/start/install.md) · [Stuck installing?](https://github.com/EfeDurmaz16/fabric/issues/new?template=install.yml)
+
+## Run a first task
 
 ```sh
 fabric demo
@@ -20,24 +36,6 @@ Job succeeded on build. Worker tests could not resolve BUILD_CACHE.
 
 The agent is a local stand-in. Both workers stop on exit. No Python,
 sign-in or model call is needed.
-
-## Install the released CLI
-
-On macOS with Homebrew:
-
-```sh
-brew install EfeDurmaz16/tap/fabric-node
-```
-
-On macOS (Apple Silicon or Intel) or Linux (x86_64, glibc 2.35+), install with SHA256 verification in Bash or Zsh:
-
-```sh
-(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/552fa9c1ed644cf4cd0bead402be86cc2985fcd7/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
-```
-
-[Verify a download or build from source](docs/start/install.md#download-a-release).
-
-[Stuck installing?](https://github.com/EfeDurmaz16/fabric/issues/new?template=install.yml) · [Tried Fabric on your own work?](https://github.com/EfeDurmaz16/fabric/issues/new?template=real-work.yml)
 
 ## Try two jobs with Codex
 
@@ -63,15 +61,29 @@ fabric accept "$BATCH" --all
 ```
 
 The last command previews the combined patch in a clean checkout. Review
-it before using the printed command to apply it. If edits conflict,
-[select individual results](docs/fleet-console.md#apply-a-selection).
+it before using the printed command to apply it. When two jobs changed the
+same lines, an agent merges them first, and you approve
+[its result](docs/fleet-console.md#when-jobs-conflict) like any other.
+
+## Add your second machine
+
+In releases after 0.5.0, run this on the first machine and run the line it
+prints on the second one. Both need Fabric and the same network or VPN.
+
+```sh
+fabric invite
+```
+
+Jobs then spread over both machines. Add `--harness claude,codex` to use both
+agents. If a machine goes away, its jobs
+[start again on another one](docs/start/first-fleet.md#use-both-agents-and-more-than-one-machine).
 
 The [two agent walkthrough](docs/evidence/two-codex/README.md) shows what the results look like. No cloud worker account is required.
 
-The [fleet bundle](docs/fleet-install.md) packages the CLI, dashboard and Capsule together. [Choose the files each agent receives](docs/fleet-console.md#limit-each-job-to-named-files), allow one extra worker if needed and test both changes before applying them.
+The [fleet bundle](docs/fleet-install.md) adds Capsule to the CLI and dashboard. [Choose the files each agent receives](docs/fleet-console.md#limit-each-job-to-named-files), allow one extra worker if needed and test both changes before applying them.
 
 [Nanocode Hands](examples/nanocode-hands/README.md) · [HarnessAgent v2 pilot](examples/harness-agent/README.md) · [First fleet](docs/start/first-fleet.md) · [Worker placement](docs/fleet-routing.md) · [Cloud limits](docs/fleet-budget.md) · [Daytona recovery](examples/daytona-fleet/README.md) · [Pi recovery](examples/pi-durable/README.md)
 
 [Portable workspaces](docs/workspaces.md) · [Incremental SSH pushes](docs/delta-transfer.md#ssh-push-metadata) · [Fluid sprint and local tests](docs/fluid-sprint.md)
 
-[Docs](docs/README.md) · [CLI](docs/reference/cli.md) · [Node SDK](sdk/typescript/README.md) · [Python SDK](sdk/python/README.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)
+[Tried Fabric on your own work?](https://github.com/EfeDurmaz16/fabric/issues/new?template=real-work.yml) · [Docs](docs/README.md) · [CLI](docs/reference/cli.md) · [Node SDK](sdk/typescript/README.md) · [Python SDK](sdk/python/README.md) · [Contributing](CONTRIBUTING.md) · [MIT](LICENSE)

@@ -200,11 +200,17 @@ pub enum Op {
     ManagedSupersede,
     /// [`Request::ManagedRecover`].
     ManagedRecover,
+    /// [`Request::NodeInvite`].
+    NodeInvite,
+    /// [`Request::NodeJoin`].
+    NodeJoin,
+    /// [`Request::NodeRemove`].
+    NodeRemove,
 }
 
 impl Op {
     /// Every op of this api version.
-    pub const ALL: [Op; 51] = [
+    pub const ALL: [Op; 54] = [
         Op::NodeId,
         Op::NodeAdd,
         Op::NodeList,
@@ -256,6 +262,9 @@ impl Op {
         Op::AuditExport,
         Op::ManagedSupersede,
         Op::ManagedRecover,
+        Op::NodeInvite,
+        Op::NodeJoin,
+        Op::NodeRemove,
     ];
 
     /// The op's name on the wire: the request's `op` and the reply's `kind`.
@@ -313,6 +322,9 @@ impl Op {
             Op::AuditExport => "audit_export",
             Op::ManagedSupersede => "managed_supersede",
             Op::ManagedRecover => "managed_recover",
+            Op::NodeInvite => "node_invite",
+            Op::NodeJoin => "node_join",
+            Op::NodeRemove => "node_remove",
         }
     }
 }
@@ -776,6 +788,31 @@ pub enum Request {
     /// Dials a peer and pings it.
     NodePing {
         /// The peer.
+        #[serde(with = "text")]
+        node: NodeId,
+    },
+    /// Opens a one-time invite for another machine (ADR 0033), closing the
+    /// one before. A node that listens on loopback opens a port other
+    /// machines reach first; the caller keeps that address for its next start.
+    NodeInvite {
+        /// Where the other machine dials this node, `host:port`; absent for
+        /// the addresses of this machine's networks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        addr: Option<String>,
+        /// How long the invite stays open, in milliseconds; absent, or longer
+        /// than the node allows, for the longest it allows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+    },
+    /// Pairs this node and the one that made the code with each other.
+    NodeJoin {
+        /// The code that node's invite gave.
+        code: JoinCode,
+    },
+    /// Unpairs a node and ends its connection. It can run nothing here from
+    /// then on.
+    NodeRemove {
+        /// The node to unpair.
         #[serde(with = "text")]
         node: NodeId,
     },
@@ -1604,6 +1641,9 @@ impl Request {
             | Request::NodeAdd { .. }
             | Request::NodeList
             | Request::NodePing { .. }
+            | Request::NodeInvite { .. }
+            | Request::NodeJoin { .. }
+            | Request::NodeRemove { .. }
             | Request::JobNew { .. }
             | Request::JobList
             | Request::JobStatus { .. }
@@ -1658,6 +1698,9 @@ impl Request {
             Request::NodeAdd { .. } => Op::NodeAdd,
             Request::NodeList => Op::NodeList,
             Request::NodePing { .. } => Op::NodePing,
+            Request::NodeInvite { .. } => Op::NodeInvite,
+            Request::NodeJoin { .. } => Op::NodeJoin,
+            Request::NodeRemove { .. } => Op::NodeRemove,
             Request::JobNew { .. } => Op::JobNew,
             Request::JobList => Op::JobList,
             Request::JobStatus { .. } => Op::JobStatus,
@@ -2031,6 +2074,12 @@ pub enum Reply {
     NodeList(PeerList),
     /// For [`Request::NodePing`].
     NodePing(Pong),
+    /// For [`Request::NodeInvite`].
+    NodeInvite(Invited),
+    /// For [`Request::NodeJoin`].
+    NodeJoin(Paired),
+    /// For [`Request::NodeRemove`].
+    NodeRemove(Unpaired),
     /// For [`Request::JobNew`].
     JobNew(JobCreated),
     /// For [`Request::JobList`].
@@ -2169,6 +2218,9 @@ impl Reply {
             Reply::NodeAdd(_) => Op::NodeAdd,
             Reply::NodeList(_) => Op::NodeList,
             Reply::NodePing(_) => Op::NodePing,
+            Reply::NodeInvite(_) => Op::NodeInvite,
+            Reply::NodeJoin(_) => Op::NodeJoin,
+            Reply::NodeRemove(_) => Op::NodeRemove,
             Reply::JobNew(_) => Op::JobNew,
             Reply::JobList(_) => Op::JobList,
             Reply::JobStatus(_) => Op::JobStatus,
@@ -2888,6 +2940,8 @@ pub enum RecoveryName {
     Block,
     /// The authority restarts from an acknowledged checkpoint by itself.
     RestartFromAcknowledged,
+    /// As above, or from the job's source snapshot when it has no checkpoint.
+    RestartFromSource,
 }
 
 /// A note on a managed job's history (ADR 0024). On the wire it is an
@@ -3817,6 +3871,55 @@ pub struct Paired {
     /// The address this node dials it at; absent when this node never dials it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
+}
+
+/// A join code. It lets its holder pair a machine with the node that made
+/// it, so it prints redacted; [`JoinCode::as_str`] is the one way out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JoinCode(String);
+
+impl JoinCode {
+    /// Wraps a code's text.
+    #[must_use]
+    pub fn new(text: String) -> Self {
+        Self(text)
+    }
+
+    /// The code's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for JoinCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JoinCode(<redacted>)")
+    }
+}
+
+/// A node this one no longer trusts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unpaired {
+    /// The node.
+    #[serde(with = "text")]
+    pub node: NodeId,
+    /// Whether it was paired before.
+    pub removed: bool,
+}
+
+/// An open invite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invited {
+    /// What the other machine joins with, once.
+    pub code: JoinCode,
+    /// The address this node listens on now.
+    pub listen: SocketAddr,
+    /// The addresses in the code, in the order the other machine tries them.
+    pub addrs: Vec<String>,
+    /// How long the invite stays open, in milliseconds.
+    pub ttl_ms: u64,
 }
 
 /// The paired peers.
@@ -5540,6 +5643,11 @@ pub enum Reason {
         /// What the user typed.
         text: String,
     },
+    /// A join code did not pair the two nodes: the node that made it has no
+    /// such invite open any more, or the text is not a code for this node.
+    InviteRefused,
+    /// This node has no address another machine could join at.
+    NoInviteAddress,
     /// A peer answered with something the protocol does not allow here.
     Peer {
         /// The peer.
@@ -5759,6 +5867,8 @@ impl Reason {
             | Reason::ManagedRefused { .. } => RefusalKind::JobState,
             Reason::ForkBehind { .. }
             | Reason::BadAddress { .. }
+            | Reason::InviteRefused
+            | Reason::NoInviteAddress
             | Reason::Peer { .. }
             | Reason::Fetch { .. }
             | Reason::PeerAhead { .. }

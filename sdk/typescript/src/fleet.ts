@@ -73,7 +73,7 @@ export function fleet(options: FleetOptions) {
       }, (error, stdout) => {
         if (error) {
           const message = error.code === "ENOENT" ? "check the Fabric binary and project root"
-            : error.code === 80 ? "start fabric serve in the selected home"
+            : error.code === 80 ? "run fabric init in the selected home"
             : "check the project, selected IDs and approval in the local CLI";
           reject(new FleetError(`fabric ${args[0]} failed, ${message}`, error.code ?? undefined));
           return;

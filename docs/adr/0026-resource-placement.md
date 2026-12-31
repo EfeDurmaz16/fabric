@@ -33,6 +33,8 @@ The eligible set is ranked, and the first wins:
 
 The decision records every candidate, each exclusion with its reason and the values compared, and the rank reasons of every eligible node in order. It is a journal event, so `inspect` shows why a job runs where it runs.
 
+Amended 2026-12-27 for the first-use sprint (Efe can veto it at the pull request): between 1 and 2, the node with the fewest jobs of this authority wins. A job counts from its grant until its attempt ends, so a batch spreads at once instead of piling onto the warmest node before any load shows. An authority with its own routing order skips this step. The rank reason `running` records the count when it is above zero.
+
 ### No eligible node
 
 The submit is accepted and committed, and the job is parked: its primary task is open, no attempt is granted, and the decision with its structured exclusions is recorded. Nothing runs, and nothing asks the user to name an arbitrary machine. The next placement (a retry, a `continue`, or a node that comes back) evaluates again from fresh facts.

@@ -340,6 +340,8 @@ fn lossy(reason: Reason) -> Reason {
         | Reason::Unfinished { .. }
         | Reason::NoSnapshot { .. }
         | Reason::BadAddress { .. }
+        | Reason::InviteRefused
+        | Reason::NoInviteAddress
         | Reason::Peer { .. }
         | Reason::Fetch { .. }
         | Reason::PeerAhead { .. }

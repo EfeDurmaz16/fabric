@@ -325,6 +325,12 @@ pub enum NodeError {
         /// Why it does not parse.
         reason: String,
     },
+    /// A join code paired nobody; the text says why, and never holds the code.
+    #[error("{0}")]
+    InviteRefused(&'static str),
+    /// No other machine could join this node.
+    #[error("{0}")]
+    NoInviteAddress(String),
     /// The peer could not be reached.
     #[error("{peer} is unreachable: {reason}")]
     Unreachable {
@@ -641,6 +647,8 @@ impl NodeError {
                 Reason::WorkspaceOccupied { root: root.clone() }
             }
             NodeError::BadAddress { text, .. } => Reason::BadAddress { text: text.clone() },
+            NodeError::InviteRefused(_) => Reason::InviteRefused,
+            NodeError::NoInviteAddress(_) => Reason::NoInviteAddress,
             NodeError::Peer { peer, .. } => Reason::Peer { peer: *peer },
             NodeError::PeerFact { fact, .. } | NodeError::LedgerFact { fact, .. } => {
                 (**fact).clone()

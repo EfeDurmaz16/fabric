@@ -62,7 +62,9 @@ const GLOBALS: &[(&str, &str, Option<char>, &str)] = &[
 const GROUPS: &[(&str, &[&str])] = &[
     (
         "Set up a node",
-        &["init", "connect", "serve", "node", "doctor", "gc", "demo"],
+        &[
+            "init", "invite", "join", "connect", "serve", "node", "doctor", "gc", "demo",
+        ],
     ),
     (
         "Work on jobs",
@@ -218,6 +220,29 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ),
     ("init", &[("Check the local worker", "fabric init --check")]),
     (
+        "invite",
+        &[
+            ("Let another machine join this one", "fabric invite"),
+            (
+                "Name the address the other machine uses",
+                "fabric invite --addr <HOST:PORT>",
+            ),
+        ],
+    ),
+    (
+        "join",
+        &[
+            (
+                "Join with the code fabric invite printed",
+                "fabric join <CODE>",
+            ),
+            (
+                "Type the code instead, out of the shell history",
+                "fabric join",
+            ),
+        ],
+    ),
+    (
         "connect",
         &[("Check a paired worker", "fabric connect <NODE>")],
     ),
@@ -262,6 +287,10 @@ pub const EXAMPLES: &[(&str, &[(&str, &str)])] = &[
                 "fabric node add <NODE>",
             ),
         ],
+    ),
+    (
+        "node rm",
+        &[("Stop trusting a machine", "fabric node rm <NODE>")],
     ),
     (
         "node ls",
@@ -2011,7 +2040,7 @@ fn client_failure(error: &ClientError) -> Failure {
                 ("Socket".to_owned(), path.display().to_string()),
                 ("Cause".to_owned(), source.to_string()),
             ],
-            next: Some(Next::text("Start one", "fabric serve", None)),
+            next: Some(Next::text("Start one", "fabric init", None)),
             data: Some(json!({ "socket": path.display().to_string() })),
             retryable: Some(true),
             user_action_required: false,

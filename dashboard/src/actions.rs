@@ -322,7 +322,14 @@ impl Action {
                 "--json".into(),
             ],
             Self::Review { batch, jobs, step } => {
-                let mut args = vec!["accept".into(), batch.clone(), "--json".into()];
+                // A merge by an agent takes minutes and spends the user's quota, so
+                // only the terminal starts one. The dashboard shows a finished one.
+                let mut args = vec![
+                    "accept".into(),
+                    batch.clone(),
+                    "--json".into(),
+                    "--no-merge".into(),
+                ];
                 for job in jobs {
                     args.extend(["--job".into(), job.clone()]);
                 }
@@ -876,7 +883,16 @@ mod tests {
         assert!(action("run", json!({"digest":digest})).required().unwrap() != approved);
         assert_eq!(
             apply(&batch).args(),
-            ["accept", &batch, "--json", "--job", JOB, "--apply", &digest]
+            [
+                "accept",
+                &batch,
+                "--json",
+                "--no-merge",
+                "--job",
+                JOB,
+                "--apply",
+                &digest
+            ]
         );
         for jobs in [
             json!([]),

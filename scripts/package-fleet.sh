@@ -33,13 +33,7 @@ mkdir -m 755 "$bundle"
 cli=${CARGO_TARGET_DIR:-$PWD/target}
 dash=${DASHBOARD_TARGET_DIR:-$PWD/dashboard/target}
 cargo build --locked --profile "$profile" --target-dir "$cli" -p fabric --bin fabric
-(
-  cd dashboard
-  bun install --frozen-lockfile
-  bun run build
-)
-cargo "+${DASHBOARD_TOOLCHAIN:-stable}" build --manifest-path dashboard/Cargo.toml \
-  --locked --profile "$profile" --target-dir "$dash" --bin fabric-dashboard
+DASHBOARD_TARGET_DIR=$dash scripts/build-dashboard.sh "$profile"
 install -m 755 "$cli/$dir/fabric" "$bundle/fabric"
 install -m 755 "$dash/$dir/fabric-dashboard" "$bundle/fabric-dashboard"
 cp LICENSE "$bundle/"

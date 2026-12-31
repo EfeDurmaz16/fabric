@@ -10,8 +10,8 @@ fabric run --goal "Shorten the README opening" --goal "Add a README example" --p
 ```
 
 A fresh node listens on loopback. An existing running node keeps its
-configuration and can send jobs to eligible peers. For a stopped node, start
-it deliberately with `fabric serve`. Use `fabric init --check` to diagnose setup.
+configuration and can send jobs to eligible peers. For a stopped node, see
+[what init does](install.md#check-it). Use `fabric init --check` to diagnose setup.
 
 A manual preview also asks the local daemon for its slot ceiling and current
 blockers. The estimate describes a fresh batch on this machine. It does not
@@ -82,7 +82,7 @@ Every job must contribute a verified change. The preview can combine
 separate edits to one text file using their common source.
 Use repeated `--job` for a subset. See [combined checks](../fleet-console.md#check-the-edits-together)
 and the [ten task example](https://github.com/EfeDurmaz16/fabric/tree/main/examples/capsule-fleet).
-[Compare edits](../fleet-diff.md) before accepting anything. Conflicts stop the preview. A successful exit alone cannot supply a diff.
+[Compare edits](../fleet-diff.md) before accepting anything. When two jobs changed the same lines, [an agent merges them](../fleet-console.md#when-jobs-conflict) before the preview. A successful exit alone cannot supply a diff.
 
 A result does not hold a `node_modules`, `.venv` or root `target` that git
 ignores and that a lockfile or the next build makes again. `fabric diff` names
@@ -95,9 +95,41 @@ and ordered goals recovers the same job IDs. For a fresh run add a new
 `--operation-key`. Reusing an explicit key with different inputs fails.
 Keep the submitting node's state directory to retain the batch index.
 
+## Use both agents, and more than one machine
+
+`--harness claude,codex` gives the goals to Claude Code and Codex in turn. Jobs
+go to the machine with the fewest running jobs first, so a batch spreads over
+your paired machines.
+
+If a machine stops answering for about 30 seconds and another one can take
+over, its unfinished jobs start again there from the same files. If the first one comes back, its
+result is refused. A job restarts at most three times. A command it ran outside
+its private copy can run twice, so pass `--no-restart` when that matters.
+With no other machine available, the job stays with the lost one: it goes on
+if that machine returns, and moves as soon as another can run it. End it with
+`fabric managed cancel <JOB>`.
+
 ## Optional second machine
 
-Use a trusted network. Start a [reachable worker](../guides/two-macs.md)
+Install Fabric and an agent on the other machine. On the first machine run
+
+```sh
+fabric invite
+```
+
+and run the `fabric join` line it prints on the other machine, within 10
+minutes. This starts a node there if none runs, pairs the two, and says
+whether an agent is ready. The code works once. Treat it as a password: it
+lets its holder run work on your machine. `fabric node ls` shows who is paired,
+and `fabric node rm NODE` ends it.
+
+The first invite opens a port on this machine, 7777 if it is free, and keeps
+it open after a restart. Only paired machines get past it. Both machines have
+to be on the same network or the same VPN, such as Tailscale. If the other
+machine cannot reach the first one, allow the port in the firewall, or name an
+address that works with `fabric invite --addr HOST:PORT`.
+
+To pair by hand instead, start a [reachable worker](../guides/two-macs.md)
 with a working harness. Exchange `fabric node id` values through a trusted
 channel. On the worker run `fabric node add "$AUTHORITY_ID"`. On the
 submitting node, use the verified worker ID and its TCP address.

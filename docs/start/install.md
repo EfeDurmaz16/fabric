@@ -2,22 +2,32 @@
 
 ## Quick install
 
-On macOS with Homebrew:
-
-```sh
-brew install EfeDurmaz16/tap/fabric-node
-```
-
-On macOS (Apple Silicon or Intel) or Linux (x86_64, glibc 2.35+), install with SHA256 verification in Bash or Zsh:
+In Bash or Zsh on macOS, or on Linux x86_64 with glibc 2.35 or newer:
 
 ```sh
 (set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/552fa9c1ed644cf4cd0bead402be86cc2985fcd7/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Run `fabric demo` to see a local job placed without an account.
-The [installer](../../install.sh) checks the archive against a pinned SHA256 before replacing `~/.local/bin/fabric`. Add the export to your shell profile to keep it on PATH. For GitHub attestation verification, see below.
+Then run a first task. It places a job on two local workers and needs no account:
 
-For the dashboard and Capsule bridge, install the [fleet bundle](../fleet-install.md).
+```sh
+fabric demo
+```
+
+The [installer](../../install.sh) downloads a built release and checks it against a pinned SHA256 before replacing `~/.local/bin/fabric`. It needs `curl` and `tar`, and no compiler or source code. Add the export to your shell profile to keep Fabric on your PATH.
+
+Homebrew on macOS installs the same release:
+
+```sh
+brew install EfeDurmaz16/tap/fabric-node
+```
+
+In releases after 0.5.0:
+
+- both ways also install the dashboard. Run `fabric dashboard` in your project to open it.
+- there is a build for Linux arm64 with glibc 2.35 or newer.
+
+Release 0.5.0 has neither. For its dashboard, install the [fleet bundle](../fleet-install.md), which also has the Capsule bridge.
 
 ## Download a release
 
@@ -26,6 +36,7 @@ If [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases) has the ver
 ```sh
 tag=v0.5.0                    # the release to install
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
+                              # after 0.5.0 also aarch64-unknown-linux-gnu
 base=https://github.com/EfeDurmaz16/fabric/releases/download/$tag
 curl --fail --location --remote-name "$base/fabric-$target.tar.gz" \
   --remote-name "$base/fabric-$target.tar.gz.sha256"
@@ -35,14 +46,16 @@ gh attestation verify "fabric-$target.tar.gz" -R EfeDurmaz16/fabric \
   --signer-workflow EfeDurmaz16/fabric/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 tar -xzf "fabric-$target.tar.gz"
 mkdir -p ~/.local/bin && cp "fabric-$target/fabric" ~/.local/bin/
+# After 0.5.0, the dashboard too. Keep it beside fabric:
+# cp "fabric-$target/fabric-dashboard" ~/.local/bin/
 export PATH="$HOME/.local/bin:$PATH"
 fabric --version
 ```
 
-**macOS Gatekeeper.** The binaries are unsigned and lack notarization. If macOS blocks an archive you downloaded using a browser, verify it first and clear quarantine on the extracted binary:
+**macOS Gatekeeper.** The binaries are unsigned and lack notarization. If macOS blocks an archive you downloaded using a browser, verify it first and clear quarantine on the extracted directory:
 
 ```sh
-xattr -d com.apple.quarantine fabric-aarch64-apple-darwin/fabric
+xattr -dr com.apple.quarantine fabric-aarch64-apple-darwin
 ```
 
 Before a release is published, the release smoke (`scripts/release-smoke.sh`) checks on both macOS targets that an archive fetched with `curl` carries no quarantine attribute, and that the command above removes one, after which the binary runs. It does not launch a quarantined copy, so the Gatekeeper refusal itself is macOS behaviour, not something the smoke tests.
@@ -50,7 +63,7 @@ Before a release is published, the release smoke (`scripts/release-smoke.sh`) ch
 ## Needs
 
 - macOS or Linux. A move between machines has run on two real Macs once, on 2026-10-21, before M2 to M4 merged; Linux runs in CI.
-- Git at runtime and a C compiler for source builds. On a Mac, the Xcode Command Line Tools give both: `xcode-select --install`. The store captures and restores git state with `git`, so it must be on the `PATH`.
+- Git at runtime, and a C compiler only for source builds. On a Mac, the Xcode Command Line Tools give both: `xcode-select --install`. The store captures and restores git state with `git`, so it must be on the `PATH`.
 - For source builds, use `rustup`, which installs Rust. `rust-toolchain.toml` pins Rust 1.97.1, and `rustup` fetches that version on the first build. Without `rustup`, install it as [rustup.rs](https://rustup.rs) says, then open a new terminal so `cargo` is on the `PATH`:
 
   ```sh
@@ -59,7 +72,9 @@ Before a release is published, the release smoke (`scripts/release-smoke.sh`) ch
 
 - To do real work: Claude Code or Codex installed and logged in, or any agent that speaks the Agent Client Protocol.
 
-## Build
+## Build from source
+
+You need this only to change Fabric or to run it on a platform without a release.
 
 ```sh
 git clone https://github.com/EfeDurmaz16/fabric
@@ -100,7 +115,13 @@ fabric init
 
 The fleet commands require Fabric 0.2.0 or later. If the first command is missing, check `command -v fabric` and `fabric --version` before installing a newer archive or building from source.
 
-A fresh `fabric init` starts a local daemon and checks Codex by default. It makes no model call. Check that your default Codex model is available to your account. An existing stopped node needs an explicit restart.
+A fresh `fabric init` starts a local daemon and makes no model call. In releases after 0.5.0 it also:
+
+- finds Claude Code and Codex by itself, and `fabric run` uses the one it found. With both, new jobs use Codex until you run `fabric init --harness claude`.
+- finds an agent installed later in a usual user directory such as `~/.local/bin`. For any other directory it says which node to stop first.
+- starts a stopped node, such as after a reboot, with the settings it last ran with. If jobs were unfinished it stops and asks, because running them can use your model account. `fabric init --resume` goes on.
+
+Release 0.5.0 checks Codex unless you pass `--harness claude`, and a stopped node needs its original `fabric serve` command. The first start after an upgrade from 0.5.0 needs that command once more.
 
 ## Optional foreground node
 

@@ -99,7 +99,7 @@ fn checkout(env: &Env, node: &Node) -> Fallible {
             Ok(String::from_utf8(output.stdout)?)
         };
     let accept = |more: &[&str], success| accept_in(&project, first, more, success);
-    accept(&["--job", second], false)?;
+    accept(&["--job", second, "--no-merge"], false)?;
     let preview = answer(&accept(&["--job", add], true)?)?;
     assert!(preview["verification"].is_null());
     assert_eq!(preview["applied"], false);
@@ -273,7 +273,7 @@ fn all_verifies_ten_outputs_before_exact_approval_and_never_skips_a_job() -> Fal
         let batch = result["batch"].as_str().ok_or("batch")?;
         let watch = node.run(&["ps", batch, "--watch"])?;
         assert_eq!(watch.status.success(), other != "fail", "{watch:?}");
-        let refusal = accept(batch, &[], false)?;
+        let refusal = accept(batch, &["--no-merge"], false)?;
         assert!(refusal.contains(reason), "{refusal}");
         assert!(!env.repo.join("hello.txt").exists());
     }

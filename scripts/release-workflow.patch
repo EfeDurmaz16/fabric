@@ -41,7 +41,7 @@
        - name: Cache dist
          uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
          with:
-@@ -124,19 +140,12 @@
+@@ -124,13 +140,6 @@
          with:
            persist-credentials: false
            submodules: recursive
@@ -52,8 +52,10 @@
 -            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 -            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 -          fi
-       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+       - name: "Install Bun for the dashboard"
+         uses: "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6"
          with:
+@@ -146,7 +155,7 @@
            key: ${{ join(matrix.targets, '-') }}
            cache-provider: ${{ matrix.cache_provider }}
        - name: Install dist
@@ -62,7 +64,7 @@
        # Get the dist-manifest
        - name: Fetch local artifacts
          uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-@@ -152,7 +161,11 @@
+@@ -162,7 +171,11 @@
            # Actually do builds and make zips and whatnot
            dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
            echo "dist ran successfully"
@@ -74,7 +76,7 @@
          uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
          with:
            subject-path: "target/distrib/*${{ join(matrix.targets, ', ') }}*"
-@@ -198,10 +211,7 @@
+@@ -208,10 +221,7 @@
            path: ~/.cargo/bin/
        - run: chmod +x ~/.cargo/bin/dist
        - name: Install cargo-cyclonedx
@@ -86,7 +88,16 @@
        # Get all the local artifacts for the global tasks to use (for e.g. checksums)
        - name: Fetch local artifacts
          uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-@@ -251,6 +261,44 @@
+@@ -224,6 +234,8 @@
+         run: |
+           dist build ${{ needs.plan.outputs.tag-flag }} --output-format=json "--artifacts=global" > dist-manifest.json
+           echo "dist ran successfully"
++          # Homebrew users get the dashboard beside fabric too.
++          scripts/formula-dashboard.sh target/distrib/fabric-node.rb
+ 
+           # Parse out what we just built and upload it to scratch storage
+           echo "paths<<EOF" >> "$GITHUB_OUTPUT"
+@@ -261,6 +273,44 @@
      with:
        plan: ${{ needs.plan.outputs.val }}
      secrets: inherit
@@ -131,7 +142,7 @@
    # Determines if we should publish/announce
    host:
      needs:
-@@ -258,8 +306,11 @@
+@@ -268,8 +318,11 @@
        - build-local-artifacts
        - build-global-artifacts
        - custom-release-smoke
@@ -145,7 +156,7 @@
      env:
        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
      runs-on: "ubuntu-22.04"
-@@ -303,6 +354,16 @@
+@@ -313,6 +366,16 @@
            pattern: artifacts-*
            path: artifacts
            merge-multiple: true

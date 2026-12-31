@@ -51,7 +51,7 @@ use fabric_core::managed::{
     RecoveryPolicy, ResourceRef, TaskClass, TaskId, TaskReceipt, Transition, continue_start,
 };
 
-use crate::authority::{Authority, AuthorityError, PendingEffect};
+use crate::authority::{Authority, AuthorityError, PendingEffect, Replaceable};
 use crate::capsule_pool::Pool;
 use crate::error::NodeError;
 use crate::launch::{Link, NodeLink, PlanError, plan, token_of};
@@ -320,10 +320,7 @@ async fn pass_with_pool(
                             .create_pin
                             .is_some_and(|pin| full_pins.contains(&pin))
                             || seen.failed.contains(&key)
-                            || seen
-                                .probe_again
-                                .get(&key)
-                                .is_some_and(|next| Instant::now() < *next)
+                            || seen.waits(key)
                         {
                             continue;
                         }
@@ -343,6 +340,10 @@ async fn pass_with_pool(
                         };
                         if matches!(&placed, Ok(PlacementProgress::PendingWorker)) {
                             seen.probe_again.insert(key, Instant::now() + RETRY);
+                            continue;
+                        }
+                        if matches!(&placed, Ok(PlacementProgress::NoMachine)) {
+                            seen.probe_again.insert(key, Instant::now() + LOAD_RETRY);
                             continue;
                         }
                         if let Err(error) = &placed {
@@ -406,6 +407,13 @@ async fn pass_with_pool(
 }
 
 impl Seen {
+    /// Whether it is too early to ask the machines for this create again.
+    fn waits(&self, key: (JobId, OperationId)) -> bool {
+        self.probe_again
+            .get(&key)
+            .is_some_and(|next| Instant::now() < *next)
+    }
+
     fn back_off_pending_read(&mut self) {
         // A failed read did not consume due probes. Avoid a hot loop on their old deadlines.
         let next = Instant::now() + RETRY;
@@ -515,6 +523,8 @@ enum PlacementProgress {
     Granted(NodeId, AttemptId),
     WaitingForSteady,
     PendingWorker,
+    /// No other machine can take a lost job yet; it is asked for again.
+    NoMachine,
 }
 
 fn committed_placement(
@@ -1004,18 +1014,7 @@ async fn place_failover(
     else {
         return Ok(PlacementProgress::Settled);
     };
-    let mut ask = PlacementAsk {
-        task,
-        kind: PlacementKind::Failover,
-        required_layout: None,
-        current: Some(CurrentPlacement {
-            node: lost,
-            healthy: false,
-        }),
-        snapshot: Some(from),
-        capsule_lease: None,
-        prewarmed_replacement: None,
-    };
+    let mut ask = failover_ask(task, lost, from);
     // The original approval includes the steady pool. After a burst wait for
     // durable release before probing it. With no Capsule lease or spare in
     // this ask, placement excludes every pool identity, including warm ones.
@@ -1062,6 +1061,19 @@ async fn place_failover(
     {
         return Ok(PlacementProgress::PendingWorker);
     }
+    if decision.chosen.is_none() && state.job.policy.recovery == RecoveryPolicy::RestartFromSource {
+        let ended = authority
+            .job(effect.job)
+            .await?
+            .is_none_or(|now| now.job.state != fabric_core::managed::JobState::Active);
+        if ended {
+            // Cancelled while it waited: stop asking for a machine.
+            return Ok(PlacementProgress::Settled);
+        }
+        // Parking would end the only recovery this job gets. It waits, and
+        // starts again on the first other machine that can run it.
+        return Ok(PlacementProgress::NoMachine);
+    }
     let commit = Instant::now();
     let placed = authority
         .observe_authority(
@@ -1084,6 +1096,53 @@ async fn place_failover(
         "failover placed"
     );
     Ok(PlacementProgress::Settled)
+}
+
+fn failover_ask(task: TaskId, lost: NodeId, from: SnapshotId) -> PlacementAsk {
+    PlacementAsk {
+        task,
+        kind: PlacementKind::Failover,
+        required_layout: None,
+        current: Some(CurrentPlacement {
+            node: lost,
+            healthy: false,
+        }),
+        snapshot: Some(from),
+        capsule_lease: None,
+        prewarmed_replacement: None,
+    }
+}
+
+/// Which of `waiting` a machine other than the lost one could take now. It
+/// grants nothing: the restart that follows is placed on its own.
+pub(crate) async fn replaceable(node: Arc<Node>, waiting: Vec<Replaceable>) -> HashSet<AttemptId> {
+    let link = NodeLink(Arc::clone(&node));
+    replaceable_over(&node.authority, &link, waiting).await
+}
+
+async fn replaceable_over(
+    authority: &Authority,
+    link: &dyn Link,
+    waiting: Vec<Replaceable>,
+) -> HashSet<AttemptId> {
+    let mut ready = HashSet::new();
+    for lost in waiting {
+        let state = match authority.job(lost.job).await {
+            Ok(Some(state)) => state,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(job = %lost.job, %error, "could not look for another machine");
+                continue;
+            }
+        };
+        let mut job = state.job.clone();
+        job.intent.harness = state.task_harness(lost.task).clone();
+        let ask = failover_ask(lost.task, lost.lost, lost.from);
+        if link.place(&job, &ask).await.chosen.is_some() {
+            ready.insert(lost.attempt);
+        }
+    }
+    ready
 }
 
 /// The committed choice may differ from the first ranked probe.
@@ -3201,6 +3260,9 @@ mod crash_tests {
 
 #[cfg(test)]
 mod overflow_tests;
+
+#[cfg(test)]
+mod restart_tests;
 
 #[cfg(test)]
 mod concurrency_tests;

@@ -13,6 +13,7 @@
 
 mod audit;
 mod authority;
+pub use authority::unfinished_jobs;
 mod authority_config;
 mod capsule_pool;
 mod capturer;
@@ -36,6 +37,7 @@ mod fake_tool;
 mod faults;
 mod gc;
 pub mod harnesses;
+mod invite;
 mod job;
 mod launch;
 mod ledger_file;

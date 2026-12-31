@@ -21,11 +21,11 @@ use tokio::net::UnixStream;
 use crate::api::{
     API_VERSION, Answer, AuditPage, ClientEnv, Decision, DoctorReport, Event, Exported,
     FidelityName, GcApproval, GcReport, GcWorker, Hello, HelloAnswer, Imported, InspectReport,
-    Inspection, JobCreated, JobList, JobLog, JobScopeWire, JobStatus, Lease, ManagedJob,
-    ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired, PeerList,
-    PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered, Repaired,
-    Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Suspended, SystemPath,
-    Waited, Welcome,
+    Inspection, Invited, JobCreated, JobList, JobLog, JobScopeWire, JobStatus, JoinCode, Lease,
+    ManagedJob, ManagedJobs, ManagedOperation, Minted, NodeIdentity, NoteWire, Op, Paired,
+    PeerList, PlacementPlan, Pong, ProgramWire, PsfExported, Refusal, RegisterClass, Registered,
+    Repaired, Reply, Request, ResourceScopeWire, Revoked, RunPlan, SessionRecorded, Suspended,
+    SystemPath, Unpaired, Waited, Welcome,
 };
 use crate::facade::{ClientMessage, FacadeAnswer, ProtocolViolation, Submit};
 use crate::frame::{self, FrameError};
@@ -34,7 +34,7 @@ use crate::frame::{self, FrameError};
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// No node listens on the socket.
-    #[error("no fabric daemon at {path} ({source}); start one with `fabric serve`")]
+    #[error("no fabric daemon at {path} ({source}); start one with `fabric init`")]
     NoDaemon {
         /// The socket.
         path: PathBuf,
@@ -263,6 +263,47 @@ impl Client {
         match self.call(&Request::NodePing { node }, on_event).await? {
             Reply::NodePing(reply) => Ok(reply),
             other => Err(unexpected(Op::NodePing, &other)),
+        }
+    }
+
+    /// Opens a one-time invite, for at most `ttl_ms`, that names `addr` or
+    /// the addresses of the node's machine.
+    pub async fn node_invite(
+        &self,
+        addr: Option<String>,
+        ttl_ms: Option<u64>,
+        on_event: impl FnMut(Event),
+    ) -> Result<Invited, ClientError> {
+        match self
+            .call(&Request::NodeInvite { addr, ttl_ms }, on_event)
+            .await?
+        {
+            Reply::NodeInvite(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeInvite, &other)),
+        }
+    }
+
+    /// Pairs the node with the one that made `code`.
+    pub async fn node_join(
+        &self,
+        code: JoinCode,
+        on_event: impl FnMut(Event),
+    ) -> Result<Paired, ClientError> {
+        match self.call(&Request::NodeJoin { code }, on_event).await? {
+            Reply::NodeJoin(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeJoin, &other)),
+        }
+    }
+
+    /// Unpairs `node` and ends its connection.
+    pub async fn node_remove(
+        &self,
+        node: NodeId,
+        on_event: impl FnMut(Event),
+    ) -> Result<Unpaired, ClientError> {
+        match self.call(&Request::NodeRemove { node }, on_event).await? {
+            Reply::NodeRemove(reply) => Ok(reply),
+            other => Err(unexpected(Op::NodeRemove, &other)),
         }
     }
 

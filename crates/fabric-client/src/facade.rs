@@ -807,6 +807,7 @@ fn parse_policy(value: &Value) -> Result<ManagedPolicy, Refusal> {
         Some(v) => Some(match v.as_str() {
             Some("block") => crate::api::RecoveryName::Block,
             Some("restart_from_acknowledged") => crate::api::RecoveryName::RestartFromAcknowledged,
+            Some("restart_from_source") => crate::api::RecoveryName::RestartFromSource,
             _ => return Err(Refusal::bad_request("bad_policy").saying("recovery")),
         }),
     };

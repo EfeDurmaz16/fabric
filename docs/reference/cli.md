@@ -14,6 +14,8 @@ Move a development job between your machines and harnesses
 
 Set up a node:
   init             Prepare a private local fleet and check the harness
+  invite           Let another machine join this one: print a code that works once, for 10 minutes
+  join             Join the machine that made a code with fabric invite, starting this machine's node if needed
   connect          Check or pair a trusted worker by its verified identity
   serve            Run the node daemon in the foreground
   node             Read this node's identity and pair it with other nodes
@@ -34,7 +36,7 @@ Managed jobs:
   ps               List managed attempts or follow a batch
   diff             Compare verified outputs from a direct batch
   accept           Preview or apply verified edits to a clean checkout
-  dashboard        Start the optional local fleet dashboard
+  dashboard        Start the local fleet dashboard
   managed          Make, cancel and read managed jobs, and the M5 operations on them (experimental)
   facade           Mint and revoke facade tokens; reach a job's authority from any of your nodes (experimental)
   gateway          Serve the scoped job facade over HTTPS for one authority
@@ -71,9 +73,10 @@ Prepare a private local fleet and check the harness
 
 Options:
       --check               Check an existing daemon without starting one
-      --harness <HARNESS>   Check the local harness installation and login without printing credentials [default: codex] [possible values: codex, claude]
+      --harness <HARNESS>   Set up this agent and use it for new jobs. Without it, init finds the installed ones [possible values: codex, claude]
       --image-output <DIR>  Write a new Docker build context. No image is built or published
       --image-spec <FILE>   Validate a pinned Linux worker image spec without starting a node
+      --resume              Start a stopped node even when it has unfinished jobs, which can use your model account
 
 Global Options: See `fabric --help`
 
@@ -82,6 +85,49 @@ Examples:
     fabric init --check
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-init
+```
+
+### `fabric invite`
+
+```text
+Usage: fabric invite [OPTIONS]
+Let another machine join this one: print a code that works once, for 10 minutes
+
+Options:
+      --addr <HOST:PORT>  Where the other machine reaches this one. Without it, the code holds this machine's own network addresses
+      --ttl-ms <MS>       Close the invite sooner than after 10 minutes, in milliseconds [default: 600000]
+
+Global Options: See `fabric --help`
+
+Examples:
+  Let another machine join this one
+    fabric invite
+
+  Name the address the other machine uses
+    fabric invite --addr <HOST:PORT>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-invite
+```
+
+### `fabric join`
+
+```text
+Usage: fabric join [CODE]
+Join the machine that made a code with fabric invite, starting this machine's node if needed
+
+Arguments:
+  [CODE]  The code fabric invite printed on the other machine. Without it, the code is read from the terminal or stdin
+
+Global Options: See `fabric --help`
+
+Examples:
+  Join with the code fabric invite printed
+    fabric join <CODE>
+
+  Type the code instead, out of the shell history
+    fabric join
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-join
 ```
 
 ### `fabric connect`
@@ -137,6 +183,7 @@ Read this node's identity and pair it with other nodes
 Commands:
   id    Print this node's id and address
   add   Pair a node; give its address when this node can dial it
+  rm    Unpair a node and end its connection. It can run nothing here from then on
   ls    List the paired nodes
   ping  Ping a paired node over its session, dialing it when none is open
 
@@ -182,6 +229,24 @@ Examples:
     fabric node add <NODE>
 
 Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-node-add
+```
+
+#### `fabric node rm`
+
+```text
+Usage: fabric node rm <NODE>
+Unpair a node and end its connection. It can run nothing here from then on
+
+Arguments:
+  <NODE>  The node
+
+Global Options: See `fabric --help`
+
+Examples:
+  Stop trusting a machine
+    fabric node rm <NODE>
+
+Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.md#fabric-node-rm
 ```
 
 #### `fabric node ls`
@@ -1003,10 +1068,11 @@ Options:
       --follow                         Wait for all jobs and report progress. Interrupting leaves them running
       --from-plan <DIGEST>             Select goals in a saved preview without calling the planner again
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
-      --harness <HARNESS>              Harness to launch for every goal. Defaults to codex
+      --harness <HARNESS>              Agent for the goals. Name two, as in claude,codex, to give them the goals in turn. Defaults to the agent fabric init chose, or codex
       --herdr <CONFIG>                 Run one or two goals through a trusted `FABRIC_HERDR_DRIVER` script (experimental)
       --include <FILE>                 Select only these regular files from disk instead of Git HEAD
       --model <NAME>                   Codex model for planning and all jobs except a fixed --capsule-last goal
+      --no-restart                     Leave a job alone when its machine is lost. By default it starts again on another one
       --operation-key <OPERATION_KEY>  Set an explicit replay key. Change it for a fresh batch
       --plan                           Check routes and declared costs offline without starting jobs
       --policy <POLICY>                Choose auto-cost, auto-balance or auto-performance for approved overflow
@@ -1089,10 +1155,11 @@ Arguments:
   <BATCH>  Batch ID from fabric run
 
 Options:
-      --all              Include every job. Each must have a verified, nonempty edit
-      --apply <DIGEST>   Apply only the exact digest from a previous preview
-      --job <JOB>        Verified job to include. Repeat to combine compatible edits
-      --verify <DIGEST>  Run the owner's Git-local fabric-verify script on the previewed changes. Only verify trusted code. The disposable copy is not a sandbox
+      --all                Include every job. Each must have a verified, nonempty edit
+      --apply <DIGEST>     Apply only the exact digest from a previous preview
+      --job <JOB>          Verified job to include. Repeat to combine compatible edits
+      --no-merge           Start no agent when two jobs changed the same lines. Choose with --job
+      --verify [<DIGEST>]  Run the owner's Git-local fabric-verify script on the previewed changes. Without a digest, check whatever the jobs and their merge produced, and let an agent repair a combination that fails. Only verify trusted code. The disposable copy is not a sandbox
 
 Global Options: See `fabric --help`
 
@@ -1107,7 +1174,7 @@ Learn more: https://github.com/EfeDurmaz16/fabric/blob/main/docs/reference/cli.m
 
 ```text
 Usage: fabric dashboard
-Start the optional local fleet dashboard
+Start the local fleet dashboard
 
 
 

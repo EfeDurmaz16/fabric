@@ -24,6 +24,7 @@ pub(crate) mod follow;
 pub(crate) mod permission;
 pub(crate) mod planner;
 pub(crate) mod ps;
+mod resolve;
 mod scope;
 mod seen;
 mod sent;
@@ -150,7 +151,8 @@ fn recovery_arg(text: &str) -> Result<RecoveryName, String> {
         "restart_from_acknowledged" | "restart-from-acknowledged" => {
             Ok(RecoveryName::RestartFromAcknowledged)
         }
-        _ => Err("block or restart_from_acknowledged".to_owned()),
+        "restart_from_source" | "restart-from-source" => Ok(RecoveryName::RestartFromSource),
+        _ => Err("block, restart_from_acknowledged or restart_from_source".to_owned()),
     }
 }
 

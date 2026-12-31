@@ -136,8 +136,9 @@ pub use placement::{NodeAdvert, PlacementDecision, PlacementKind};
 pub use secret_ref::{SECRET_ENV_PREFIX, SecretName, SecretRef, SecretScope, SecretValue};
 pub use source::{CommitId, GitUri, SourceError};
 pub use transition::{
-    ContinueStart, accept_command, acknowledge, admit_recovery, apply_batch, apply_observation,
-    continue_start, dedupe, mark_operation, record_recovery_block, recovery_decision, replay,
+    ContinueStart, MAX_SOURCE_RESTARTS, accept_command, acknowledge, admit_recovery, apply_batch,
+    apply_observation, continue_start, dedupe, mark_operation, record_recovery_block,
+    recovery_decision, replay,
 };
 
 pub use review_candidate::{GitReviewCandidate, ReviewSelection};

@@ -390,10 +390,22 @@ fn add_runner_usage(
     occupied: &mut HashMap<NodeId, u64>,
 ) -> Result<(), CommitError> {
     // Supersession fences writes. It cannot prove the old process stopped.
+    count_resources(
+        tx,
+        "SELECT resource, count(*) FROM runner_claims GROUP BY resource",
+        occupied,
+    )
+}
+
+/// Adds the rows of `sql`, a resource and its count, to the nodes asked for.
+fn count_resources(
+    tx: &Connection,
+    sql: &str,
+    occupied: &mut HashMap<NodeId, u64>,
+) -> Result<(), CommitError> {
     // Group stored bytes, then decode. Older journal formats can encode
     // the same runner with a different prefix.
-    let mut stmt =
-        tx.prepare_cached("SELECT resource, count(*) FROM runner_claims GROUP BY resource")?;
+    let mut stmt = tx.prepare_cached(sql)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let bytes: Vec<u8> = row.get(0)?;
@@ -852,6 +864,29 @@ impl Journal {
         Self::read_owner(&conn)
     }
 
+    /// How many jobs of a stopped authority a start could still run: active
+    /// jobs that never got an attempt, have a command waiting, or whose
+    /// latest attempt of a task did not end. It migrates nothing and
+    /// changes no job. It takes the normal connection: after a crash the
+    /// close can checkpoint the WAL, which must be as durable as ever.
+    pub fn count_unfinished(path: &Path) -> Result<u64, CommitError> {
+        let conn = connect(path)?;
+        // Any job, attempt or command this query does not know as ended counts.
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM jobs j WHERE j.state = 'active' AND (
+               NOT EXISTS (SELECT 1 FROM attempts a WHERE a.job_id = j.job_id)
+               OR EXISTS (SELECT 1 FROM operations o
+                 WHERE o.job_id = j.job_id AND o.status = 'accepted')
+               OR EXISTS (SELECT 1 FROM attempts a WHERE a.job_id = j.job_id
+                 AND a.status NOT IN ('succeeded','failed','cancelled')
+                 AND NOT EXISTS (SELECT 1 FROM attempts later
+                   WHERE later.task_id = a.task_id AND later.generation > a.generation)))",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.unsigned_abs())
+    }
+
     fn read_owner(conn: &Connection) -> Result<NodeId, CommitError> {
         let text: String = conn.query_row(
             "SELECT value FROM meta WHERE key = 'authority_node'",
@@ -1118,6 +1153,24 @@ impl Journal {
             .into_iter()
             .map(|(n, count)| (n, (count, limits[&n])))
             .collect())
+    }
+
+    /// How many jobs hold a live grant on each of `nodes`, a limit or not. A
+    /// ranking hint like `routing_slots`. Unlike a claim, a superseded grant
+    /// does not count: a machine that came back would look busy forever.
+    #[doc(hidden)]
+    pub fn running_jobs(
+        &self,
+        nodes: Vec<NodeId>,
+    ) -> Result<fabric_core::managed::place::Running, CommitError> {
+        let mut used: HashMap<_, _> = nodes.into_iter().map(|n| (n, 0)).collect();
+        count_resources(
+            &self.conn,
+            "SELECT resource, count(*) FROM attempts
+             WHERE status IN ('granted','running','unknown') GROUP BY resource",
+            &mut used,
+        )?;
+        Ok(used.into_iter().collect())
     }
 
     /// Check an idle alternative and every heartbeat saturation hint in one

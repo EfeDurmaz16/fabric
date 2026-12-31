@@ -22,6 +22,7 @@ pub mod endpoint;
 pub mod frame;
 pub mod identity;
 mod idle;
+pub mod invite;
 mod mux;
 pub mod peers;
 mod pipe;

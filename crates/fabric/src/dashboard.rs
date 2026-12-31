@@ -1,4 +1,4 @@
-//! Start the optional dashboard installed beside this copy of Fabric.
+//! Start the dashboard installed beside this copy of Fabric.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -27,8 +27,8 @@ fn command(binary: &Path, project: &Path, state: &Path) -> Result<Command> {
     let dashboard = dir.join("fabric-dashboard");
     let file = fs::symlink_metadata(&dashboard).with_context(|| {
         format!(
-            "Cannot find the optional fabric-dashboard. From the matching Fabric checkout, run dashboard/install.sh with the absolute path to your Fabric executable ({})",
-            binary.display()
+            "Cannot find fabric-dashboard in {}. It comes with Fabric. See https://github.com/EfeDurmaz16/fabric/blob/main/docs/start/install.md to install Fabric again",
+            dir.display()
         )
     })?;
     // A writable install directory would let another user substitute the server.
@@ -41,7 +41,9 @@ fn command(binary: &Path, project: &Path, state: &Path) -> Result<Command> {
             && file.mode() & 0o111 != 0
             && trusted(&file)
             && trusted(&fs::metadata(dir)?),
-        "Use a regular executable for fabric-dashboard. It and its directory must belong to you or root and must not allow group or public writes."
+        "Use a regular executable for fabric-dashboard. It and its directory must belong to you or root and must not allow group or public writes. To remove those writes: chmod go-w '{}' '{}'",
+        dir.display(),
+        dashboard.display()
     );
     let mut server = Command::new(dashboard);
     server
@@ -96,12 +98,8 @@ printf '%s\n' "$FABRIC_BIN" "$FABRIC_PROJECT" "$FABRIC_HOME"
         let dir = temp.path();
         let server = dir.join("fabric-dashboard");
         let launch = || command(&dir.join("fabric"), dir, dir);
-        assert!(
-            launch()
-                .unwrap_err()
-                .to_string()
-                .contains("dashboard/install.sh")
-        );
+        let missing = launch().unwrap_err().to_string();
+        assert!(missing.contains("docs/start/install.md"), "{missing}");
         symlink(std::env::current_exe()?, &server)?;
         assert!(launch().is_err());
         fs::remove_file(&server)?;

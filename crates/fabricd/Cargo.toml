@@ -27,6 +27,9 @@ fabric-store = { path = "../fabric-store" }
 # SHA-256 for span ids and the digests a span carries instead of a key or
 # an approval ref (ADR 0031); ring is already in the graph through rustls.
 ring = "0.17"
+# getifaddrs, which rustix does not wrap, for the addresses an invite names
+# (ADR 0033). nix is already in the graph, for the CLI's signals.
+nix = { version = "0.32", default-features = false, features = ["net"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

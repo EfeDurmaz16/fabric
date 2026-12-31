@@ -33,6 +33,9 @@ pub(crate) const MAX_HANDSHAKES: usize = 32;
 /// The most handshakes one source may run at once; a socket over it is refused.
 pub(crate) const MAX_PER_SOURCE: usize = 4;
 
+/// What a handshake ends in; `None` when the connection was served whole (`Handshakes::run`).
+type Accepted = Result<Option<Box<dyn Connection>>, TransportError>;
+
 /// How many finished connections wait for `accept` before handshakes wait instead.
 const QUEUE: usize = 16;
 
@@ -156,10 +159,11 @@ impl Handshakes {
     ///
     /// A source that already runs `MAX_PER_SOURCE` handshakes is refused at
     /// once: `handshake` is dropped unpolled, which closes its socket.
+    /// A handshake that ends in `None` was served whole and leaves no connection.
     /// Returns false once nobody reads the queue, so the accept loop can stop.
     pub(crate) async fn run<H>(&self, remote: SocketAddr, handshake: H) -> bool
     where
-        H: Future<Output = Result<Box<dyn Connection>, TransportError>> + Send + 'static,
+        H: Future<Output = Accepted> + Send + 'static,
     {
         let Some(claim) = SourceClaim::take(&self.sources, remote.ip()) else {
             tracing::debug!(%remote, "refusing a socket over the per-source handshake cap");
@@ -179,7 +183,8 @@ impl Handshakes {
             let connection = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
                 Err(_) => return tracing::debug!(%remote, "handshake timed out"),
                 Ok(Err(err)) => return tracing::debug!(%remote, error = %err, "handshake refused"),
-                Ok(Ok(connection)) => connection,
+                Ok(Ok(None)) => return,
+                Ok(Ok(Some(connection))) => connection,
             };
             // The verifier checked pairing inside the handshake; checking
             // again here keeps an unpair made during the handshake.
@@ -222,7 +227,7 @@ mod tests {
 
     /// A handshake that never ends and reports when it is dropped.
     fn stalled() -> (
-        impl Future<Output = Result<Box<dyn Connection>, TransportError>> + Send + 'static,
+        impl Future<Output = Accepted> + Send + 'static,
         oneshot::Receiver<()>,
     ) {
         let (alive, dropped) = oneshot::channel::<()>();
@@ -308,7 +313,7 @@ mod tests {
                 remote,
             ));
             let _ = finished.send(());
-            Ok(connection)
+            Ok(Some(connection))
         };
         assert!(handshakes.run(remote, handshake).await);
         handshake_done.await.unwrap();

@@ -23,7 +23,7 @@ use fabric_core::managed::launch::{
 use fabric_core::managed::placement::PlacementDecision;
 use fabric_core::managed::{
     AllowedFidelity, AttemptId, CommandKind, EffectRequest, ManagedJob, ManagedState,
-    OperationStatus, ResourceRef, TaskClass, TaskId, TaskState,
+    OperationStatus, RecoveryPolicy, ResourceRef, TaskClass, TaskId, TaskState,
 };
 use fabric_journal::Journal;
 use fabric_net::rpc::Service;
@@ -231,6 +231,12 @@ pub(crate) fn plan(
     if state.requires_final_output(found.task) {
         intent.acceptance.push(OUTPUT_CRITERION.to_owned());
     }
+    let mut policy = state.job.policy.clone();
+    if policy.recovery == RecoveryPolicy::RestartFromSource {
+        // Recovery is the authority's rule and no runner reads it. A runner
+        // of 0.5.0 does not know this value and would refuse the launch.
+        policy.recovery = RecoveryPolicy::Block;
+    }
     let request = LaunchRequest {
         token: GrantToken {
             job: state.job.id,
@@ -240,7 +246,7 @@ pub(crate) fn plan(
         task: found.task,
         intent,
         source: state.job.source.clone(),
-        policy: state.job.policy.clone(),
+        policy,
         initial_checkpoint: found.initial_checkpoint,
         snapshot_at,
         tasks: task_launches(state, found.task),

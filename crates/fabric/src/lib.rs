@@ -77,9 +77,11 @@ mod doctor;
 mod gateway;
 mod gc;
 mod init;
+mod invite;
 mod managed;
 mod psf;
 mod render;
+mod setup;
 mod terminal;
 mod workspace;
 
@@ -98,6 +100,10 @@ enum Command {
     Demo(demo::Commands),
     /// Prepare a private local fleet and check the harness.
     Init(init::Args),
+    /// Let another machine join this one: print a code that works once, for 10 minutes.
+    Invite(invite::InviteArgs),
+    /// Join the machine that made a code with fabric invite, starting this machine's node if needed.
+    Join(invite::JoinArgs),
     /// Check or pair a trusted worker by its verified identity.
     Connect(connect::Args),
     /// Restore two independent workspace copies from one local checkpoint (offline).
@@ -111,7 +117,7 @@ enum Command {
     Diff(managed::diff::Args),
     /// Preview or apply verified edits to a clean checkout.
     Accept(managed::accept::Args),
-    /// Start the optional local fleet dashboard.
+    /// Start the local fleet dashboard.
     Dashboard,
     /// Run a manifest, repeat --goal or preview an objective with --agents.
     Run {
@@ -223,6 +229,11 @@ enum NodeCommand {
         node: NodeId,
         /// Where it listens, `host:port`; leave it out for a node behind a NAT that dials in.
         addr: Option<String>,
+    },
+    /// Unpair a node and end its connection. It can run nothing here from then on.
+    Rm {
+        /// The node.
+        node: NodeId,
     },
     /// List the paired nodes.
     Ls,
@@ -791,6 +802,7 @@ fn node_request(command: NodeCommand) -> Request {
     match command {
         NodeCommand::Id => Request::NodeId,
         NodeCommand::Add { node, addr } => Request::NodeAdd { node, addr },
+        NodeCommand::Rm { node } => Request::NodeRemove { node },
         NodeCommand::Ls => Request::NodeList,
         NodeCommand::Ping { node } => Request::NodePing { node },
     }
@@ -819,6 +831,8 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
         Command::Diff(args) => Box::pin(managed::diff::run(&client, args, run)).await,
         Command::Ps(args) => Box::pin(managed::ps::run(&client, args, run)).await,
         Command::Init(args) => Box::pin(init::run(args, run)).await,
+        Command::Invite(args) => Box::pin(invite::invite(&client, &state, args, run)).await,
+        Command::Join(args) => Box::pin(invite::join(&client, &home, &state, args, run)).await,
         Command::Connect(args) => Box::pin(connect::run(&client, args, run)).await,
         Command::CheckpointFork(args) => checkpoint_fork::run(&args, &state.store(), run),
         Command::Workspace(command) => workspace::run(&state, &command, run),
@@ -845,8 +859,7 @@ async fn dispatch(command: Command, run: &contract::Run) -> Result<ExitCode> {
             codex_handoff::run(args).await
         }
         Command::Node(command) => {
-            let request = node_request(command);
-            let reply = ask(&client, &request, run.notes()).await?;
+            let reply = ask(&client, &node_request(command), run.notes()).await?;
             answer(run, &reply, None)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -912,6 +925,11 @@ async fn serve(
         Wire::Quic => DialOrder::QuicOnly,
         Wire::TcpTls => DialOrder::TcpOnly,
     };
+    // Read by `fabric init` after a stop. An endpoint from the environment
+    // stays there.
+    let saved = setup::Serve::new(args.listen, args.wire, args.otlp_endpoint.as_ref());
+    let root = state.root().to_owned();
+    let standby = args.standby_for.is_some();
     let otlp = match args.otlp_endpoint {
         Some(endpoint) => Some(endpoint),
         None => otlp_from_env(run)?,
@@ -933,6 +951,17 @@ async fn serve(
     } else {
         Node::start(cfg)?
     };
+    // A standby's node must not come back as an ordinary one.
+    let kept = if standby {
+        setup::Serve::forget(&root)
+    } else {
+        saved.write(&root)
+    };
+    if let Err(error) = kept {
+        run.notes().print(&[format!(
+            "fabric init may not start this node the same way again: {error:#}"
+        )])?;
+    }
     // The node runs until stopped, so its identity is context, on
     // standard error; under `--json` it is the one document.
     let listen = node.local_addr()?;

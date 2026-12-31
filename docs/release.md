@@ -8,16 +8,17 @@ A release is a git tag `v<version>` on a commit on `main`; the `plan` job refuse
 |---|---|
 | `fabric-aarch64-apple-darwin.tar.gz` | macOS on Apple silicon |
 | `fabric-x86_64-apple-darwin.tar.gz` | macOS on Intel |
-| `fabric-x86_64-unknown-linux-gnu.tar.gz` | Linux on x86_64, built on Ubuntu 22.04, so it needs glibc 2.35 or newer |
-| `fabric-sync-<target>.tar.gz` | The same three targets for `fabric-sync` ([sync alone](guides/sync-alone.md)) |
-| `fabric-fleet-<target>.zip` | [CLI, dashboard and Capsule](fleet-install.md) plus installer and inner archive checksum for each host |
+| `fabric-aarch64-unknown-linux-gnu.tar.gz` | Linux on arm64, built on Ubuntu 22.04, so it needs glibc 2.35 or newer. In releases after 0.5.0 |
+| `fabric-x86_64-unknown-linux-gnu.tar.gz` | Linux on x86_64, built the same way |
+| `fabric-sync-<target>.tar.gz` | The same targets for `fabric-sync` ([sync alone](guides/sync-alone.md)) |
+| `fabric-fleet-<target>.zip` | [CLI, dashboard and Capsule](fleet-install.md) plus installer and inner archive checksum for macOS and Linux x86_64 |
 | `*.tar.gz.sha256`, `sha256.sum` | Individual tarball digests and a combined list including the three ZIPs |
 | `fabric.cdx.xml`, `fabric-sync.cdx.xml` | A CycloneDX SBOM of each shipped crate's dependency tree, made by `cargo-cyclonedx` from `Cargo.lock` |
 | `fabric-node.rb` | The Homebrew formula: a url and a sha256 for each archive. It is not `fabric.rb` because homebrew-core has a `fabric` formula (the Python SSH tool), and two formulae with one name cannot both be installed; the binary is still `fabric` |
 | `fabric-sync.rb` | The Homebrew formula of `fabric-sync`, named for its binary |
 | `source.tar.gz` | The source at the tag |
 
-Each standalone binary archive holds one binary, `fabric` or `fabric-sync`, with `README.md` and `LICENSE`. The test doubles that `crates/fabric` also builds are not shipped.
+Each standalone archive holds its binary, `fabric` or `fabric-sync`, with `README.md` and `LICENSE`. In releases after 0.5.0 a `fabric` archive also holds `fabric-dashboard`, the server `fabric dashboard` starts, and the licenses of its fonts. `install.sh` and the Homebrew formula put the two binaries side by side. The test doubles that `crates/fabric` also builds are not shipped.
 
 Linux is gnu, not musl: musl's allocator is measurably slower for a daemon that hashes and copies snapshots, and the time budget is measured on gnu.
 
@@ -33,7 +34,7 @@ gh attestation verify fabric-aarch64-apple-darwin.tar.gz -R EfeDurmaz16/fabric \
   --source-ref refs/tags/v0.5.0
 ```
 
-The attestation proves where the archive was built. The two crate SBOMs cover the standalone binaries only. The fleet ZIP also contains the dashboard, a Linux guest and the pinned Capsule runtime.
+The attestation proves where the archive was built. The two crate SBOMs cover `fabric` and `fabric-sync` only, not the dashboard, whose dependencies are in `dashboard/Cargo.lock` and `dashboard/bun.lock`. The fleet ZIP also contains a Linux guest and the pinned Capsule runtime.
 
 ## How a release is cut
 
@@ -46,16 +47,20 @@ The attestation proves where the archive was built. The two crate SBOMs cover th
    git push origin refs/tags/v0.5.0
    ```
 
-3. The workflow runs `plan`, builds the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. In parallel, `fleet-preview.yml` builds and tests the fleet installer on each target. The `fleet-archives` job packages the three tested bundles and attests the ZIPs on tags. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.5.0-rc.1`, is published as a prerelease.
-4. Once the release is published, the GitHub archives are ready to install. Homebrew also needs the [tap setup](https://github.com/EfeDurmaz16/fabric/tree/main/packaging/homebrew-tap). After setup, the tap workflow checks the release checksums and attestations before updating the tap. A separate job installs both formulae on a clean Mac. The workflow runs hourly and can be run manually.
+3. The workflow runs `plan`, builds the dashboard and the archives of both apps on one runner per target (`macos-15`, `macos-15-intel`, `ubuntu-22.04-arm`, `ubuntu-22.04`) and attests them, builds the formulae, the checksums and the SBOMs, then runs `release-smoke.yml`: each archive is downloaded to a clean runner that did not build it and `scripts/release-smoke.sh` runs the checksum, `--version`, the CLI contract, then for `fabric` the commands against a node it starts and the dashboard, and for `fabric-sync` a push and a pull through a directory, and on macOS the quarantine behaviour. In parallel, `fleet-preview.yml` builds and tests the fleet installer on its three targets. The `fleet-archives` job packages the three tested bundles and attests the ZIPs on tags. Only when every smoke passes does `host` create the GitHub Release with every asset. A version with a suffix, such as `v0.5.0-rc.1`, is published as a prerelease.
+4. Once the release is published, the GitHub archives are ready to install. Homebrew also needs the [tap setup](https://github.com/EfeDurmaz16/fabric/tree/main/packaging/homebrew-tap). After setup, the tap workflow checks the release checksums and attestations before updating the tap. A separate job installs both formulae on a clean Mac. The workflow runs hourly and can be run manually. The copy of the workflow in the tap repository is what runs, so copy a change made in `packaging/homebrew-tap` there.
+5. Point the one line install at the new release. `install.sh` pins the release and its digests, so it can only change after the release exists:
+   1. In a PR, set `release` in `install.sh` and the `digest` of every target to the first field of its `fabric-<target>.tar.gz.sha256` asset. The Homebrew samples of the `First run` workflow fail on this PR if the tap already has the new release; the next PR fixes that.
+   2. After that PR merges, open a second one that sets the commit in the `install.sh` URL in `README.md` and `docs/start/install.md` to the merge commit, and the version `scripts/time-first-run.py` expects. The `First run` workflow installs from that line on clean runners.
+   3. In the first release after 0.5.0, also give `Linux-aarch64` its digest in the first PR. In the second, remove the "releases after 0.5.0" notes about the dashboard and Linux arm64 from `README.md`, `docs/start/install.md`, `docs/fleet-install.md`, `docs/fleet-console.md` and this guide, and add Linux arm64 to the install line's platforms.
 
 ## Changing the pipeline
 
-`dist-workspace.toml` is the configuration. `release.yml` is what [cargo-dist](https://axodotdev.github.io/cargo-dist/) 0.34.0 generates from it, with `scripts/release-workflow.patch` applied: the hand edits dist cannot express. The patch installs dist and `cargo-cyclonedx` with `scripts/install-release-tool.sh`, which downloads a pinned version and checks its sha256 before anything runs, instead of piping an installer to a shell. After editing the configuration, run `scripts/release-workflow.sh`; never edit `release.yml` alone, because the `plan` job runs `scripts/release-workflow.sh --check` and fails when the file is not dist's output plus the patch. To move to a new dist version, change `cargo-dist-version` and the pins in `scripts/install-release-tool.sh` together. `dist plan` shows what a tag would publish, and `dist build --artifacts=local --target=<host target>` followed by `scripts/release-smoke.sh target/distrib <host target> fabric` (and `fabric-sync`) runs the build and the smoke on your machine.
+`dist-workspace.toml` is the configuration. `release.yml` is what [cargo-dist](https://axodotdev.github.io/cargo-dist/) 0.34.0 generates from it, with `scripts/release-workflow.patch` applied: the hand edits dist cannot express. The patch installs dist and `cargo-cyclonedx` with `scripts/install-release-tool.sh`, which downloads a pinned version and checks its sha256 before anything runs, instead of piping an installer to a shell. `.github/release-build-setup.yml` holds the steps dist adds before each archive is built: they build the dashboard with `scripts/build-dashboard.sh`, because it is a Cargo workspace of its own with its own Rust version and a UI built with Bun. The patch also runs `scripts/formula-dashboard.sh`, which makes the Homebrew formula install the dashboard beside `fabric`. After editing the configuration or those steps, run `scripts/release-workflow.sh`; never edit `release.yml` alone, because the `plan` job runs `scripts/release-workflow.sh --check` and fails when the file is not dist's output plus the patch. To move to a new dist version, change `cargo-dist-version` and the pins in `scripts/install-release-tool.sh` together. `dist plan` shows what a tag would publish, and `DASHBOARD_TOOLCHAIN=1.100.1 scripts/build-dashboard.sh`, then `dist build --artifacts=local --target=<host target>`, followed by `scripts/release-smoke.sh target/distrib <host target> fabric` (and `fabric-sync`) runs the build and the smoke on your machine.
 
 The tap's files are in `packaging/homebrew-tap`; its README says how the formula gets there and why the tap pulls instead of the release pushing. The release pipeline reads each name from these places, so renaming one is one commit across them:
 
-- `name` and the `[[bin]]` in `crates/fabric/Cargo.toml` or `crates/fabric-sync/Cargo.toml`, and its `[package.metadata.dist.binaries]` table, which lists the one shipped binary per target so the test doubles stay out of the archive. The archive names follow the crate name, and `release-smoke.yml` passes every `app_name` of the plan to the smoke script, which picks the `fabric-sync` checks by that name.
+- `name` and the `[[bin]]` in `crates/fabric/Cargo.toml` or `crates/fabric-sync/Cargo.toml`, and its `[package.metadata.dist.binaries]` table, which lists the one shipped binary per target so the test doubles stay out of the archive. The dashboard is in `include` in `crates/fabric/Cargo.toml` and named in `crates/fabric/src/dashboard.rs`, `install.sh`, `scripts/formula-dashboard.sh`, `scripts/release-smoke.sh` and the tap workflow. The archive names follow the crate name, and `release-smoke.yml` passes every `app_name` of the plan to the smoke script, which picks the `fabric-sync` checks by that name.
 - `formula` in the same crate's `[package.metadata.dist]`, then `scripts/release-workflow.sh`.
 - `FORMULAS` at the top of the tap's `update-formula.yml`.
 - `scripts/docs/names.env`, which the docs site reads.

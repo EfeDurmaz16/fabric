@@ -518,6 +518,40 @@ fn identify(mut doc: serde_json::Value, batch: Option<&str>) -> serde_json::Valu
     doc
 }
 
+/// Waits for one job without printing a document, noting each new state.
+/// Returns the state it ended in. Without `every` it looks once, and `None`
+/// means the job has not ended.
+pub(super) async fn wait(
+    client: &Client,
+    job: &str,
+    run: &contract::Run,
+    every: Option<Duration>,
+) -> Result<Option<&'static str>> {
+    let id = job.parse::<JobId>()?;
+    let mut row: Option<Observation> = None;
+    let mut parked = None;
+    loop {
+        let inspection = client
+            .managed_inspect(id, |_| {})
+            .await
+            .map_err(Refused::from_client)?;
+        let next = Observation::read(id, &inspection)?;
+        if next.terminal() {
+            return Ok(Some(next.state));
+        }
+        let Some(every) = every else {
+            return Ok(None);
+        };
+        if !pending_placement(&mut parked, next.state, Instant::now())
+            && row.as_ref() != Some(&next)
+        {
+            next.print_changes(0, row.as_ref(), true, run)?;
+            row = Some(next);
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 async fn observe(
     client: &Client,
     jobs: &[String],

@@ -25,7 +25,7 @@ use fabric_client::api::{PlacementMeasurement, PlacementPlan, PlacementPlanCandi
 use fabric_core::BoxFuture;
 use fabric_core::harness::HarnessKind;
 use fabric_core::id::{JobId, NodeId, SnapshotId};
-use fabric_core::managed::place::{Locality, Routing, SlotUsage, place_with_routing};
+use fabric_core::managed::place::{Locality, Routing, Running, SlotUsage, place_with_running};
 use fabric_core::managed::placement::{
     Candidate, Capacity, CurrentPlacement, Exclusion, HarnessInventory, MAX_CANDIDATES,
     PROBE_BOUND_MS, PathLayout, PlacementInput, PlacementKind, Probe, Verdict, Warmth,
@@ -85,6 +85,7 @@ struct Weights<'a> {
     locality: Option<RouteEstimate<'a>>,
     routing: Option<&'a Routing>,
     slots: SlotUsage,
+    running: Running,
 }
 
 impl PlacementAsk {
@@ -133,7 +134,14 @@ impl PlacementAsk {
         let (model, rates) = weights
             .locality
             .map_or((None, &empty), |r| (Some(r.model), r.rates));
-        place_with_routing(&input, model, rates, weights.routing, &weights.slots)
+        place_with_running(
+            &input,
+            model,
+            rates,
+            weights.routing,
+            &weights.slots,
+            &weights.running,
+        )
     }
 }
 
@@ -437,10 +445,24 @@ impl Node {
         } else {
             SlotUsage::default()
         };
+        // Read again for every job: the grant the last one took must count.
+        let running = if routing.is_none() {
+            let nodes = round.probes.iter().map(|p| p.node).collect();
+            self.authority
+                .running_jobs(nodes)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "running jobs unknown, ranking without them");
+                    Running::default()
+                })
+        } else {
+            Running::default()
+        };
         Weights {
             locality,
             routing,
             slots,
+            running,
         }
     }
 

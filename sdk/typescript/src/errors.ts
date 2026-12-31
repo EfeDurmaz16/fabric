@@ -16,7 +16,7 @@ export class NoDaemonError extends FabricError {
   readonly socketPath: string;
 
   constructor(socketPath: string, cause: unknown) {
-    super(`no fabric daemon at ${socketPath} (${describe(cause)}); start one with \`fabric serve\``, {
+    super(`no fabric daemon at ${socketPath} (${describe(cause)}); start one with \`fabric init\``, {
       cause,
     });
     this.socketPath = socketPath;

@@ -57,6 +57,21 @@ The journal gains two event kinds (`checkpoint_acknowledged`, `covered_write_ref
 
 The acceptance of M6 is a real partition and an old-runner wake. The proof runs two `fabricd` processes on one host with separate state roots, paired through a small userspace relay the test owns, which forwards UDP datagrams and TCP bytes between two loopback ports and can drop everything (pause) and forward again (resume). The runner is the node behind the relay; the authority is the other, and is also the only eligible node for the replacement. Three scenarios: the relay paused with the runner alive; the runner stopped with `SIGSTOP` and woken with `SIGCONT` after the authority has regranted; the runner killed with `SIGKILL` and started again after the regrant. In each the evidence is the event list (unavailable, superseded, granted at the next generation, then the old runner's refused writes), the authority's checkpoint head unchanged by anything the old runner sent after the supersede, and the old runner's process group gone within the stop bound. The evidence note states that this is a two-process partition on one host, not two hosts, and that no firewall or system setting was touched.
 
+### Amendment 2026-12-27: a direct batch restarts from its source
+
+Selected by the implementation agent for the first-use sprint Efe started. He can veto it at the pull request.
+
+A harness job that is lost before its first acknowledged checkpoint had nothing to restart from, so the common case, a laptop that closes during a short edit, always waited for a person. `RecoveryPolicy` gains a third value, `restart_from_source`. It follows every condition above and adds one restart point: the immutable snapshot the job was created from. The newest acknowledged checkpoint still comes first.
+
+- Only a job with a snapshot source can be created with it (`RecoveryUnsupported` otherwise).
+- At most 3 restarts from the source. Then the job is blocked and a person decides.
+- The grant is taken only when a probe finds another machine that can run the job now. Until then the attempt stays `unknown`, the authority asks again on its ticks, and a machine that returns goes on with its job. If the replacement disappears between that probe and the placement, the recover stays pending and asks again every 10 s, instead of parking. A cancel ends it.
+- The lost machine's later reports carry an old generation and are refused, as before. Its process may have run a command with an effect outside the workspace, and the restart can run that command again. The workspace is private, so for a job that only edits files the repeat is harmless.
+- `fabric run --goal` asks for it, because those jobs edit a private copy. `--no-restart` turns it off. A batch with a Capsule route keeps `block`, since a restart there could spend money. Manifests and the client API keep the default, `block`.
+- The runner is sent `block` in place of the new value, so a runner of an older release still reads the launch. A client or journal reader of an older release does not know `restart_from_source`.
+
+The default stays `block` for every other job, so alternative 4 below stands.
+
 ## Alternatives considered
 
 1. Treat a missed heartbeat as a stop and mark the attempt `lost`. Rejected: P02 and ADR 0020 forbid it, and the SIGSTOP scenario shows exactly the runner that comes back and writes.

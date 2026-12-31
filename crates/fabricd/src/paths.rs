@@ -121,6 +121,12 @@ impl StateDir {
         self.root.join("client-env")
     }
 
+    /// The peers this node joined and keeps a connection to (ADR 0033).
+    #[must_use]
+    pub fn joined(&self) -> PathBuf {
+        self.root.join("joined")
+    }
+
     /// The optional authority configuration file.
     pub(crate) fn authority_config(&self) -> PathBuf {
         self.root.join("authority.toml")

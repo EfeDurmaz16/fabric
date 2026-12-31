@@ -13,9 +13,10 @@ if shutil.which('fabric') or (home/'.fabric').exists() or (home/'.local/bin/fabr
     sys.exit('Expected a fresh runner')
 recipes = re.findall(r'```sh\n(.*?)\n```', pathlib.Path('README.md').read_text(), re.S)
 method = sys.argv[1]
-install = recipes[1 if method == 'brew' else 2]
-if recipes[0] != 'fabric demo' or method not in ('brew', 'direct'):
-    sys.exit('Unexpected README or method')
+found = [r for r in recipes if {'brew': 'brew install ', 'direct': '/install.sh | sh'}[method] in r]
+if len(found) != 1 or 'fabric demo' not in recipes:
+    sys.exit('Unexpected README')
+install = found[0]
 with tempfile.TemporaryDirectory() as work:
     os.chdir(work)
     start = time.monotonic()

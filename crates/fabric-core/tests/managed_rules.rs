@@ -16,6 +16,7 @@ use proptest::prelude::*;
 const NODE: NodeId = NodeId::from_bytes([9; 32]);
 
 /// Hands out fresh ids, as the authority does.
+#[derive(Clone)]
 struct Ids(u8);
 
 impl Ids {
@@ -33,6 +34,7 @@ impl Ids {
 }
 
 /// A job and its whole history, kept the way the journal keeps them.
+#[derive(Clone)]
 struct Kept {
     state: Option<ManagedState>,
     history: Vec<(WorkRevision, ManagedEvent)>,
@@ -1509,6 +1511,79 @@ fn recovery_decision_falls_back_to_block_with_the_failed_condition() {
     assert!(matches!(
         recovery_decision(kept.state(), b.id, OutcomePolicy::CancelAndRestart, &[]),
         Ok(Command::Recover { from, .. }) if from == snapshot(1)
+    ));
+    kept.replays();
+}
+
+/// `RestartFromSource`: a job lost before any checkpoint starts again from
+/// its own source, an acknowledged checkpoint is taken when there is one, and
+/// the authority stops after `MAX_SOURCE_RESTARTS`.
+#[test]
+fn a_job_lost_before_a_checkpoint_restarts_from_its_source_a_bounded_number_of_times() {
+    let with = |source: SourceBinding| match create() {
+        Command::CreateJob { intent, .. } => Command::CreateJob {
+            intent,
+            source,
+            policy: JobPolicy {
+                recovery: RecoveryPolicy::RestartFromSource,
+                ..JobPolicy::m2_defaults(RestartPolicy::ExplicitOnly)
+            },
+        },
+        other => other,
+    };
+    assert!(matches!(
+        Kept::new().submit("empty", with(SourceBinding::Empty)),
+        Err(DomainError::RecoveryUnsupported { .. })
+    ));
+    let mut kept = Kept::new();
+    kept.submit(
+        "create",
+        with(SourceBinding::Snapshot {
+            snapshot: snapshot(7),
+        }),
+    )
+    .unwrap();
+    let primary = kept.state().job.primary;
+    kept.submit("start-1", start(primary)).unwrap();
+    for round in 0..MAX_SOURCE_RESTARTS {
+        let lost = gone_silent(&mut kept);
+        // A snapshot that is neither acknowledged nor the source restarts nothing.
+        assert!(matches!(
+            kept.submit(
+                "elsewhere",
+                Command::Recover {
+                    attempt: lost.id,
+                    from: snapshot(9),
+                    reason: "no".into()
+                }
+            ),
+            Err(DomainError::NotAcknowledged { .. })
+        ));
+        let decided =
+            recovery_decision(kept.state(), lost.id, OutcomePolicy::Checkpoint, &[]).unwrap();
+        assert!(matches!(&decided, Command::Recover { from, .. } if *from == snapshot(7)));
+        kept.submit(&format!("again-{round}"), decided).unwrap();
+        if round == 0 {
+            // A person can end a job that waits for another machine, and no
+            // machine that turns up later runs it.
+            let mut ended = kept.clone();
+            let reason = "enough".into();
+            ended.submit("end", Command::CancelJob { reason }).unwrap();
+            assert_eq!(ended.state().job.state, JobState::Cancelled);
+            assert!(failover(&mut ended, OTHER_NODE).is_err());
+        }
+        let to = if round % 2 == 0 { OTHER_NODE } else { NODE };
+        failover(&mut kept, to).unwrap();
+        let state = kept.state();
+        assert_eq!(
+            state.attempts.last().unwrap().initial_checkpoint,
+            Some(snapshot(7))
+        );
+    }
+    let last = gone_silent(&mut kept);
+    assert!(matches!(
+        recovery_decision(kept.state(), last.id, OutcomePolicy::Checkpoint, &[]),
+        Err(RecoveryBlock::Refused { .. })
     ));
     kept.replays();
 }

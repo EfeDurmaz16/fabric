@@ -1,0 +1,7 @@
+{
+  "kind": "failed",
+  "reason": {
+    "code": "invite_refused"
+  },
+  "message": "the other machine did not accept this code"
+}
