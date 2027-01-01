@@ -37,6 +37,6 @@ with tempfile.TemporaryDirectory() as work:
             sys.exit('Placement verification failed')
     end = elapsed()
     version = subprocess.check_output([binary, '--version'], text=True).strip()
-    if version != '0.5.0':
+    if version != '0.6.0':
         sys.exit(f'Unexpected release {version}')
     print('TIMING', method, version, installed, ready, result, end)

@@ -2,10 +2,10 @@
 
 ## Quick install
 
-In Bash or Zsh on macOS, or on Linux x86_64 with glibc 2.35 or newer:
+In Bash or Zsh on macOS, or on Linux x86_64 or arm64 with glibc 2.35 or newer:
 
 ```sh
-(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/552fa9c1ed644cf4cd0bead402be86cc2985fcd7/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/befd62fb6676546d7838b99953de6878b7d13b6a/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Then run a first task. It places a job on two local workers and needs no account:
@@ -14,7 +14,7 @@ Then run a first task. It places a job on two local workers and needs no account
 fabric demo
 ```
 
-The [installer](../../install.sh) downloads a built release and checks it against a pinned SHA256 before replacing `~/.local/bin/fabric`. It needs `curl` and `tar`, and no compiler or source code. Add the export to your shell profile to keep Fabric on your PATH.
+The [installer](../../install.sh) downloads a built release and checks it against a pinned SHA256 before replacing `~/.local/bin/fabric`. It needs `curl` and `tar`, and no compiler or source code. See [how it updates PATH](#update-and-uninstall).
 
 Homebrew on macOS installs the same release:
 
@@ -22,17 +22,9 @@ Homebrew on macOS installs the same release:
 brew install EfeDurmaz16/tap/fabric-node
 ```
 
-In releases after 0.5.0:
-
-- both ways also install the dashboard. Run `fabric dashboard` in your project to open it.
-- there is a build for Linux arm64 with glibc 2.35 or newer.
-- the installer makes a new terminal find `fabric`, and `fabric update` and `fabric uninstall` exist. [Update and uninstall](#update-and-uninstall) says what each one changes.
-
-Release 0.5.0 has none of these. For its dashboard, install the [fleet bundle](../fleet-install.md), which also has the Capsule bridge.
+Both methods install the dashboard. Run `fabric dashboard` in your project to open it.
 
 ## Update and uninstall
-
-This section is about releases after 0.5.0.
 
 **The PATH line.** When `~/.local/bin` is not on your `PATH`, the installer adds one line to the end of your shell's startup file and prints both. The line ends in `# Added by the Fabric installer`. The file is `.zshrc` for zsh, `.bashrc` for bash on Linux, the first of `.bash_profile`, `.bash_login` and `.profile` for bash on macOS, and `config.fish` for fish. If the file is a symlink or cannot be written, or your shell is another one, the installer changes nothing and prints the line for you to add. Two options go after `sh -s --` in the install command:
 
@@ -65,7 +57,7 @@ If [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases) has the ver
 ```sh
 tag=v0.6.0                    # the release to install
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
-                              # after 0.5.0 also aarch64-unknown-linux-gnu
+                              # or aarch64-unknown-linux-gnu
 base=https://github.com/EfeDurmaz16/fabric/releases/download/$tag
 curl --fail --location --remote-name "$base/fabric-$target.tar.gz" \
   --remote-name "$base/fabric-$target.tar.gz.sha256"
@@ -75,8 +67,7 @@ gh attestation verify "fabric-$target.tar.gz" -R EfeDurmaz16/fabric \
   --signer-workflow EfeDurmaz16/fabric/.github/workflows/release.yml --source-ref "refs/tags/$tag"
 tar -xzf "fabric-$target.tar.gz"
 mkdir -p ~/.local/bin && cp "fabric-$target/fabric" ~/.local/bin/
-# After 0.5.0, the dashboard too. Keep it beside fabric:
-# cp "fabric-$target/fabric-dashboard" ~/.local/bin/
+cp "fabric-$target/fabric-dashboard" ~/.local/bin/
 export PATH="$HOME/.local/bin:$PATH"
 fabric --version
 ```
@@ -146,7 +137,7 @@ fabric init
 
 The fleet commands require Fabric 0.2.0 or later. If the first command is missing, check `command -v fabric` and `fabric --version` before installing a newer archive or building from source.
 
-A fresh `fabric init` starts a local daemon and makes no model call. In releases after 0.5.0 it also:
+A fresh `fabric init` starts a local daemon and makes no model call. It also:
 
 - finds Claude Code and Codex by itself, and `fabric run` uses the one it found. With both, new jobs use Codex until you run `fabric init --harness claude`.
 - finds an agent installed later in a usual user directory such as `~/.local/bin`. For any other directory it asks you to run `fabric stop` first.
