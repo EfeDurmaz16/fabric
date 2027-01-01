@@ -4,13 +4,13 @@ Run coding agents in parallel on your own machines. Fabric picks an eligible wor
 
 ## Install
 
-In Bash or Zsh on macOS, or on Linux x86_64 with glibc 2.35 or newer:
+In Bash or Zsh on macOS, or on Linux x86_64 or arm64 with glibc 2.35 or newer:
 
 ```sh
-(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/552fa9c1ed644cf4cd0bead402be86cc2985fcd7/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/befd62fb6676546d7838b99953de6878b7d13b6a/install.sh | sh) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
-It downloads a built release and checks its SHA256. You need no compiler and no source code. In releases after 0.5.0 it also installs the dashboard, `fabric dashboard`, and works on Linux arm64.
+The installer checks the release SHA256 and installs the CLI and dashboard. You need no compiler or source code.
 
 Homebrew on macOS works too:
 
@@ -71,7 +71,7 @@ The goals can also come from [GitHub issues](docs/guides/issues.md), and the res
 
 ## Let your agent use it
 
-In releases after 0.5.0, this tells Claude Code, Codex and Cursor when to use Fabric and how. Add `--plan` to read it first.
+This tells Claude Code, Codex and Cursor when to use Fabric and how. Add `--plan` to read it first.
 
 ```sh
 fabric skills add
@@ -81,7 +81,7 @@ An agent inside a Fabric job [cannot start more jobs by accident](docs/agents.md
 
 ## Add your second machine
 
-In releases after 0.5.0, run this on the first machine and run the line it
+Run this on the first machine and run the line it
 prints on the second one. Both need Fabric and the same network or VPN.
 
 ```sh

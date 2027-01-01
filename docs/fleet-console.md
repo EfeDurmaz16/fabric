@@ -296,8 +296,7 @@ and application flow remains available.
 
 ## Use the dashboard
 
-In releases after 0.5.0 the [normal install](start/install.md) includes the
-dashboard. For 0.5.0 use the [fleet bundle](fleet-install.md).
+The [normal install](start/install.md) includes the dashboard.
 
 If building from source, start in the repository root. This needs
 Bun 1.3.14 and a stable Rust toolchain at least 1.99 for the separate server.

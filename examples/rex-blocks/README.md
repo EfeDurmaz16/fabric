@@ -7,9 +7,9 @@ type into a terminal. The blocks run Fabric through a small Python bridge.
 
 ## Try it on a Mac
 
-You need Rex in Applications or ~/Applications, Git, /usr/bin/python3 and
-a signed in GitHub CLI (`gh auth login`) for the prebuilt download. Run
-this from any directory. It opens the three blocks in a separate Rex
+You need Rex in Applications or ~/Applications, Git and `/usr/bin/python3`.
+No GitHub login or Rust toolchain is required. Run this from any directory.
+It opens the three blocks in a separate Rex
 session and previews two sample goals. No Codex login, model calls or
 cloud account are needed for the preview.
 
@@ -17,7 +17,7 @@ cloud account are needed for the preview.
 Omit it to keep the setup local with no host registration.
 
 ```sh
-(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/6e9d2886c8afbd0d81b990d32d810f1f5481cc10/examples/rex-blocks/install.py | /usr/bin/python3 -I - --connect)
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/befd62fb6676546d7838b99953de6878b7d13b6a/examples/rex-blocks/install.py | /usr/bin/python3 -I - --connect)
 ```
 
 In Rex choose **Connect Host > Fabric** and select the printed session.
@@ -32,8 +32,8 @@ reopen the sample and keep its current batch. A conflicting manual install or ho
 
 ### What gets downloaded
 
-* The [installer](https://raw.githubusercontent.com/EfeDurmaz16/fabric/6e9d2886c8afbd0d81b990d32d810f1f5481cc10/examples/rex-blocks/install.py) fetches a pinned Fabric checkout into a temporary directory. To use your own trusted checkout, run `/usr/bin/python3 -I examples/rex-blocks/install.py --connect` from its root.
-* Fabric v0.5.0 lacks the preview guard. The installer checks the SHA256 and revision of the [Mac bundle](https://github.com/EfeDurmaz16/fabric/actions/runs/53156327256). These artifacts expire on April 1, 2027. If unavailable, the installer tries a locked Cargo build. Set `FABRIC_REX_BIN` to use a trusted compatible binary instead.
+* The [installer](https://raw.githubusercontent.com/EfeDurmaz16/fabric/befd62fb6676546d7838b99953de6878b7d13b6a/examples/rex-blocks/install.py) fetches a pinned Fabric checkout into a temporary directory. To use your own trusted checkout, run `/usr/bin/python3 -I examples/rex-blocks/install.py --connect` from its root.
+* The installer downloads the public [Fabric v0.6.0 release](https://github.com/EfeDurmaz16/fabric/releases/tag/v0.6.0) for your Mac. It checks the pinned SHA256 before unpacking the CLI, then verifies its version and required flags. Set `FABRIC_REX_BIN` only to use a trusted compatible binary of your own.
 * For a Rex server older than API 64 on Apple Silicon, the installer downloads the signed preview from Superlogical, checks its SHA256 and Apple signing identity, and copies only its server helper. Intel Macs need a Rex build with Lua blocks installed.
 * [Daytona](DAYTONA.md) requires separate provider and runtime setup. The sample stays local.
 

@@ -8,7 +8,7 @@ A release is a git tag `v<version>` on a commit on `main`; the `plan` job refuse
 |---|---|
 | `fabric-aarch64-apple-darwin.tar.gz` | macOS on Apple silicon |
 | `fabric-x86_64-apple-darwin.tar.gz` | macOS on Intel |
-| `fabric-aarch64-unknown-linux-gnu.tar.gz` | Linux on arm64, built on Ubuntu 22.04, so it needs glibc 2.35 or newer. In releases after 0.5.0 |
+| `fabric-aarch64-unknown-linux-gnu.tar.gz` | Linux on arm64, built on Ubuntu 22.04, so it needs glibc 2.35 or newer. |
 | `fabric-x86_64-unknown-linux-gnu.tar.gz` | Linux on x86_64, built the same way |
 | `fabric-sync-<target>.tar.gz` | The same targets for `fabric-sync` ([sync alone](guides/sync-alone.md)) |
 | `fabric-fleet-<target>.zip` | [CLI, dashboard and Capsule](fleet-install.md) plus installer and inner archive checksum for macOS and Linux x86_64 |
@@ -18,7 +18,7 @@ A release is a git tag `v<version>` on a commit on `main`; the `plan` job refuse
 | `fabric-sync.rb` | The Homebrew formula of `fabric-sync`, named for its binary |
 | `source.tar.gz` | The source at the tag |
 
-Each standalone archive holds its binary, `fabric` or `fabric-sync`, with `README.md` and `LICENSE`. In releases after 0.5.0 a `fabric` archive also holds `fabric-dashboard`, the server `fabric dashboard` starts, and the licenses of its fonts. `install.sh` and the Homebrew formula put the two binaries side by side. The test doubles that `crates/fabric` also builds are not shipped.
+Each standalone archive holds its binary, `fabric` or `fabric-sync`, with `README.md` and `LICENSE`. A `fabric` archive also holds `fabric-dashboard`, the server `fabric dashboard` starts, and the licenses of its fonts. `install.sh` and the Homebrew formula put the two binaries side by side. The test doubles that `crates/fabric` also builds are not shipped.
 
 Linux is gnu, not musl: musl's allocator is measurably slower for a daemon that hashes and copies snapshots, and the time budget is measured on gnu.
 
@@ -71,7 +71,7 @@ Verified on 2026-12-27 with `gh` 2.107.0, without a login: the attestation of 0.
 5. Point the one line install at the new release. `install.sh` pins the release and its digests, so it can only change after the release exists:
    1. In a PR, set `release` in `install.sh` and the `digest` of every target to the first field of its `fabric-<target>.tar.gz.sha256` asset. The Homebrew samples of the `First run` workflow fail on this PR if the tap already has the new release; the next PR fixes that.
    2. After that PR merges, open a second one that sets the commit in the `install.sh` URL in `README.md` and `docs/start/install.md` to the merge commit, and the version `scripts/time-first-run.py` expects. The `First run` workflow installs from that line on clean runners.
-   3. In the first release after 0.5.0, also give `Linux-aarch64` its digest in the first PR. In the second, remove the "releases after 0.5.0" notes about the dashboard, Linux arm64, the PATH line, `fabric update` and `fabric uninstall` from `README.md`, `docs/start/install.md`, `docs/fleet-install.md`, `docs/fleet-console.md` and this guide, and add Linux arm64 to the install line's platforms.
+   3. For Rex, pin the release commit in `SOURCE`, the version in `VERSION` and both macOS digests in `examples/rex-blocks/install.py`. Update the two installer URLs in its README to the commit with the new pins.
 
 ## Changing the pipeline
 

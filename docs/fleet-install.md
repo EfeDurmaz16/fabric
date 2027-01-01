@@ -8,9 +8,7 @@ also require Node 22.19 or newer and a separate approval.
 ## Install a release
 
 Pick the ZIP for your host from [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases).
-For the dashboard alone, releases after 0.5.0 need no bundle: the [normal
-install](start/install.md) includes it. The 0.5.0 CLI archives and Homebrew
-formula do not.
+For the dashboard alone, use the [normal install](start/install.md).
 
 | Host | ZIP |
 | --- | --- |
