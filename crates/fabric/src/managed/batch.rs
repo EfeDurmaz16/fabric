@@ -96,6 +96,9 @@ pub(crate) struct Direct {
     /// Set an explicit replay key. Change it for a fresh batch.
     #[arg(long, requires = "goals", conflicts_with_all = ["approve", "agents"])]
     operation_key: Option<String>,
+    /// Submit only if the staged inputs match this direct goal preview.
+    #[arg(long, requires = "goals", conflicts_with_all = ["plan", "operation_key", "agents"], value_name = "ID")]
+    expect_batch: Option<String>,
 }
 
 // Kept in the digest alongside the model and ordered goals. The planner
@@ -734,6 +737,21 @@ fn agents(args: &Direct) -> Result<(String, Vec<fabric_core::harness::HarnessKin
     Ok((chosen, kinds))
 }
 
+fn direct_id(
+    fingerprint: &str,
+    expected: Option<&str>,
+    key: Option<OperationKey>,
+) -> Result<String> {
+    ensure!(
+        expected.is_none_or(|id| id == fingerprint),
+        "batch changed since preview. Run --plan again before submitting"
+    );
+    Ok(key.map_or_else(
+        || fingerprint.to_owned(),
+        |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
+    ))
+}
+
 pub(crate) async fn direct(
     client: &Client,
     mut args: Direct,
@@ -806,10 +824,7 @@ pub(crate) async fn direct(
         Some(picked) => picked.batch(&fingerprint)?,
         None => fingerprint,
     };
-    let batch = key.map_or_else(
-        || fingerprint.clone(),
-        |k| ChunkId::of(format!("key:{}", k.as_str()).as_bytes()).to_string(),
-    );
+    let batch = direct_id(&fingerprint, args.expect_batch.as_deref(), key)?;
     if plan {
         let scope = scope.as_ref();
         return manual_plan(client, run, &args, &staged, &batch, scope, picked.as_ref()).await;
