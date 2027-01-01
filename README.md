@@ -20,6 +20,8 @@ brew install EfeDurmaz16/tap/fabric-node
 
 [Other ways to install](docs/start/install.md) · [Stuck installing?](https://github.com/EfeDurmaz16/fabric/issues/new?template=install.yml)
 
+Using Rex on a Mac? [Open Fleet, Jobs and Review with a sample plan](examples/rex-blocks/README.md#try-it-on-a-mac).
+
 ## Run a first task
 
 ```sh
