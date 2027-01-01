@@ -1,6 +1,10 @@
 """Installer regressions without a Mac, network or credentials."""
 
+import hashlib
+import io
 import json
+import os
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,10 +45,53 @@ class Installer(unittest.TestCase):
 
     def test_corrupt_archive_rejected_before_extraction(self):
         with tempfile.TemporaryDirectory() as folder:
-            archive = Path(folder) / "fleet.zip"
+            archive = Path(folder) / "fabric.tar.gz"
             archive.write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
-                install.verify(archive, install.PAIRS["arm64"][2])
+                install.verify(archive, install.PAIRS["arm64"][1])
+
+    def test_public_binary_checked_before_use(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            tmp = Path(folder)
+            dest = tmp / "binary"
+            archive = tmp / "fabric-aarch64-apple-darwin.tar.gz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                info = tarfile.TarInfo("fabric-aarch64-apple-darwin/fabric")
+                info.size = 3
+                bundle.addfile(info, io.BytesIO(b"bin"))
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            with (
+                patch.object(install.platform, "machine", return_value="arm64"),
+                patch.object(install, "run") as run,
+                patch.object(install, "PAIRS", {"arm64": ("aarch64", "0" * 64)}),
+            ):
+                with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+                    install.install_fabric(dest, tmp)
+                self.assertFalse(dest.exists())
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0], "/usr/bin/curl")
+                self.assertIn(
+                    f"https://github.com/EfeDurmaz16/fabric/releases/download/v{install.VERSION}/{archive.name}",
+                    run.call_args.args,
+                )
+                install.PAIRS["arm64"] = ("aarch64", digest)
+                run.side_effect = ["", "wrong"]
+                with self.assertRaisesRegex(ValueError, "Unexpected Fabric release"):
+                    install.install_fabric(dest, tmp)
+                dest.unlink()
+                run.side_effect = [
+                    "",
+                    install.VERSION,
+                    "--expect-batch",
+                    "--no-restart",
+                    "--no-merge",
+                ]
+                install.install_fabric(dest, tmp)
+                self.assertEqual(dest.read_bytes(), b"bin")
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o700)
 
     def test_existing_file_and_unrelated_link_are_not_replaced(self):
         with tempfile.TemporaryDirectory() as folder:

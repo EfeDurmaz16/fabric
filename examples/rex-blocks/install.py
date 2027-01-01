@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -20,19 +19,16 @@ HOME = Path.home()
 ROOT = HOME / ".local/share/fabric-rex"
 CLI = HOME / ".local/bin/fabric-rex"
 SKILL = HOME / ".agents/skills/fabric-rex"
-SOURCE = "b79e94fca13f3f60414d517e628378e6b29def0e"
-REVISION = "5314a3b91496b3eb4a437b3b9417461b2d769e43"
-# GitHub Actions Fleet preview run 53156327256. These assets expire.
+SOURCE = "e44a422e27229cac611dcbbf3754e73f49c56ece"
+VERSION = "0.6.0"
 PAIRS = {
     "arm64": (
         "aarch64",
-        18409620056,
-        "0cbd6d20b3b0c97208591aa918a5b64e8c181193fb1e0f7c5bfac2f0a2e29a29",
+        "560b00503a6ec1c4cc15ab5c0a4e0b5ba53ac8e8bf7c58568eeade274303c6d2",
     ),
     "x86_64": (
         "x86_64",
-        18409990849,
-        "58163a86649e4b641ca10e5830c4fc9960bde47d6ceeaa717db5476f013f7742",
+        "67301df416f380e0f2372224aba86499eaffe8d04cc6df74421fbc228fec5868",
     ),
 }
 HELPER = Path("Rex Server.rex/Contents/MacOS/rex")
@@ -104,64 +100,39 @@ def compatible(binary):
     )
 
 
-def install_fabric(dest, tmp, src):
+def install_fabric(dest, tmp):
     candidate = os.getenv("FABRIC_REX_BIN")
     if candidate:
         shutil.copyfile(candidate, dest)
     else:
-        arch, artifact, digest = PAIRS[platform.machine()]
-        archive = tmp / "fleet.zip"
-        if shutil.which("gh"):
-            print("Downloading the Fabric preview from GitHub.", flush=True)
-            with archive.open("wb") as out:
-                result = subprocess.run(
-                    [
-                        "gh",
-                        "api",
-                        "--hostname",
-                        "github.com",
-                        f"repos/EfeDurmaz16/fabric/actions/artifacts/{artifact}/zip",
-                    ],
-                    stdout=out,
-                    timeout=180,
-                    check=False,
-                )
-            if result.returncode == 0:
-                verify(archive, digest)
-                name = f"fabric-fleet-{arch}-apple-darwin"
-                with (
-                    zipfile.ZipFile(archive) as z,
-                    z.open(name + ".tar.gz") as data,
-                    tarfile.open(fileobj=data, mode="r:gz") as bundle,
-                ):
-                    require(
-                        bundle.extractfile(name + "/REVISION").read().decode().strip()
-                        == REVISION,
-                        "Unexpected Fabric revision",
-                    )
-                    dest.write_bytes(bundle.extractfile(name + "/fabric").read())
-        if not dest.exists():
+        arch, digest = PAIRS[platform.machine()]
+        name = f"fabric-{arch}-apple-darwin"
+        archive = tmp / (name + ".tar.gz")
+        print(f"Downloading Fabric v{VERSION} for {arch}.", flush=True)
+        run(
+            "/usr/bin/curl",
+            "-qfsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            f"https://github.com/EfeDurmaz16/fabric/releases/download/v{VERSION}/{archive.name}",
+            "-o",
+            archive,
+            timeout=180,
+        )
+        verify(archive, digest)
+        with tarfile.open(archive, "r:gz") as bundle:
+            member = bundle.getmember(name + "/fabric")
             require(
-                shutil.which("cargo"),
-                "Sign in with gh auth login, or set FABRIC_REX_BIN to a compatible build.",
+                member.isfile() and 0 < member.size <= 256 * 1024 * 1024,
+                "Invalid Fabric binary in release archive",
             )
-            print(
-                "No preview bundle available. Building Fabric with Cargo.", flush=True
-            )
-            target = tmp / "target"
-            run(
-                "cargo",
-                "build",
-                "--locked",
-                "--bin",
-                "fabric",
-                "--target-dir",
-                target,
-                cwd=src.parents[1],
-                timeout=1200,
-            )
-            shutil.copyfile(target / "debug/fabric", dest)
+            with bundle.extractfile(member) as binary, dest.open("xb") as out:
+                shutil.copyfileobj(binary, out)
     dest.chmod(0o700)
+    if not candidate:
+        require(run(dest, "--version") == VERSION, "Unexpected Fabric release")
     require(
         compatible(dest),
         "Fabric needs --expect-batch, --no-restart and --no-merge. Use a build from this checkout.",
@@ -223,7 +194,7 @@ def prepare(stage, tmp):
     with ThreadPoolExecutor(max_workers=1) as executor:
         helper = executor.submit(install_rex, stage, tmp)
         src = source(tmp)
-        install_fabric(stage / "bin/fabric", tmp, src)
+        install_fabric(stage / "bin/fabric", tmp)
         helper.result()
     module = stage / "fabric_rex"
     module.mkdir()
@@ -393,7 +364,6 @@ if __name__ == "__main__":
         ValueError,
         KeyError,
         subprocess.SubprocessError,
-        zipfile.BadZipFile,
         tarfile.TarError,
     ) as exc:
         sys.exit(f"Installation failed: {exc}")

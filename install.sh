@@ -7,7 +7,7 @@ umask 022
 # The release this script installs. docs/release.md says how to move it: the
 # tag and every digest change together. An empty digest is a target the
 # release does not have.
-release=v0.5.0
+release=v0.6.0
 
 fail() {
     printf 'Fabric: %s\n' "$*" >&2
@@ -112,16 +112,16 @@ install_fabric() {
     case "$(uname -s)-$(uname -m)" in
         Darwin-arm64)
             target=aarch64-apple-darwin
-            digest=d1ef00c54dd1cb9f978ff1dc6e34c37e2832a874fcff73bd4d6f0349e990c2d3 ;;
+            digest=560b00503a6ec1c4cc15ab5c0a4e0b5ba53ac8e8bf7c58568eeade274303c6d2 ;;
         Darwin-x86_64)
             target=x86_64-apple-darwin
-            digest=2f76c336811eeb6fa1e3b2e3d4bbd9ecc34581309832bdbac4a8281045863153 ;;
+            digest=67301df416f380e0f2372224aba86499eaffe8d04cc6df74421fbc228fec5868 ;;
         Linux-aarch64)
             target=aarch64-unknown-linux-gnu
-            digest= ;;
+            digest=ea0b95566453fcdea47385741c029be4d72d3c03db92a8e9f5a75c62472bb243 ;;
         Linux-x86_64)
             target=x86_64-unknown-linux-gnu
-            digest=49bfddfcbedab15f80e14dd749f5f568df1315acbdca52e6feed05ff1ebbcb86 ;;
+            digest=819edd4239e3597706150b8cbf1a3037ecbf137fbacdce486b9169ce64b8683a ;;
         *) fail "Supported targets: macOS arm64 or x86_64, Linux arm64 or x86_64 with glibc 2.35+." ;;
     esac
     [ "$#" -ne 0 ] || [ -n "$digest" ] ||
