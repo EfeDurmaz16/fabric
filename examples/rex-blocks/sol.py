@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import http.server
 import json
+import socket
 import socketserver
 import threading
 import time
@@ -25,9 +26,28 @@ def login():
 def relay(access, model, path):
     deadline = time.monotonic() + 480
     events = []
+    stopped = threading.Event()
+    active = {}
+
+    def stop():
+        stopped.set()
+        for sock in list(active.values()):
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+    def expired():
+        return stopped.is_set() or time.monotonic() >= deadline
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 10
+
+        def handle(self):
+            active["guest"] = self.connection
+            try:
+                if not expired():
+                    super().handle()
+            finally:
+                active.clear()
 
         def log_message(self, *args):
             pass
@@ -39,7 +59,7 @@ def relay(access, model, path):
                 or self.headers.get("Transfer-Encoding")
                 or self.headers.get("Content-Encoding")
                 or len(events) >= 8
-                or time.monotonic() >= deadline
+                or expired()
             ):
                 return self.send_error(403)
             size = self.headers.get("Content-Length", "")
@@ -85,9 +105,15 @@ def relay(access, model, path):
                     for item in items
                     if isinstance(item, dict)
                 )
-            events.append(event)
+            if expired():
+                return self.send_error(403)
             upstream = http.client.HTTPSConnection("chatgpt.com", timeout=60)
             try:
+                upstream.connect()
+                active["upstream"] = upstream.sock
+                if expired():
+                    return self.send_error(403)
+                events.append(event)
                 upstream.request(
                     "POST",
                     "/backend-api/codex/responses",
@@ -106,16 +132,32 @@ def relay(access, model, path):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                while chunk := res.read1(16384):
+                while not expired() and (chunk := res.read1(16384)):
                     self.wfile.write(chunk)
+            except (OSError, http.client.HTTPException):
+                if not expired() and event["http"] is None:
+                    self.send_error(502)
             finally:
                 event["end"] = time.time()
                 upstream.close()
 
     with socketserver.UnixStreamServer(str(path), Handler) as server:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # Keep request counting serial. Shutdown must not wait for DNS or TLS.
+        server.timeout = 0.1
+
+        def serve():
+            while not expired():
+                server.handle_request()
+
+        timer = threading.Timer(deadline - time.monotonic(), stop)
+        timer.daemon = True
+        timer.start()
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
         try:
             yield events
         finally:
-            server.shutdown()
+            timer.cancel()
+            stop()
+            thread.join(timeout=1)
             path.unlink(missing_ok=True)

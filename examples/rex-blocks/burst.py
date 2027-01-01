@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import select
 import socket
 import subprocess
@@ -108,6 +109,7 @@ def worker(home, cfg, mac, record):
         record.update(requests=events, deleted=False)
         spec = {k: cfg[k] for k in ("capsule", "fabric", "codex", "bwrap", "host")}
         spec.update(
+            name=record["sandbox"],
             guest=str(Path(__file__).with_name("guest.py")),
             mac=mac,
             localPort=port,
@@ -162,6 +164,28 @@ def worker(home, cfg, mac, record):
                 bridge.check(p.returncode == 0, "Worker exited unexpectedly")
 
 
+TERMINAL = ("succeeded", "failed", "cancelled")
+
+
+def cancel_pending(call, batch, record):
+    # A submission timeout may have committed before the client lost its reply.
+    try:
+        if not record.get("jobs"):
+            record["jobs"] = call("ps", batch)["jobs"]
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        record["submission_unknown"] = True
+        return
+    done = {
+        row["job"] for row in record.get("outcomes", []) if row["state"] in TERMINAL
+    }
+    for job in record["jobs"]:
+        if job not in done:
+            try:
+                call("managed", "cancel", job, "--reason", "Rex supervisor failed")
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                record.setdefault("cancel_unconfirmed", []).append(job)
+
+
 def supervise(path):
     os.umask(0o077)
     home = home_for(path)
@@ -188,6 +212,8 @@ def supervise(path):
                 and plan["capacity"]["local_queue_lower_bound"] == 1,
                 "Recheck local capacity and plan",
             )
+        # Persist a lookup key before create, even if its response never arrives.
+        record["sandbox"] = "rex-" + secrets.token_hex(12)
         mark("provisioning")
         with worker(home, settings(), mac, record) as (guest, port, proc):
             record["daytona"] = guest
@@ -201,6 +227,7 @@ def supervise(path):
                     return bridge.call(repo, *args)
 
                 call("node", "add", guest, f"127.0.0.1:{port}")
+                submitted = False
                 try:
                     call("node", "ping", guest)
                     call("node", "rename", guest, "Daytona")
@@ -210,9 +237,10 @@ def supervise(path):
                         and call(*cmd, "--plan")["batch"] == batch,
                         "Plan changed",
                     )
-                    receipt = call(*cmd)
-                    bridge.check(receipt["batch"] == batch, "Unexpected submission")
+                    submitted = True
+                    receipt = call(*cmd, "--expect-batch", batch)
                     record["jobs"] = receipt["jobs"]
+                    bridge.check(receipt["batch"] == batch, "Unexpected submission")
                     while True:
                         rows = call("ps", batch)["outcomes"]
                         record["outcomes"] = rows
@@ -222,8 +250,7 @@ def supervise(path):
                             record.setdefault("parallel", time.time())
                             record["last_parallel"] = time.time()
                         if len(rows) == 2 and all(
-                            row["state"] in ("succeeded", "failed", "cancelled")
-                            for row in rows
+                            row["state"] in TERMINAL for row in rows
                         ):
                             break
                         mark("running")
@@ -240,6 +267,10 @@ def supervise(path):
                             for item in diff["alternatives"]
                         }
                     mark("cleaning")
+                except Exception:
+                    if submitted:
+                        cancel_pending(call, batch, record)
+                    raise
                 finally:
                     call("node", "rm", guest)
         mark("finished")

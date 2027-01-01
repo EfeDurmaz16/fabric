@@ -39,8 +39,12 @@ guards against duplicate allocation even after an ambiguous start.
   patch in a clean copy and test there. Only apply the reviewed digest
   once approved, with `fabric-rex accept "$B" --digest "$DIGEST"`.
 * An exit code alone cannot confirm an edit. A missing edit prevents
-  combined acceptance. If cleanup is uncertain, check Daytona before
-  starting another batch. Closing Rex does not stop the supervisor.
+  combined acceptance. Closing Rex does not stop the supervisor.
+* If the worker disconnects, the supervisor requests cancellation for
+  unfinished jobs. Check `cloud.cancel_unconfirmed` and
+  `cloud.submission_unknown` before trying again. If deletion is unconfirmed,
+  look up `cloud.sandbox` in Daytona. A timed out create can appear after
+  the supervisor stops checking. It never retries the create itself.
 
 ## Trust boundary
 

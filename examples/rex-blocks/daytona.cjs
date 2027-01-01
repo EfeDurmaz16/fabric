@@ -16,23 +16,13 @@ const tunnel = path.join(transport, "tunnel.py");
 const apiUrl = "https://app.daytona.io/api";
 const key = process.env.DAYTONA_API_KEY;
 delete process.env.DAYTONA_API_KEY;
-const owner = randomBytes(12).toString("hex");
-const name = "rex-" + owner;
-const dir = "/tmp/" + name;
+const dir = "/tmp/rex-" + randomBytes(12).toString("hex");
 const nodeId = /^fab1[a-z2-7]{52}$/;
 const send = (data) => process.stdout.write(JSON.stringify(data) + "\n");
 const stop = new AbortController();
 const closed = new Promise((resolve) =>
   stop.signal.addEventListener("abort", resolve),
 );
-const input = createInterface({ input: process.stdin });
-input.on("line", (line) => {
-  if (line.trim() === "stop") stop.abort();
-});
-input.on("close", () => stop.abort());
-process.stdout.on("error", () => stop.abort());
-for (const s of ["SIGINT", "SIGTERM", "SIGHUP"])
-  process.on(s, () => stop.abort());
 
 let stage = "configuration";
 let failure;
@@ -52,7 +42,10 @@ function configuration(file) {
       (stat.mode & 0o777) === 0o600,
   );
   const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert(Number.isInteger(cfg.localPort) && cfg.localPort > 1024 && cfg.localPort < 65536);
+  assert.match(cfg.name, /^rex-[a-f0-9]{24}$/);
+  assert(
+    Number.isInteger(cfg.localPort) && cfg.localPort > 1024 && cfg.localPort < 65536,
+  );
   assert(cfg.modelSocket === path.join(path.dirname(file), "sol.sock"));
   assert(fs.statSync(cfg.modelSocket).isSocket());
   assert.match(cfg.mac, nodeId);
@@ -202,8 +195,35 @@ async function check(box, deleted) {
   throw Error();
 }
 
+// A timed-out create can appear late. Never retry the create itself.
+async function cleanup(api, name, owner, box) {
+  const deadline = Date.now() + 10000;
+  while (!box) {
+    try {
+      box = await api.get(name);
+      assert(box);
+    } catch (err) {
+      if (Date.now() >= deadline) throw err;
+      await wait(500);
+    }
+  }
+  assert(box.labels.owner === owner);
+  await box.delete(30, true).catch(() => {});
+  await check(box, true);
+}
+
 async function main() {
+  const input = createInterface({ input: process.stdin });
+  input.on("line", (line) => {
+    if (line.trim() === "stop") stop.abort();
+  });
+  input.on("close", () => stop.abort());
+  process.stdout.on("error", () => stop.abort());
+  for (const s of ["SIGINT", "SIGTERM", "SIGHUP"])
+    process.on(s, () => stop.abort());
   const cfg = configuration(process.argv[2]);
+  const name = cfg.name;
+  const owner = name.slice(4);
   const packages = path.resolve(cfg.capsule, "packages");
   const { Daytona, Image } = require(
     path.join(packages, "daytona/node_modules/@daytona/sdk"),
@@ -293,21 +313,20 @@ async function main() {
     stop.abort();
     if (attempted) {
       stage = "sandbox deletion confirmation";
-      // A create timeout can still leave a sandbox. Reconcile by unique name.
-      box ??= await api.get(name);
-      assert(box.labels.owner === owner);
-      await box.delete(30, true).catch(() => {});
-      await check(box, true);
+      await cleanup(api, name, owner, box);
       send({ event: "deleted", confirmed: true });
     }
   }
 }
 
-main()
-  .catch(() => {
-    failure = stage + " failed";
-  })
-  .finally(() => {
-    if (failure) send({ event: "error", message: failure });
-    process.stdout.write("", () => process.exit(failure ? 1 : 0));
-  });
+module.exports = { cleanup };
+if (require.main === module) {
+  main()
+    .catch(() => {
+      failure = stage + " failed";
+    })
+    .finally(() => {
+      if (failure) send({ event: "error", message: failure });
+      process.stdout.write("", () => process.exit(failure ? 1 : 0));
+    });
+}
