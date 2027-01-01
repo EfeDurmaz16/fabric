@@ -39,6 +39,9 @@ jobs:
       - name: Herdr demo tests (no cloud)
         run: python3 -B -m unittest discover -s examples/herdr
 
+      - name: Rex approval and cleanup tests (no cloud)
+        run: python3 -B -m unittest discover -s examples/rex-blocks
+
       - name: Prove the hygiene script fires
         run: scripts/test-check-hygiene.sh
 

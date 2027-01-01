@@ -15,6 +15,48 @@ use crate::placement::answer;
 use crate::world::{Env, Fallible, Node, Wire, finish, git};
 
 #[test]
+fn direct_admission_checks_the_staged_files_before_submitting() -> Fallible {
+    let env = Env::new()?;
+    env.install_fake_codex()?;
+    let mut node = Node::new(&env, "owner", Wire::TcpTls)?;
+    node.start(None)?;
+    let project = env.root.join("source");
+    fs::create_dir(&project)?;
+    let input = project.join("hello.txt");
+    fs::write(&input, "reviewed")?;
+    let mut args = vec![
+        "run",
+        "--repo",
+        project.to_str().ok_or("path")?,
+        "--include",
+        "hello.txt",
+        "--goal",
+        "first",
+        "--goal",
+        "second",
+        "--no-restart",
+        "--json",
+        "--plan",
+    ];
+    let preview = answer(&node.ok(&args)?)?;
+    let id = preview["batch"].as_str().ok_or("missing batch")?;
+    args.pop();
+    args.extend(["--expect-batch", id]);
+    fs::write(&input, "unreviewed")?;
+    let error = node.fails(&args)?;
+    assert!(error.contains("batch changed since preview"), "{error}");
+    assert_eq!(
+        answer(&node.ok(&["ps", "--json"])?)?["jobs"],
+        serde_json::json!([])
+    );
+    fs::write(input, "reviewed")?;
+    let admission = answer(&node.ok(&args)?)?;
+    assert_eq!(admission["batch"], id);
+    node.ok(&["ps", id, "--watch", "--json"])?;
+    Ok(())
+}
+
+#[test]
 fn direct_batch_reconnects_and_compares_without_publishing() -> Fallible {
     let env = Env::new()?;
     let mut node = Node::new(&env, "owner", Wire::TcpTls)?;

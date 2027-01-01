@@ -1232,6 +1232,7 @@ Options:
       --capsule-last <NODE>            Assign the last of at least two planned goals to a paid Capsule primary
       --capsule-model <NAME>           Codex model on the Capsule worker for the final goal
       --eligible-goal <N>              Goal number eligible for Capsule, starting at 1. Repeat to select more
+      --expect-batch <ID>              Submit only if the staged inputs match this direct goal preview
       --follow                         Wait for all jobs and report progress. Interrupting leaves them running
       --from-plan <DIGEST>             Select goals in a saved preview without calling the planner again
       --goal <TEXT>                    An independent task. Repeat for parallel jobs on the same snapshot
