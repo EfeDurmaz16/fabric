@@ -43,6 +43,7 @@ class Operations(unittest.TestCase):
         if args[0] == "ps":
             return {"jobs": ["one"], "outcomes": [{"state": "succeeded"}]}
         if args[0] == "accept":
+            self.assertIn("--no-merge", args)
             self.applied = "--apply" in args
             return {
                 "patch": "change",
@@ -119,3 +120,47 @@ class Operations(unittest.TestCase):
         ):
             self.invoke("start", batch=first)
         self.assertTrue(all("--plan" in c for c in self.calls))
+
+    def test_burst_requires_consent_and_deduplicates(self):
+        plan = self.invoke("plan", goals='["first","second"]', overflow="daytona")
+        self.assertTrue(plan["overflow"])
+        self.assertIn("--no-restart", self.calls[-1])
+        with patch.object(bridge.cloud(), "launch") as start:
+            with self.assertRaisesRegex(ValueError, "allow-daytona"):
+                self.invoke("start", batch=plan["batch"])
+            start.assert_not_called()
+            self.invoke("start", batch=plan["batch"], allow="daytona")
+            with patch.object(bridge, "progress", return_value={"phase": "pairing"}):
+                self.assertTrue(
+                    self.invoke("start", batch=plan["batch"], allow="daytona")["reused"]
+                )
+            start.assert_called_once()
+        with (
+            patch.object(
+                bridge, "progress", return_value={"phase": "finished", "deleted": False}
+            ),
+            self.assertRaisesRegex(ValueError, "cleanup"),
+        ):
+            self.invoke("preview", batch=plan["batch"])
+
+        with (
+            patch.object(
+                bridge,
+                "progress",
+                return_value={
+                    "phase": "finished",
+                    "deleted": True,
+                    "outcomes": [{"state": "succeeded"}] * 2,
+                    "edits": {"a": 1, "b": 0},
+                    "jobs": ["a", "b"],
+                },
+            ),
+            self.assertRaisesRegex(ValueError, "no edit"),
+        ):
+            self.invoke("preview", batch=plan["batch"])
+
+    def test_one_goal_stays_local(self):
+        plan = self.invoke("plan", goals='["first"]', overflow="daytona")
+        self.assertFalse(plan["overflow"])
+        with self.assertRaisesRegex(ValueError, "at most one"):
+            self.invoke("plan", goals='["a","b","c"]', overflow="daytona")

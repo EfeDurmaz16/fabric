@@ -11,23 +11,35 @@ local function lines(op, d)
   if op == "fleet" then
     list = {d.name or short(d.node), tostring(d.free).." of "..tostring(d.slots).." slots free (est.)",
             d.model, "Codex login: "..tostring(d.codex)}
+    if d.cloud then
+      add("Overflow: "..d.cloud.phase)
+      if d.cloud.mac then add("Mac "..short(d.cloud.mac)) end
+      if d.cloud.daytona then add("Daytona "..short(d.cloud.daytona)..(d.cloud.deleted and " deleted" or "")) end
+    end
     for _,job in ipairs(d.active or {}) do add(short(job.job).."  "..job.state.."  "..(job.runner or "")) end
     for _,id in ipairs(d.peers or {}) do add("Paired: "..short(id)) end
   elseif op == "plan" or d.planned then
     add("Plan only. Review before starting.")
+    if d.overflow then add("1 Mac slot + up to 1 paid Daytona (10 min). Confirm in CLI.") end
     for i,g in ipairs(d.goals) do add(i..". "..g) end
   elseif op == "jobs" then
     if not d.batch then return {d.project, "Plan goals with fabric-rex plan"} end
+    if d.cloud then
+      add("Daytona: "..d.cloud.phase)
+      if d.cloud.failure then add(d.cloud.failure) end
+      if d.cloud.deleted then add("Sandbox deleted") end
+    end
     for i,j in ipairs(d.outcomes) do
       add("")
       add(i.."  "..j.state.."  "..(j.runner_name or short(j.runner)))
+      if d.cloud and d.cloud.edits then add("Changed files: "..tostring(d.cloud.edits[j.job] or 0)) end
       add(d.goals[i] or short(j.job))
       if j.route_reason then add(j.route_reason) end
       if j.activity then add(rex.json.encode(j.activity)) end
       if j.diagnostic then add(j.diagnostic.reason or "Inspect job") end
     end
   elseif op == "start" then
-    add(#d.jobs.." jobs submitted")
+    add(d.phase or (#d.jobs.." jobs submitted"))
   elseif op == "diff" then
     for _,j in ipairs(d.alternatives) do
       add(short(j.job).."  files: "..#(j.changes or {}))
@@ -62,11 +74,11 @@ local function invoke(b, op, args)
   b.cache.confirm = nil
   if op ~= "jobs" then b.cache.top = 1 end
   if not b.cache.poll and d.ok and (op == "start" or op == "jobs") then
-    local active = op == "start"
+    local active = op == "start" or (d.cloud and d.cloud.phase~="failed" and d.cloud.phase~="finished")
     for _,row in ipairs(d.outcomes or {}) do
       if row.state ~= "succeeded" and row.state ~= "failed" and row.state ~= "cancelled" then active=true end
     end
-    if active then
+    if active and not (d.cloud and d.cloud.phase=="failed") then
       b.cache.poll = true
       b:after(1, function(self)
         self.cache.poll=nil
@@ -124,7 +136,7 @@ local function register(name, title, help, methods, refresh)
         else invoke(b,"accept",{batch=d.batch,digest=d.digest}) end
       elseif k=="r" and refresh then invoke(b,refresh)
       elseif k=="p" and name=="review" then invoke(b,"preview")
-      elseif k=="s" and name=="jobs" and not b.cache.long and d.ok and (b.cache.top or 1)>=(b.cache.last or 1) and (b.cache.op=="plan" or d.planned) then b.cache.confirm="start"
+      elseif k=="s" and name=="jobs" and not d.overflow and not b.cache.long and d.ok and (b.cache.top or 1)>=(b.cache.last or 1) and (b.cache.op=="plan" or d.planned) then b.cache.confirm="start"
       elseif k=="a" and not b.cache.long and b.cache.op=="preview" and d.digest and (b.cache.top or 1)>=(b.cache.last or 1) then b.cache.confirm="accept"
       elseif k=="j" or k=="down" then b.cache.top=math.min(b.cache.last or 1,(b.cache.top or 1)+1)
       elseif k=="k" or k=="up" then b.cache.top=math.max(1,(b.cache.top or 1)-1) end
@@ -136,8 +148,8 @@ register("fleet","Fleet","r refresh",{
   fleet=method("fleet","Local capacity, Codex login and paired nodes")
 },"fleet")
 register("jobs","Jobs","r refresh   s start plan",{
-  plan=method("plan","Preview a JSON array of goals. No agents start.",{goals="string"}),
-  start=method("start","Submit the reviewed plan to local Codex",{batch="string"}),
+  plan=method("plan","Preview a JSON array of goals. No agents start.",{goals="string",overflow="string?"}),
+  start=method("start","Submit a plan. Paid overflow requires allow=daytona",{batch="string",allow="string?"}),
   jobs=method("jobs","Read attempts, placement and activity",{batch="string?"})
 },"jobs")
 register("review","Review","p preview   a apply at end",{

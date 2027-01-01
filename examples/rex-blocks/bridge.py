@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path.home() / ".local/share/fabric-rex"
@@ -97,9 +98,38 @@ def fleet(repo):
     }
 
 
+def command(goals, overflow):
+    return [
+        "run",
+        "--model",
+        MODEL,
+        "--harness",
+        "codex",
+        *(["--no-restart"] if overflow else []),
+        *["--goal=" + g for g in goals],
+    ]
+
+
+def cloud():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import burst
+
+    return burst
+
+
+def progress(path):
+    data = json.loads((cloud().home_for(path) / "status.json").read_text())
+    if (
+        data["phase"] not in ("finished", "failed")
+        and time.time() - data["updated"] > 600
+    ):
+        raise ValueError(
+            "Supervisor stopped responding. Check Daytona before retrying."
+        )
+    return data
+
+
 def operate(repo, path, op, args):
-    if op == "fleet":
-        return fleet(repo)
     # Keep the view's most recent selection separate from immutable batch IDs.
     view = path
     latest = json.loads(view.read_text()) if view.exists() else {}
@@ -115,6 +145,16 @@ def operate(repo, path, op, args):
     check(
         op == "plan" or not args.get("batch") or state, "Unknown batch in this project"
     )
+    if op == "fleet":
+        data = fleet(repo)
+        if state.get("overflow") and state.get("batch"):
+            run = progress(path)
+            data["cloud"] = {
+                k: run[k]
+                for k in ("phase", "mac", "daytona", "deleted", "failure")
+                if k in run
+            }
+        return data
     if op in ("plan", "start"):
         head = clean_head(repo)
         if op == "plan":
@@ -134,33 +174,48 @@ def operate(repo, path, op, args):
                 "Plan changed. Preview the goals again.",
             )
             goals = state["goals"]
-        cmd = [
-            "run",
-            "--model",
-            MODEL,
-            "--harness",
-            "codex",
-            *["--goal=" + g for g in goals],
-        ]
+        overflow = (
+            args.get("overflow") == "daytona"
+            if op == "plan"
+            else state.get("overflow", False)
+        )
+        if overflow:
+            check(len(goals) <= 2, "One Mac slot and at most one Daytona worker")
+            overflow = len(goals) > 1
+        cmd = command(goals, overflow)
         plan = call(repo, *cmd, "--plan")
         batch = plan["batch"]
         if op == "plan":
             path = view.with_name(batch + ".json")
             if not path.exists():
-                save(path, {"plan": batch, "goals": goals, "head": head})
+                save(
+                    path,
+                    {"plan": batch, "goals": goals, "head": head, "overflow": overflow},
+                )
             save(view, {"plan": batch})
             return {
                 "batch": batch,
                 "goals": goals,
                 "head": head,
                 "files": plan["files"],
-                "capacity": plan.get("capacity"),
+                "capacity": {"local_slot_ceiling": 1, "daytona_limit": 1, "minutes": 10}
+                if overflow
+                else plan.get("capacity"),
+                "overflow": overflow,
                 "model": MODEL,
                 "submitted": False,
             }
         check(batch == args["batch"], "Inputs changed. Plan again.")
         if state.get("batch") == batch:
             save(view, {"plan": batch})
+            if state.get("overflow"):
+                info = progress(path)
+                return {
+                    "batch": batch,
+                    "jobs": info.get("jobs", []),
+                    "phase": info["phase"],
+                    "reused": True,
+                }
             return {
                 "batch": batch,
                 "jobs": call(repo, "ps", batch)["jobs"],
@@ -177,6 +232,16 @@ def operate(repo, path, op, args):
             login.returncode == 0 and b"ChatGPT" in login.stdout + login.stderr,
             "Sign in to Codex with ChatGPT first",
         )
+        if overflow:
+            check(
+                args.get("allow") == "daytona",
+                "Review the cloud plan and pass --allow-daytona",
+            )
+            cloud().launch(path)
+            state["batch"] = batch
+            save(path, state)
+            save(view, {"plan": batch})
+            return {"batch": batch, "jobs": [], "phase": "starting"}
         result = call(repo, *cmd)
         check(
             result["batch"] == batch,
@@ -191,20 +256,55 @@ def operate(repo, path, op, args):
         return {
             "batch": state.get("plan"),
             "planned": "plan" in state,
+            "overflow": state.get("overflow", False),
             "goals": state.get("goals", []),
             "outcomes": [],
         }
     check(
         batch and batch == state.get("batch"), "Select this project's submitted batch"
     )
+    if state.get("overflow"):
+        info = progress(path)
+        if op == "jobs":
+            return {
+                "batch": batch,
+                "goals": state["goals"],
+                "outcomes": info.pop("outcomes", []),
+                "cloud": info,
+            }
+        check(
+            info["phase"] == "finished"
+            and info.get("deleted")
+            and len(info["outcomes"]) == 2
+            and all(i["state"] == "succeeded" for i in info["outcomes"]),
+            "Wait for successful jobs and confirmed cleanup",
+        )
+        if op != "diff" and "edits" in info:
+            check(
+                set(info["edits"]) == set(info["jobs"]) and all(info["edits"].values()),
+                "At least one agent produced no edit. Inspect diff before a new plan.",
+            )
+        home = cloud().home_for(path)
+        with cloud().authority(home):
+            previous = ENV["FABRIC_HOME"]
+            ENV["FABRIC_HOME"] = str(home)
+            try:
+                return review(repo, op, args, batch, state, path)
+            finally:
+                ENV["FABRIC_HOME"] = previous
     if op == "jobs":
         status = call(repo, "ps", batch)
         return {"batch": batch, "outcomes": status["outcomes"], "goals": state["goals"]}
+    return review(repo, op, args, batch, state, path)
+
+
+def review(repo, op, args, batch, state, path):
     if op == "diff":
         return call(repo, "diff", batch)
     check(op in ("preview", "accept"), "Unknown operation")
     check(state["head"] == clean_head(repo), "Checkout HEAD changed")
-    cmd = ["accept", batch, "--all"]
+    # Preview must never spend a third model turn on conflict resolution.
+    cmd = ["accept", batch, "--all", "--no-merge"]
     preview = call(repo, *cmd)
     check(
         preview.get("patch") and preview["head"] == state["head"],

@@ -139,12 +139,18 @@ def main():
         "open", help="Register this trusted Git checkout and open its Rex session"
     )
     commands.add_parser("fleet", help="Read local capacity and paired machines")
-    commands.add_parser("plan", help="Preview independent tasks").add_argument(
-        "--goal", action="append", required=True
+    plan = commands.add_parser("plan", help="Preview independent tasks")
+    plan.add_argument(
+        "--daytona",
+        action="store_true",
+        help="Limit this batch to one Mac slot and allow one overflow worker",
     )
+    plan.add_argument("--goal", action="append", required=True)
     for op in ("start", "jobs", "diff", "preview", "accept"):
         sub = commands.add_parser(op)
         sub.add_argument("batch", nargs="?" if op == "jobs" else None)
+        if op == "start":
+            sub.add_argument("--allow-daytona", action="store_true")
         if op == "accept":
             sub.add_argument("--digest", required=True)
     a = p.parse_args()
@@ -168,6 +174,10 @@ def main():
     args = {k: v for k, v in vars(a).items() if k != "op" and v is not None}
     if a.op == "plan":
         args = {"goals": json.dumps(a.goal)}
+        if a.daytona:
+            args["overflow"] = "daytona"
+    if a.op == "start" and args.pop("allow_daytona", False):
+        args["allow"] = "daytona"
     reply = json.loads(
         rex("block", "call", "-b", layout[block], a.op, "-", payload=json.dumps(args))
     )
@@ -184,6 +194,9 @@ def main():
     ):
         if reply.get(key) == {}:
             reply[key] = []
+    for item in reply.get("alternatives", []):
+        if item.get("changes") == {}:
+            item["changes"] = []
     return reply
 
 

@@ -67,7 +67,12 @@ def bridge(port, server):
         if key not in peers:
             if server:
                 continue
-            wire(key, socket.create_connection(("127.0.0.1", port)))
+            if isinstance(port, str):
+                sock = socket.socket(socket.AF_UNIX)
+                sock.connect(port)
+            else:
+                sock = socket.create_connection(("127.0.0.1", port))
+            wire(key, sock)
         try:
             peers[key].sendall(data)
         except OSError:
@@ -75,4 +80,4 @@ def bridge(port, server):
 
 
 if __name__ == "__main__":
-    bridge(int(sys.argv[1]), sys.argv[2] == "listen")
+    bridge(sys.argv[1] if sys.argv[2] == "unix" else int(sys.argv[1]), sys.argv[2] == "listen")
