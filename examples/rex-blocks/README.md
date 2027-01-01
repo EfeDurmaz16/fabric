@@ -17,7 +17,7 @@ cloud account are needed for the preview.
 Omit it to keep the setup local with no host registration.
 
 ```sh
-(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/5eb6d6e53b7284c33e61d9e11e732eb7a4b37710/examples/rex-blocks/install.py | /usr/bin/python3 -I - --connect)
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/6e9d2886c8afbd0d81b990d32d810f1f5481cc10/examples/rex-blocks/install.py | /usr/bin/python3 -I - --connect)
 ```
 
 In Rex choose **Connect Host > Fabric** and select the printed session.
@@ -28,11 +28,11 @@ The installer adds `~/.local/bin/fabric-rex`, an agent skill under
 `~/.agents/skills/fabric-rex` and a private node, helper, sample repo and
 state under `~/.local/share/fabric-rex`. It leaves Rex.app, your Rex
 configuration and any system Fabric binary alone. Rerun the command to
-reopen the sample. A conflicting manual install or host is never replaced.
+reopen the sample and keep its current batch. A conflicting manual install or host is never replaced.
 
 ### What gets downloaded
 
-* The [installer](https://raw.githubusercontent.com/EfeDurmaz16/fabric/5eb6d6e53b7284c33e61d9e11e732eb7a4b37710/examples/rex-blocks/install.py) fetches a pinned Fabric checkout into a temporary directory. To use your own trusted checkout, run `/usr/bin/python3 -I examples/rex-blocks/install.py --connect` from its root.
+* The [installer](https://raw.githubusercontent.com/EfeDurmaz16/fabric/6e9d2886c8afbd0d81b990d32d810f1f5481cc10/examples/rex-blocks/install.py) fetches a pinned Fabric checkout into a temporary directory. To use your own trusted checkout, run `/usr/bin/python3 -I examples/rex-blocks/install.py --connect` from its root.
 * Fabric v0.5.0 lacks the preview guard. The installer checks the SHA256 and revision of the [Mac bundle](https://github.com/EfeDurmaz16/fabric/actions/runs/53156327256). These artifacts expire on April 1, 2027. If unavailable, the installer tries a locked Cargo build. Set `FABRIC_REX_BIN` to use a trusted compatible binary instead.
 * For a Rex server older than API 64 on Apple Silicon, the installer downloads the signed preview from Superlogical, checks its SHA256 and Apple signing identity, and copies only its server helper. Intel Macs need a Rex build with Lua blocks installed.
 * [Daytona](DAYTONA.md) requires separate provider and runtime setup. The sample stays local.
