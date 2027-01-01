@@ -1,0 +1,197 @@
+#!/usr/bin/python3 -I
+"""Agent entry point. Every operation runs through Rex's published block methods."""
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path.home() / ".local/share/fabric-rex"))
+from bridge import BIN, ENV, ROOT, check, git, project_id, save
+
+REX = str(
+    Path.home()
+    / "Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+)
+ENDPOINT = "unix://" + str(ROOT / "rex.sock")
+
+
+def rex(*args, payload=None):
+    result = subprocess.run(
+        [REX, "-S", ENDPOINT, "--autostart=false", "--timeout", "25s", *args],
+        input=payload,
+        env=ENV,
+        text=True,
+        check=False,
+        capture_output=True,
+        timeout=28,
+    )
+    check(result.returncode == 0, result.stderr.strip()[:420])
+    return result.stdout.strip()
+
+
+def node():
+    if (
+        subprocess.run(
+            [BIN, "node", "id"], env=ENV, check=False, capture_output=True, timeout=3
+        ).returncode
+        == 0
+    ):
+        return
+    with (ROOT / "node.log").open("a") as log:
+        p = subprocess.Popen(
+            [BIN, "serve", "--listen", "127.0.0.1:0", "--wire", "tcp-tls"],
+            env=ENV,
+            cwd=ROOT,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+        )
+    for _ in range(80):
+        check(p.poll() is None, "Node exited. See " + str(ROOT / "node.log"))
+        if (
+            subprocess.run(
+                [BIN, "node", "id"],
+                env=ENV,
+                check=False,
+                capture_output=True,
+                timeout=3,
+            ).returncode
+            == 0
+        ):
+            return
+        time.sleep(0.1)
+    raise ValueError("Node is not ready")
+
+
+def open_blocks(repo, folder):
+    with (ROOT / "open.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        node()
+        rex(
+            "server",
+            "start",
+            "--state-dir",
+            str(ROOT / "server"),
+            "--config",
+            str(ROOT / "init.lua"),
+            "--restore=false",
+        )
+        file = folder / "blocks.json"
+        if file.exists():
+            old = json.loads(file.read_text())
+            sessions = json.loads(rex("ls", "--json"))["sessions"]
+            if any(s["session_id"] == old["session"] for s in sessions):
+                blocks = json.loads(rex("block", "ls", "-s", old["session"], "--json"))[
+                    "blocks"
+                ]
+                live = {b["block_id"] for b in blocks}
+                if all(old[key] in live for key in ("fleet", "jobs", "review")):
+                    return old
+        (folder / "root").write_text(str(repo))
+        session = json.loads(
+            rex(
+                "new",
+                "Fabric-" + folder.name[:8] + "-" + os.urandom(2).hex(),
+                "--cwd",
+                str(repo),
+                "--json",
+            )
+        )
+        terminal = session["initial_windows"][0]["block_ids"][0]
+        layout = {
+            "session": session["session_id"],
+            "endpoint": ENDPOINT,
+            "terminal": terminal,
+        }
+        for kind, anchor, side, ratio in (
+            ("fleet", terminal, "right", 48),
+            ("jobs", "fleet", "below", 64),
+            ("review", terminal, "below", 60),
+        ):
+            layout[kind] = rex(
+                "block",
+                "new",
+                "-b",
+                layout.get(anchor, anchor),
+                "--label",
+                kind.title(),
+                "--split",
+                side,
+                "--ratio",
+                str(ratio),
+                "dev.fabric." + kind,
+                json.dumps({"project": folder.name}),
+            )
+        save(file, layout)
+        return layout
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    commands = p.add_subparsers(dest="op", required=True)
+    commands.add_parser(
+        "open", help="Register this trusted Git checkout and open its Rex session"
+    )
+    commands.add_parser("fleet", help="Read local capacity and paired machines")
+    commands.add_parser("plan", help="Preview independent tasks").add_argument(
+        "--goal", action="append", required=True
+    )
+    for op in ("start", "jobs", "diff", "preview", "accept"):
+        sub = commands.add_parser(op)
+        sub.add_argument("batch", nargs="?" if op == "jobs" else None)
+        if op == "accept":
+            sub.add_argument("--digest", required=True)
+    a = p.parse_args()
+    check(not os.getenv("FABRIC_IN_JOB"), "Do not orchestrate a fleet from a child job")
+    repo = Path.cwd().resolve()
+    check(
+        git(repo, "rev-parse", "--show-toplevel") == str(repo),
+        "Run at the Git project root",
+    )
+    folder = ROOT / "projects" / project_id(repo)
+    if a.op == "open":
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return dict(ok=True, **open_blocks(repo, folder))
+    check((folder / "blocks.json").exists(), "Run fabric-rex open once in this project")
+    layout = json.loads((folder / "blocks.json").read_text())
+    block = (
+        "jobs"
+        if a.op in ("plan", "start", "jobs")
+        else ("fleet" if a.op == "fleet" else "review")
+    )
+    args = {k: v for k, v in vars(a).items() if k != "op" and v is not None}
+    if a.op == "plan":
+        args = {"goals": json.dumps(a.goal)}
+    reply = json.loads(
+        rex("block", "call", "-b", layout[block], a.op, "-", payload=json.dumps(args))
+    )
+    # The preview server maps empty Lua tables to JSON objects even for lists.
+    for key in (
+        "active",
+        "peers",
+        "goals",
+        "outcomes",
+        "overlaps",
+        "alternatives",
+        "files",
+        "jobs",
+    ):
+        if reply.get(key) == {}:
+            reply[key] = []
+    return reply
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        result = main()
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
+        result = {"ok": False, "error": str(e)[:450]}
+    print(json.dumps(result, ensure_ascii=False))
+    sys.exit(0 if result.get("ok") else 1)
