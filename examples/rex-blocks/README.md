@@ -1,7 +1,8 @@
 # Fabric blocks for Rex
 
-A local macOS experiment. A person and a coding agent can inspect the same
-Fabric batch in Rex. All commands after `open` call a block method. They never
+Give two coding tasks to Rex and review both changes in one patch. Run both
+Codex agents locally or let Fabric place one on Daytona. People and agents
+can inspect the same batch. All commands after `open` call a block method. They never
 type into a terminal. The blocks run Fabric through a small Python bridge.
 
 ## Run from an installed checkout
@@ -41,6 +42,13 @@ and stale approvals. Use the Fabric CLI directly for owner verification.
 The node directory is ~/.local/share/fabric-rex/node. Do not run untrusted
 verification scripts.
 
+## One Mac slot and one optional Daytona slot
+
+After [configuring the worker](DAYTONA.md), plan the two goals with
+`fabric-rex plan --daytona --goal ... --goal ...`. Review what will leave
+the machine before `fabric-rex start "$B" --allow-daytona`. Fabric assigns
+the jobs. Use the same jobs, diff, preview and accept commands as above.
+
 ## In Rex
 
 Select the Fabric host and open the session returned by the launcher. The
@@ -70,8 +78,7 @@ Tested against Rex Server 1.1.0-preview.2, API 64, bundled with Rex for Mac
 build 2512 in ~/Applications. Lua blocks are experimental. The user did not
 need to restart the older default server. A separate Unix socket belongs to
 this integration. The local Fabric node has two slots, binds to loopback and
-uses Codex with gpt-6.2-sol. No cloud workers are provisioned. No credentials
-are copied. Use only trusted projects and local Rex clients. The nested job
+uses Codex with gpt-6.2-sol. The default plan stays local. See [Daytona](DAYTONA.md) for opt-in overflow. Use only trusted projects and local Rex clients. The nested job
 check in the launcher prevents accidental recursion, not direct socket access.
 Plans, results and workspace snapshots remain in the user's private state.
 The agent guide is [SKILL.md](SKILL.md). Install only for a trusted account.
