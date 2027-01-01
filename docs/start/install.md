@@ -63,7 +63,7 @@ It keeps `~/.fabric`, which has this machine's identity key and its job history.
 If [GitHub Releases](https://github.com/EfeDurmaz16/fabric/releases) has the version you want, download and verify the archive for your platform:
 
 ```sh
-tag=v0.5.0                    # the release to install
+tag=v0.6.0                    # the release to install
 target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-gnu
                               # after 0.5.0 also aarch64-unknown-linux-gnu
 base=https://github.com/EfeDurmaz16/fabric/releases/download/$tag
