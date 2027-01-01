@@ -10,6 +10,27 @@ import install
 
 
 class Installer(unittest.TestCase):
+    def test_reopen_preserves_custom_plan_or_submitted_batch(self):
+        for planned in (True, False):
+            state = {"ok": True, "batch": "selected", "goals": ["My change"]}
+            if planned:
+                state["planned"] = True
+            with patch.object(install, "run", return_value=json.dumps(state)) as run:
+                self.assertEqual(install.sample_plan("dirty"), (state, False))
+                run.assert_called_once_with(install.CLI, "jobs", cwd="dirty")
+
+    def test_first_open_only_previews_goals(self):
+        plan = {"ok": True, "batch": "new", "submitted": False}
+        with patch.object(
+            install,
+            "run",
+            side_effect=[json.dumps({"ok": True, "planned": False}), json.dumps(plan)],
+        ) as run:
+            self.assertEqual(install.sample_plan("demo"), (plan, True))
+            self.assertEqual(
+                [call.args[1] for call in run.call_args_list], ["jobs", "plan"]
+            )
+
     def test_old_binary_must_not_bypass_batch_approval(self):
         with patch.object(install, "run", return_value="--no-restart --no-merge"):
             self.assertFalse(install.compatible("fabric"))

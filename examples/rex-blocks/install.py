@@ -307,6 +307,26 @@ def connect():
     run(rex, "hosts", "add", "Fabric", endpoint)
 
 
+def sample_plan(demo):
+    current = json.loads(run(CLI, "jobs", cwd=demo))
+    require(current["ok"], "Unable to read the sample batch")
+    if current.get("batch"):
+        return current, False
+    plan = json.loads(
+        run(
+            CLI,
+            "plan",
+            "--goal",
+            "Add a short description to README.md",
+            "--goal",
+            "Make hello.py greet the user by name",
+            cwd=demo,
+        )
+    )
+    require(plan["ok"] and not plan["submitted"], "Unexpected sample plan")
+    return plan, True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -349,21 +369,13 @@ def main():
     link(SKILL / "SKILL.md", ROOT / "SKILL.md")
     demo = ROOT / "sample"
     opened = json.loads(run(CLI, "open", cwd=demo))
-    plan = json.loads(
-        run(
-            CLI,
-            "plan",
-            "--goal",
-            "Add a short description to README.md",
-            "--goal",
-            "Make hello.py greet the user by name",
-            cwd=demo,
-        )
-    )
-    require(plan["ok"] and not plan["submitted"], "Unexpected sample plan")
+    plan, created = sample_plan(demo)
     if args.connect:
         connect()
-    print("Fabric ready. Two goals previewed. No agents started.")
+    if created:
+        print("Fabric ready. Two goals previewed. No agents started.")
+    else:
+        print("Fabric ready. Reopened the existing batch.")
     for i, goal in enumerate(plan["goals"], start=1):
         print(f"  {i}. {goal}")
     if args.connect:
