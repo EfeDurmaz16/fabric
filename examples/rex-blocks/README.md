@@ -9,7 +9,9 @@ type into a terminal. The blocks run Fabric through a small Python bridge.
 
 Start at the root of a trusted, clean Git repository. Use independent goals.
 Check the plan and Git HEAD before starting. This uses your Codex subscription.
-The working copy stays clean until you accept a patch.
+The working copy stays clean until you accept a patch. Build Fabric from
+this checkout. Both local and Daytona submissions use `--expect-batch` to
+check the staged files against the plan before admitting any jobs.
 
 ```sh
 fabric-rex open
@@ -88,6 +90,7 @@ The agent guide is [SKILL.md](SKILL.md). Install only for a trusted account.
 ```sh
 python3 -B -m unittest
 luac -p blocks.lua
+lua test_blocks.lua
 ```
 
 The live check ran two independent fixes in a disposable Git checkout. Both

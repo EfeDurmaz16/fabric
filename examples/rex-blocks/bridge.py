@@ -187,11 +187,13 @@ def operate(repo, path, op, args):
         batch = plan["batch"]
         if op == "plan":
             path = view.with_name(batch + ".json")
-            if not path.exists():
-                save(
-                    path,
-                    {"plan": batch, "goals": goals, "head": head, "overflow": overflow},
-                )
+            # Fabric hashes the staged files, not the commit. An explicit
+            # replan on an equivalent HEAD needs a fresh review, never a rerun.
+            saved = json.loads(path.read_text()) if path.exists() else {}
+            if saved.get("head") != head:
+                saved.update(plan=batch, goals=goals, head=head, overflow=overflow)
+                saved.pop("digest", None)
+                save(path, saved)
             save(view, {"plan": batch})
             return {
                 "batch": batch,
@@ -203,7 +205,7 @@ def operate(repo, path, op, args):
                 else plan.get("capacity"),
                 "overflow": overflow,
                 "model": MODEL,
-                "submitted": False,
+                "submitted": saved.get("batch") == batch,
             }
         check(batch == args["batch"], "Inputs changed. Plan again.")
         if state.get("batch") == batch:
@@ -242,7 +244,7 @@ def operate(repo, path, op, args):
             save(path, state)
             save(view, {"plan": batch})
             return {"batch": batch, "jobs": [], "phase": "starting"}
-        result = call(repo, *cmd)
+        result = call(repo, *cmd, "--expect-batch", batch)
         check(
             result["batch"] == batch,
             "Submitted snapshot changed. Inspect Fabric before retrying.",
@@ -252,7 +254,7 @@ def operate(repo, path, op, args):
         save(view, {"plan": batch})
         return {k: result[k] for k in ("jobs", "batch", "base")}
     batch = args.get("batch") or state.get("batch")
-    if not batch and op == "jobs":
+    if op == "jobs" and not state.get("batch"):
         return {
             "batch": state.get("plan"),
             "planned": "plan" in state,

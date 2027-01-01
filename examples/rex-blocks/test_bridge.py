@@ -34,6 +34,8 @@ class Operations(unittest.TestCase):
         self.calls.append(args)
         if args[0] == "run":
             batch = self.other if "--goal=other" in args else self.batch
+            if "--plan" not in args:
+                self.assertEqual(args[-2:], ("--expect-batch", batch))
             return {
                 "batch": batch,
                 "files": ["demo.py"],
@@ -47,7 +49,7 @@ class Operations(unittest.TestCase):
             self.applied = "--apply" in args
             return {
                 "patch": "change",
-                "head": "head",
+                "head": self.head,
                 "digest": self.digest,
                 "applied": self.applied,
                 "patch_digest": "patch",
@@ -81,6 +83,30 @@ class Operations(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.invoke("start", batch=first)
         self.assertEqual(len(self.calls), 1)
+
+    def test_jobs_selects_unsubmitted_plan(self):
+        first = self.plan()
+        self.plan("other")
+        jobs = self.invoke("jobs", batch=first)
+        self.assertTrue(jobs["planned"])
+        self.assertEqual(jobs["goals"], ["first"])
+        self.assertEqual(self.invoke("jobs")["goals"], ["other"])
+        with self.assertRaisesRegex(ValueError, "Unknown batch"):
+            self.invoke("jobs", batch="c" * 64)
+
+    def test_replan_identical_tree_on_new_head(self):
+        first = self.plan()
+        self.head = "amended"
+        self.assertEqual(self.plan(), first)
+        self.invoke("start", batch=first)
+        previous = self.invoke("preview", batch=first)
+        self.head = "amended-again"
+        self.assertTrue(self.invoke("plan", goals='["first"]')["submitted"])
+        self.assertTrue(self.invoke("start", batch=first)["reused"])
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            self.invoke("accept", batch=first, digest=previous["digest"])
+        self.assertFalse(self.applied)
+        self.assertEqual(self.invoke("preview", batch=first)["head"], self.head)
 
     def test_no_implicit_approval(self):
         self.start()

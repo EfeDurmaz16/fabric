@@ -19,8 +19,8 @@ local function lines(op, d)
     for _,job in ipairs(d.active or {}) do add(short(job.job).."  "..job.state.."  "..(job.runner or "")) end
     for _,id in ipairs(d.peers or {}) do add("Paired: "..short(id)) end
   elseif op == "plan" or d.planned then
-    add("Plan only. Review before starting.")
-    if d.overflow then add("1 Mac slot + up to 1 paid Daytona (10 min). Confirm in CLI.") end
+    add(d.submitted and "Already submitted. Press r for status." or "Plan only. Review before starting.")
+    if d.overflow and not d.submitted then add("1 Mac slot + up to 1 paid Daytona (10 min). Confirm in CLI.") end
     for i,g in ipairs(d.goals) do add(i..". "..g) end
   elseif op == "jobs" then
     if not d.batch then return {d.project, "Plan goals with fabric-rex plan"} end
@@ -70,6 +70,9 @@ local function invoke(b, op, args)
     b.cache.lines = lines(op,d)
   end
   b.cache.reply = d
+  -- Keep an explicit selection even if a refresh or preview fails.
+  b.cache.batch = d.batch or (args and args.batch)
+  if op == "accept" and d.ok then b.cache.batch = nil end
   b.cache.op = op
   b.cache.confirm = nil
   if op ~= "jobs" then b.cache.top = 1 end
@@ -83,7 +86,7 @@ local function invoke(b, op, args)
       b:after(1, function(self)
         self.cache.poll=nil
         if self.cache.op == "start" or self.cache.op == "jobs" then
-          invoke(self,"jobs",{batch=self.cache.reply.batch})
+          invoke(self,"jobs",{batch=self.cache.batch})
         end
       end)
     end
@@ -106,7 +109,9 @@ local function register(name, title, help, methods, refresh)
       local w = math.max(1,f.width-2)
       local rows = {}
       for _,line in ipairs(b.cache.lines or {"Press p to preview the current batch"}) do
-        local safe = tostring(line):gsub("%c"," ")
+        local safe = tostring(line):gsub("\\","\\\\"):gsub("%c",function(c)
+          return string.format("\\x%02X",string.byte(c))
+        end)
         -- Break on code point boundaries. Never treat output as terminal markup.
         local part,n = "",0
         for ch in safe:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
@@ -134,9 +139,9 @@ local function register(name, title, help, methods, refresh)
       if k=="y" and pending then
         if pending=="start" then invoke(b,"start",{batch=d.batch})
         else invoke(b,"accept",{batch=d.batch,digest=d.digest}) end
-      elseif k=="r" and refresh then invoke(b,refresh)
-      elseif k=="p" and name=="review" then invoke(b,"preview")
-      elseif k=="s" and name=="jobs" and not d.overflow and not b.cache.long and d.ok and (b.cache.top or 1)>=(b.cache.last or 1) and (b.cache.op=="plan" or d.planned) then b.cache.confirm="start"
+      elseif k=="r" and refresh then invoke(b,refresh,{batch=b.cache.batch})
+      elseif k=="p" and name=="review" then invoke(b,"preview",{batch=b.cache.batch})
+      elseif k=="s" and name=="jobs" and not d.submitted and not d.overflow and not b.cache.long and d.ok and (b.cache.top or 1)>=(b.cache.last or 1) and (b.cache.op=="plan" or d.planned) then b.cache.confirm="start"
       elseif k=="a" and not b.cache.long and b.cache.op=="preview" and d.digest and (b.cache.top or 1)>=(b.cache.last or 1) then b.cache.confirm="accept"
       elseif k=="j" or k=="down" then b.cache.top=math.min(b.cache.last or 1,(b.cache.top or 1)+1)
       elseif k=="k" or k=="up" then b.cache.top=math.max(1,(b.cache.top or 1)-1) end
