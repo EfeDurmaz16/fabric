@@ -5,13 +5,46 @@ Codex agents locally or let Fabric place one on Daytona. People and agents
 can inspect the same batch. All commands after `open` call a block method. They never
 type into a terminal. The blocks run Fabric through a small Python bridge.
 
-## Run from an installed checkout
+## Try it on a Mac
+
+You need Rex in Applications or ~/Applications, Git, /usr/bin/python3 and
+a signed in GitHub CLI (`gh auth login`) for the prebuilt download. Run
+this from any directory. It opens the three blocks in a separate Rex
+session and previews two sample goals. No Codex login, model calls or
+cloud account are needed for the preview.
+
+`--connect` adds a host named **Fabric** to your synced Rex host list.
+Omit it to keep the setup local with no host registration.
+
+```sh
+(set -o pipefail; curl -qfsSL https://raw.githubusercontent.com/EfeDurmaz16/fabric/6e9d2886c8afbd0d81b990d32d810f1f5481cc10/examples/rex-blocks/install.py | /usr/bin/python3 -I - --connect)
+```
+
+In Rex choose **Connect Host > Fabric** and select the printed session.
+Jobs shows the plan. Fleet has two local slots. Review stays empty until
+you run a job and request a diff. Starting jobs uses your Codex account.
+
+The installer adds `~/.local/bin/fabric-rex`, an agent skill under
+`~/.agents/skills/fabric-rex` and a private node, helper, sample repo and
+state under `~/.local/share/fabric-rex`. It leaves Rex.app, your Rex
+configuration and any system Fabric binary alone. Rerun the command to
+reopen the sample and keep its current batch. A conflicting manual install or host is never replaced.
+
+### What gets downloaded
+
+* The [installer](https://raw.githubusercontent.com/EfeDurmaz16/fabric/6e9d2886c8afbd0d81b990d32d810f1f5481cc10/examples/rex-blocks/install.py) fetches a pinned Fabric checkout into a temporary directory. To use your own trusted checkout, run `/usr/bin/python3 -I examples/rex-blocks/install.py --connect` from its root.
+* Fabric v0.5.0 lacks the preview guard. The installer checks the SHA256 and revision of the [Mac bundle](https://github.com/EfeDurmaz16/fabric/actions/runs/53156327256). These artifacts expire on April 1, 2027. If unavailable, the installer tries a locked Cargo build. Set `FABRIC_REX_BIN` to use a trusted compatible binary instead.
+* For a Rex server older than API 64 on Apple Silicon, the installer downloads the signed preview from Superlogical, checks its SHA256 and Apple signing identity, and copies only its server helper. Intel Macs need a Rex build with Lua blocks installed.
+* [Daytona](DAYTONA.md) requires separate provider and runtime setup. The sample stays local.
+
+## Run your own tasks
 
 Start at the root of a trusted, clean Git repository. Use independent goals.
-Check the plan and Git HEAD before starting. This uses your Codex subscription.
-The working copy stays clean until you accept a patch. Build Fabric from
-this checkout. Both local and Daytona submissions use `--expect-batch` to
-check the staged files against the plan before admitting any jobs.
+Sign in to Codex with ChatGPT and put codex in /opt/homebrew/bin or
+/usr/local/bin. If needed, add ~/.local/bin to PATH in your current shell.
+Review the goals, files and Git HEAD before starting. Both local and
+Daytona submissions check the staged files with `--expect-batch`. The
+working copy stays clean until you accept a patch.
 
 ```sh
 fabric-rex open
@@ -69,9 +102,9 @@ automatically, choose Connect Host and select Fabric.
 An agent can inspect the methods with the Rex CLI. The IDs come from open.
 
 ```sh
-R="$HOME/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-"$R" -S Fabric block inspect "$JOBS_BLOCK" --json
-"$R" -S Fabric block call -b "$JOBS_BLOCK" jobs
+R="$HOME/.local/share/fabric-rex/bin/rex"
+"$R" -S "unix://$HOME/.local/share/fabric-rex/rex.sock" block inspect "$JOBS_BLOCK" --json
+"$R" -S "unix://$HOME/.local/share/fabric-rex/rex.sock" block call -b "$JOBS_BLOCK" jobs
 ```
 
 ## Scope
@@ -99,41 +132,3 @@ tests initially failed. Both Codex jobs were running in 19 observations over
 after invoking start. A wrong digest was rejected. The approved patch matched
 a clean independent replay and both tests passed. One local run, no cloud
 or multi-machine performance claim.
-
-## Recreate this installation
-
-Build Fabric from the repository root with `cargo build --locked --bin fabric`.
-Install the Rex preview above, sign in to Codex with ChatGPT and make sure
-codex is on /opt/homebrew/bin or /usr/local/bin. From this directory, on a
-fresh account, provision the private node before submitting any jobs.
-
-```sh
-set -eu
-umask 077
-h="$HOME/.local/share/fabric-rex"
-r="$HOME/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-test ! -e "$h"
-test ! -e "$HOME/.local/bin/fabric-rex"
-test ! -e "$HOME/.agents/skills/fabric-rex"
-mkdir -p "$h/bin" "$h/node" "$h/fabric_rex" "$HOME/.local/bin" "$HOME/.agents/skills/fabric-rex"
-install -m 755 ../../target/debug/fabric "$h/bin/fabric"
-install -m 755 fabric-rex "$HOME/.local/bin/fabric-rex"
-cp SKILL.md "$HOME/.agents/skills/fabric-rex/"
-cp bridge.py "$h/"
-cp blocks.lua "$h/fabric_rex/blocks.lua"
-printf 'return "%s/bridge.py"\n' "$h" > "$h/fabric_rex/path.lua"
-echo 'rex.plugin{ name="fabric_rex", module="fabric_rex.blocks" }' > "$h/init.lua"
-"$r" config check "$h/init.lua"
-FABRIC_HOME="$h/node" "$h/bin/fabric" --json serve --listen 127.0.0.1:0 --wire tcp-tls > "$h/identity" &
-pid=$!
-while ! test -s "$h/identity"; do kill -0 "$pid"; sleep .1; done
-kill -TERM "$pid"
-wait "$pid" || true
-python3 -c 'import json,sys; n=json.loads(open(sys.argv[1]).readline())["node"]["node"]; print(f"[runner_slots]\n\"{n}\" = 2")' "$h/identity" > "$h/node/authority.toml"
-"$r" -S "unix://$h/rex.sock" server start --config "$h/init.lua" --state-dir "$h/server" --restore=false
-"$r" hosts add Fabric "unix://$h/rex.sock"
-```
-
-The launcher starts this node when you open a project. If you restart Rex,
-run open again. The server does not restore terminal sessions. Jobs and
-batches are stored outside Rex and remain accessible by batch ID.

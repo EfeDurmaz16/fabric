@@ -13,10 +13,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path.home() / ".local/share/fabric-rex"))
 from bridge import BIN, ENV, ROOT, check, git, project_id, save
 
-REX = str(
-    Path.home()
-    / "Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-)
+REX = ROOT / "bin/rex"
+if not REX.exists():  # Installations made before the one-command installer.
+    REX = (
+        Path.home()
+        / "Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+    )
 ENDPOINT = "unix://" + str(ROOT / "rex.sock")
 
 

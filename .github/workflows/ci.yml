@@ -113,7 +113,8 @@ jobs:
       matrix:
         os: [macos-15, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Leave room for the time budget step after the macOS build and tests.
+    timeout-minutes: ${{ matrix.os == 'macos-15' && 45 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
